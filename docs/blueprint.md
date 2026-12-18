@@ -45,11 +45,17 @@ ou credenciais de outros containers.
   (Fase F; gate atual ja bloqueia conflito, CI pendente, review faltando,
   aprovacao ausente/stale/rejeitada).
 - **Smoke falho** cria ticket de hotfix e mensagem `EMERGENCY MEETING` no chat.
-- **CI sandbox** (`orchestrator/src/ci.rs`): copia descartavel, ambiente
-  sanitizado, bubblewrap sem rede/rootfs read-only/sem `/proc`, rlimits
-  (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`) + tmpfs limitados + watchdog de
-  RSS agregado + timeout que mata o grupo inteiro; falha fechado se `bwrap` nao
-  funcionar. `deploy/seccomp-bubblewrap.json` adiciona ao perfil default do
+- **CI sandbox** (`orchestrator/src/ci.rs` + `orchestrator/src/cgroup.rs`):
+  copia descartavel em tmpfs (o checkout entra read-only em `/ci-src` e e
+  copiado para `/workspace`), ambiente sanitizado, bubblewrap sem rede/rootfs
+  read-only/sem `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
+  + **cgroup v2 dedicado por execucao** (`memory.max`, `memory.swap.max=0`,
+  `memory.oom.group=1`, `pids.max`, `cpu.max` 1 CPU + orcamento de CPU por
+  `cpu.stat`) + tmpfs com quota de bytes/inodes (`max_disk_mb`,
+  `max_disk_files`) para `/`, `/dev`, `/workspace`, `/ci-home` e `/tmp` +
+  timeout que mata o cgroup e o grupo inteiro; falha fechado se `bwrap` ou o
+  cgroup delegado nao funcionar. `deploy/setup-ci-cgroup.sh` prepara o cgroup
+  no host/CI; `deploy/seccomp-bubblewrap.json` adiciona ao perfil default do
   Docker somente os syscalls de namespace/mount usados pelo sandbox.
 
 ## Pi-Bolt + Pi Durable (Fase D)
@@ -112,6 +118,16 @@ atualizar PR, checks/status, comentarios, leitura de reviews/aprovacoes e merge.
 - Uso: conversar com PM/Brainstormer, ver status/artefatos/prints e
   aprovar/rejeitar PRs na fila.
 - Integracao via adaptador; se cair, tickets/git/control plane continuam.
+
+## Limpeza operacional
+
+- Subcomando `orchestrator cleanup` (dry-run por padrao; `--apply` executa) com
+  allowlist: temporarios/cgroups `orchestrator-ci-*`, logs antigos de CI,
+  caches incrementais do cargo e caches descartaveis dos repositorios
+  registrados (ex.: Exodus `build/`, `client-exodus/`, `generated/`, `engine/`,
+  `tmp/`, `logs/`, `__pycache__/`, `*.pyc`), sempre preservando arquivos
+  versionados, symlinks e dados do usuario. Pode rodar por cron/timer no host ou
+  no container.
 
 ## Deploy
 

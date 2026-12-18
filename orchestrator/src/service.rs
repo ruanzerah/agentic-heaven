@@ -211,6 +211,9 @@ fn git_output(repo_path: &str, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
+    cmd.env("GIT_CONFIG_VALUE_0", "*");
     match cmd.output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => String::new(),
@@ -239,6 +242,9 @@ fn detect_merge_conflict(
         .arg(checkout_path)
         .args(["merge-tree", "--write-tree", &base_ref, head_sha]);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
+    cmd.env("GIT_CONFIG_VALUE_0", "*");
     match cmd.output() {
         Ok(out) => out.status.code() == Some(1),
         Err(_) => false,
@@ -249,6 +255,9 @@ fn git_run(repo_path: &str, args: &[&str]) -> (bool, String) {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
+    cmd.env("GIT_CONFIG_VALUE_0", "*");
     match cmd.output() {
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();

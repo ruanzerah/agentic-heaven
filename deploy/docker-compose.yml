@@ -6,6 +6,12 @@ services:
       context: ../orchestrator
     image: exodus-infra/orchestrator:local
     restart: unless-stopped
+    # O cgroup v2 delegado do host e controlado por root dentro do container;
+    # o processo da CI (bubblewrap) e sempre rebaixado para uid 10001. Rootfs
+    # read-only e cap_drop ALL deixam apenas SETUID/SETGID para esse rebaixe.
+    user: "0:0"
+    cgroup: host
+    read_only: true
     security_opt:
       - no-new-privileges:true
       # Perfil base do Docker + syscalls minimos para o bubblewrap criar
@@ -13,13 +19,22 @@ services:
       - seccomp=./seccomp-bubblewrap.json
     cap_drop:
       - ALL
+    cap_add:
+      - SETUID
+      - SETGID
     environment:
       ORCHESTRATOR_DB: /data/orchestrator.db
       ORCHESTRATOR_WORKSPACE_ROOT: /data/workspace
+      ORCHESTRATOR_CI_CGROUP_ROOT: /ci-cgroup
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
       - orchestrator-data:/data
+      # Criado por deploy/setup-ci-cgroup.sh no host (root, cgroup v2 com
+      # cpu/memory/pids habilitados em subtree_control).
+      - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}:/ci-cgroup:rw
+    tmpfs:
+      - /tmp:size=64m,mode=1777
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/health"]
       interval: 10s

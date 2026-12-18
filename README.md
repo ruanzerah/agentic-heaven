@@ -67,17 +67,23 @@ deploy/              compose local, seccomp do sandbox e configuracao de contain
   bubblewrap (sem rede, rootfs read-only, sem `/proc`, `/data`, `/home`, `/root`,
   `/run` nem `/sys`; falha fechado se o sandbox nao estiver disponivel e o proprio
   teste de isolamento falha se `bwrap` nao conseguir criar namespaces), smoke com
-  hotfix automatico e auditoria. Limites de recursos por projeto via `ci_config`
+  hotfix automatico e auditoria. Limites rigidos por execucao via `ci_config`
   (defaults: `memory_mb=2048`, `cpu_secs=300`, `max_processes=256`,
-  `max_file_mb=256`, `max_files=1024`): `RLIMIT_AS`/`CPU`/`NPROC`/`FSIZE`/
-  `NOFILE`/`CORE`, tmpfs do rootfs/`/tmp` limitados, watchdog de RSS agregado da
-  arvore do sandbox e timeout que mata o grupo de processos inteiro. O compose
-  usa `deploy/seccomp-bubblewrap.json` (perfil default do Docker + somente os
-  syscalls de namespace/mount que o bubblewrap precisa) com
-  `no-new-privileges` e `cap_drop: ALL`; o runtime precisa permitir user
-  namespaces nao privilegiados. `merge_pr_git` so marca PR/ticket como
-  merged/done depois do `git merge` real, revertendo o merge se a finalizacao
-  falhar.
+  `max_file_mb=256`, `max_files=1024`, `max_disk_mb=1024`,
+  `max_disk_files=32768`): cada CI bubblewrap roda num **cgroup v2 dedicado**
+  com `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, `pids.max`,
+  `cpu.max` (1 CPU agregada) e orcamento de CPU conferido por `cpu.stat`;
+  `RLIMIT_AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE` por processo; e tmpfs com
+  quota de bytes e inodes para `/`, `/dev`, `/workspace`, `/ci-home` e `/tmp`
+  (o checkout e copiado do `/ci-src` read-only para o tmpfs, nada e gravado no
+  host). O timeout mata o cgroup e o grupo de processos inteiro; sem cgroup v2
+  delegado a CI falha fechada. O compose usa `deploy/seccomp-bubblewrap.json`
+  (perfil default do Docker + somente os syscalls de namespace/mount que o
+  bubblewrap precisa), `no-new-privileges`, `cap_drop: ALL` +
+  `SETUID/SETGID` (o processo da CI e rebaixado para uid 10001), rootfs
+  read-only e `cgroup: host`; o runtime precisa permitir user namespaces nao
+  privilegiados. `merge_pr_git` so marca PR/ticket como merged/done depois do
+  `git merge` real, revertendo o merge se a finalizacao falhar.
 
 ### Superficie MCP (28 tools + 3 read-only do PM)
 
@@ -151,10 +157,20 @@ Clientes MCP usam `POST http://127.0.0.1:8765/mcp` com `Authorization: Bearer <t
 
 ### 5. Docker Compose (baseline local)
 
+O sandbox de CI exige um cgroup v2 delegado no host. Crie-o uma vez (e de novo
+apos reboot, ou via systemd unit) antes de subir o compose:
+
 ```bash
+sudo deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-infra-ci
 docker compose -f deploy/docker-compose.yml up --build -d
 docker compose -f deploy/docker-compose.yml logs -f orchestrator
 ```
+
+O script habilita `cpu`, `memory` e `pids` em `cgroup.subtree_control` e entrega
+o diretorio ao usuario do host; o compose o monta em `/ci-cgroup` (ajuste
+`CI_CGROUP_ROOT` se usar outro caminho) e o orchestrator cria um sub-cgroup por
+execucao de CI. Sem cgroup delegado, a CI falha fechada (o servidor MCP sobe,
+mas `run-ci`/`wait_for_ci` retornam erro explicando como configurar).
 
 O compose guarda o SQLite e o workspace em volume nomeado `orchestrator-data`.
 O servico escuta apenas em `127.0.0.1:8765`.
@@ -164,14 +180,61 @@ O servico escuta apenas em `127.0.0.1:8765`.
 Comandos de bootstrap/operacao: `init`, `issue-admin-token`, `issue-worker-token`,
 `register-project`, `serve`, `call-tool`, `tick`, `merge-pr`, `standup`,
 `next-ready`, `sync-repo`, `prepare-checkout`/`remove-checkout`, `run-ci`,
-`run-smoke`, `list-audit`, `list-reviews`, entre outros (rode sem argumentos para
-ver a lista).
+`run-smoke`, `cleanup`, `list-audit`, `list-reviews`, entre outros (rode sem
+argumentos para ver a lista).
 
 `call-tool` permite chamar qualquer tool MCP com um token:
 
 ```bash
 $BIN --db "$DB" call-tool --token "$ADMIN" --name decide_approval \
   --args-json '{"project_id":"exodus","approval_ids":["AP-0001"],"decision":"approve"}'
+```
+
+### Rotina de limpeza (caches, temporarios e sobras)
+
+O subcomando `cleanup` faz uma varredura **por allowlist**, sem tocar em
+arquivos versionados no git, symlinks ou dados do usuario (`world/`, `content/`,
+`incoming/`, `backups/`, banco, checkouts/worktrees ativos). Por padrao apenas
+relata o que faria; `--apply` remove de verdade.
+
+```bash
+# relatorio (dry-run): nao apaga nada
+$BIN --db "$DB" cleanup --workspace-root /data/workspace \
+  --exodus-root /data/workspace/repos/exodus
+
+# aplica a limpeza (temporarios com >1h, logs de CI com >7 dias)
+$BIN --db "$DB" cleanup --apply --workspace-root /data/workspace \
+  --exodus-root /data/workspace/repos/exodus
+
+# remove tambem o target/ do cargo do orchestrator (opcional, mais agressivo)
+$BIN --db "$DB" cleanup --apply --include-infra-target
+```
+
+O que entra na allowlist:
+
+- `orchestrator-ci-*` antigos no temp dir do sistema e cgroups
+  `orchestrator-ci-*` esquecidos no cgroup delegado (com `cgroup.kill` antes de
+  remover);
+- logs antigos em `<workspace>/ci-logs` (`--log-max-age-secs`, default 7 dias);
+- caches do `orchestrator/target` (`tmp/`, `debug/incremental`,
+  `release/incremental`; `target/` inteiro so com `--include-infra-target`);
+- nos repositorios registrados no banco (e nos caches `workspace/repos/<id>`),
+  ou passados via `--repo-root`/`--exodus-root`: diretorios de cache na raiz
+  (`build/`, `client-exodus/`, `client-local/`, `generated/`, `engine/`, `tmp/`,
+  `logs/`, `.cache/`, `node_modules/`, `__pycache__/`), arquivos
+  `compile_commands.json`/`CMakeCache.txt`, `__pycache__/` aninhados, `*.pyc`/
+  `*.pyo` e builds CMake aninhados (`build/` com `CMakeCache.txt`/`CMakeFiles/`).
+  Diretorios com qualquer arquivo versionado no git sao pulados.
+
+Opcoes: `--temp-dir`, `--cgroup-root`, `--workspace-root`, `--infra-root`,
+`--min-age-secs` (default 3600), `--log-max-age-secs` (default 604800),
+`--repo-root` (repetivel), `--exodus-root`, `--dry-run` e `--apply`. O comando
+nao cria o banco se ele nao existir e pode rodar por cron/timer no host ou no
+container (montando o volume e o cgroup delegado). Exemplo de cron diario no
+host:
+
+```cron
+15 4 * * * cd /home/ruanzerah/infra-exodus && ./orchestrator/target/release/orchestrator --db .runtime/orchestrator.db cleanup --apply --workspace-root .runtime --repo-root /caminho/para/exodus >> .runtime/cleanup.log 2>&1
 ```
 
 ## Fluxo operacional resumido

@@ -5,10 +5,11 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::cgroup::{CgroupGuard, CgroupLimits};
 use crate::util::random_hex;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -17,8 +18,18 @@ pub const DEFAULT_CPU_SECS: u64 = 300;
 pub const DEFAULT_MAX_PROCESSES: u64 = 256;
 pub const DEFAULT_MAX_FILE_MB: u64 = 256;
 pub const DEFAULT_MAX_FILES: u64 = 1024;
+pub const DEFAULT_MAX_DISK_MB: u64 = 1024;
+pub const DEFAULT_MAX_DISK_FILES: u64 = 32768;
 /// Tmpfs minima do rootfs do sandbox (o restante vem de mounts read-only).
 const ROOT_TMPFS_BYTES: u64 = 16 * 1024 * 1024;
+const ROOT_TMPFS_INODES: u64 = 128;
+const DEV_TMPFS_BYTES: u64 = 1024 * 1024;
+const DEV_TMPFS_INODES: u64 = 64;
+/// UID usado para executar o bubblewrap quando o orchestrator roda como root
+/// no container (root sem CAP_SETUID nao consegue criar user namespace, e o
+/// filho nao precisa de privilegios: o pai root o coloca no cgroup).
+const BWRAP_DROP_UID: u32 = 10001;
+const BWRAP_DROP_GID: u32 = 10001;
 /// Folga para threads transitorias do UID/startup do bubblewrap. O limite
 /// exato de processos e aplicado dentro do user namespace pelo wrapper.
 const NPROC_STARTUP_HEADROOM: u64 = 128;
@@ -54,6 +65,50 @@ struct ResourceLimits {
     max_processes: u64,
     max_file_mb: u64,
     max_files: u64,
+    max_disk_mb: u64,
+    max_disk_files: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiskQuotas {
+    work_bytes: u64,
+    home_bytes: u64,
+    tmp_bytes: u64,
+    work_inodes: u64,
+    home_inodes: u64,
+    tmp_inodes: u64,
+}
+
+impl DiskQuotas {
+    fn from_limits(limits: &ResourceLimits) -> Self {
+        // O total gravavel do sandbox (rootfs minimo + /dev + /workspace +
+        // /ci-home + /tmp) cabe inteiro em max_disk_mb. O rootfs e /dev sao
+        // tmpfs fixos usados pelo wrapper; o restante e dividido entre os
+        // diretorios da CI.
+        let total_bytes = limits.max_disk_mb.saturating_mul(1024 * 1024);
+        let fixed_bytes = ROOT_TMPFS_BYTES + DEV_TMPFS_BYTES;
+        let remaining_bytes = total_bytes.saturating_sub(fixed_bytes).max(3);
+        let work_bytes = remaining_bytes.saturating_mul(3) / 4;
+        let rest_bytes = remaining_bytes.saturating_sub(work_bytes);
+        let home_bytes = rest_bytes / 2;
+        let tmp_bytes = rest_bytes.saturating_sub(home_bytes);
+        // O rootfs minimo e /dev tambem sao tmpfs; o total de inodes dos
+        // diretorios gravaveis da CI fica limitado a max_disk_files.
+        let fixed_inodes = ROOT_TMPFS_INODES + DEV_TMPFS_INODES;
+        let remaining = limits.max_disk_files.saturating_sub(fixed_inodes).max(3);
+        let work_inodes = remaining.saturating_mul(3) / 4;
+        let rest = remaining.saturating_sub(work_inodes);
+        let home_inodes = rest / 2;
+        let tmp_inodes = rest.saturating_sub(home_inodes);
+        Self {
+            work_bytes,
+            home_bytes,
+            tmp_bytes,
+            work_inodes,
+            home_inodes,
+            tmp_inodes,
+        }
+    }
 }
 
 impl ResourceLimits {
@@ -84,6 +139,8 @@ impl ResourceLimits {
             max_processes: get("max_processes", DEFAULT_MAX_PROCESSES, 4)?,
             max_file_mb: get("max_file_mb", DEFAULT_MAX_FILE_MB, 1)?,
             max_files: get("max_files", DEFAULT_MAX_FILES, 16)?,
+            max_disk_mb: get("max_disk_mb", DEFAULT_MAX_DISK_MB, 32)?,
+            max_disk_files: get("max_disk_files", DEFAULT_MAX_DISK_FILES, 512)?,
         })
     }
 }
@@ -173,10 +230,12 @@ fn append_bounded(buf: &mut Vec<u8>, data: &[u8]) {
 }
 
 /// Executa CI numa copia descartavel do checkout com ambiente sanitizado,
-/// limites de recursos (RLIMIT_AS/CPU/NPROC/FSIZE/NOFILE/CORE + watchdog de RSS
-/// agregado) e isolamento bubblewrap (namespaces sem rede, rootfs read-only,
-/// sem /data, /home, /root, /run ou /proc do host; apenas a copia de trabalho e
-/// um HOME/TMP vazios).
+/// isolamento bubblewrap (namespaces sem rede, rootfs read-only, sem /data,
+/// /home, /root, /run ou /proc do host) e limites rigidos por execucao:
+/// cgroup v2 dedicado (`memory.max`, `memory.swap.max=0`, `memory.oom.group=1`,
+/// `pids.max`, `cpu.max` + orcamento agregado de CPU), RLIMITs por processo e
+/// tmpfs com quota total de bytes/inodes para /workspace, /ci-home e /tmp.
+/// Falha fechado se bubblewrap ou cgroup delegado nao estiverem disponiveis.
 pub fn run_ci(
     checkout_path: &str,
     ci_config: &Value,
@@ -272,8 +331,15 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-fn count_uid_tasks() -> u64 {
-    let uid = unsafe { libc::getuid() };
+fn target_ci_uid() -> u32 {
+    if unsafe { libc::geteuid() } == 0 {
+        BWRAP_DROP_UID
+    } else {
+        unsafe { libc::getuid() }
+    }
+}
+
+fn count_uid_tasks(uid: u32) -> u64 {
     let mut count = 0u64;
     let Ok(entries) = fs::read_dir("/proc") else {
         return 0;
@@ -393,34 +459,118 @@ fn process_tree_rss_kb(root_pid: u32) -> u64 {
     rss
 }
 
+struct SpawnedCi {
+    child: Child,
+    gate_write: Option<RawFd>,
+}
+
+fn make_gate_pipe() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Mantem o fd de leitura acima de 10 para nao colidir com os pipes
+    // internos do std::process::Command.
+    let hi = unsafe { libc::fcntl(fds[0], libc::F_DUPFD_CLOEXEC, 10) };
+    if hi < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(err);
+    }
+    if hi != fds[0] {
+        unsafe {
+            libc::close(fds[0]);
+        }
+    }
+    Ok((hi, fds[1]))
+}
+
+fn close_fd(fd: RawFd) {
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+fn release_gate(fd: RawFd) -> io::Result<()> {
+    let byte = b"\n";
+    let n = unsafe { libc::write(fd, byte.as_ptr() as *const _, 1) };
+    let err = if n == 1 {
+        None
+    } else {
+        Some(io::Error::last_os_error())
+    };
+    close_fd(fd);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+const GATE_SCRIPT: &str =
+    "IFS= read -r _ <&$1 || exit 125; eval \"exec ${1}<&-\"; shift; exec \"$@\"";
+
 fn spawn_confined(
     command: &[String],
+    source: &Path,
     work: &Path,
-    home: &Path,
     env: &[(String, String)],
     confinement: Confinement,
     limits: ResourceLimits,
-) -> Result<Child, CIError> {
-    let nproc_limit = count_uid_tasks()
+) -> Result<SpawnedCi, CIError> {
+    let ci_uid = if confinement == Confinement::Bubblewrap {
+        target_ci_uid()
+    } else {
+        unsafe { libc::getuid() }
+    };
+    let nproc_limit = count_uid_tasks(ci_uid)
         .saturating_add(limits.max_processes)
         .saturating_add(NPROC_STARTUP_HEADROOM);
+    let mut gate_write: Option<RawFd> = None;
+    let mut gate_read: Option<RawFd> = None;
     let mut cmd = match confinement {
         Confinement::Bubblewrap => {
-            // O rootfs do sandbox e /tmp sao tmpfs: limitar o tamanho evita que
-            // codigo nao confiavel encha a memoria/swap do host com arquivos.
-            let root_tmpfs = ROOT_TMPFS_BYTES.to_string();
-            let tmp_tmpfs = (limits.memory_mb.saturating_mul(1024 * 1024) / 2).to_string();
-            let mut cmd = Command::new("bwrap");
-            cmd.args([
+            let (read_fd, write_fd) = make_gate_pipe()
+                .map_err(|e| CIError(format!("falha ao criar gate da sandbox: {e}")))?;
+            gate_read = Some(read_fd);
+            gate_write = Some(write_fd);
+
+            let quotas = DiskQuotas::from_limits(&limits);
+            let root_bytes = ROOT_TMPFS_BYTES.to_string();
+            let dev_bytes = DEV_TMPFS_BYTES.to_string();
+            let root_inodes = ROOT_TMPFS_INODES.to_string();
+            let dev_inodes = DEV_TMPFS_INODES.to_string();
+            let work_bytes = quotas.work_bytes.to_string();
+            let home_bytes = quotas.home_bytes.to_string();
+            let tmp_bytes = quotas.tmp_bytes.to_string();
+            let work_inodes = quotas.work_inodes.to_string();
+            let home_inodes = quotas.home_inodes.to_string();
+            let tmp_inodes = quotas.tmp_inodes.to_string();
+
+            // O launcher so executa bwrap depois que o pai root o colocou no
+            // cgroup e liberou o gate. Assim nenhum processo da CI roda fora
+            // dos limites agregados do cgroup.
+            let mut bwrap = Command::new("bwrap");
+            bwrap.args([
                 "--unshare-all",
                 "--die-with-parent",
                 "--new-session",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
                 "--cap-drop",
                 "ALL",
+                "--cap-add",
+                "CAP_SYS_ADMIN",
+                "--cap-add",
+                "CAP_SETPCAP",
                 "--size",
             ]);
-            cmd.arg(&root_tmpfs);
-            cmd.args([
+            bwrap.arg(&root_bytes);
+            bwrap.args([
                 "--tmpfs",
                 "/",
                 "--ro-bind",
@@ -447,33 +597,80 @@ fn spawn_confined(
                 // Sem /proc: o kernel recente recusa montar procfs num user
                 // namespace dentro do container (mount_too_revealing) e expor
                 // o /proc externo vazaria os processos/mounts do control plane.
+                "--ro-bind",
+            ]);
+            bwrap.arg(source);
+            bwrap.args(["/ci-src", "--size"]);
+            bwrap.arg(&work_bytes);
+            bwrap.args(["--tmpfs", "/workspace", "--size"]);
+            bwrap.arg(&home_bytes);
+            bwrap.args(["--tmpfs", "/ci-home", "--size"]);
+            bwrap.arg(&tmp_bytes);
+            bwrap.args([
+                "--tmpfs",
+                "/tmp",
                 "--dev",
                 "/dev",
-                "--size",
+                "--chdir",
+                "/workspace",
+                "--clearenv",
             ]);
-            cmd.arg(&tmp_tmpfs);
-            cmd.args(["--tmpfs", "/tmp", "--bind"]);
-            cmd.arg(work);
-            cmd.args(["/workspace", "--bind"]);
-            cmd.arg(home);
-            cmd.args(["/ci-home", "--chdir", "/workspace", "--clearenv"]);
             for (key, value) in env {
-                cmd.args(["--setenv", key, value]);
+                bwrap.args(["--setenv", key, value]);
             }
-            // RLIMIT_NPROC e por UID: fora do user namespace ele incluiria os
-            // processos do operador/servidor. O wrapper baixa soft+hard para
-            // max_processes ja dentro do namespace do sandbox, antes de exec.
+            // O wrapper roda como root no user namespace com CAP_SYS_ADMIN
+            // apenas para remontar os tmpfs com size+nr_inodes e copiar o
+            // checkout read-only para /workspace. Depois copia, aplica o
+            // NPROC exato e derruba TODAS as capabilities via setpriv antes
+            // de executar a CI.
+            let script = "\
+set -e
+mnt() { mount -t tmpfs -o \"remount,size=$1,nr_inodes=$2\" tmpfs \"$3\" || exit 125; }
+mnt \"$1\" \"$2\" /
+mnt \"$3\" \"$4\" /dev
+mnt \"$5\" \"$6\" /tmp
+mnt \"$7\" \"$8\" /ci-home
+mnt \"$9\" \"${10}\" /workspace
+cp -R /ci-src/. /workspace/ || { echo 'falha ao copiar checkout para tmpfs da CI' >&2; exit 125; }
+ulimit -S -u \"${11}\" || exit 125
+ulimit -H -u \"${11}\" || exit 125
+shift 11
+exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- \"$@\"
+";
             let nproc = limits.max_processes.to_string();
-            cmd.arg("--");
-            cmd.arg("/bin/bash").args([
-                "-c",
-                "ulimit -S -u \"$1\" || exit 125; ulimit -H -u \"$1\" || exit 125; shift; exec -- \"$@\"",
-                "sandbox-nproc",
-            ]);
-            cmd.arg(&nproc);
-            cmd.arg(&command[0]).args(&command[1..]);
-            cmd.env_clear();
-            cmd
+            bwrap.arg("--");
+            bwrap.arg("/bin/bash");
+            bwrap.arg("-c");
+            bwrap.arg(script);
+            bwrap.arg("sandbox-ci");
+            for arg in [
+                &root_bytes,
+                &root_inodes,
+                &dev_bytes,
+                &dev_inodes,
+                &tmp_bytes,
+                &tmp_inodes,
+                &home_bytes,
+                &home_inodes,
+                &work_bytes,
+                &work_inodes,
+                &nproc,
+            ] {
+                bwrap.arg(arg);
+            }
+            bwrap.arg(&command[0]).args(&command[1..]);
+            bwrap.env_clear();
+            bwrap.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+
+            let gate_arg = read_fd.to_string();
+            let mut launcher = Command::new("/bin/bash");
+            launcher
+                .args(["-c", GATE_SCRIPT, "ci-gate", &gate_arg])
+                .arg("bwrap")
+                .args(bwrap.get_args());
+            launcher.env_clear();
+            launcher.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+            launcher
         }
         Confinement::UnconfinedForTests => {
             let mut cmd = Command::new(&command[0]);
@@ -487,21 +684,58 @@ fn spawn_confined(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let drop_privileges = confinement == Confinement::Bubblewrap && unsafe { libc::geteuid() } == 0;
     unsafe {
         cmd.pre_exec(move || {
             // Novo grupo/sessao para matar tambem descendentes no timeout.
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            apply_resource_limits(limits, nproc_limit)
+            if let Some(fd) = gate_read {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            apply_resource_limits(limits, nproc_limit)?;
+            if drop_privileges {
+                // Root no container nao consegue criar user namespace; o
+                // bubblewrap roda como usuario sem privilegios e o pai root
+                // cuida do cgroup.
+                if libc::setgroups(0, std::ptr::null()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgid(BWRAP_DROP_GID) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(BWRAP_DROP_UID) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
         });
     }
-    cmd.spawn().map_err(|e| match confinement {
-        Confinement::Bubblewrap => CIError(format!(
-            "falha ao iniciar sandbox bubblewrap (CI exige isolamento): {e}"
-        )),
-        Confinement::UnconfinedForTests => CIError(format!("falha ao executar CI: {e}")),
-    })
+    match cmd.spawn() {
+        Ok(child) => {
+            if let Some(fd) = gate_read {
+                close_fd(fd);
+            }
+            Ok(SpawnedCi { child, gate_write })
+        }
+        Err(e) => {
+            if let Some(fd) = gate_read {
+                close_fd(fd);
+            }
+            if let Some(fd) = gate_write {
+                close_fd(fd);
+            }
+            Err(match confinement {
+                Confinement::Bubblewrap => CIError(format!(
+                    "falha ao iniciar sandbox bubblewrap (CI exige isolamento): {e}"
+                )),
+                Confinement::UnconfinedForTests => CIError(format!("falha ao executar CI: {e}")),
+            })
+        }
+    }
 }
 
 struct PipeSlot {
@@ -582,15 +816,36 @@ fn run_ci_inner(
     extra_env: Option<&HashMap<String, String>>,
     confinement: Confinement,
 ) -> Result<Value, CIError> {
-    let work = temp_root.join("workspace");
-    let home = temp_root.join("home");
-    let tmp = temp_root.join("tmp");
-    fs::create_dir_all(&home)
-        .and_then(|_| fs::create_dir_all(&tmp))
-        .map_err(|e| CIError(format!("falha ao preparar temp dir da CI: {e}")))?;
-    // Copia inclusive .git para diff/build consistentes, sem tocar no checkout do worker.
-    copy_tree(source, &work)
-        .map_err(|e| CIError(format!("falha ao copiar checkout para CI: {e}")))?;
+    let bubblewrap = confinement == Confinement::Bubblewrap;
+    let mut cgroup = if bubblewrap {
+        Some(
+            CgroupGuard::create(&CgroupLimits {
+                memory_mb: limits.memory_mb,
+                max_processes: limits.max_processes,
+            })
+            .map_err(|e| CIError(format!("CI exige cgroup v2 delegado: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let (work, home, tmp) = if bubblewrap {
+        // Nada e copiado/gravado no filesystem do host: o checkout fonte e
+        // montado read-only em /ci-src e copiado para tmpfs com quota dentro
+        // do sandbox.
+        (source.to_path_buf(), PathBuf::new(), PathBuf::new())
+    } else {
+        let work = temp_root.join("workspace");
+        let home = temp_root.join("home");
+        let tmp = temp_root.join("tmp");
+        fs::create_dir_all(&home)
+            .and_then(|_| fs::create_dir_all(&tmp))
+            .map_err(|e| CIError(format!("falha ao preparar temp dir da CI: {e}")))?;
+        // Caminho sem bubblewrap e somente para testes confiaveis de mecanica.
+        copy_tree(source, &work)
+            .map_err(|e| CIError(format!("falha ao copiar checkout para CI: {e}")))?;
+        (work, home, tmp)
+    };
 
     let mut env: Vec<(String, String)> = Vec::new();
     for key in SAFE_ENV_KEYS {
@@ -622,8 +877,24 @@ fn run_ci_inner(
     }
 
     let started = Instant::now();
-    let mut child = spawn_confined(command, &work, &home, &env, confinement, limits)?;
+    let SpawnedCi {
+        mut child,
+        mut gate_write,
+    } = spawn_confined(command, source, &work, &env, confinement, limits)?;
     let child_pid = child.id();
+
+    if let Some(cg) = &cgroup {
+        if let Err(e) = cg.add_pid(child_pid) {
+            if let Some(fd) = gate_write.take() {
+                close_fd(fd);
+            }
+            kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CIError(format!("falha ao colocar CI no cgroup: {e}")));
+        }
+    }
+
     let setup = (|| -> Result<(PipeSlot, PipeSlot, std::process::ChildStdout, std::process::ChildStderr), CIError> {
         let stdout_pipe = child
             .stdout
@@ -640,6 +911,12 @@ fn run_ci_inner(
     let (mut out_slot, mut err_slot, _stdout_keepalive, _stderr_keepalive) = match setup {
         Ok(v) => v,
         Err(e) => {
+            if let Some(fd) = gate_write.take() {
+                close_fd(fd);
+            }
+            if let Some(cg) = &cgroup {
+                cg.kill_all();
+            }
             kill_process_group(child_pid);
             let _ = child.kill();
             let _ = child.wait();
@@ -647,22 +924,47 @@ fn run_ci_inner(
         }
     };
 
+    if let Some(fd) = gate_write.take() {
+        if let Err(e) = release_gate(fd) {
+            if let Some(cg) = &cgroup {
+                cg.kill_all();
+            }
+            kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CIError(format!("falha ao liberar sandbox da CI: {e}")));
+        }
+    }
+
     let mut timed_out = false;
     let mut memory_exceeded = false;
+    let mut cpu_exceeded = false;
     let mut exit_code = 0;
     let mut child_exited = false;
     let mut drain_deadline: Option<Instant> = None;
     let limit = Duration::from_secs(timeout);
     let memory_limit_kb = limits.memory_mb.saturating_mul(1024);
+    let cpu_limit_usec = limits.cpu_secs.saturating_mul(1_000_000);
     let mut last_memory_check = started;
+    let mut last_cpu_check = started;
     loop {
         if !child_exited {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     exit_code = status.code().unwrap_or(-1);
                     child_exited = true;
-                    // Encerra descendentes que tenham ficado no grupo.
+                    // Encerra descendentes que tenham ficado no grupo/cgroup.
                     kill_process_group(child_pid);
+                    if let Some(cg) = &cgroup {
+                        cg.kill_all();
+                        let ev = cg.memory_events();
+                        if ev.oom_kill > 0 || ev.oom_group_kill > 0 {
+                            memory_exceeded = true;
+                            if exit_code == 0 || exit_code == -1 {
+                                exit_code = 137;
+                            }
+                        }
+                    }
                     drain_deadline = Some(Instant::now() + Duration::from_millis(300));
                 }
                 Ok(None) => {
@@ -673,31 +975,60 @@ fn run_ci_inner(
                         exit_code = 124;
                         child_exited = true;
                         kill_process_group(child_pid);
+                        if let Some(cg) = &cgroup {
+                            cg.kill_all();
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         drain_deadline = Some(now + Duration::from_millis(300));
-                    } else if now.duration_since(last_memory_check) >= Duration::from_millis(50) {
-                        last_memory_check = now;
-                        if process_tree_rss_kb(child_pid) > memory_limit_kb {
-                            memory_exceeded = true;
-                            exit_code = 137;
-                            child_exited = true;
-                            kill_process_group(child_pid);
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            drain_deadline = Some(now + Duration::from_millis(300));
-                        } else {
-                            let remaining = (limit - elapsed).as_millis().min(50) as i32;
-                            poll_pipes(&mut [&mut out_slot, &mut err_slot], remaining.max(1));
-                            continue;
+                    } else if let Some(cg) = &cgroup {
+                        if now.duration_since(last_cpu_check) >= Duration::from_millis(10) {
+                            last_cpu_check = now;
+                            let ev = cg.memory_events();
+                            let mem_hit = ev.oom_kill > 0 || ev.oom_group_kill > 0;
+                            let cpu_hit = cg.cpu_usage_usec().unwrap_or(0) >= cpu_limit_usec;
+                            if mem_hit || cpu_hit {
+                                if mem_hit {
+                                    memory_exceeded = true;
+                                }
+                                if cpu_hit {
+                                    cpu_exceeded = true;
+                                }
+                                exit_code = 137;
+                                child_exited = true;
+                                kill_process_group(child_pid);
+                                cg.kill_all();
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                drain_deadline = Some(now + Duration::from_millis(300));
+                            }
+                        }
+                        if !child_exited {
+                            poll_pipes(&mut [&mut out_slot, &mut err_slot], 10);
                         }
                     } else {
-                        let remaining = (limit - elapsed).as_millis().min(20) as i32;
-                        poll_pipes(&mut [&mut out_slot, &mut err_slot], remaining.max(1));
-                        continue;
+                        if now.duration_since(last_memory_check) >= Duration::from_millis(50) {
+                            last_memory_check = now;
+                            if process_tree_rss_kb(child_pid) > memory_limit_kb {
+                                memory_exceeded = true;
+                                exit_code = 137;
+                                child_exited = true;
+                                kill_process_group(child_pid);
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                drain_deadline = Some(now + Duration::from_millis(300));
+                            }
+                        }
+                        if !child_exited {
+                            let remaining = (limit - elapsed).as_millis().min(20) as i32;
+                            poll_pipes(&mut [&mut out_slot, &mut err_slot], remaining.max(1));
+                        }
                     }
                 }
                 Err(e) => {
+                    if let Some(cg) = &cgroup {
+                        cg.kill_all();
+                    }
                     kill_process_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
@@ -705,23 +1036,45 @@ fn run_ci_inner(
                 }
             }
         }
-        if out_slot.closed && err_slot.closed {
-            break;
-        }
-        let deadline = drain_deadline.unwrap_or_else(Instant::now);
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let wait = (deadline - now).as_millis().min(20) as i32;
-        poll_pipes(&mut [&mut out_slot, &mut err_slot], wait.max(1));
-        if out_slot.closed && err_slot.closed {
-            break;
+        if child_exited {
+            if out_slot.closed && err_slot.closed {
+                break;
+            }
+            let deadline = drain_deadline.unwrap_or_else(Instant::now);
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = (deadline - now).as_millis().min(20) as i32;
+            poll_pipes(&mut [&mut out_slot, &mut err_slot], wait.max(1));
+            if out_slot.closed && err_slot.closed {
+                break;
+            }
         }
     }
     // Garante que nenhum descendente sobreviva mesmo em erro de drenagem.
     kill_process_group(child_pid);
-    let _ = child.try_wait();
+    if let Some(cg) = &cgroup {
+        cg.kill_all();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    if let Some(cg) = &cgroup {
+        let ev = cg.memory_events();
+        if ev.oom_kill > 0 || ev.oom_group_kill > 0 {
+            memory_exceeded = true;
+            if exit_code == 0 || exit_code == -1 {
+                exit_code = 137;
+            }
+        }
+        if cg.cpu_usage_usec().unwrap_or(0) > cpu_limit_usec {
+            cpu_exceeded = true;
+            if exit_code == 0 {
+                exit_code = 137;
+            }
+        }
+    }
 
     let mut logs = String::from_utf8_lossy(&out_slot.buf).into_owned();
     logs.push_str(&String::from_utf8_lossy(&err_slot.buf));
@@ -734,8 +1087,19 @@ fn run_ci_inner(
             limits.memory_mb
         ));
     }
+    if cpu_exceeded {
+        logs.push_str(&format!(
+            "\nRESOURCE LIMIT EXCEEDED (cpu > {}s); sandbox encerrada",
+            limits.cpu_secs
+        ));
+    }
+    if let Some(cg) = cgroup.as_mut() {
+        if let Err(e) = cg.cleanup() {
+            logs.push_str(&format!("\n[cgroup cleanup: {e}]"));
+        }
+    }
     let logs = truncate_tail(logs);
-    let status = if exit_code == 0 && !timed_out && !memory_exceeded {
+    let status = if exit_code == 0 && !timed_out && !memory_exceeded && !cpu_exceeded {
         "pass"
     } else {
         "fail"
@@ -745,6 +1109,7 @@ fn run_ci_inner(
         "exit_code": exit_code,
         "timed_out": timed_out,
         "memory_exceeded": memory_exceeded,
+        "cpu_exceeded": cpu_exceeded,
         "logs": logs,
         "duration_ms": started.elapsed().as_millis() as i64,
         "limits": {
@@ -753,6 +1118,8 @@ fn run_ci_inner(
             "max_processes": limits.max_processes,
             "max_file_mb": limits.max_file_mb,
             "max_files": limits.max_files,
+            "max_disk_mb": limits.max_disk_mb,
+            "max_disk_files": limits.max_disk_files,
         },
     }))
 }

@@ -1,18 +1,21 @@
 use orchestrator::ci::run_ci;
+use orchestrator::cleanup::{run_cleanup, CleanupOptions};
 use orchestrator::errors::OrchestratorError;
 use orchestrator::mcp;
 use orchestrator::service::OrchestratorService;
 use orchestrator::workspace::WorkspaceManager;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const USAGE: &str = "uso: orchestrator [--db PATH] <comando> [opcoes]\n\
 Comandos: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
           call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |\n\
           smoke-run | standup | next-ready | sync-repo | sync-worktrees |\n\
           prepare-checkout | remove-checkout | commit-all | diff | run-ci |\n\
-          list-audit | list-reviews";
+          list-audit | list-reviews | cleanup [--apply] [--repo-root DIR] ...";
 
 fn usage_err(message: impl Into<String>) -> OrchestratorError {
     OrchestratorError::new("usage_error", message, 400)
@@ -90,6 +93,210 @@ fn print_json(value: &Value) {
     );
 }
 
+fn cleanup_value(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<String>,
+    name: &str,
+) -> Result<String, OrchestratorError> {
+    if let Some(value) = inline {
+        *idx += 1;
+        return Ok(value);
+    }
+    if *idx + 1 >= args.len() {
+        return Err(usage_err(format!("--{name} exige um valor")));
+    }
+    let value = args[*idx + 1].clone();
+    *idx += 2;
+    Ok(value)
+}
+
+fn detect_infra_root() -> Option<PathBuf> {
+    if let Ok(value) = std::env::var("INFRA_EXODUS_ROOT") {
+        let path = PathBuf::from(value);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("orchestrator").join("Cargo.toml").is_file() {
+            return Some(cwd);
+        }
+        if cwd.join("Cargo.toml").is_file() && cwd.join("src").join("ci.rs").is_file() {
+            return cwd.parent().map(Path::to_path_buf);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if ancestor.join("orchestrator").join("Cargo.toml").is_file() {
+                return Some(ancestor.to_path_buf());
+            }
+            if ancestor.join("Cargo.toml").is_file() && ancestor.join("src").join("ci.rs").is_file()
+            {
+                return ancestor.parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
+fn project_repo_roots(db_path: &str, workspace_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if !Path::new(db_path).is_file() {
+        return roots;
+    }
+    let Ok(conn) = rusqlite::Connection::open(db_path) else {
+        return roots;
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT project_id, repo_path FROM projects") else {
+        return roots;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return roots;
+    };
+    for row in rows.flatten() {
+        let (project_id, repo_path) = row;
+        if !repo_path.trim().is_empty() {
+            let path = PathBuf::from(repo_path);
+            if path.is_dir() {
+                roots.push(path);
+            }
+        }
+        if let Some(workspace) = workspace_root {
+            let cache = workspace.join("repos").join(&project_id);
+            if cache.is_dir() {
+                roots.push(cache);
+            }
+        }
+    }
+    roots
+}
+
+fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, OrchestratorError> {
+    let mut apply = false;
+    let mut dry_run = false;
+    let mut include_infra_target = false;
+    let mut temp_dir: Option<PathBuf> = None;
+    let mut cgroup_root: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut infra_root: Option<PathBuf> = None;
+    let mut repo_roots: Vec<PathBuf> = Vec::new();
+    let mut min_age_secs: u64 = 3600;
+    let mut log_max_age_secs: u64 = 7 * 24 * 3600;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        let raw = arg
+            .strip_prefix("--")
+            .ok_or_else(|| usage_err(format!("argumento inesperado em cleanup: {arg}")))?;
+        let (name, inline) = match raw.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (raw.to_string(), None),
+        };
+        let no_value = |inline: &Option<String>| -> Result<(), OrchestratorError> {
+            if inline.is_some() {
+                Err(usage_err(format!("--{name} nao aceita valor")))
+            } else {
+                Ok(())
+            }
+        };
+        match name.as_str() {
+            "apply" => {
+                no_value(&inline)?;
+                apply = true;
+                idx += 1;
+            }
+            "dry-run" => {
+                no_value(&inline)?;
+                dry_run = true;
+                idx += 1;
+            }
+            "include-infra-target" => {
+                no_value(&inline)?;
+                include_infra_target = true;
+                idx += 1;
+            }
+            "repo-root" | "exodus-root" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                repo_roots.push(PathBuf::from(value));
+            }
+            "temp-dir" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                temp_dir = Some(PathBuf::from(value));
+            }
+            "cgroup-root" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                cgroup_root = Some(PathBuf::from(value));
+            }
+            "workspace-root" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                workspace_root = Some(PathBuf::from(value));
+            }
+            "infra-root" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                infra_root = Some(PathBuf::from(value));
+            }
+            "min-age-secs" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                min_age_secs = value
+                    .parse()
+                    .map_err(|_| usage_err(format!("--min-age-secs invalido: {value}")))?;
+            }
+            "log-max-age-secs" => {
+                let value = cleanup_value(args, &mut idx, inline, &name)?;
+                log_max_age_secs = value
+                    .parse()
+                    .map_err(|_| usage_err(format!("--log-max-age-secs invalido: {value}")))?;
+            }
+            other => {
+                return Err(usage_err(format!(
+                    "opcao desconhecida em cleanup: --{other}"
+                )))
+            }
+        }
+    }
+    if apply && dry_run {
+        return Err(usage_err("--apply e --dry-run sao exclusivos"));
+    }
+    let temp_dir = temp_dir.unwrap_or_else(std::env::temp_dir);
+    let cgroup_root = cgroup_root.or_else(|| {
+        std::env::var("ORCHESTRATOR_CI_CGROUP_ROOT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let workspace_root = workspace_root
+        .or_else(|| {
+            std::env::var("ORCHESTRATOR_WORKSPACE_ROOT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|cwd| cwd.join(".runtime"))
+                .filter(|path| path.is_dir())
+        });
+    let infra_root = infra_root.or_else(detect_infra_root);
+    let mut roots = project_repo_roots(db_path, workspace_root.as_deref());
+    roots.extend(repo_roots);
+    let options = CleanupOptions {
+        apply,
+        temp_dir,
+        cgroup_root,
+        workspace_root,
+        repo_roots: roots,
+        infra_root,
+        min_age: Duration::from_secs(min_age_secs),
+        log_max_age: Duration::from_secs(log_max_age_secs),
+        include_infra_target,
+    };
+    Ok(run_cleanup(&options))
+}
+
 fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, OrchestratorError> {
     if cmd == "serve" {
         let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
@@ -106,6 +313,9 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             OrchestratorError::new("internal_error", format!("servidor HTTP: {e}"), 500)
         })?;
         return Ok(Value::Null);
+    }
+    if cmd == "cleanup" {
+        return dispatch_cleanup(args, db_path);
     }
     let service = OrchestratorService::new(db_path)?;
     match cmd {

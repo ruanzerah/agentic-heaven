@@ -21,6 +21,10 @@ jobs:
             echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns >/dev/null
           fi
           bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
+      - name: Setup delegated cgroup v2 for CI sandbox
+        run: |
+          sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/exodus-infra-ci
+          echo "ORCHESTRATOR_CI_CGROUP_ROOT=/sys/fs/cgroup/exodus-infra-ci" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

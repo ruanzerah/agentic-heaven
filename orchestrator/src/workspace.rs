@@ -79,6 +79,11 @@ fn base_git(home: &Path) -> Command {
     cmd.env("HOME", home);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    // O container roda como root sobre o volume /data (uid 10001); aceitar o
+    // repositorio gerenciado evita o erro de "dubious ownership" do git.
+    cmd.env("GIT_CONFIG_COUNT", "1");
+    cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
+    cmd.env("GIT_CONFIG_VALUE_0", "*");
     cmd
 }
 

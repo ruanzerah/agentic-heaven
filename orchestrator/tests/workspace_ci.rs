@@ -448,7 +448,8 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
         &json!({
             "cmd": "dd if=/dev/zero of=/tmp/big bs=1048576 count=20 2>/dev/null && echo SHOULD_NOT_FINISH",
             "memory_mb": 32,
-            "max_file_mb": 32
+            "max_file_mb": 32,
+            "max_disk_mb": 32
         }),
         None,
         None,
@@ -546,4 +547,78 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
         fork["logs"]
     );
     wait_marker_gone(&fork_marker);
+
+    // CPU agregado: dois processos que juntos passam de cpu_secs sao
+    // encerrados pelo cgroup antes de cada um atingir o RLIMIT_CPU.
+    let agg_cpu = run_ci(
+        &path,
+        &json!({
+            "cmd": "python3 -c 'while True: pass' & python3 -c 'while True: pass' & wait",
+            "cpu_secs": 1
+        }),
+        Some(15),
+        None,
+    )
+    .unwrap();
+    assert_eq!(agg_cpu["status"], "fail", "logs: {}", agg_cpu["logs"]);
+    assert_eq!(agg_cpu["timed_out"], false, "logs: {}", agg_cpu["logs"]);
+    assert_eq!(
+        agg_cpu["cpu_exceeded"], true,
+        "limite agregado de CPU nao foi aplicado: {}",
+        agg_cpu["logs"]
+    );
+}
+
+#[test]
+fn ci_disk_quotas_bound_writable_bytes_and_inodes() {
+    require_bwrap();
+    let fx = fixture();
+    let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
+    let info = wm
+        .prepare_checkout(
+            "project-a",
+            &fx.repo.to_string_lossy(),
+            "agent-a",
+            "feat/T-0001",
+            "main",
+        )
+        .unwrap();
+    let path = info["path"].as_str().unwrap().to_string();
+    let script = r#"set -e
+test -f app.txt
+test -f .git/HEAD
+if dd if=/dev/zero of=/workspace/big bs=1048576 count=30 2>/dev/null; then echo WORK_BYTES_UNBOUNDED; exit 1; else echo WORK_BYTES_BOUNDED; fi
+rm -f /workspace/big
+count_files() {
+  dir="$1"; prefix="$2"; n=0
+  while touch "$dir/$prefix$n" 2>/dev/null; do n=$((n+1)); [ "$n" -gt 2000 ] && break; done
+  echo "$n"
+}
+w=$(count_files /workspace w); echo WORK_FILES=$w; test "$w" -lt 2000
+t=$(count_files /tmp t); echo TMP_FILES=$t; test "$t" -lt 2000
+h=$(count_files "$HOME" h); echo HOME_FILES=$h; test "$h" -lt 2000
+"#;
+    let result = run_ci(
+        &path,
+        &json!({
+            "cmd": script,
+            "memory_mb": 128,
+            "max_disk_mb": 32,
+            "max_disk_files": 1024
+        }),
+        Some(15),
+        None,
+    )
+    .unwrap();
+    assert_eq!(result["status"], "pass", "logs: {}", result["logs"]);
+    let logs = result["logs"].as_str().unwrap();
+    assert!(logs.contains("WORK_BYTES_BOUNDED"), "logs: {logs}");
+    assert!(logs.contains("WORK_FILES="), "logs: {logs}");
+    assert!(logs.contains("TMP_FILES="), "logs: {logs}");
+    assert!(logs.contains("HOME_FILES="), "logs: {logs}");
+    assert_eq!(result["limits"]["max_disk_mb"], 32);
+    assert_eq!(result["limits"]["max_disk_files"], 1024);
+    // O checkout original nunca foi montado gravavel nem alterado.
+    assert!(!Path::new(&path).join("big").exists());
+    assert!(!Path::new(&path).join("w0").exists());
 }
