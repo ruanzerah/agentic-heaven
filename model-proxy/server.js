@@ -174,9 +174,29 @@ const PRICING_FIELDS = [
   'cache_write_per_million',
 ];
 
+function isPricingComplete(pricing) {
+  if (!isPlainObject(pricing)) return false;
+  const input = Number(pricing.input_per_million);
+  const output = Number(pricing.output_per_million);
+  return (
+    pricing.input_per_million !== undefined &&
+    pricing.output_per_million !== undefined &&
+    Number.isFinite(input) &&
+    Number.isFinite(output) &&
+    input >= 0 &&
+    output >= 0
+  );
+}
+
 function normalizePricing(raw, field = 'pricing') {
   if (raw === undefined || raw === null) return null;
   if (!isPlainObject(raw)) throw new Error(`${field} deve ser objeto`);
+  if (raw.input_per_million === undefined || raw.input_per_million === null || raw.input_per_million === '') {
+    throw new Error(`${field}.input_per_million e obrigatorio`);
+  }
+  if (raw.output_per_million === undefined || raw.output_per_million === null || raw.output_per_million === '') {
+    throw new Error(`${field}.output_per_million e obrigatorio`);
+  }
   const pricing = {};
   for (const key of PRICING_FIELDS) {
     if (raw[key] === undefined || raw[key] === null || raw[key] === '') continue;
@@ -185,9 +205,6 @@ function normalizePricing(raw, field = 'pricing') {
       throw new Error(`${field}.${key} deve ser numero >= 0`);
     }
     pricing[key] = value;
-  }
-  if (!Object.keys(pricing).length) {
-    throw new Error(`${field} precisa de ao menos um preco por milhao de tokens`);
   }
   return pricing;
 }
@@ -457,14 +474,14 @@ function normalizeCatalogModel(providerId, item) {
     for (const key of ['input_per_million', 'output_per_million', 'cache_read_per_million', 'cache_write_per_million']) {
       if (Number.isFinite(Number(item.pricing[key]))) pricing[key] = Number(item.pricing[key]);
     }
-    if (Object.keys(pricing).length) entry.pricing = pricing;
+    if (isPricingComplete(pricing)) entry.pricing = pricing;
   } else if (isPlainObject(item.cost)) {
     const input = Number(item.cost.input);
     const output = Number(item.cost.output);
-    if (Number.isFinite(input) || Number.isFinite(output)) {
+    if (Number.isFinite(input) && Number.isFinite(output)) {
       entry.pricing = {
-        input_per_million: Number.isFinite(input) ? input : 0,
-        output_per_million: Number.isFinite(output) ? output : 0,
+        input_per_million: input,
+        output_per_million: output,
       };
     }
   }
@@ -719,25 +736,24 @@ class UsageTracker {
   }
 
   pricingFor(provider, target) {
-    if (target && target.pricing) return target.pricing;
-    if (provider && target) {
-      const catalogPricing = this.catalog.findPricing(provider.id, target.model);
-      if (catalogPricing) return catalogPricing;
+    let pricing = null;
+    if (target && target.pricing) pricing = target.pricing;
+    else {
+      if (provider && target) pricing = this.catalog.findPricing(provider.id, target.model);
+      if (!isPricingComplete(pricing) && provider && provider.pricing) pricing = provider.pricing;
     }
-    if (provider && provider.pricing) return provider.pricing;
-    return null;
+    return isPricingComplete(pricing) ? pricing : null;
   }
 
   costFor(pricing, inputTokens, outputTokens) {
-    if (!pricing) return 0;
+    if (!isPricingComplete(pricing)) return 0;
     return (
       (Number(inputTokens) / 1e6) * (Number(pricing.input_per_million) || 0) +
       (Number(outputTokens) / 1e6) * (Number(pricing.output_per_million) || 0)
     );
   }
 
-  estimateRequestCost(pricing, body) {
-    if (!pricing) return null;
+  estimateRequest(pricing, body) {
     const promptPart = JSON.stringify({
       messages: body.messages,
       input: body.input,
@@ -756,7 +772,11 @@ class UsageTracker {
       Number.isFinite(explicitOutput) && explicitOutput > 0
         ? Math.floor(explicitOutput)
         : this.defaultOutputTokens;
-    return Math.max(0, this.costFor(pricing, inputTokens, outputTokens));
+    return {
+      inputTokens,
+      outputTokens,
+      cost: pricing ? Math.max(0, this.costFor(pricing, inputTokens, outputTokens)) : 0,
+    };
   }
 
   reservedUsd() {
@@ -799,8 +819,9 @@ class UsageTracker {
   record({ alias, provider, model, input, output, status, endpoint, latencyMs, pricing }) {
     const inTokens = Number(input) || 0;
     const outTokens = Number(output) || 0;
-    const effectivePricing =
+    const candidatePricing =
       pricing !== undefined ? pricing : this.catalog.findPricing(provider, model);
+    const effectivePricing = isPricingComplete(candidatePricing) ? candidatePricing : null;
     const cost = effectivePricing ? this.costFor(effectivePricing, inTokens, outTokens) : 0;
     if (!effectivePricing) {
       this.data.unpriced_requests = (this.data.unpriced_requests || 0) + 1;
@@ -882,16 +903,45 @@ class UsageTracker {
 }
 
 // Fila FIFO com limite de RPM e concorrencia (serializa providers com limite).
-function createRateLimiter(rpm, maxConcurrent = Infinity) {
+// A fila e limitada por quantidade e bytes para evitar consumo ilimitado de
+// memoria por requisicoes aguardando o rate limit; clientes desconectados sao
+// removidos da fila via AbortSignal.
+function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
   const value = Number(rpm);
   if (!Number.isFinite(value) || value <= 0) return (fn) => Promise.resolve().then(fn);
   const minInterval = 60000 / value;
   const concurrency = Number.isFinite(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : Infinity;
+  const maxQueue =
+    Number.isFinite(Number(limits.maxQueue)) && Number(limits.maxQueue) >= 0
+      ? Math.floor(Number(limits.maxQueue))
+      : 32;
+  const maxQueueBytes =
+    Number.isFinite(Number(limits.maxQueueBytes)) && Number(limits.maxQueueBytes) >= 0
+      ? Math.floor(Number(limits.maxQueueBytes))
+      : 64 * 1024 * 1024;
   const queue = [];
+  let queuedBytes = 0;
   let nextAt = 0;
   let active = 0;
   let timerScheduled = false;
+  const cleanup = (item) => {
+    if (item.onAbort && item.signal) {
+      item.signal.removeEventListener('abort', item.onAbort);
+    }
+    item.onAbort = null;
+  };
+  const removeQueued = (item) => {
+    if (item.cancelled) return;
+    item.cancelled = true;
+    const idx = queue.indexOf(item);
+    if (idx >= 0) {
+      queue.splice(idx, 1);
+      queuedBytes -= item.bytes;
+    }
+    cleanup(item);
+  };
   const pump = () => {
+    while (queue.length && queue[0].cancelled) queue.shift();
     if (!queue.length || active >= concurrency) return;
     const wait = Math.max(0, nextAt - Date.now());
     if (wait > 0) {
@@ -905,6 +955,12 @@ function createRateLimiter(rpm, maxConcurrent = Infinity) {
       return;
     }
     const item = queue.shift();
+    queuedBytes -= item.bytes;
+    cleanup(item);
+    if (item.cancelled) {
+      pump();
+      return;
+    }
     active += 1;
     nextAt = Date.now() + minInterval;
     Promise.resolve()
@@ -915,14 +971,42 @@ function createRateLimiter(rpm, maxConcurrent = Infinity) {
         pump();
       });
   };
-  return (fn) =>
+  return (fn, options = {}) =>
     new Promise((resolve, reject) => {
-      queue.push({ fn, resolve, reject });
+      const signal = options.signal || null;
+      const bytes = Math.max(0, Number(options.bytes) || 0);
+      if (signal && signal.aborted) {
+        const error = new Error('requisicao cancelada antes da fila');
+        error.clientDisconnected = true;
+        reject(error);
+        return;
+      }
+      const canRunImmediately = queue.length === 0 && active < concurrency && Date.now() >= nextAt;
+      if (!canRunImmediately && (queue.length >= maxQueue || queuedBytes + bytes > maxQueueBytes)) {
+        const error = new Error(
+          `fila cheia (${queue.length}/${maxQueue} requisicoes, ${queuedBytes + bytes}/${maxQueueBytes} bytes)`,
+        );
+        error.queueFull = true;
+        reject(error);
+        return;
+      }
+      const item = { fn, resolve, reject, bytes, cancelled: false, signal, onAbort: null };
+      if (signal) {
+        item.onAbort = () => {
+          removeQueued(item);
+          const error = new Error('cliente desconectou enquanto aguardava a fila');
+          error.clientDisconnected = true;
+          reject(error);
+        };
+        signal.addEventListener('abort', item.onAbort, { once: true });
+      }
+      queue.push(item);
+      queuedBytes += bytes;
       pump();
     });
 }
 
-function upstreamRequest({ provider, key, endpoint, bodyBuffer, wantStream, timeoutMs }) {
+function upstreamRequest({ provider, key, endpoint, bodyBuffer, wantStream, timeoutMs, abortSignal }) {
   const url = new URL(`${provider.base_url}${endpoint}`);
   const lib = url.protocol === 'https:' ? https : http;
   const headers = {
@@ -947,6 +1031,18 @@ function upstreamRequest({ provider, key, endpoint, bodyBuffer, wantStream, time
       },
       (res) => resolve({ req, res }),
     );
+    if (abortSignal) {
+      const onAbort = () => {
+        const error = new Error('cliente desconectou');
+        error.clientDisconnected = true;
+        req.destroy(error);
+      };
+      if (abortSignal.aborted) onAbort();
+      else {
+        abortSignal.addEventListener('abort', onAbort, { once: true });
+        req.on('close', () => abortSignal.removeEventListener('abort', onAbort));
+      }
+    }
     req.setTimeout(timeoutMs, () => req.destroy(new Error('upstream timeout')));
     req.on('error', reject);
     req.end(bodyBuffer);
@@ -1023,6 +1119,17 @@ function createModelProxy(options = {}) {
   const maxAttempts = Math.max(1, Number(options.maxAttempts ?? env.MODEL_PROXY_MAX_ATTEMPTS ?? 2));
   const timeoutMs = Number(options.timeoutMs ?? env.MODEL_PROXY_UPSTREAM_TIMEOUT_MS ?? 120000);
   const syncSecs = Number(options.syncSecs ?? env.MODEL_PROXY_CATALOG_SYNC_SECS ?? 3600);
+  const maxQueue = Number(options.maxQueue ?? env.MODEL_PROXY_MAX_QUEUE ?? 32);
+  const maxQueueBytes = Number(
+    options.maxQueueBytes ?? env.MODEL_PROXY_MAX_QUEUE_BYTES ?? 64 * 1024 * 1024,
+  );
+  const queueLimits = {
+    maxQueue: Number.isFinite(maxQueue) && maxQueue >= 0 ? Math.floor(maxQueue) : 32,
+    maxQueueBytes:
+      Number.isFinite(maxQueueBytes) && maxQueueBytes >= 0
+        ? Math.floor(maxQueueBytes)
+        : 64 * 1024 * 1024,
+  };
 
   fs.mkdirSync(dataDir, { recursive: true });
   const store = new Store({
@@ -1044,7 +1151,11 @@ function createModelProxy(options = {}) {
     if (!entry) {
       entry = {
         rpm: provider.rate_limit_rpm,
-        fn: createRateLimiter(provider.rate_limit_rpm, provider.max_concurrent || Infinity),
+        fn: createRateLimiter(
+          provider.rate_limit_rpm,
+          provider.max_concurrent || Infinity,
+          queueLimits,
+        ),
       };
       limiterCache.map.set(provider.id, entry);
     }
@@ -1235,8 +1346,30 @@ function createModelProxy(options = {}) {
     const started = Date.now();
     let lastError = 'nenhum target disponivel';
     let lastErrorType = 'proxy_error';
+    const clientAbort = new AbortController();
+    let clientDisconnected = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+        clientAbort.abort();
+      }
+    });
+    const recordEstimate = (provider, target, status, pricing, estimate) => {
+      usage.record({
+        alias: resolved.alias,
+        provider: provider.id,
+        model: target.model,
+        input: estimate.inputTokens,
+        output: estimate.outputTokens,
+        status,
+        endpoint,
+        latencyMs: Date.now() - started,
+        pricing,
+      });
+    };
 
     targetLoop: for (let targetIndex = 0; targetIndex < resolved.targets.length; targetIndex += 1) {
+      if (clientDisconnected) return;
       const target = resolved.targets[targetIndex];
       const provider = store.providers.get(target.provider);
       if (!provider || !provider.enabled) {
@@ -1256,7 +1389,8 @@ function createModelProxy(options = {}) {
         lastErrorType = 'pricing_missing';
         continue;
       }
-      const estimatedCost = enforceBudget ? usage.estimateRequestCost(pricing, body) : 0;
+      const budgetEstimate = usage.estimateRequest(pricing, body);
+      const estimatedCost = enforceBudget ? budgetEstimate.cost : 0;
       const wire = target.wire || (provider.wire === 'auto' ? 'chat' : provider.wire) || 'chat';
       const clientModel = requestedModel;
       const hasNext = targetIndex < resolved.targets.length - 1;
@@ -1305,6 +1439,7 @@ function createModelProxy(options = {}) {
       let attempt = 0;
       let attempted = false;
       while (attempt < maxAttempts) {
+        if (clientDisconnected) return;
         attempt += 1;
         let reservationId = null;
         if (enforceBudget) {
@@ -1316,32 +1451,58 @@ function createModelProxy(options = {}) {
           reservationId = reserved.id;
         }
         let upstream;
+        let upstreamStarted = false;
         try {
-          upstream = await limiterFor(provider)(async () => {
-            // Revalida o budget depois da fila do rate limiter: reservas de
-            // chamadas concorrentes/anteriores podem ter esgotado o limite
-            // enquanto esta chamada esperava.
-            if (enforceBudget && !usage.canSendWithinBudget()) {
-              const error = new Error(
-                `budget do model-proxy esgotado durante a fila (limite ${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
-              );
-              error.budgetExhausted = true;
-              throw error;
-            }
-            return upstreamRequest({
-              provider,
-              key,
-              endpoint: upstreamEndpoint,
-              bodyBuffer,
-              wantStream: wantStreamUpstream,
-              timeoutMs,
-            });
-          });
+          upstream = await limiterFor(provider)(
+            async () => {
+              if (clientDisconnected) {
+                const error = new Error('cliente desconectou antes do envio');
+                error.clientDisconnected = true;
+                throw error;
+              }
+              // Revalida o budget depois da fila do rate limiter: reservas de
+              // chamadas concorrentes/anteriores podem ter esgotado o limite
+              // enquanto esta chamada esperava.
+              if (enforceBudget && !usage.canSendWithinBudget()) {
+                const error = new Error(
+                  `budget do model-proxy esgotado durante a fila (limite ${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
+                );
+                error.budgetExhausted = true;
+                throw error;
+              }
+              upstreamStarted = true;
+              return upstreamRequest({
+                provider,
+                key,
+                endpoint: upstreamEndpoint,
+                bodyBuffer,
+                wantStream: wantStreamUpstream,
+                timeoutMs,
+                abortSignal: clientAbort.signal,
+              });
+            },
+            { bytes: bodyBuffer.length, signal: clientAbort.signal },
+          );
         } catch (error) {
           usage.release(reservationId);
+          if ((error && error.clientDisconnected) || clientDisconnected) {
+            // O cliente sumiu: se a requisicao chegou a ser enviada ao provider,
+            // contabiliza a estimativa conservadora da reserva para o budget.
+            if (upstreamStarted) {
+              recordEstimate(provider, target, 499, pricing, budgetEstimate);
+            }
+            return;
+          }
           if (error && error.budgetExhausted) {
             apiError(res, 402, error.message, 'budget_exhausted');
             return;
+          }
+          if (error && error.queueFull) {
+            lastError = `fila do provider ${provider.id} cheia: ${error.message}`;
+            lastErrorType = 'queue_full';
+            attempted = true;
+            if (hasNext) break;
+            break;
           }
           lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
           lastErrorType = 'proxy_error';
@@ -1355,9 +1516,6 @@ function createModelProxy(options = {}) {
         const upstreamRes = upstream.res;
         const statusCode = upstreamRes.statusCode || 502;
         if (statusCode >= 200 && statusCode < 300) {
-          res.on('close', () => {
-            if (!res.writableEnded) upstream.req.destroy();
-          });
           const usageParser = createSseUsageParser();
           const recordAndFinish = (input, output) => {
             usage.record({
@@ -1481,7 +1639,20 @@ function createModelProxy(options = {}) {
               }
             }
           } catch (error) {
+            if (res.headersSent || clientDisconnected) {
+              // Streaming iniciado e interrompido (cliente desconectou ou
+              // provider caiu): o provider pode ter cobrado a entrada e a
+              // geracao parcial. Usa o uso parcial se disponivel; senao
+              // contabiliza a estimativa conservadora da reserva.
+              const partial = usageParser.result();
+              if (partial.input > 0 || partial.output > 0) {
+                recordAndFinish(partial.input, partial.output);
+              } else {
+                recordAndFinish(budgetEstimate.inputTokens, budgetEstimate.outputTokens);
+              }
+            }
             usage.release(reservationId);
+            if (clientDisconnected) return;
             if (!res.headersSent) {
               lastError = `erro ao processar resposta de ${provider.id}: ${error.message || error}`;
             } else {
@@ -1569,6 +1740,10 @@ function createModelProxy(options = {}) {
     }
     if (lastErrorType === 'pricing_missing') {
       apiError(res, 402, lastError, 'pricing_missing');
+      return;
+    }
+    if (lastErrorType === 'queue_full') {
+      apiError(res, 429, lastError, 'queue_full');
       return;
     }
     apiError(res, 503, lastError, 'proxy_error');

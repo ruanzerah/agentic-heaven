@@ -78,6 +78,8 @@ services:
       MODEL_PROXY_BUDGET_USD: ${MODEL_PROXY_BUDGET_USD:-0}
       MODEL_PROXY_BUDGET_ALIAS: ${MODEL_PROXY_BUDGET_ALIAS:-budget}
       MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS: ${MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS:-1024}
+      MODEL_PROXY_MAX_QUEUE: ${MODEL_PROXY_MAX_QUEUE:-32}
+      MODEL_PROXY_MAX_QUEUE_BYTES: ${MODEL_PROXY_MAX_QUEUE_BYTES:-67108864}
       # Exemplo: providers do config.example.json leem estas chaves do env.
       # Providers adicionados via /admin/providers podem usar api_key_env
       # (declare aqui/em override do compose) ou api_key (persistida 0600).

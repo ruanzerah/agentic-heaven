@@ -928,3 +928,276 @@ test('rate limiter serializa chamadas respeitando o intervalo', async () => {
   await Promise.all([unlimited(() => {}), unlimited(() => {})]);
   assert.ok(Date.now() - start < 50);
 });
+
+test('pricing parcial e rejeitado na config e ignorado no catalogo', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: 'half-priced',
+              pricing: { input_per_million: 1, output_per_million: 0.5 },
+            },
+            {
+              id: 'input-only',
+              pricing: { input_per_million: 1 },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    sendChatOk(res, 'ok');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 10,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        { id: 'p', base_url: `${upstream.url}/v1`, wire: 'chat', api_key_env: 'KEY' },
+      ],
+      aliases: {
+        'full-cat': ['p/half-priced'],
+        'partial-cat': ['p/input-only'],
+      },
+    },
+  });
+  try {
+    await jsonRequest(`${proxy.base}/admin/sync-catalog`, { method: 'POST', token: 'adm' });
+    const status = await jsonRequest(`${proxy.base}/admin/status`, { token: 'adm' });
+    assert.equal(status.json.aliases['full-cat'].available, true);
+    assert.equal(status.json.aliases['partial-cat'].available, false);
+    assert.equal(status.json.aliases['partial-cat'].targets[0].pricing_configured, false);
+
+    const blocked = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'partial-cat', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(blocked.status, 402);
+    assert.equal(blocked.json.error.type, 'pricing_missing');
+
+    const ok = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'full-cat', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(ok.status, 200);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+
+  assert.throws(() =>
+    createModelProxy({
+      allowInsecure: true,
+      syncSecs: 0,
+      dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-partial-')),
+      env: { KEY: 'k' },
+      config: {
+        providers: [
+          {
+            id: 'p',
+            base_url: 'http://127.0.0.1:1/v1',
+            wire: 'chat',
+            api_key_env: 'KEY',
+            pricing: { input_per_million: 1 },
+          },
+        ],
+        aliases: { a: ['p/m'] },
+      },
+    }),
+  );
+});
+
+test('desconexao no meio do streaming contabiliza uso conservador e libera reserva', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n',
+    );
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) res.end();
+        resolve();
+      }, 2000);
+      timer.unref?.();
+      res.on('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 100,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
+      ],
+      aliases: { 'worker-fast': ['p/m'] },
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const response = await fetch(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: 'worker-fast',
+        stream: true,
+        max_tokens: 64,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    controller.abort();
+    try {
+      await reader.read();
+    } catch {}
+    let usage = null;
+    for (let i = 0; i < 100; i += 1) {
+      const res = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+      if (res.json.requests >= 1) {
+        usage = res.json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(usage, 'uso nao foi registrado apos desconexao');
+    assert.ok(usage.cost_usd > 0, 'custo conservador nao foi cobrado');
+    assert.equal(usage.budget_reserved_usd, 0);
+    assert.equal(usage.requests, 1);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('fila do rate limiter e limitada e rejeita excesso com 429 queue_full', async () => {
+  const upstream = await startServer(async (req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    sendChatOk(res, 'ok');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    maxQueue: 1,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          rate_limit_rpm: 600,
+          max_concurrent: 1,
+        },
+      ],
+      aliases: { a: ['p/m'] },
+    },
+  });
+  try {
+    const request = () =>
+      jsonRequest(`${proxy.base}/v1/chat/completions`, {
+        method: 'POST',
+        body: { model: 'a', messages: [{ role: 'user', content: 'x' }] },
+      });
+    const first = request();
+    for (let i = 0; i < 50; i += 1) {
+      if (upstream.calls.some((c) => c.url === '/v1/chat/completions')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const second = request();
+    await new Promise((r) => setTimeout(r, 10));
+    const third = await request();
+    assert.equal(third.status, 429);
+    assert.equal(third.json.error.type, 'queue_full');
+    const [firstRes, secondRes] = await Promise.all([first, second]);
+    assert.equal(firstRes.status, 200);
+    assert.equal(secondRes.status, 200);
+    assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 2);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('cliente desconectado e removido da fila e libera espaco', async () => {
+  const upstream = await startServer(async (req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    sendChatOk(res, 'ok');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    maxQueue: 1,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          rate_limit_rpm: 600,
+          max_concurrent: 1,
+        },
+      ],
+      aliases: { a: ['p/m'] },
+    },
+  });
+  try {
+    const body = { model: 'a', messages: [{ role: 'user', content: 'x' }] };
+    const first = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    for (let i = 0; i < 50; i += 1) {
+      if (upstream.calls.some((c) => c.url === '/v1/chat/completions')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const controller = new AbortController();
+    const queued = fetch(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify(body),
+    }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    await queued;
+    await new Promise((r) => setTimeout(r, 20));
+    const third = await jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    assert.equal(third.status, 200);
+    const firstRes = await first;
+    assert.equal(firstRes.status, 200);
+    assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 2);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
