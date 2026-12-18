@@ -251,6 +251,17 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
         let has_procs = fs::read_to_string(&procs_path)
             .map(|text| !text.trim().is_empty())
             .unwrap_or(false);
+        if has_procs {
+            // Um cgroup com processos pode ser uma CI legitima ainda em
+            // andamento (o timeout pode ser maior que min_age). A rotina nunca
+            // envia kill automaticamente; so remove cgroups vazios/abandonados.
+            report.skip(
+                "cgroup",
+                &path,
+                "cgroup com processos; pode ser CI ativa; nao removido",
+            );
+            continue;
+        }
         if !report.apply {
             report.items.push(json!({
                 "category": "cgroup",
@@ -258,29 +269,9 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
                 "action": "would_remove",
                 "bytes": 0,
                 "entries": 0,
-                "reason": if has_procs {
-                    "cgroup de CI esquecido com processos; seria morto e removido"
-                } else {
-                    "cgroup de CI esquecido"
-                },
+                "reason": "cgroup de CI esquecido vazio",
             }));
             continue;
-        }
-        if has_procs {
-            if let Err(e) = fs::write(path.join("cgroup.kill"), "1\n") {
-                report.error("cgroup", &path, format!("falha ao matar cgroup: {e}"));
-                continue;
-            }
-            let started = std::time::Instant::now();
-            while started.elapsed() < Duration::from_secs(2) {
-                let empty = fs::read_to_string(&procs_path)
-                    .map(|text| text.trim().is_empty())
-                    .unwrap_or(true);
-                if empty {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
         }
         match fs::remove_dir(&path) {
             Ok(()) => report.items.push(json!({

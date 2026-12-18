@@ -213,8 +213,9 @@ $BIN --db "$DB" cleanup --apply --include-infra-target
 O que entra na allowlist:
 
 - `orchestrator-ci-*` antigos no temp dir do sistema e cgroups
-  `orchestrator-ci-*` esquecidos no cgroup delegado (com `cgroup.kill` antes de
-  remover);
+  `orchestrator-ci-*` esquecidos no cgroup delegado; cgroups vazios sao
+  removidos, mas cgroup com processos e sempre preservado (pode ser uma CI
+  ativa) e reportado como `skipped`;
 - logs antigos em `<workspace>/ci-logs` (`--log-max-age-secs`, default 7 dias);
 - caches do `orchestrator/target` (`tmp/`, `debug/incremental`,
   `release/incremental`; `target/` inteiro so com `--include-infra-target`);

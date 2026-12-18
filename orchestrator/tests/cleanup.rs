@@ -170,6 +170,12 @@ fn cleanup_handles_temp_logs_cgroups_and_infra_caches() {
     fs::write(workspace.join("ci-logs/sub/old.log"), "log").unwrap();
     let cgroups = fx.base.join("cgroups");
     fs::create_dir_all(cgroups.join("orchestrator-ci-esquecido")).unwrap();
+    fs::create_dir_all(cgroups.join("orchestrator-ci-ativo")).unwrap();
+    fs::write(
+        cgroups.join("orchestrator-ci-ativo/cgroup.procs"),
+        "12345\n",
+    )
+    .unwrap();
     fs::create_dir_all(cgroups.join("outro")).unwrap();
     let infra = fx.base.join("infra");
     fs::create_dir_all(infra.join("orchestrator/target/tmp")).unwrap();
@@ -200,6 +206,15 @@ fn cleanup_handles_temp_logs_cgroups_and_infra_caches() {
     assert!(temp.join("nao-mexer.txt").exists());
     assert!(!workspace.join("ci-logs/sub/old.log").exists());
     assert!(!cgroups.join("orchestrator-ci-esquecido").exists());
+    assert!(cgroups.join("orchestrator-ci-ativo").exists());
+    assert!(result["items"].as_array().unwrap().iter().any(|item| {
+        item["category"] == "cgroup"
+            && item["action"] == "skipped"
+            && item["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("orchestrator-ci-ativo")
+    }));
     assert!(cgroups.join("outro").exists());
     assert!(!infra.join("orchestrator/target/tmp").exists());
     assert!(!infra.join("orchestrator/target/debug/incremental").exists());
