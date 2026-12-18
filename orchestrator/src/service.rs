@@ -2703,6 +2703,115 @@ impl OrchestratorService {
         })
     }
 
+    fn check_merge_gate(
+        &self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        pr_id: &str,
+    ) -> Result<(Value, i64), OrchestratorError> {
+        let pr = self.pr(conn, project_id, pr_id)?;
+        if pr["status"].as_str() != Some("open") {
+            return Err(OrchestratorError::new(
+                "invalid_state",
+                "PR nao esta aberta",
+                400,
+            ));
+        }
+        if pr["merge_conflict"].as_bool() == Some(true) {
+            return Err(OrchestratorError::new(
+                "merge_conflict",
+                "PR tem conflito com main; rebase/re-review obrigatorios",
+                409,
+            ));
+        }
+        let head_sha = pr["head_sha"].as_str().unwrap_or("").to_string();
+        let ci = conn
+            .query_row(
+                "SELECT * FROM ci_runs WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
+                 ORDER BY started_at DESC, ci_id DESC LIMIT 1",
+                params![project_id, pr_id, head_sha],
+                |r| r.get::<_, String>("status"),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if ci.as_deref() != Some("pass") || pr["ci_status"].as_str() != Some("pass") {
+            return Err(OrchestratorError::new(
+                "ci_pending",
+                "merge exige CI pass para o head_sha atual",
+                409,
+            ));
+        }
+        let approvals: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT reviewer_id) FROM reviews \
+                 WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND decision = 'approve' AND valid = 1",
+                params![project_id, pr_id, head_sha],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let changes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reviews \
+                 WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND decision = 'request_changes' AND valid = 1",
+                params![project_id, pr_id, head_sha],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let project = self.project(conn, project_id)?;
+        let required = project["required_approvals"].as_i64().unwrap_or(0);
+        if approvals < required {
+            return Err(OrchestratorError::new(
+                "approval_required",
+                format!("merge exige {required} aprovacao(oes) valida(s); atual={approvals}"),
+                409,
+            ));
+        }
+        if changes > 0 {
+            return Err(OrchestratorError::new(
+                "changes_requested",
+                "ha review request_changes valido para o head_sha atual",
+                409,
+            ));
+        }
+        if project["human_approval_required"].as_bool() == Some(true) {
+            let approval: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM approval_requests \
+                     WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
+                     ORDER BY requested_at DESC, approval_id DESC LIMIT 1",
+                    params![project_id, pr_id, head_sha],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            match approval.as_deref() {
+                Some("approved") => {}
+                Some("pending") => {
+                    return Err(OrchestratorError::new(
+                        "approval_pending",
+                        "PR aguardando aprovacao humana para o head_sha atual",
+                        409,
+                    ));
+                }
+                Some("rejected") => {
+                    return Err(OrchestratorError::new(
+                        "approval_rejected",
+                        "aprovacao humana rejeitada para o head_sha atual",
+                        403,
+                    ));
+                }
+                _ => {
+                    return Err(OrchestratorError::new(
+                        "human_approval_required",
+                        "merge exige aprovacao humana valida para o head_sha atual",
+                        409,
+                    ));
+                }
+            }
+        }
+        Ok((pr, approvals))
+    }
+
     pub fn merge_pr(
         &self,
         ctx: &AuthContext,
@@ -2711,108 +2820,8 @@ impl OrchestratorService {
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
         self.db.with_tx(|conn| {
-            let pr = self.pr(conn, project_id, pr_id)?;
-            if pr["status"].as_str() != Some("open") {
-                return Err(OrchestratorError::new(
-                    "invalid_state",
-                    "PR nao esta aberta",
-                    400,
-                ));
-            }
-            if pr["merge_conflict"].as_bool() == Some(true) {
-                return Err(OrchestratorError::new(
-                    "merge_conflict",
-                    "PR tem conflito com main; rebase/re-review obrigatorios",
-                    409,
-                ));
-            }
+            let (pr, approvals) = self.check_merge_gate(conn, project_id, pr_id)?;
             let head_sha = pr["head_sha"].as_str().unwrap_or("").to_string();
-            let ci = conn
-                .query_row(
-                    "SELECT * FROM ci_runs WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
-                     ORDER BY started_at DESC, ci_id DESC LIMIT 1",
-                    params![project_id, pr_id, head_sha],
-                    |r| r.get::<_, String>("status"),
-                )
-                .optional()
-                .map_err(db_err)?;
-            if ci.as_deref() != Some("pass") || pr["ci_status"].as_str() != Some("pass") {
-                return Err(OrchestratorError::new(
-                    "ci_pending",
-                    "merge exige CI pass para o head_sha atual",
-                    409,
-                ));
-            }
-            let approvals: i64 = conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT reviewer_id) FROM reviews \
-                     WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND decision = 'approve' AND valid = 1",
-                    params![project_id, pr_id, head_sha],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            let changes: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM reviews \
-                     WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND decision = 'request_changes' AND valid = 1",
-                    params![project_id, pr_id, head_sha],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            let project = self.project(conn, project_id)?;
-            let required = project["required_approvals"].as_i64().unwrap_or(0);
-            if approvals < required {
-                return Err(OrchestratorError::new(
-                    "approval_required",
-                    format!(
-                        "merge exige {required} aprovacao(oes) valida(s); atual={approvals}"
-                    ),
-                    409,
-                ));
-            }
-            if changes > 0 {
-                return Err(OrchestratorError::new(
-                    "changes_requested",
-                    "ha review request_changes valido para o head_sha atual",
-                    409,
-                ));
-            }
-            if project["human_approval_required"].as_bool() == Some(true) {
-                let approval: Option<String> = conn
-                    .query_row(
-                        "SELECT status FROM approval_requests \
-                         WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
-                         ORDER BY requested_at DESC, approval_id DESC LIMIT 1",
-                        params![project_id, pr_id, head_sha],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(db_err)?;
-                match approval.as_deref() {
-                    Some("approved") => {}
-                    Some("pending") => {
-                        return Err(OrchestratorError::new(
-                            "approval_pending",
-                            "PR aguardando aprovacao humana para o head_sha atual",
-                            409,
-                        ));
-                    }
-                    Some("rejected") => {
-                        return Err(OrchestratorError::new(
-                            "approval_rejected",
-                            "aprovacao humana rejeitada para o head_sha atual",
-                            403,
-                        ));
-                    }
-                    _ => {
-                        return Err(OrchestratorError::new(
-                            "human_approval_required",
-                            "merge exige aprovacao humana valida para o head_sha atual",
-                            409,
-                        ));
-                    }
-                }
-            }
             let now = now_utc();
             conn.execute(
                 "UPDATE prs SET status = 'merged', updated_at = ?1 WHERE project_id = ?2 AND pr_id = ?3",
@@ -3505,7 +3514,9 @@ impl OrchestratorService {
         }))
     }
 
-    /// Merge gate + integracao git best-effort no repo canonico.
+    /// Merge gate + integracao git obrigatoria no repo canonico: o estado so
+    /// e marcado como merged/done depois do git merge bem-sucedido; em falha
+    /// de finalizacao o merge git e revertido.
     pub fn merge_pr_git(
         &self,
         ctx: &AuthContext,
@@ -3519,71 +3530,117 @@ impl OrchestratorService {
         let pr = self.db.with_conn(|conn| self.pr(conn, project_id, pr_id))?;
         let branch = pr["branch"].as_str().unwrap_or("").to_string();
         let base = pr["base_branch"].as_str().unwrap_or("main").to_string();
-        let resolved = self.resolve_branch(&repo_path, project_id, &branch);
-        if let Some((path, sha)) = resolved.as_ref() {
-            if detect_merge_conflict(&repo_path, path, &base, sha) {
-                // Atualiza o flag para o gate de merge reportar o conflito.
-                let _ = self.db.with_tx(|conn| {
-                    conn.execute(
-                        "UPDATE prs SET merge_conflict = 1, updated_at = ?1 WHERE project_id = ?2 AND pr_id = ?3",
-                        params![now_utc(), project_id, pr_id],
-                    )
-                    .map_err(db_err)?;
-                    Ok(())
-                });
+
+        // Valida o gate sem mutar estado antes de tocar no git.
+        self.db
+            .with_conn(|conn| self.check_merge_gate(conn, project_id, pr_id).map(|_| ()))?;
+
+        let (source, sha) = self
+            .resolve_branch(&repo_path, project_id, &branch)
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    "branch_not_found",
+                    format!("branch {branch} nao encontrada para merge"),
+                    404,
+                )
+            })?;
+        if detect_merge_conflict(&repo_path, &source, &base, &sha) {
+            // Atualiza o flag para o gate de merge reportar o conflito.
+            let _ = self.db.with_tx(|conn| {
+                conn.execute(
+                    "UPDATE prs SET merge_conflict = 1, updated_at = ?1 WHERE project_id = ?2 AND pr_id = ?3",
+                    params![now_utc(), project_id, pr_id],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            });
+            return Err(OrchestratorError::new(
+                "merge_conflict",
+                "PR tem conflito com main; rebase/re-review obrigatorios",
+                409,
+            ));
+        }
+        if !(Path::new(&repo_path).join(".git").exists()
+            || Path::new(&repo_path).join("HEAD").exists())
+        {
+            return Err(OrchestratorError::new(
+                "git_unavailable",
+                "merge exige repo git canonico; use --no-git apenas para simular estado",
+                409,
+            ));
+        }
+
+        let mut git_detail = String::new();
+        if source != repo_path {
+            let (ok, out) = git_run(
+                &repo_path,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    &source,
+                    &format!("+refs/heads/{branch}:refs/heads/{branch}"),
+                ],
+            );
+            git_detail.push_str(&out);
+            if !ok {
                 return Err(OrchestratorError::new(
-                    "merge_conflict",
-                    "PR tem conflito com main; rebase/re-review obrigatorios",
+                    "git_merge_failed",
+                    format!("fetch da branch {branch} falhou: {out}"),
                     409,
                 ));
             }
         }
-        let mut result = self.merge_pr(ctx, project_id, pr_id)?;
-        let mut git_merged = false;
-        let mut git_detail = String::new();
-        if Path::new(&repo_path).join(".git").exists()
-            || Path::new(&repo_path).join("HEAD").exists()
-        {
-            if let Some((source, _sha)) = resolved {
-                if source != repo_path {
-                    let (ok, out) = git_run(
-                        &repo_path,
-                        &[
-                            "fetch",
-                            "--no-tags",
-                            &source,
-                            &format!("refs/heads/{branch}:refs/heads/{branch}"),
-                        ],
-                    );
-                    git_detail.push_str(&out);
-                    if !ok {
-                        git_detail.push_str("\n");
-                    }
-                }
-                let (ok, out) = git_run(
-                    &repo_path,
-                    &[
-                        "-c",
-                        "user.name=OpenCode Orchestrator",
-                        "-c",
-                        "user.email=orchestrator@localhost",
-                        "merge",
-                        "--no-ff",
-                        "--no-edit",
-                        &branch,
-                    ],
-                );
-                git_merged = ok;
-                if !ok {
-                    let _ = git_run(&repo_path, &["merge", "--abort"]);
-                }
-                git_detail.push_str(&out);
-            }
-        } else {
-            git_detail = "repo_path sem git; merge apenas no estado".into();
+        let before_merge = git_output(&repo_path, &["rev-parse", "HEAD"]);
+        if before_merge.is_empty() {
+            return Err(OrchestratorError::new(
+                "git_merge_failed",
+                "repositorio canonico sem HEAD para merge",
+                409,
+            ));
         }
+        let (ok, out) = git_run(
+            &repo_path,
+            &[
+                "-c",
+                "user.name=OpenCode Orchestrator",
+                "-c",
+                "user.email=orchestrator@localhost",
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                &branch,
+            ],
+        );
+        git_detail.push_str(&out);
+        if !ok {
+            let _ = git_run(&repo_path, &["merge", "--abort"]);
+            return Err(OrchestratorError::new(
+                "git_merge_failed",
+                format!("git merge falhou para {branch}: {out}"),
+                409,
+            ));
+        }
+        let merge_sha = git_output(&repo_path, &["rev-parse", "HEAD"]);
+        let mut result = match self.merge_pr(ctx, project_id, pr_id) {
+            Ok(result) => result,
+            Err(err) => {
+                // Estado do banco nao foi marcado como merged; desfaz o merge
+                // git para manter repo e banco consistentes.
+                let (reset_ok, reset_out) =
+                    git_run(&repo_path, &["reset", "--hard", &before_merge]);
+                if !reset_ok {
+                    return Err(OrchestratorError::new(
+                        "internal_error",
+                        format!("{}; rollback git tambem falhou: {reset_out}", err.message),
+                        500,
+                    ));
+                }
+                return Err(err);
+            }
+        };
         if let Some(map) = result.as_object_mut() {
-            map.insert("git_merged".into(), json!(git_merged));
+            map.insert("git_merged".into(), json!(true));
+            map.insert("merge_commit".into(), json!(merge_sha));
             map.insert(
                 "git_detail".into(),
                 json!(git_detail.chars().take(4000).collect::<String>()),

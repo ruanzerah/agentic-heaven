@@ -2,7 +2,8 @@ use orchestrator::service::{AuthContext, OrchestratorService};
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 struct Fixture {
     service: OrchestratorService,
@@ -1033,4 +1034,183 @@ fn validations_artifacts_and_model_decisions() {
         )
         .unwrap_err();
     assert_eq!(err.code, "not_found");
+}
+
+fn git_in(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?} falhou: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_project(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    git_in(repo, &["init", "-b", "main"]);
+    git_in(repo, &["config", "user.name", "Test"]);
+    git_in(repo, &["config", "user.email", "test@localhost"]);
+    fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "init"]);
+}
+
+#[test]
+fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
+    let f = Fixture::new();
+    f.register_project(
+        "gitproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    git_in(&repo, &["checkout", "-b", "feat/t1"]);
+    fs::write(repo.join("app.txt"), "v2\n").unwrap();
+    git_in(&repo, &["commit", "-am", "feat"]);
+    let feat_sha = git_in(&repo, &["rev-parse", "HEAD"]);
+    git_in(&repo, &["checkout", "main"]);
+    let main_before = git_in(&repo, &["rev-parse", "HEAD"]);
+
+    let (worker, _) = f.token("gitproj", "w-1", "agent-w", "worker");
+    let (reviewer, _) = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t1 = f.ticket(&f.admin, "gitproj", "git merge", "ready", json!({}));
+    f.service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "gitproj", "ticket_id": t1["ticket_id"]}),
+        )
+        .unwrap();
+    let pr1 = open_pr(
+        &f,
+        &worker,
+        "gitproj",
+        t1["ticket_id"].as_str().unwrap(),
+        "feat/t1",
+    );
+    let pr1_id = pr1["pr_id"].as_str().unwrap().to_string();
+    assert_eq!(pr1["head_sha"], feat_sha);
+    let push = f
+        .service
+        .push_observed(&f.admin, "gitproj", &pr1_id, &feat_sha, "diff", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            "gitproj",
+            push["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    f.service
+        .call_tool(
+            &reviewer,
+            "review_pr",
+            &json!({
+                "project_id": "gitproj", "pr_id": pr1_id, "reviewer_id": "agent-rev",
+                "decision": "approve", "comments": []
+            }),
+        )
+        .unwrap();
+    let merged = f
+        .service
+        .merge_pr_git(&f.admin, "gitproj", &pr1_id)
+        .unwrap();
+    assert_eq!(merged["status"], "merged");
+    assert_eq!(merged["git_merged"], true);
+    assert!(merged["merge_commit"].as_str().unwrap().len() >= 40);
+    assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "v2\n");
+    let subjects = git_in(&repo, &["log", "--merges", "-1", "--pretty=%s"]);
+    assert!(
+        subjects.contains("feat/t1"),
+        "merge commit inesperado: {subjects}"
+    );
+    let tickets = f
+        .service
+        .call_tool(
+            &f.admin,
+            "get_tickets",
+            &json!({"project_id": "gitproj", "filter": {"id": t1["ticket_id"]}}),
+        )
+        .unwrap();
+    assert_eq!(tickets[0]["status"], "done");
+
+    // Falha de branch ausente nao pode marcar PR/ticket como merged/done.
+    f.register_project(
+        "failproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let fail_repo = f.tmp.join("failproj");
+    init_git_project(&fail_repo);
+    let fail_head_before = git_in(&fail_repo, &["rev-parse", "HEAD"]);
+    let (worker2, _) = f.token("failproj", "w-1", "agent-w", "worker");
+    let (reviewer2, _) = f.token("failproj", "r-1", "agent-rev", "reviewer");
+    let t2 = f.ticket(&f.admin, "failproj", "sem branch", "ready", json!({}));
+    f.service
+        .call_tool(
+            &worker2,
+            "claim_ticket",
+            &json!({"project_id": "failproj", "ticket_id": t2["ticket_id"]}),
+        )
+        .unwrap();
+    let pr2 = open_pr(
+        &f,
+        &worker2,
+        "failproj",
+        t2["ticket_id"].as_str().unwrap(),
+        "feat/missing",
+    );
+    let pr2_id = pr2["pr_id"].as_str().unwrap().to_string();
+    let push2 = f
+        .service
+        .push_observed(&f.admin, "failproj", &pr2_id, "dummy-sha", "diff", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            "failproj",
+            push2["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    f.service
+        .call_tool(
+            &reviewer2,
+            "review_pr",
+            &json!({
+                "project_id": "failproj", "pr_id": pr2_id, "reviewer_id": "agent-rev",
+                "decision": "approve", "comments": []
+            }),
+        )
+        .unwrap();
+    let err = f
+        .service
+        .merge_pr_git(&f.admin, "failproj", &pr2_id)
+        .unwrap_err();
+    assert_eq!(err.code, "branch_not_found");
+    let prs = f
+        .service
+        .call_tool(&f.admin, "list_prs", &json!({"project_id": "failproj"}))
+        .unwrap();
+    assert_eq!(prs[0]["status"], "open");
+    let tickets2 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "get_tickets",
+            &json!({"project_id": "failproj", "filter": {"id": t2["ticket_id"]}}),
+        )
+        .unwrap();
+    assert_ne!(tickets2[0]["status"], "done");
+    assert_eq!(git_in(&fail_repo, &["rev-parse", "HEAD"]), fail_head_before);
+    let _ = main_before;
 }

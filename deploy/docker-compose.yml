@@ -6,6 +6,10 @@ services:
       context: ../orchestrator
     image: exodus-infra/orchestrator:local
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       ORCHESTRATOR_DB: /data/orchestrator.db
       ORCHESTRATOR_WORKSPACE_ROOT: /data/workspace

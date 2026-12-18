@@ -1,4 +1,4 @@
-use orchestrator::ci::run_ci;
+use orchestrator::ci::{run_ci, run_ci_unconfined_for_tests};
 use orchestrator::util::random_hex;
 use orchestrator::workspace::{WorkspaceError, WorkspaceManager};
 use serde_json::json;
@@ -135,7 +135,7 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     let path = info["path"].as_str().unwrap().to_string();
 
     std::env::set_var("BANSOS_KEY", "deve-sumir");
-    let ok = run_ci(
+    let ok = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": "test -f app.txt && echo ci-ok"}),
         None,
@@ -145,7 +145,7 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     assert_eq!(ok["status"], "pass");
     assert!(ok["logs"].as_str().unwrap().contains("ci-ok"));
     assert!(!ok["logs"].as_str().unwrap().contains("deve-sumir"));
-    let env_check = run_ci(
+    let env_check = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": "test -z \"$BANSOS_KEY\" && echo env-clean"}),
         None,
@@ -158,7 +158,7 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     let mut extra = HashMap::new();
     extra.insert("CI_FOO".to_string(), "bar".to_string());
     extra.insert("SECRET".to_string(), "nao".to_string());
-    let extra_check = run_ci(
+    let extra_check = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": "test \"$CI_FOO\" = bar && test -z \"$SECRET\" && echo extra-ok"}),
         None,
@@ -166,12 +166,14 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     )
     .unwrap();
     assert_eq!(extra_check["status"], "pass");
-    let fail = run_ci(&path, &json!({"cmd": "echo boom >&2; exit 7"}), None, None).unwrap();
+    let fail =
+        run_ci_unconfined_for_tests(&path, &json!({"cmd": "echo boom >&2; exit 7"}), None, None)
+            .unwrap();
     assert_eq!(fail["status"], "fail");
     assert_eq!(fail["exit_code"], 7);
     assert!(fail["logs"].as_str().unwrap().contains("boom"));
     // Lista de argumentos tambem e aceita.
-    let list = run_ci(
+    let list = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": ["/bin/sh", "-c", "echo lista-ok"]}),
         None,
@@ -181,10 +183,16 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     assert_eq!(list["status"], "pass");
     assert!(list["logs"].as_str().unwrap().contains("lista-ok"));
     // Sem comando: passa sem executar nada.
-    let empty = run_ci(&path, &json!({}), None, None).unwrap();
+    let empty = run_ci_unconfined_for_tests(&path, &json!({}), None, None).unwrap();
     assert_eq!(empty["status"], "pass");
     // Timeout mata o processo e retorna 124.
-    let timeout = run_ci(&path, &json!({"cmd": "sleep 5"}), Some(1), None).unwrap();
+    let timeout_started = std::time::Instant::now();
+    let timeout =
+        run_ci_unconfined_for_tests(&path, &json!({"cmd": "sleep 5"}), Some(1), None).unwrap();
+    assert!(
+        timeout_started.elapsed() < std::time::Duration::from_secs(3),
+        "timeout demorou demais"
+    );
     assert_eq!(timeout["status"], "fail");
     assert_eq!(timeout["timed_out"], true);
     assert_eq!(timeout["exit_code"], 124);
@@ -192,6 +200,18 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
         .as_str()
         .unwrap()
         .contains("TIMEOUT after 1s"));
+    // Descendente em segundo plano que segura os pipes nao trava a CI.
+    let bg_started = std::time::Instant::now();
+    let bg = run_ci_unconfined_for_tests(
+        &path,
+        &json!({"cmd": "sleep 30 & echo bg-ok"}),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert!(bg_started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(bg["status"], "pass");
+    assert!(bg["logs"].as_str().unwrap().contains("bg-ok"));
     // A copia de CI nao altera o checkout original.
     assert!(!Path::new(&path)
         .parent()
@@ -243,4 +263,68 @@ fn repo_sync_pull_and_push_keep_origin_fast_forward() {
     assert_eq!(pull2["cloned"], false);
     assert_eq!(pull2["head_sha"], origin_head);
     assert_eq!(fs::read_to_string(cache.join("app.txt")).unwrap(), "v3\n");
+}
+
+fn bwrap_available() -> bool {
+    match Command::new("bwrap")
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ])
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn ci_sandbox_hides_control_plane_and_limits_writes() {
+    if !bwrap_available() {
+        eprintln!("bubblewrap indisponivel; teste de isolamento ignorado");
+        return;
+    }
+    let fx = fixture();
+    let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
+    let info = wm
+        .prepare_checkout(
+            "project-a",
+            &fx.repo.to_string_lossy(),
+            "agent-a",
+            "feat/T-0001",
+            "main",
+        )
+        .unwrap();
+    let path = info["path"].as_str().unwrap().to_string();
+    let secret = fx.base.join("control-plane-secret.txt");
+    fs::write(&secret, "segredo").unwrap();
+    let script = format!(
+        "test -f app.txt && test -f /workspace/app.txt          && test ! -e {} && test ! -e /data && test ! -e /root && test ! -e /run          && if touch /usr/escape 2>/dev/null; then echo escrita-proibida-falhou; exit 9; fi          && echo ok > $HOME/local && test -f $HOME/local          && echo sandbox-ok",
+        secret.display()
+    );
+    let result = run_ci(&path, &json!({"cmd": script}), None, None).unwrap();
+    assert_eq!(
+        result["status"], "pass",
+        "sandbox falhou: {}",
+        result["logs"]
+    );
+    assert!(result["logs"].as_str().unwrap().contains("sandbox-ok"));
+    // Codigo de CI nao consegue usar rede: nao ha interface roteavel.
+    let net = run_ci(
+        &path,
+        &json!({"cmd": "test -e /proc/net/route && cat /proc/net/route | wc -l"}),
+        None,
+        None,
+    )
+    .unwrap();
+    // /proc/net pode existir dentro do namespace, mas sem rotas reais (so header).
+    if net["status"] == "pass" {
+        let lines = net["logs"].as_str().unwrap().trim().lines().count();
+        assert!(lines <= 1, "namespace de rede inesperado: {}", net["logs"]);
+    }
 }

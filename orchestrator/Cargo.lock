@@ -66,6 +66,7 @@ dependencies = [
 name = "exodus-orchestrator"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde_json",
  "sha2",

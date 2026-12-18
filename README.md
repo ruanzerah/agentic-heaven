@@ -63,8 +63,14 @@ deploy/              compose local e configuracao de containers
 - **Decisoes de modelo**: `record_decision`, `list_decisions` (alias, effort,
   regra aplicada, politica de contexto, fallback e detalhes).
 - **Review/CI/merge**: revisao independente, invalidacao por push, conflito via
-  `git merge-tree`, CI em copia descartavel com ambiente sanitizado, smoke com
-  hotfix automatico e auditoria.
+  `git merge-tree`, CI em copia descartavel com ambiente sanitizado e sandbox
+  bubblewrap (sem rede, rootfs read-only, sem `/data`/`/home`/`/root`/`/run`;
+  falha fechado se o sandbox nao estiver disponivel), smoke com hotfix
+  automatico e auditoria. O sandbox usa user namespaces nao privilegiados
+  (`bubblewrap`); se o runtime bloquear namespaces, a CI nao executa sem
+  isolamento (rode o runner de CI num container/perfil que permita o sandbox).
+  `merge_pr_git` so marca PR/ticket como merged/done depois do `git merge`
+  real, revertendo o merge se a finalizacao falhar.
 
 ### Superficie MCP (28 tools + 3 read-only do PM)
 

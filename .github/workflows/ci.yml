@@ -13,6 +13,8 @@ jobs:
         working-directory: orchestrator
     steps:
       - uses: actions/checkout@v4
+      - name: Install bubblewrap for CI sandbox tests
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
