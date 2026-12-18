@@ -1406,3 +1406,165 @@ test('falha de stream upstream antes dos headers do cliente contabiliza reserva'
     await upstream.close();
   }
 });
+
+test('falha ambigua de transporte cobra estimativa e nao repete no mesmo target', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    req.socket.destroy();
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 100,
+    maxAttempts: 3,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
+      ],
+      aliases: { a: ['p/m'] },
+    },
+  });
+  try {
+    const res = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: {
+        model: 'a',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+    });
+    assert.equal(res.status, 503);
+    assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 1);
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.json.requests, 1);
+    assert.ok(usage.json.cost_usd > 0, 'falha ambigua nao foi cobrada');
+    assert.equal(usage.json.budget_reserved_usd, 0);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('falha pre-conexao nao cobra e permite fallback', async () => {
+  const dead = http.createServer();
+  await new Promise((resolve) => dead.listen(0, '127.0.0.1', resolve));
+  const deadPort = dead.address().port;
+  await new Promise((resolve) => dead.close(resolve));
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    sendChatOk(res, 'ok', { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 100,
+    maxAttempts: 1,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'dead',
+          base_url: `http://127.0.0.1:${deadPort}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
+        {
+          id: 'good',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
+      ],
+      aliases: { a: ['dead/m', 'good/m'] },
+    },
+  });
+  try {
+    const res = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'a', messages: [{ role: 'user', content: 'hello' }] },
+    });
+    assert.equal(res.status, 200);
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.json.requests, 1);
+    assert.ok(Math.abs(usage.json.cost_usd - 0.00006) < 1e-8, `custo inesperado: ${usage.json.cost_usd}`);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('parser SSE aceita terminadores CRLF em responses traduzido', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    const events = [
+      { type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } },
+      { type: 'response.output_text.delta', delta: 'hello ' },
+      { type: 'response.output_text.delta', delta: 'world' },
+      {
+        type: 'response.completed',
+        response: {
+          id: 'resp_1',
+          status: 'completed',
+          output: [],
+          usage: { input_tokens: 12, output_tokens: 7, total_tokens: 19 },
+        },
+      },
+    ];
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const event of events) {
+      res.write(`event: ${event.type}\r\ndata: ${JSON.stringify(event)}\r\n\r\n`);
+    }
+    res.end('data: [DONE]\r\n\r\n');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        { id: 'resp', base_url: `${upstream.url}/v1`, wire: 'responses', api_key_env: 'KEY' },
+      ],
+      aliases: { a: ['resp/m'] },
+    },
+  });
+  try {
+    const body = { model: 'a', messages: [{ role: 'user', content: 'hi' }] };
+    const collected = await jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    assert.equal(collected.status, 200);
+    assert.equal(collected.json.choices[0].message.content, 'hello world');
+    assert.equal(collected.json.usage.prompt_tokens, 12);
+    assert.equal(collected.json.usage.completion_tokens, 7);
+
+    const streamed = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { ...body, stream: true },
+    });
+    assert.equal(streamed.status, 200);
+    const text = parseSse(streamed.text)
+      .filter((e) => e && !e.done)
+      .map((e) => e.choices?.[0]?.delta?.content || '')
+      .join('');
+    assert.equal(text, 'hello world');
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});

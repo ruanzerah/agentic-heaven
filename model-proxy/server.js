@@ -683,6 +683,36 @@ function usageFromObject(obj) {
   return null;
 }
 
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+// Erros que comprovadamente acontecem antes de o corpo da requisicao chegar
+// ao provider; qualquer outro erro de transporte e ambiguo (pode ter sido
+// processado/cobrado) e deve ser contabilizado conservadoramente.
+function isPreConnectError(error) {
+  const code = error && error.code ? String(error.code) : '';
+  if (!code) return false;
+  return (
+    PRE_CONNECT_ERROR_CODES.has(code) ||
+    code.startsWith('ERR_TLS_') ||
+    code.startsWith('CERT_') ||
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'
+  );
+}
+
+function nextSseEventSeparator(buffer) {
+  const match = /\r?\n\r?\n/.exec(buffer);
+  if (!match) return null;
+  return { index: match.index, length: match[0].length };
+}
+
 function createSseUsageParser() {
   let buffer = '';
   let input = 0;
@@ -1538,13 +1568,27 @@ function createModelProxy(options = {}) {
               abortSignal: clientAbort.signal,
             });
           } catch (error) {
-            usage.release(reservationId);
-            if ((error && error.clientDisconnected) || clientDisconnected) {
+            const clientGone = (error && error.clientDisconnected) || clientDisconnected;
+            if (clientGone) {
+              usage.release(reservationId);
               // O cliente sumiu: a requisicao chegou a ser iniciada no
               // provider; contabiliza a estimativa conservadora da reserva.
               recordEstimate(provider, target, 499, pricing, budgetEstimate);
               return;
             }
+            if (!isPreConnectError(error)) {
+              // Falha ambigua de transporte (timeout/reset apos o envio do
+              // corpo): o provider pode ter processado e cobrado. Contabiliza
+              // a estimativa conservadora e nao repete no mesmo target para
+              // evitar cobranca/execucao duplicada.
+              usage.release(reservationId);
+              recordEstimate(provider, target, 502, pricing, budgetEstimate);
+              lastError = `falha de transporte ambigua em ${provider.id}: ${error.message || error}`;
+              lastErrorType = 'proxy_error';
+              attempted = true;
+              break;
+            }
+            usage.release(reservationId);
             lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
             lastErrorType = 'proxy_error';
             attempted = true;
@@ -1595,11 +1639,11 @@ function createModelProxy(options = {}) {
                   for await (const chunk of upstreamRes) {
                     usageParser.feed(chunk);
                     sseBuf += chunk.toString('utf8');
-                    let idx;
-                    while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
-                      const rawEvent = sseBuf.slice(0, idx);
-                      sseBuf = sseBuf.slice(idx + 2);
-                      const dataLines = rawEvent.split('\n').filter((l) => l.startsWith('data:'));
+                    let sep;
+                    while ((sep = nextSseEventSeparator(sseBuf))) {
+                      const rawEvent = sseBuf.slice(0, sep.index);
+                      sseBuf = sseBuf.slice(sep.index + sep.length);
+                      const dataLines = rawEvent.split(/\r?\n/).filter((l) => l.startsWith('data:'));
                       if (!dataLines.length) continue;
                       const dataStr = dataLines.map((l) => l.slice(5).trim()).join('\n');
                       if (!dataStr || dataStr === '[DONE]') continue;
@@ -1622,11 +1666,11 @@ function createModelProxy(options = {}) {
                   for await (const chunk of upstreamRes) {
                     usageParser.feed(chunk);
                     sseBuf += chunk.toString('utf8');
-                    let idx;
-                    while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
-                      const rawEvent = sseBuf.slice(0, idx);
-                      sseBuf = sseBuf.slice(idx + 2);
-                      const dataLines = rawEvent.split('\n').filter((l) => l.startsWith('data:'));
+                    let sep;
+                    while ((sep = nextSseEventSeparator(sseBuf))) {
+                      const rawEvent = sseBuf.slice(0, sep.index);
+                      sseBuf = sseBuf.slice(sep.index + sep.length);
+                      const dataLines = rawEvent.split(/\r?\n/).filter((l) => l.startsWith('data:'));
                       if (!dataLines.length) continue;
                       const dataStr = dataLines.map((l) => l.slice(5).trim()).join('\n');
                       if (!dataStr || dataStr === '[DONE]') continue;

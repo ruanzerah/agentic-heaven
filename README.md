@@ -182,7 +182,11 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   `pricing_missing` e ficam indisponiveis no `/admin/status`; configure preco
   via `target.pricing` (por modelo no alias), `provider.pricing` (fallback) ou
   pricing do catalogo sincronizado (precos parciais sem entrada e saida sao
-  rejeitados/ignorados). Com budget ativo, streaming de chat pede
+  rejeitados/ignorados). Falhas ambiguas de transporte apos o envio da
+  requisicao sao cobradas pela estimativa reservada e nao sao repetidas no
+  mesmo target (evita duplicidade); falhas pre-conexao (ex.: `ECONNREFUSED`)
+  nao sao cobradas. Eventos SSE aceitam terminadores LF e CRLF. Com budget
+  ativo, streaming de chat pede
   `stream_options.include_usage` ao provider; se o uso vier ausente, ou em
   desconexao/falha de stream antes ou depois dos headers do cliente, o proxy
   contabiliza o uso parcial disponivel ou a estimativa conservadora da reserva.
@@ -197,9 +201,12 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
 - Precedencia: regras base por papel/fatos -> override manual (argumento admin
   `manual_override` `alias[:effort]` ou politica `model_policy.overrides.<role>`)
   -> budget esgotado no proxy (downgrade para o alias budget + effort `low`,
-  salvo override com `ignore_budget`) -> disponibilidade no proxy (cadeia de
-  fallback; falha fechado `model_unavailable` HTTP 503 se nenhum alias estiver
-  disponivel).
+  salvo override com `ignore_budget`, que evita somente esse downgrade local;
+  o proxy continua autoritativo e responde HTTP 402 `budget_exhausted` para
+  qualquer alias diferente do alias budget enquanto o gasto estiver esgotado,
+  ou seja `ignore_budget` nao contorna o bloqueio do proxy) -> disponibilidade
+  no proxy (cadeia de fallback; falha fechado `model_unavailable` HTTP 503 se
+  nenhum alias estiver disponivel).
 - Worker pontua dificuldade (`easy=1`, `normal=2`, `hard=3`) + tentativas/falhas
   + tamanho do diff (linhas/arquivos) + areas de risco (`server`, `protocol`,
   `database`, `auth`, `client`, `ci`, ...) + validacao visual: `<=2` ->

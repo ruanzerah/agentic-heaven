@@ -85,10 +85,12 @@ ou credenciais de outros containers.
   bloqueio de modelos sem pricing completo (402 `pricing_missing`),
   `stream_options.include_usage` e estimativa reservada quando falta uso,
   cobranca conservadora em desconexao/falha de streaming (inclusive antes dos
-  headers do cliente), concorrencia valendo sem RPM e retida ate o fim do
-  streaming, fila de rate limit limitada por quantidade/bytes (429 `queue_full`,
-  remocao de clientes desconectados) e bloqueio 402 `budget_exhausted` exceto
-  no alias de downgrade.
+  headers do cliente) e em falha ambigua de transporte sem retry no mesmo
+  target, parser SSE com LF/CRLF, concorrencia valendo sem RPM e retida ate o
+  fim do streaming, fila de rate limit limitada por quantidade/bytes (429
+  `queue_full`, remocao de clientes desconectados) e bloqueio 402
+  `budget_exhausted` exceto no alias de downgrade (o `ignore_budget` do rule
+  engine e local e nao contorna o proxy).
 - Rule engine local e deterministico no orquestrador (`rule_engine.rs`) escolhe
   alias + effort por papel, dificuldade, tentativas/falhas, tamanho do diff,
   area, validacao visual, override manual/politica do projeto, disponibilidade

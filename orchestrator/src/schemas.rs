@@ -89,13 +89,18 @@ fn model_override_schema() -> Value {
         "properties": {
             "alias": {"type": "string", "minLength": 1, "maxLength": 64},
             "effort": {"type": "string", "minLength": 1, "maxLength": 32},
-            "ignore_budget": {"type": "boolean"}
+            "ignore_budget": {
+                "type": "boolean",
+                "description": "Evita apenas o downgrade do rule engine para o alias budget; o model-proxy continua autoritativo e bloqueia aliases diferentes do alias budget com HTTP 402 budget_exhausted enquanto o budget estiver esgotado."
+            }
         }
     })
 }
 
 /// Politica de override manual de modelo (por papel); o engine deterministico
-/// aplica esse override antes das regras de budget/disponibilidade.
+/// aplica esse override antes das regras de budget/disponibilidade. O
+/// ignore_budget controla somente a selecao local (evita o downgrade do rule
+/// engine); o bloqueio efetivo de gastos e sempre aplicado pelo model-proxy.
 pub fn model_policy_schema() -> Value {
     json!({
         "type": "object",

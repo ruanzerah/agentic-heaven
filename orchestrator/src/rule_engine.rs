@@ -402,6 +402,9 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
                 .map(|ov| ov.ignore_budget)
                 .unwrap_or(false);
             if ignore_budget {
+                // Contrato: ignore_budget evita apenas o downgrade local do
+                // rule engine; o model-proxy continua autoritativo e responde
+                // HTTP 402 budget_exhausted para aliases != alias budget.
                 budget_overridden = true;
             } else {
                 let had_override = input.manual_override.is_some();
