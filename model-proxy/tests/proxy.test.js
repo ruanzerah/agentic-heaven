@@ -1009,6 +1009,28 @@ test('pricing parcial e rejeitado na config e ignorado no catalogo', async () =>
       },
     }),
   );
+  for (const bad of [0.5, 0, -1, 1.5, 'abc']) {
+    assert.throws(() =>
+      createModelProxy({
+        allowInsecure: true,
+        syncSecs: 0,
+        dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-concurrency-')),
+        env: { KEY: 'k' },
+        config: {
+          providers: [
+            {
+              id: 'p',
+              base_url: 'http://127.0.0.1:1/v1',
+              wire: 'chat',
+              api_key_env: 'KEY',
+              max_concurrent: bad,
+            },
+          ],
+          aliases: { a: ['p/m'] },
+        },
+      }),
+    );
+  }
 });
 
 test('desconexao no meio do streaming contabiliza uso conservador e libera reserva', async () => {

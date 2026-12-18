@@ -161,8 +161,9 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   (`reasoning_effort`/`reasoning.effort`) e suportam override de headers/UA.
 - Rate limit por provider (RPM + concorrencia, fila FIFO limitada por
   quantidade (`MODEL_PROXY_MAX_QUEUE`, default 32) e bytes
-  (`MODEL_PROXY_MAX_QUEUE_BYTES`, default 64 MiB): `max_concurrent` vale mesmo
-  sem RPM e o slot fica retido ate o fim do consumo da resposta/streaming;
+  (`MODEL_PROXY_MAX_QUEUE_BYTES`, default 64 MiB): `max_concurrent` (inteiro
+  >= 1) vale mesmo sem RPM e o slot fica retido ate o fim do consumo da
+  resposta/streaming;
   excesso recebe HTTP 429 `queue_full` e requisicoes de clientes desconectados
   saem da fila; retry no mesmo target para 429/502/503/504 e fallback para o
   proximo target em erros elegiveis.

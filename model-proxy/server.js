@@ -226,6 +226,14 @@ function normalizeProvider(raw, { allowInsecure, partial = null, existing = null
   if (existing && raw.id !== undefined && String(raw.id) !== existing.id) {
     throw new Error('id do provider nao pode mudar');
   }
+  let maxConcurrent = null;
+  if (merged.max_concurrent !== undefined && merged.max_concurrent !== null && merged.max_concurrent !== '') {
+    const parsed = Number(merged.max_concurrent);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error('max_concurrent deve ser inteiro >= 1');
+    }
+    maxConcurrent = parsed;
+  }
   const provider = {
     id,
     name: merged.name ? String(merged.name).slice(0, 128) : id,
@@ -238,8 +246,7 @@ function normalizeProvider(raw, { allowInsecure, partial = null, existing = null
         : String(merged.api_key_env).trim(),
     api_key: '',
     rate_limit_rpm: Number(merged.rate_limit_rpm) > 0 ? Number(merged.rate_limit_rpm) : 0,
-    max_concurrent:
-      Number(merged.max_concurrent) > 0 ? Math.floor(Number(merged.max_concurrent)) : null,
+    max_concurrent: maxConcurrent,
     pricing:
       merged.pricing === undefined
         ? null
