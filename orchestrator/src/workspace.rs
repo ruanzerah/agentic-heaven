@@ -686,12 +686,17 @@ impl WorkspaceManager {
                 "cache do projeto {project_id} nao existe"
             )));
         }
-        let refspec = format!(
-            "+refs/heads/{branch}:refs/remotes/origin/{branch} +refs/heads/{branch}:refs/heads/{branch}"
-        );
+        let refspec_remote = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let refspec_local = format!("+refs/heads/{branch}:refs/heads/{branch}");
         let (ok, _, stderr) = git_output_auth(
             &dest,
-            &["fetch", "--no-tags", remote_url, &refspec],
+            &[
+                "fetch",
+                "--no-tags",
+                remote_url,
+                &refspec_remote,
+                &refspec_local,
+            ],
             &dest,
             auth,
         )?;

@@ -622,3 +622,71 @@ h=$(count_files "$HOME" h); echo HOME_FILES=$h; test "$h" -lt 2000
     assert!(!Path::new(&path).join("big").exists());
     assert!(!Path::new(&path).join("w0").exists());
 }
+
+#[test]
+fn fetch_remote_branch_fetches_branch_over_http() {
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::Duration;
+
+    let fx = fixture();
+    let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
+    wm.sync_repo_pull("project-a", &fx.repo.to_string_lossy(), "main")
+        .unwrap();
+    let cache = wm.repo_cache_path("project-a").unwrap();
+
+    git(&fx.repo, &["checkout", "-b", "feat/T-0001"]);
+    fs::write(fx.repo.join("app.txt"), "remote-v2\n").unwrap();
+    git(&fx.repo, &["commit", "-am", "remote change"]);
+    let remote_sha = git(&fx.repo, &["rev-parse", "HEAD"]);
+
+    let bare = fx.base.join("served.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    let bare_str = bare.to_string_lossy().to_string();
+    git(&fx.repo, &["push", &bare_str, "refs/heads/*:refs/heads/*"]);
+    git(&bare, &["update-server-info"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut server = Command::new("python3")
+        .args([
+            "-m",
+            "http.server",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--directory",
+            &bare_str,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("python3 http.server");
+    let mut ready = false;
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "servidor HTTP local nao subiu");
+
+    let url = format!("http://127.0.0.1:{port}");
+    let fetched = wm.fetch_remote_branch("project-a", "feat/T-0001", &url, None);
+    let _ = server.kill();
+    let _ = server.wait();
+    let sha = fetched.expect("fetch da branch remota via HTTP");
+    assert_eq!(sha, remote_sha);
+    assert_eq!(
+        git(&cache, &["rev-parse", "refs/heads/feat/T-0001"]),
+        remote_sha
+    );
+    assert_eq!(
+        git(&cache, &["rev-parse", "refs/remotes/origin/feat/T-0001"]),
+        remote_sha
+    );
+}
