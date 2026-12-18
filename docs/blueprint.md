@@ -81,7 +81,9 @@ ou credenciais de outros containers.
   adaptadores chat<->responses (streaming SSE + tools), headers/UA por provider,
   rate-limit e concorrencia por provider, retry/fallback, API admin com token,
   sync de catalogo com preservacao do ultimo catalogo bom, uso/custo por
-  alias/provider e budget com bloqueio 402 exceto no alias de downgrade.
+  alias/provider e budget com reserva estimada antes da fila/revalidacao,
+  bloqueio de modelos sem pricing (402 `pricing_missing`) e bloqueio 402
+  `budget_exhausted` exceto no alias de downgrade.
 - Rule engine local e deterministico no orquestrador (`rule_engine.rs`) escolhe
   alias + effort por papel, dificuldade, tentativas/falhas, tamanho do diff,
   area, validacao visual, override manual/politica do projeto, disponibilidade

@@ -654,11 +654,11 @@ test('budget esgotado bloqueia aliases caros e libera alias de downgrade', async
       );
       return;
     }
-    sendChatOk(res, 'ok', { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+    sendChatOk(res, 'ok', { prompt_tokens: 10, completion_tokens: 1000, total_tokens: 1010 });
   });
   const proxy = await startProxy({
     adminToken: 'adm',
-    budgetUsd: 1,
+    budgetUsd: 100,
     budgetAlias: 'budget',
     env: { KEY: 'k' },
     config: {
@@ -673,22 +673,27 @@ test('budget esgotado bloqueia aliases caros e libera alias de downgrade', async
   });
   try {
     await jsonRequest(`${proxy.base}/admin/sync-catalog`, { method: 'POST', token: 'adm' });
+    const body = {
+      model: 'worker-fast',
+      max_tokens: 10,
+      messages: [{ role: 'user', content: 'x' }],
+    };
     const first = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
-      body: { model: 'worker-fast', messages: [{ role: 'user', content: 'x' }] },
+      body,
     });
     assert.equal(first.status, 200);
 
     const blocked = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
-      body: { model: 'worker-fast', messages: [{ role: 'user', content: 'y' }] },
+      body: { ...body, messages: [{ role: 'user', content: 'y' }] },
     });
     assert.equal(blocked.status, 402);
     assert.equal(blocked.json.error.type, 'budget_exhausted');
 
     const downgraded = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
-      body: { model: 'budget', messages: [{ role: 'user', content: 'z' }] },
+      body: { ...body, model: 'budget', messages: [{ role: 'user', content: 'z' }] },
     });
     assert.equal(downgraded.status, 200);
     const chatCalls = upstream.calls.filter((c) => c.url === '/v1/chat/completions');
@@ -744,6 +749,164 @@ test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar 
   } finally {
     await proxy.close();
     await Promise.all([badjson.close(), good.close()]);
+  }
+});
+
+test('budget ativo exige pricing (provider, target ou catalogo) e bloqueia modelo sem preco', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    sendChatOk(res, 'ok', { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 100,
+    env: { SHARED_KEY: 'shared-key' },
+    config: {
+      providers: [
+        {
+          id: 'plain',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'SHARED_KEY',
+        },
+        {
+          id: 'provider-priced',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'SHARED_KEY',
+          pricing: { input_per_million: 1, output_per_million: 2 },
+        },
+      ],
+      aliases: {
+        unpriced: ['plain/m'],
+        'target-priced': [
+          {
+            provider: 'plain',
+            model: 'm',
+            pricing: { input_per_million: 1, output_per_million: 1 },
+          },
+        ],
+        'provider-priced': ['provider-priced/m'],
+      },
+    },
+  });
+  try {
+    const status = await jsonRequest(`${proxy.base}/admin/status`, { token: 'adm' });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.aliases.unpriced.available, false);
+    assert.equal(status.json.aliases.unpriced.targets[0].pricing_configured, false);
+    assert.equal(status.json.aliases['target-priced'].available, true);
+    assert.equal(status.json.aliases['target-priced'].targets[0].pricing_configured, true);
+    assert.equal(status.json.aliases['provider-priced'].available, true);
+
+    const models = await jsonRequest(`${proxy.base}/v1/models`);
+    const unpriced = models.json.data.find((m) => m.id === 'unpriced');
+    const priced = models.json.data.find((m) => m.id === 'target-priced');
+    assert.equal(unpriced.targets[0].available, false);
+    assert.equal(priced.targets[0].available, true);
+
+    const blocked = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'unpriced', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(blocked.status, 402);
+    assert.equal(blocked.json.error.type, 'pricing_missing');
+
+    const byTarget = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'target-priced', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(byTarget.status, 200);
+    const byProvider = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'provider-priced', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(byProvider.status, 200);
+
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.ok(usage.json.cost_usd > 0);
+    assert.ok(usage.json.by_alias['target-priced'].cost_usd > 0);
+    assert.ok(usage.json.by_alias['provider-priced'].cost_usd > 0);
+    assert.equal(usage.json.unpriced_requests, 0);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', async () => {
+  const upstream = await startServer(async (req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    // Custo real muito acima da estimativa (max_tokens=1 no request):
+    // 1.000.000 tokens de saida * 1 USD/milhao = 1 USD > budget 0.5 USD.
+    sendChatOk(res, 'ok', {
+      prompt_tokens: 0,
+      completion_tokens: 1000000,
+      total_tokens: 1000000,
+    });
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 0.5,
+    budgetAlias: 'budget',
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          rate_limit_rpm: 600,
+          max_concurrent: 1,
+          pricing: { input_per_million: 0, output_per_million: 1 },
+        },
+      ],
+      aliases: {
+        'worker-fast': ['p/m'],
+        budget: ['p/m'],
+      },
+    },
+  });
+  try {
+    const body = {
+      model: 'worker-fast',
+      max_tokens: 1,
+      messages: [{ role: 'user', content: 'x' }],
+    };
+    const first = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    await new Promise((r) => setTimeout(r, 10));
+    const second = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    const [firstRes, secondRes] = await Promise.all([first, second]);
+    assert.equal(firstRes.status, 200);
+    assert.equal(secondRes.status, 402);
+    assert.equal(secondRes.json.error.type, 'budget_exhausted');
+    const chatCalls = upstream.calls.filter((c) => c.url === '/v1/chat/completions');
+    assert.equal(chatCalls.length, 1);
+
+    const status = await jsonRequest(`${proxy.base}/admin/status`, { token: 'adm' });
+    assert.equal(status.json.budget.exhausted, true);
+    assert.ok(status.json.budget.spent_usd > 0.5);
+    assert.equal(status.json.budget.reserved_usd, 0);
+
+    // Alias de downgrade continua liberado mesmo com budget esgotado.
+    const downgraded = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { ...body, model: 'budget' },
+    });
+    assert.equal(downgraded.status, 200);
+  } finally {
+    await proxy.close();
+    await upstream.close();
   }
 });
 

@@ -167,6 +167,31 @@ function normalizeWire(value) {
   return wire;
 }
 
+const PRICING_FIELDS = [
+  'input_per_million',
+  'output_per_million',
+  'cache_read_per_million',
+  'cache_write_per_million',
+];
+
+function normalizePricing(raw, field = 'pricing') {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) throw new Error(`${field} deve ser objeto`);
+  const pricing = {};
+  for (const key of PRICING_FIELDS) {
+    if (raw[key] === undefined || raw[key] === null || raw[key] === '') continue;
+    const value = Number(raw[key]);
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`${field}.${key} deve ser numero >= 0`);
+    }
+    pricing[key] = value;
+  }
+  if (!Object.keys(pricing).length) {
+    throw new Error(`${field} precisa de ao menos um preco por milhao de tokens`);
+  }
+  return pricing;
+}
+
 function normalizeProvider(raw, { allowInsecure, partial = null, existing = null } = {}) {
   if (!isPlainObject(raw)) throw new Error('provider deve ser objeto');
   const base = existing ? { ...existing } : {};
@@ -198,6 +223,10 @@ function normalizeProvider(raw, { allowInsecure, partial = null, existing = null
     rate_limit_rpm: Number(merged.rate_limit_rpm) > 0 ? Number(merged.rate_limit_rpm) : 0,
     max_concurrent:
       Number(merged.max_concurrent) > 0 ? Math.floor(Number(merged.max_concurrent)) : null,
+    pricing:
+      merged.pricing === undefined
+        ? null
+        : normalizePricing(merged.pricing, 'provider.pricing'),
     enabled: merged.enabled !== false,
   };
   if (provider.api_key_env && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(provider.api_key_env)) {
@@ -239,6 +268,9 @@ function normalizeAliasTarget(raw) {
   }
   if (raw.effort !== undefined && raw.effort !== '') {
     target.effort = asNonEmptyString(raw.effort, 'target.effort', 32);
+  }
+  if (raw.pricing !== undefined) {
+    target.pricing = normalizePricing(raw.pricing, 'target.pricing');
   }
   return target;
 }
@@ -324,6 +356,7 @@ class Store {
       key_configured: keyConfigured,
       rate_limit_rpm: provider.rate_limit_rpm,
       max_concurrent: provider.max_concurrent,
+      ...(provider.pricing ? { pricing: provider.pricing } : {}),
       enabled: provider.enabled,
     };
   }
@@ -670,22 +703,109 @@ class UsageTracker {
           input_tokens: 0,
           output_tokens: 0,
           cost_usd: 0,
+          unpriced_requests: 0,
+          unpriced_input_tokens: 0,
+          unpriced_output_tokens: 0,
           by_alias: {},
           by_provider: {},
           updated_at: null,
         };
     this.limitUsd = Number(budgetUsd) > 0 ? Number(budgetUsd) : 0;
+    const defaultOutput = Number(env && env.MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS);
+    this.defaultOutputTokens =
+      Number.isFinite(defaultOutput) && defaultOutput > 0 ? Math.floor(defaultOutput) : 1024;
+    this.reservations = new Map();
+    this.nextReservation = 0;
   }
 
-  record({ alias, provider, model, input, output, status, endpoint, latencyMs }) {
+  pricingFor(provider, target) {
+    if (target && target.pricing) return target.pricing;
+    if (provider && target) {
+      const catalogPricing = this.catalog.findPricing(provider.id, target.model);
+      if (catalogPricing) return catalogPricing;
+    }
+    if (provider && provider.pricing) return provider.pricing;
+    return null;
+  }
+
+  costFor(pricing, inputTokens, outputTokens) {
+    if (!pricing) return 0;
+    return (
+      (Number(inputTokens) / 1e6) * (Number(pricing.input_per_million) || 0) +
+      (Number(outputTokens) / 1e6) * (Number(pricing.output_per_million) || 0)
+    );
+  }
+
+  estimateRequestCost(pricing, body) {
+    if (!pricing) return null;
+    const promptPart = JSON.stringify({
+      messages: body.messages,
+      input: body.input,
+      instructions: body.instructions,
+      system: body.system,
+      tools: body.tools,
+      tool_choice: body.tool_choice,
+      reasoning: body.reasoning,
+      reasoning_effort: body.reasoning_effort,
+    });
+    const inputTokens = Math.max(1, Math.ceil((promptPart || '').length / 4));
+    const explicitOutput = Number(
+      body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens ?? 0,
+    );
+    const outputTokens =
+      Number.isFinite(explicitOutput) && explicitOutput > 0
+        ? Math.floor(explicitOutput)
+        : this.defaultOutputTokens;
+    return Math.max(0, this.costFor(pricing, inputTokens, outputTokens));
+  }
+
+  reservedUsd() {
+    let total = 0;
+    for (const value of this.reservations.values()) total += value;
+    return total;
+  }
+
+  reserve(cost) {
+    const amount = Math.max(0, Number(cost) || 0);
+    if (this.limitUsd <= 0) return { ok: true, id: null };
+    const spent = Number(this.data.cost_usd) || 0;
+    const reserved = this.reservedUsd();
+    if (spent + reserved + amount > this.limitUsd + 1e-9) {
+      return {
+        ok: false,
+        message:
+          `budget do model-proxy insuficiente (gasto ${spent.toFixed(4)} + reservado ` +
+          `${reserved.toFixed(4)} + estimado ${amount.toFixed(4)} > limite ${this.limitUsd.toFixed(4)} USD); ` +
+          `use o alias de downgrade`,
+      };
+    }
+    const id = ++this.nextReservation;
+    this.reservations.set(id, amount);
+    return { ok: true, id };
+  }
+
+  release(id) {
+    if (id !== null && id !== undefined) this.reservations.delete(id);
+  }
+
+  canSendWithinBudget() {
+    if (this.limitUsd <= 0) return true;
+    const spent = Number(this.data.cost_usd) || 0;
+    const reserved = this.reservedUsd();
+    if (spent >= this.limitUsd) return false;
+    return spent + reserved <= this.limitUsd + 1e-9;
+  }
+
+  record({ alias, provider, model, input, output, status, endpoint, latencyMs, pricing }) {
     const inTokens = Number(input) || 0;
     const outTokens = Number(output) || 0;
-    const pricing = this.catalog.findPricing(provider, model);
-    let cost = 0;
-    if (pricing) {
-      cost =
-        (inTokens / 1e6) * (Number(pricing.input_per_million) || 0) +
-        (outTokens / 1e6) * (Number(pricing.output_per_million) || 0);
+    const effectivePricing =
+      pricing !== undefined ? pricing : this.catalog.findPricing(provider, model);
+    const cost = effectivePricing ? this.costFor(effectivePricing, inTokens, outTokens) : 0;
+    if (!effectivePricing) {
+      this.data.unpriced_requests = (this.data.unpriced_requests || 0) + 1;
+      this.data.unpriced_input_tokens = (this.data.unpriced_input_tokens || 0) + inTokens;
+      this.data.unpriced_output_tokens = (this.data.unpriced_output_tokens || 0) + outTokens;
     }
     this.data.requests += 1;
     this.data.input_tokens += inTokens;
@@ -730,8 +850,14 @@ class UsageTracker {
 
   budget() {
     const spent = Number(this.data.cost_usd) || 0;
+    const reserved = this.reservedUsd();
     const exhausted = this.limitUsd > 0 && spent >= this.limitUsd;
-    return { limit_usd: this.limitUsd, spent_usd: spent, exhausted };
+    return {
+      limit_usd: this.limitUsd,
+      spent_usd: spent,
+      reserved_usd: reserved,
+      exhausted,
+    };
   }
 
   snapshot() {
@@ -741,7 +867,11 @@ class UsageTracker {
       input_tokens: this.data.input_tokens || 0,
       output_tokens: this.data.output_tokens || 0,
       cost_usd: Number(this.data.cost_usd) || 0,
+      unpriced_requests: this.data.unpriced_requests || 0,
+      unpriced_input_tokens: this.data.unpriced_input_tokens || 0,
+      unpriced_output_tokens: this.data.unpriced_output_tokens || 0,
       budget_usd: budget.limit_usd,
+      budget_reserved_usd: budget.reserved_usd,
       budget_exhausted: budget.exhausted,
       by_alias: this.data.by_alias || {},
       by_provider: this.data.by_provider || {},
@@ -922,17 +1052,22 @@ function createModelProxy(options = {}) {
   };
 
   const status = () => {
+    const budgetActive = usage.budget().limit_usd > 0;
     const aliases = {};
     const unavailable = [];
     for (const [name, alias] of Object.entries(store.listAliases())) {
       const targets = alias.targets.map((target) => {
         const provider = store.providers.get(target.provider);
-        const available = Boolean(provider && provider.enabled && store.hasKey(provider));
+        const pricingConfigured = Boolean(usage.pricingFor(provider, target));
+        const pricedOk = !budgetActive || name === budgetAlias || pricingConfigured;
+        const available = Boolean(provider && provider.enabled && store.hasKey(provider) && pricedOk);
         return {
           provider: target.provider,
           model: target.model,
           wire: target.wire || (provider ? provider.wire : null),
           ...(target.effort ? { effort: target.effort } : {}),
+          ...(target.pricing ? { pricing: target.pricing } : {}),
+          pricing_configured: pricingConfigured,
           available,
         };
       });
@@ -1086,7 +1221,8 @@ function createModelProxy(options = {}) {
     // downgrade configurado (o rule engine escolhe esse alias ao detectar
     // budget_exhausted; clientes manuais recebem 402 explicando o motivo).
     const budgetState = usage.budget();
-    if (budgetState.exhausted && requestedModel !== budgetAlias) {
+    const enforceBudget = budgetState.limit_usd > 0 && requestedModel !== budgetAlias;
+    if (enforceBudget && budgetState.exhausted) {
       apiError(
         res,
         402,
@@ -1098,6 +1234,7 @@ function createModelProxy(options = {}) {
     const endpoint = pathname; // /v1/chat/completions ou /v1/responses
     const started = Date.now();
     let lastError = 'nenhum target disponivel';
+    let lastErrorType = 'proxy_error';
 
     targetLoop: for (let targetIndex = 0; targetIndex < resolved.targets.length; targetIndex += 1) {
       const target = resolved.targets[targetIndex];
@@ -1111,6 +1248,15 @@ function createModelProxy(options = {}) {
         lastError = `provider ${provider.id} sem chave configurada`;
         continue;
       }
+      const pricing = usage.pricingFor(provider, target);
+      if (enforceBudget && !pricing) {
+        lastError =
+          `target ${provider.id}/${target.model} sem pricing configurado ` +
+          `(obrigatorio com budget ativo; configure provider.pricing, target.pricing ou pricing no catalogo)`;
+        lastErrorType = 'pricing_missing';
+        continue;
+      }
+      const estimatedCost = enforceBudget ? usage.estimateRequestCost(pricing, body) : 0;
       const wire = target.wire || (provider.wire === 'auto' ? 'chat' : provider.wire) || 'chat';
       const clientModel = requestedModel;
       const hasNext = targetIndex < resolved.targets.length - 1;
@@ -1160,20 +1306,45 @@ function createModelProxy(options = {}) {
       let attempted = false;
       while (attempt < maxAttempts) {
         attempt += 1;
+        let reservationId = null;
+        if (enforceBudget) {
+          const reserved = usage.reserve(estimatedCost);
+          if (!reserved.ok) {
+            apiError(res, 402, reserved.message, 'budget_exhausted');
+            return;
+          }
+          reservationId = reserved.id;
+        }
         let upstream;
         try {
-          upstream = await limiterFor(provider)(() =>
-            upstreamRequest({
+          upstream = await limiterFor(provider)(async () => {
+            // Revalida o budget depois da fila do rate limiter: reservas de
+            // chamadas concorrentes/anteriores podem ter esgotado o limite
+            // enquanto esta chamada esperava.
+            if (enforceBudget && !usage.canSendWithinBudget()) {
+              const error = new Error(
+                `budget do model-proxy esgotado durante a fila (limite ${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
+              );
+              error.budgetExhausted = true;
+              throw error;
+            }
+            return upstreamRequest({
               provider,
               key,
               endpoint: upstreamEndpoint,
               bodyBuffer,
               wantStream: wantStreamUpstream,
               timeoutMs,
-            }),
-          );
+            });
+          });
         } catch (error) {
+          usage.release(reservationId);
+          if (error && error.budgetExhausted) {
+            apiError(res, 402, error.message, 'budget_exhausted');
+            return;
+          }
           lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
+          lastErrorType = 'proxy_error';
           attempted = true;
           if (attempt < maxAttempts) {
             await new Promise((r) => setTimeout(r, retryBaseMs * 2 ** (attempt - 1)));
@@ -1198,7 +1369,9 @@ function createModelProxy(options = {}) {
               status: statusCode,
               endpoint,
               latencyMs: Date.now() - started,
+              pricing,
             });
+            usage.release(reservationId);
           };
           try {
             if (mode === 'translate-chat-stream' || mode === 'translate-chat-collect') {
@@ -1308,6 +1481,7 @@ function createModelProxy(options = {}) {
               }
             }
           } catch (error) {
+            usage.release(reservationId);
             if (!res.headersSent) {
               lastError = `erro ao processar resposta de ${provider.id}: ${error.message || error}`;
             } else {
@@ -1320,6 +1494,7 @@ function createModelProxy(options = {}) {
             if (!res.headersSent) apiError(res, 502, lastError, 'upstream_error');
             return;
           }
+          usage.release(reservationId);
           return;
         }
 
@@ -1331,8 +1506,10 @@ function createModelProxy(options = {}) {
         } catch {
           errorBuf = Buffer.alloc(0);
         }
+        usage.release(reservationId);
         const errorText = errorBuf.toString('utf8');
         lastError = `HTTP ${statusCode} de ${provider.id}: ${errorText.slice(0, 300)}`;
+        lastErrorType = 'proxy_error';
         if (RETRYABLE_SAME_TARGET.has(statusCode) && attempt < maxAttempts) {
           const retryAfter = Number(upstreamRes.headers['retry-after']);
           const delay = Number.isFinite(retryAfter) && retryAfter > 0
@@ -1354,6 +1531,7 @@ function createModelProxy(options = {}) {
           status: statusCode,
           endpoint,
           latencyMs: Date.now() - started,
+          pricing,
         });
         if (!res.headersSent) {
           const headers = copyResponseHeaders(upstreamRes.headers);
@@ -1380,15 +1558,20 @@ function createModelProxy(options = {}) {
       }
     }
     const budget = usage.budget();
-    const message = budget.exhausted
-      ? `${lastError} (budget do model-proxy esgotado)`
-      : lastError;
-    apiError(
-      res,
-      budget.exhausted ? 402 : 503,
-      message,
-      budget.exhausted ? 'budget_exhausted' : 'proxy_error',
-    );
+    if (budget.exhausted) {
+      apiError(
+        res,
+        402,
+        `${lastError} (budget do model-proxy esgotado)`,
+        'budget_exhausted',
+      );
+      return;
+    }
+    if (lastErrorType === 'pricing_missing') {
+      apiError(res, 402, lastError, 'pricing_missing');
+      return;
+    }
+    apiError(res, 503, lastError, 'proxy_error');
   };
 
   const server = http.createServer(async (req, res) => {
@@ -1413,13 +1596,17 @@ function createModelProxy(options = {}) {
       return;
     }
     if (pathname === '/v1/models' && (method === 'GET' || method === 'HEAD')) {
+      const budgetActive = usage.budget().limit_usd > 0;
       const aliases = Object.entries(store.listAliases()).map(([name, alias]) => {
         const targets = alias.targets.map((target) => {
           const provider = store.providers.get(target.provider);
+          const pricingConfigured = Boolean(usage.pricingFor(provider, target));
+          const pricedOk = !budgetActive || name === budgetAlias || pricingConfigured;
           return {
             provider: target.provider,
             model: target.model,
-            available: Boolean(provider && provider.enabled && store.hasKey(provider)),
+            pricing_configured: pricingConfigured,
+            available: Boolean(provider && provider.enabled && store.hasKey(provider) && pricedOk),
           };
         });
         return {

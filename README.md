@@ -169,9 +169,16 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
 - Catalogo sincronizado dos endpoints `/models` dos providers (startup, a cada
   `MODEL_PROXY_CATALOG_SYNC_SECS` e sob demanda), normalizando contexto,
   esforcos de reasoning e pricing; falha preserva o ultimo catalogo bom.
-- Uso/custo por alias/provider; com `MODEL_PROXY_BUDGET_USD` esgotado, aliases
-  caros recebem HTTP 402 `budget_exhausted` e apenas o alias
-  `MODEL_PROXY_BUDGET_ALIAS` (default `budget`) continua liberado.
+- Uso/custo por alias/provider; com `MODEL_PROXY_BUDGET_USD` ativo, cada
+  chamada reserva o custo estimado antes de entrar na fila do rate limiter e
+  revalida o budget ao sair da fila (estimativa usa `max_tokens`/
+  `max_output_tokens` do request ou `MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS`,
+  default 1024). Models sem preco sao bloqueados com HTTP 402
+  `pricing_missing` e ficam indisponiveis no `/admin/status`; configure preco
+  via `target.pricing` (por modelo no alias), `provider.pricing` (fallback) ou
+  pricing do catalogo sincronizado. Esgotado o budget, aliases caros recebem
+  HTTP 402 `budget_exhausted` e apenas o alias `MODEL_PROXY_BUDGET_ALIAS`
+  (default `budget`) continua liberado.
 - Configuracao de seed em `model-proxy/config.example.json`; o compose sobe o
   servico `model-proxy` com volume proprio e injeta `MODEL_PROXY_ADMIN_URL`/
   `MODEL_PROXY_ADMIN_TOKEN` apenas no `orchestrator`.
