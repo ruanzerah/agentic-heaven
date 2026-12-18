@@ -183,10 +183,10 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   via `target.pricing` (por modelo no alias), `provider.pricing` (fallback) ou
   pricing do catalogo sincronizado (precos parciais sem entrada e saida sao
   rejeitados/ignorados). Falhas ambiguas de transporte apos o envio da
-  requisicao sao cobradas pela estimativa reservada e nao sao repetidas no
-  mesmo target (evita duplicidade); falhas pre-conexao (ex.: `ECONNREFUSED`)
-  nao sao cobradas. Eventos SSE aceitam terminadores LF e CRLF. Com budget
-  ativo, streaming de chat pede
+  requisicao sao cobradas pela estimativa reservada e encerram a requisicao
+  sem retry nem fallback (evita duplicidade); falhas pre-conexao (ex.:
+  `ECONNREFUSED`) nao sao cobradas e podem tentar o proximo target. Eventos
+  SSE aceitam terminadores LF e CRLF. Com budget ativo, streaming de chat pede
   `stream_options.include_usage` ao provider; se o uso vier ausente, ou em
   desconexao/falha de stream antes ou depois dos headers do cliente, o proxy
   contabiliza o uso parcial disponivel ou a estimativa conservadora da reserva.

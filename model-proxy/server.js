@@ -1579,14 +1579,16 @@ function createModelProxy(options = {}) {
             if (!isPreConnectError(error)) {
               // Falha ambigua de transporte (timeout/reset apos o envio do
               // corpo): o provider pode ter processado e cobrado. Contabiliza
-              // a estimativa conservadora e nao repete no mesmo target para
-              // evitar cobranca/execucao duplicada.
+              // a estimativa conservadora e encerra a requisicao sem retry e
+              // sem fallback para evitar cobranca/execucao duplicada.
               usage.release(reservationId);
               recordEstimate(provider, target, 502, pricing, budgetEstimate);
               lastError = `falha de transporte ambigua em ${provider.id}: ${error.message || error}`;
               lastErrorType = 'proxy_error';
               attempted = true;
-              break;
+              log(lastError);
+              if (!res.headersSent) apiError(res, 502, lastError, 'upstream_error');
+              return;
             }
             usage.release(reservationId);
             lastError = `falha de rede em ${provider.id}: ${error.message || error}`;

@@ -1407,7 +1407,7 @@ test('falha de stream upstream antes dos headers do cliente contabiliza reserva'
   }
 });
 
-test('falha ambigua de transporte cobra estimativa e nao repete no mesmo target', async () => {
+test('falha ambigua de transporte cobra estimativa e nao repete nem faz fallback', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1415,6 +1415,14 @@ test('falha ambigua de transporte cobra estimativa e nao repete no mesmo target'
       return;
     }
     req.socket.destroy();
+  });
+  const fallback = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    sendChatOk(res, 'fallback');
   });
   const proxy = await startProxy({
     adminToken: 'adm',
@@ -1430,8 +1438,15 @@ test('falha ambigua de transporte cobra estimativa e nao repete no mesmo target'
           api_key_env: 'KEY',
           pricing: { input_per_million: 1, output_per_million: 10 },
         },
+        {
+          id: 'q',
+          base_url: `${fallback.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
       ],
-      aliases: { a: ['p/m'] },
+      aliases: { a: ['p/m', 'q/m'] },
     },
   });
   try {
@@ -1443,15 +1458,16 @@ test('falha ambigua de transporte cobra estimativa e nao repete no mesmo target'
         messages: [{ role: 'user', content: 'hello' }],
       },
     });
-    assert.equal(res.status, 503);
+    assert.equal(res.status, 502);
     assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 1);
+    assert.equal(fallback.calls.filter((c) => c.url === '/v1/chat/completions').length, 0);
     const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
     assert.equal(usage.json.requests, 1);
     assert.ok(usage.json.cost_usd > 0, 'falha ambigua nao foi cobrada');
     assert.equal(usage.json.budget_reserved_usd, 0);
   } finally {
     await proxy.close();
-    await upstream.close();
+    await Promise.all([upstream.close(), fallback.close()]);
   }
 });
 
