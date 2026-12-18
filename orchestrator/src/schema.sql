@@ -1,0 +1,258 @@
+-- State store multi-tenant do orchestrator SDLC.
+-- Toda tabela de dominio e escopada por project_id NOT NULL.
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS admins (
+  token_hash TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  project_id TEXT NOT NULL PRIMARY KEY CHECK (project_id GLOB '[a-z0-9][a-z0-9-]*'),
+  repo_path TEXT NOT NULL,
+  ci_config_json TEXT NOT NULL,
+  smoke_test_cmd TEXT NOT NULL,
+  required_approvals INTEGER NOT NULL DEFAULT 1 CHECK (required_approvals BETWEEN 1 AND 5),
+  ticket_ready_mode TEXT NOT NULL DEFAULT 'manual' CHECK (ticket_ready_mode IN ('auto','manual')),
+  human_approval_required INTEGER NOT NULL DEFAULT 1 CHECK (human_approval_required IN (0,1)),
+  github_repo TEXT NOT NULL DEFAULT '',
+  round INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workers (
+  project_id TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL DEFAULT 'worker',
+  worktree_path TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, worker_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS tickets (
+  project_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('feature','refactor','bugfix','removal','hardening')),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  target_files_json TEXT NOT NULL,
+  contracts_json TEXT NOT NULL,
+  acceptance_json TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL,
+  difficulty TEXT NOT NULL DEFAULT 'normal' CHECK (difficulty IN ('easy','normal','hard')),
+  priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low','medium','high','urgent')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  assignee TEXT,
+  status TEXT NOT NULL CHECK (status IN ('backlog','ready','in_progress','in_review','changes_requested','blocked','done')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, ticket_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  project_id TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  sender TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, message_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS prs (
+  project_id TEXT NOT NULL,
+  pr_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  author_agent_id TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  base_branch TEXT NOT NULL DEFAULT 'main',
+  head_sha TEXT NOT NULL,
+  diff_text TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('open','merged','closed')),
+  ci_status TEXT NOT NULL DEFAULT 'pending' CHECK (ci_status IN ('pending','pass','fail')),
+  merge_conflict INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, pr_id),
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS reviews (
+  project_id TEXT NOT NULL,
+  review_id INTEGER NOT NULL,
+  pr_id TEXT NOT NULL,
+  reviewer_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approve','request_changes')),
+  comments_json TEXT NOT NULL,
+  valid INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, review_id),
+  FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS ci_runs (
+  project_id TEXT NOT NULL,
+  ci_id TEXT NOT NULL,
+  pr_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','pass','fail')),
+  logs_text TEXT NOT NULL DEFAULT '',
+  logs_path TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  PRIMARY KEY (project_id, ci_id),
+  FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS private_notes (
+  project_id TEXT NOT NULL,
+  note_id INTEGER NOT NULL,
+  agent_id TEXT NOT NULL,
+  turn_phase TEXT NOT NULL,
+  note TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, note_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS smoke_runs (
+  project_id TEXT NOT NULL,
+  run_id INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pass','fail')),
+  logs_text TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, run_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  project_id TEXT NOT NULL,
+  event_id INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  resource_id TEXT,
+  details_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, event_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+
+-- ============================================================
+-- Fase A: leases, runs duraveis, aprovacoes, validacoes, artefatos e decisoes
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS leases (
+  project_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  durable_task_id TEXT NOT NULL,
+  acquired_at TEXT NOT NULL,
+  renewed_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, ticket_id),
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  project_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  worker_id TEXT NOT NULL DEFAULT '',
+  attempt INTEGER NOT NULL,
+  durable_task_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('running','completed','failed','abandoned')),
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT,
+  PRIMARY KEY (project_id, run_id),
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS approval_requests (
+  project_id TEXT NOT NULL,
+  approval_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  pr_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','stale')),
+  requested_by TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  decided_by TEXT,
+  decided_at TEXT,
+  decision_note TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (project_id, approval_id),
+  FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS validations (
+  project_id TEXT NOT NULL,
+  validation_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  pr_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','running','pass','fail')),
+  phases_json TEXT NOT NULL DEFAULT '[]',
+  summary TEXT NOT NULL DEFAULT '',
+  requested_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  PRIMARY KEY (project_id, validation_id),
+  FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  project_id TEXT NOT NULL,
+  artifact_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  pr_id TEXT NOT NULL DEFAULT '',
+  validation_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  path TEXT NOT NULL,
+  mime TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, artifact_id),
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  project_id TEXT NOT NULL,
+  decision_id INTEGER NOT NULL,
+  ticket_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  model_alias TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  rule_applied TEXT NOT NULL,
+  context_policy TEXT NOT NULL DEFAULT 'clean',
+  fallback_alias TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, decision_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(project_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_ticket ON agent_runs(project_id, ticket_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_pr ON approval_requests(project_id, pr_id, head_sha, status);
+CREATE INDEX IF NOT EXISTS idx_validations_pr ON validations(project_id, pr_id, head_sha, status);
+CREATE INDEX IF NOT EXISTS idx_artifacts_ticket ON artifacts(project_id, ticket_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_decisions_ticket ON decisions(project_id, ticket_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(project_id, status);

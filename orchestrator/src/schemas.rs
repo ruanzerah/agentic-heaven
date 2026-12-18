@@ -1,0 +1,683 @@
+use serde_json::{json, Map, Value};
+
+pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
+pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
+
+pub const TOOL_NAMES: [&str; 28] = [
+    "register_project",
+    "list_projects",
+    "update_project",
+    "create_ticket",
+    "get_tickets",
+    "update_ticket_status",
+    "read_chat",
+    "post_chat",
+    "open_pr",
+    "list_prs",
+    "get_pr_diff",
+    "wait_for_ci",
+    "review_pr",
+    "log_private_note",
+    "claim_ticket",
+    "renew_lease",
+    "release_lease",
+    "list_agent_runs",
+    "request_approval",
+    "list_approvals",
+    "decide_approval",
+    "request_validation",
+    "record_validation",
+    "list_validations",
+    "register_artifact",
+    "list_artifacts",
+    "record_decision",
+    "list_decisions",
+];
+
+/// Ferramentas extras de leitura do repo, expostas apenas para o papel `pm`
+/// (read-only, restritas ao repo_path do proprio projeto).
+pub const PM_TOOL_NAMES: [&str; 3] = ["list_files", "read_file", "search_code"];
+
+pub fn tool_description(name: &str) -> &'static str {
+    match name {
+        "register_project" => "Registra um projeto multi-tenant no workspace global (admin).",
+        "list_projects" => {
+            "Lista projetos visiveis para o token (admin: todos; worker: o proprio)."
+        }
+        "update_project" => "Atualiza configuracao do projeto (admin): ready mode, aprovacao humana, CI, repo GitHub.",
+        "create_ticket" => "Cria ticket estruturado; status ready exige modo auto (PM) ou admin.",
+        "get_tickets" => "Lista tickets do projeto com filtro opcional.",
+        "update_ticket_status" => {
+            "Aplica transicao de estado validada; backlog->ready exige admin ou PM em modo auto."
+        }
+        "read_chat" => "Le mensagens do canal do projeto desde since_id.",
+        "post_chat" => "Publica mensagem no canal do projeto.",
+        "open_pr" => "Abre PR interna ligada a ticket e dispara CI pendente.",
+        "list_prs" => "Lista PRs do projeto filtradas por status.",
+        "get_pr_diff" => "Retorna diff da PR contra main.",
+        "wait_for_ci" => "Retorna status/logs da CI do head_sha atual.",
+        "review_pr" => "Registra approve/request_changes; autor nao revisa o proprio PR.",
+        "log_private_note" => "Registra nota privada write-only para auditoria do operador.",
+        "claim_ticket" => "Worker reivindica ticket elegivel atomicamente e cria lease + run duravel.",
+        "renew_lease" => "Worker renova o lease do ticket que possui.",
+        "release_lease" => "Worker encerra lease/run (completed/failed); falha devolve ticket para ready.",
+        "list_agent_runs" => "Lista runs duraveis do projeto (admin), com filtro opcional por ticket/status.",
+        "request_approval" => "Enfileira pedido de aprovacao humana para o head_sha atual de uma PR (admin).",
+        "list_approvals" => "Lista a fila de aprovacoes do projeto (filtros status/pr_id).",
+        "decide_approval" => "Operador aprova/rejeita em lote pedidos pendentes; validade e por head_sha.",
+        "request_validation" => "Cria validacao pendente para o head_sha atual de uma PR (admin).",
+        "record_validation" => "Registra andamento/resultado de validacao e fases (admin/validator).",
+        "list_validations" => "Lista validacoes do projeto (filtros pr_id/status).",
+        "register_artifact" => "Registra artefato (log, print, relatorio) ligado a ticket/PR/validacao.",
+        "list_artifacts" => "Lista artefatos do projeto com filtros ticket/pr/validation/kind.",
+        "record_decision" => "Registra decisao determinista de modelo/effort (admin).",
+        "list_decisions" => "Lista decisoes de modelo registradas no projeto.",
+        "list_files" => "PM (read-only): lista arquivos do repo do projeto.",
+        "read_file" => "PM (read-only): le um arquivo do repo do projeto.",
+        "search_code" => "PM (read-only): busca texto no repo do projeto.",
+        _ => "",
+    }
+}
+
+/// JSON schema estrito (additionalProperties: false) de cada tool MCP.
+pub fn schema_for(name: &str) -> Option<Value> {
+    let schema = match name {
+        "register_project" => json!({
+            "type": "object",
+            "required": ["project_id", "repo_path", "ci_config", "smoke_test_cmd", "required_approvals"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "repo_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "ci_config": {"type": "object"},
+                "smoke_test_cmd": {"type": "string", "maxLength": 4096},
+                "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},
+                "ticket_ready_mode": {"enum": ["auto", "manual"]},
+                "human_approval_required": {"type": "boolean"},
+                "github_repo": {"type": "string", "maxLength": 200}
+            }
+        }),
+        "list_projects" => json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+        }),
+        "update_project" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ci_config": {"type": "object"},
+                "smoke_test_cmd": {"type": "string", "maxLength": 4096},
+                "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},
+                "ticket_ready_mode": {"enum": ["auto", "manual"]},
+                "human_approval_required": {"type": "boolean"},
+                "github_repo": {"type": "string", "maxLength": 200}
+            }
+        }),
+        "create_ticket" => json!({
+            "type": "object",
+            "required": ["project_id", "payload"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "payload": {
+                    "type": "object",
+                    "required": ["type", "title", "description", "acceptance_criteria", "depends_on"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "type": {"enum": ["feature", "refactor", "bugfix", "removal", "hardening"]},
+                        "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                        "description": {"type": "string", "maxLength": 20000},
+                        "target_files": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "contracts": {"type": "object"},
+                        "acceptance_criteria": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                            "maxItems": 100
+                        },
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "status": {"enum": ["backlog", "ready"]},
+                        "difficulty": {"enum": ["easy", "normal", "hard"]},
+                        "priority": {"enum": ["low", "medium", "high", "urgent"]}
+                    }
+                }
+            }
+        }),
+        "get_tickets" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "filter": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "status": {"type": "string"},
+                        "assignee": {"type": "string"},
+                        "id": {"type": "string"}
+                    }
+                }
+            }
+        }),
+        "update_ticket_status" => json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "status": {"enum": ["backlog", "ready", "in_progress", "in_review", "changes_requested", "blocked", "done"]},
+                "reason": {"type": "string", "maxLength": 4000}
+            }
+        }),
+        "read_chat" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "since_id": {"type": "integer", "minimum": 0}
+            }
+        }),
+        "post_chat" => json!({
+            "type": "object",
+            "required": ["project_id", "sender", "message"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "sender": {"type": "string", "maxLength": 128},
+                "message": {"type": "string", "minLength": 1, "maxLength": 20000}
+            }
+        }),
+        "open_pr" => json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "branch", "title", "description"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "branch": {"type": "string", "pattern": BRANCH_PATTERN},
+                "title": {"type": "string", "maxLength": 300},
+                "description": {"type": "string", "maxLength": 20000}
+            }
+        }),
+        "list_prs" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "status": {"enum": ["open", "merged", "closed"]}
+            }
+        }),
+        "get_pr_diff" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"}
+            }
+        }),
+        "wait_for_ci" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"}
+            }
+        }),
+        "review_pr" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id", "reviewer_id", "decision", "comments"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "decision": {"enum": ["approve", "request_changes"]},
+                "comments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["file", "line", "issue"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "file": {"type": "string"},
+                            "line": {"type": "integer", "minimum": 1},
+                            "issue": {"type": "string", "minLength": 1}
+                        }
+                    },
+                    "maxItems": 500
+                }
+            }
+        }),
+        "log_private_note" => json!({
+            "type": "object",
+            "required": ["project_id", "agent_id", "turn_phase", "note"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "agent_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "turn_phase": {"type": "string", "minLength": 1, "maxLength": 128},
+                "note": {"type": "string", "minLength": 2, "maxLength": 4000}
+            }
+        }),
+        "list_files" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "path": {"type": "string", "maxLength": 4096},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+            }
+        }),
+        "read_file" => json!({
+            "type": "object",
+            "required": ["project_id", "path"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096}
+            }
+        }),
+        "search_code" => json!({
+            "type": "object",
+            "required": ["project_id", "query"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "query": {"type": "string", "minLength": 1, "maxLength": 300},
+                "path": {"type": "string", "maxLength": 4096},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+            }
+        }),
+        "claim_ticket" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+                "durable_task_id": {"type": "string", "minLength": 1, "maxLength": 200}
+            }
+        }),
+        "renew_lease" => json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600}
+            }
+        }),
+        "release_lease" => json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "final_status": {"enum": ["completed", "failed"]},
+                "note": {"type": "string", "maxLength": 4000}
+            }
+        }),
+        "list_agent_runs" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "status": {"enum": ["running", "completed", "failed", "abandoned"]}
+            }
+        }),
+        "request_approval" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1}
+            }
+        }),
+        "list_approvals" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "status": {"enum": ["pending", "approved", "rejected", "stale"]},
+                "pr_id": {"type": "string"}
+            }
+        }),
+        "decide_approval" => json!({
+            "type": "object",
+            "required": ["project_id", "approval_ids", "decision"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "approval_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                },
+                "decision": {"enum": ["approve", "reject"]},
+                "note": {"type": "string", "maxLength": 4000}
+            }
+        }),
+        "request_validation" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1}
+            }
+        }),
+        "record_validation" => json!({
+            "type": "object",
+            "required": ["project_id", "validation_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "validation_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "status": {"enum": ["pending", "running", "pass", "fail"]},
+                "phases": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "status"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "status": {"enum": ["pending", "running", "pass", "fail", "skip"]},
+                            "summary": {"type": "string", "maxLength": 4000},
+                            "artifacts": {
+                                "type": "array",
+                                "maxItems": 100,
+                                "items": {"type": "string", "maxLength": 200}
+                            }
+                        }
+                    }
+                },
+                "summary": {"type": "string", "maxLength": 8000}
+            }
+        }),
+        "list_validations" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"},
+                "status": {"enum": ["pending", "running", "pass", "fail"]}
+            }
+        }),
+        "register_artifact" => json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "kind", "path"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "validation_id": {"type": "string", "maxLength": 64},
+                "kind": {"type": "string", "minLength": 1, "maxLength": 64},
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "mime": {"type": "string", "maxLength": 128},
+                "metadata": {"type": "object"}
+            }
+        }),
+        "list_artifacts" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "pr_id": {"type": "string"},
+                "validation_id": {"type": "string"},
+                "kind": {"type": "string"}
+            }
+        }),
+        "record_decision" => json!({
+            "type": "object",
+            "required": ["project_id", "role", "stage", "model_alias", "effort", "rule_applied"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "maxLength": 64},
+                "agent_id": {"type": "string", "maxLength": 128},
+                "role": {"type": "string", "minLength": 1, "maxLength": 64},
+                "stage": {"type": "string", "minLength": 1, "maxLength": 64},
+                "model_alias": {"type": "string", "minLength": 1, "maxLength": 128},
+                "effort": {"type": "string", "minLength": 1, "maxLength": 32},
+                "rule_applied": {"type": "string", "minLength": 1, "maxLength": 256},
+                "context_policy": {"type": "string", "maxLength": 64},
+                "fallback_alias": {"type": "string", "maxLength": 128},
+                "details": {"type": "object"}
+            }
+        }),
+        "list_decisions" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "role": {"type": "string"},
+                "stage": {"type": "string"}
+            }
+        }),
+        _ => return None,
+    };
+    Some(schema)
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidationError(pub String);
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+fn pattern_matches(pattern: &str, value: &str) -> bool {
+    match pattern {
+        PROJECT_PATTERN => {
+            let chars: Vec<char> = value.chars().collect();
+            if chars.is_empty() || chars.len() > 63 {
+                return false;
+            }
+            let first = chars[0];
+            if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+                return false;
+            }
+            chars[1..]
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        }
+        BRANCH_PATTERN => {
+            let Some(rest) = value.strip_prefix("feat/") else {
+                return false;
+            };
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+        }
+        _ => false,
+    }
+}
+
+fn type_ok(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        _ => true,
+    }
+}
+
+fn check_string_lengths(
+    schema: &Map<String, Value>,
+    value: &str,
+    path: &str,
+) -> Result<(), ValidationError> {
+    let len = value.chars().count() as i64;
+    if let Some(min) = schema.get("minLength").and_then(Value::as_i64) {
+        if len < min {
+            return Err(ValidationError(format!("{path}: minimo {min} caracteres")));
+        }
+    }
+    if let Some(max) = schema.get("maxLength").and_then(Value::as_i64) {
+        if len > max {
+            return Err(ValidationError(format!("{path}: maximo {max} caracteres")));
+        }
+    }
+    if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+        if !pattern_matches(pattern, value) {
+            return Err(ValidationError(format!("{path}: formato invalido")));
+        }
+    }
+    Ok(())
+}
+
+fn check_number_bounds(
+    schema: &Map<String, Value>,
+    value: &Value,
+    path: &str,
+) -> Result<(), ValidationError> {
+    let Some(num) = value.as_f64() else {
+        return Ok(());
+    };
+    if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
+        if num < min {
+            return Err(ValidationError(format!("{path}: minimo {min}")));
+        }
+    }
+    if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
+        if num > max {
+            return Err(ValidationError(format!("{path}: maximo {max}")));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), ValidationError> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(expected_const) = schema_obj.get("const") {
+        if value != expected_const {
+            return Err(ValidationError(format!(
+                "{path}: deve ser {expected_const}"
+            )));
+        }
+    }
+    if let Some(Value::Array(options)) = schema_obj.get("enum") {
+        if !options.iter().any(|opt| opt == value) {
+            return Err(ValidationError(format!(
+                "{path}: valor deve estar em {}",
+                serde_json::to_string(options).unwrap_or_default()
+            )));
+        }
+    }
+    if let Some(expected) = schema_obj.get("type").and_then(Value::as_str) {
+        if !type_ok(value, expected) {
+            return Err(ValidationError(format!("{path}: esperado {expected}")));
+        }
+    }
+    if let Some(text) = value.as_str() {
+        check_string_lengths(schema_obj, text, path)?;
+    }
+    if value.is_number() {
+        check_number_bounds(schema_obj, value, path)?;
+    }
+    if let Some(items) = value.as_array() {
+        let len = items.len() as i64;
+        if let Some(min) = schema_obj.get("minItems").and_then(Value::as_i64) {
+            if len < min {
+                return Err(ValidationError(format!("{path}: minimo {min} itens")));
+            }
+        }
+        if let Some(max) = schema_obj.get("maxItems").and_then(Value::as_i64) {
+            if len > max {
+                return Err(ValidationError(format!("{path}: maximo {max} itens")));
+            }
+        }
+        if let Some(item_schema) = schema_obj.get("items") {
+            for (idx, item) in items.iter().enumerate() {
+                validate(item_schema, item, &format!("{path}[{idx}]"))?;
+            }
+        }
+    }
+    if let Some(map) = value.as_object() {
+        let props = schema_obj.get("properties").and_then(Value::as_object);
+        if let Some(Value::Array(required)) = schema_obj.get("required") {
+            for req in required {
+                if let Some(key) = req.as_str() {
+                    if !map.contains_key(key) {
+                        return Err(ValidationError(format!(
+                            "{path}: campo obrigatorio ausente: {key}"
+                        )));
+                    }
+                }
+            }
+        }
+        if schema_obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+            let allowed: Vec<&String> = props.map(|p| p.keys().collect()).unwrap_or_default();
+            let mut extra: Vec<&String> = map
+                .keys()
+                .filter(|key| !allowed.iter().any(|a| *a == *key))
+                .collect();
+            extra.sort();
+            if !extra.is_empty() {
+                let names = extra
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ValidationError(format!(
+                    "{path}: campos nao permitidos: {names}"
+                )));
+            }
+        }
+        if let Some(props) = props {
+            for (key, sub) in props {
+                if let Some(sub_value) = map.get(key) {
+                    validate(sub, sub_value, &format!("{path}.{key}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Valida os argumentos de uma tool pelo nome; devolve None se a tool nao existir.
+pub fn validate_tool(name: &str, arguments: &Value) -> Result<bool, ValidationError> {
+    match schema_for(name) {
+        Some(schema) => {
+            validate(&schema, arguments, "$")?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}

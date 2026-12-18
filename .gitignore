@@ -1,0 +1,17 @@
+# Rust build output
+orchestrator/target/
+target/
+
+# Runtime state (never commit databases, logs, artifacts, secrets)
+.runtime/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.env.*
+!.env.example
+
+# Local tooling
+.DS_Store
+*.swp

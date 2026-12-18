@@ -1,0 +1,127 @@
+# Blueprint (local-first, deployavel em VPS depois)
+
+## Objetivo
+
+Infra de agentes para o **Exodus** com 2 workers, 1 reviewer e 1 PM/Brainstormer,
+harness Pi-Bolt, orquestrador MCP generico (registrando apenas `exodus`),
+validacao deterministica, model-proxy, OpenBot como unica interface de conversa
+e aprovacao, e continuidade duravel para tickets longos.
+
+## Repositorios
+
+- `ruanzerah/exodus` — produto: codigo, `AGENTS.md`, `docs/tickets/`, testes do
+  Exodus (incluindo cenarios/assercoes de validacao visual).
+- `ruanzerah/infra-exodus` (este repo, privado) — orquestrador, workers,
+  reviewer, validator, model-proxy, prompts, compose/Dockerfiles, testes da infra
+  e runner de validacao.
+
+## Papeis
+
+| Papel | Onde vive | Pode |
+|---|---|---|
+| PM / Brainstormer | OpenBot (chat) | criar/editar tickets, ler repo (read-only), acompanhar status; nao implementa nem revisa |
+| Worker 1/2 | container proprio | visao total do checkout do Exodus, banco e servidor de dev; implementa, commita, abre PR |
+| Reviewer | contexto limpo proprio | revisar PR de outro agente; nunca o proprio trabalho |
+| Validator | runner deterministico | build, testes Lua, server-side, visual (Xvfb+XFCE+scrot), smoke; gera artefatos |
+| Operador | OpenBot/CLI | aprovar/rejeitar PRs; gate humano de ready quando modo manual |
+
+Workers nao acessam segredos da infra, chave do GitHub App, chaves de provider
+ou credenciais de outros containers.
+
+## Control plane
+
+- Rust (`orchestrator/`) + SQLite WAL + MCP HTTP/JSON-RPC.
+- Sem socket Docker no orquestrador; containers conectam via MCP.
+- Tabelas de dominio escopadas por `project_id`; apenas `exodus` registrado em
+  producao, mas o desenho continua agnostico de projeto.
+- **Leases + runs duraveis** no orquestrador: `claim_ticket`, `renew_lease`,
+  `release_lease`, `agent_runs`, `attempts`, `durable_task_id`.
+- **Aprovacoes**: vinculadas a `pr_id + head_sha`; novo push -> `stale`. Fila
+  nao bloqueia despacho de outros tickets. `decide_approval` aceita lote.
+  `human_approval_required` (padrao `true`; desligavel por projeto) faz o merge
+  gate exigir aprovacao valida.
+- **Ready modes**: `auto` (PM cria/promove ready) ou `manual` (operador promove).
+- **Merge queue**: sequencial, com rebase/conflito e re-review obrigatorios
+  (Fase F; gate atual ja bloqueia conflito, CI pendente, review faltando,
+  aprovacao ausente/stale/rejeitada).
+- **Smoke falho** cria ticket de hotfix e mensagem `EMERGENCY MEETING` no chat.
+
+## Pi-Bolt + Pi Durable (Fase D)
+
+- Pi-Bolt e o harness do agente dentro do worker.
+- Pi Durable e runtime de durabilidade da sessao do agente (turnos, tool calls,
+  checkpoints, retomada apos crash), com `durable_task_id` estavel por tentativa.
+- Orquestrador guarda o estado do trabalho (ticket, lease, PR, aprovacoes);
+  Pi Durable guarda o estado da execucao longa; git e a rede de seguranca do
+  codigo (commits incrementais).
+- Nova tentativa (ex.: changes_requested) abre nova task duravel com contexto
+  limpo; crash retoma a mesma task.
+- Primeiro passo da Fase D e um spike obrigatorio: subir Pi-Bolt controlavel,
+  integrar journaling por turno/tool call, matar o container no meio de um ticket
+  e confirmar retomada sem duplicar efeitos. Fallback: usar
+  `pi-agent-core`/`pi-durable` pelo runner ou wrapper de sessao.
+
+## Model proxy e rule engine (Fase C)
+
+- Gateway unico em container separado; agentes so recebem `MODEL_PROXY_URL`.
+- Hibrido: **LiteLLM** para roteamento/aliases/fallback/budget/usage e
+  **adaptadores estilo `api-proxy.js`** para providers especiais (Responses-only,
+  reescrita de UA/headers, rate-limit serializado, bridges).
+- Sync de catalogo: consulta endpoints de modelos de todos os providers
+  configurados, normaliza metadados/capacidades e persiste; atualiza no startup,
+  mudanca de config, periodo e sob demanda. `/v1/models` e MCP expõem o catalogo.
+- Rule engine local e deterministico no orquestrador escolhe alias + effort por
+  papel, dificuldade, tentativas/falhas, tamanho do diff, area, validacao visual,
+  override manual, disponibilidade e budget. Toda decisao vai para `decisions`
+  via `record_decision`/`list_decisions`.
+
+## GitHub App (Fase B)
+
+App existente `app-exodus-bot` com as permissoes ja ajustadas pelo dono:
+
+- Metadata: read
+- Actions: read/write
+- Checks: read/write
+- Contents (Code): read/write
+- Issues: read/write
+- Pull requests: read/write
+- Workflows: read/write
+
+Sem Administration, Secrets, Environments, Members ou Organization.
+Credenciais do App ficam fora do git e fora dos workers; somente a infra gera
+installation tokens de curta duracao. Acoes: clone/fetch, push de branch, abrir/
+atualizar PR, checks/status, comentarios, leitura de reviews/aprovacoes e merge.
+
+## Validacao (Fase E)
+
+- Deterministica, separada dos agentes e fora do repo do Exodus.
+- Etapas: build, testes Lua puros, testes server-side, visual (Xvfb + XFCE leve +
+  scrot; cenarios/assercoes no Exodus, harness/runner na infra) e smoke.
+- Evidencias (logs, prints, relatorios) registradas como artefatos ligados a
+  ticket/PR/validacao.
+
+## OpenBot (Fase G)
+
+- Container proprio; cliente mobile do dono.
+- Uso: conversar com PM/Brainstormer, ver status/artefatos/prints e
+  aprovar/rejeitar PRs na fila.
+- Integracao via adaptador; se cair, tickets/git/control plane continuam.
+
+## Deploy
+
+- Local primeiro (`deploy/docker-compose.yml`), com volumes e servicos isolados.
+- Desenho dos containers permite subir o mesmo compose em VPS depois, trocando
+  apenas bindings/segredos/dominio.
+- Worker 1 primeiro; worker 2 habilitado apos validacao ponta a ponta, com
+  `/workspace`, banco e display isolados por worker.
+
+## Ordem de implementacao
+
+- [x] Fase A — repo, orquestrador Rust adaptado, schema e MCP + testes.
+- [ ] Fase B — adaptador GitHub App.
+- [ ] Fase C — model-proxy + sync de catalogo + rule engine.
+- [ ] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
+- [ ] Fase E — validator deterministico + artefatos.
+- [ ] Fase F — reviewer completo + fila de aprovacao + merge queue.
+- [ ] Fase G — OpenBot + PM.
+- [ ] Fase H — 1 worker ponta a ponta; depois 2 workers.

@@ -1,0 +1,188 @@
+# infra-exodus
+
+Infraestrutura local-first de agentes para o projeto **Exodus** (MMORPG 2D, protocolo 772).
+Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
+orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
+O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
+
+> Status: **Fase A concluida** (control plane Rust + SQLite + MCP + schema de leases,
+> aprovacoes, validacoes, artefatos e decisoes). Aprovacao humana de PR e o padrao;
+> `--no-human-approval-required` desliga so para dev/testes. As proximas fases estao em
+> [`docs/blueprint.md`](docs/blueprint.md).
+
+## Estrutura
+
+```text
+orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo)
+  src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
+  tests/             testes de dominio, MCP, CLI, workspace/CI e Fase A
+docs/                blueprint e decisoes de arquitetura
+deploy/              compose local e configuracao de containers
+.github/workflows/   CI do proprio repo de infra
+.runtime/            (gitignored) banco, logs, checkouts e artefatos locais
+```
+
+## Principios
+
+- **MCP e o plano de controle.** Agentes (PM, workers, reviewer, validator) e o
+  OpenBot falam com o orquestrador via MCP HTTP. Shell/CLI serve so para bootstrap
+  e operacao administrativa.
+- **SQLite e a fonte da verdade operacional**: tickets, leases, runs duraveis,
+  PRs, reviews, CI, aprovacoes, validacoes, artefatos, decisoes e auditoria.
+- **Git e a fonte da verdade do codigo.** Branches/PRs e merge continuam no repo
+  do Exodus; o orquestrador coordena e registra.
+- **Contexto limpo por papel/tentativa.** Worker/reviewer/PM recebem tokens proprios
+  e escopados ao projeto; o reviewer nunca revisa o proprio PR.
+- **Sem credenciais nos agentes.** Workers nao recebem chaves de provider nem token
+  do GitHub App. O model-proxy (Fase C) e o adaptador GitHub (Fase B) ficam fora
+  do alcance deles.
+- **Aprovacao humana nao bloqueia execucao.** A fila de PRs aguardando o operador
+  nao impede os workers de seguir nos proximos tickets; merge e sequencial.
+
+## Fase A: o que ja existe
+
+### Schema e servico
+
+- Projetos com `ticket_ready_mode` (`manual` | `auto`), `human_approval_required`
+  (padrao `true`; use `false` explicitamente em dev/testes), `github_repo`, CI e
+  smoke config.
+- Tickets com `difficulty`, `priority`, `attempts`, dependencias e transicoes
+  validadas. Em modo `auto`, o PM pode criar/promover tickets para `ready`; em
+  modo `manual`, `backlog -> ready` exige o operador/admin.
+- **Leases e runs duraveis**: `claim_ticket` atomico, `renew_lease`,
+  `release_lease`, `list_agent_runs`. Lease expirado e recuperado no proximo claim
+  (run antigo vira `abandoned`, `attempts` incrementa, `durable_task_id` e
+  preservado/atualizado).
+- **Fila de aprovacao**: `request_approval`, `list_approvals`, `decide_approval`
+  (em lote). Aprovacoes sao vinculadas ao `head_sha` da PR; novo push marca
+  pendentes/aprovadas como `stale`. Com `human_approval_required=true` (padrao), o merge
+  exige aprovacao valida para o head atual.
+- **Validacoes e artefatos**: `request_validation`, `record_validation`,
+  `list_validations`, `register_artifact`, `list_artifacts` (prints, logs,
+  relatorios ligados a ticket/PR/validacao).
+- **Decisoes de modelo**: `record_decision`, `list_decisions` (alias, effort,
+  regra aplicada, politica de contexto, fallback e detalhes).
+- **Review/CI/merge**: revisao independente, invalidacao por push, conflito via
+  `git merge-tree`, CI em copia descartavel com ambiente sanitizado, smoke com
+  hotfix automatico e auditoria.
+
+### Superficie MCP (28 tools + 3 read-only do PM)
+
+Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
+`get_tickets`, `update_ticket_status`, `read_chat`, `post_chat`, `open_pr`,
+`list_prs`, `get_pr_diff`, `wait_for_ci`, `review_pr`, `log_private_note`,
+`claim_ticket`, `renew_lease`, `release_lease`, `list_agent_runs`,
+`request_approval`, `list_approvals`, `decide_approval`, `request_validation`,
+`record_validation`, `list_validations`, `register_artifact`, `list_artifacts`,
+`record_decision`, `list_decisions`.
+
+Somente papel `pm`: `list_files`, `read_file`, `search_code` (read-only, restritos
+ao `repo_path` do projeto).
+
+Os schemas de entrada sao estritos (`additionalProperties: false`). Ferramentas
+administrativas exigem token admin; cada papel so enxerga o proprio `project_id`.
+
+## Como rodar localmente
+
+### 1. Compilar e testar
+
+```bash
+cd orchestrator
+cargo test
+cargo build --release
+```
+
+### 2. Bootstrap do banco e tokens
+
+```bash
+DB=.runtime/orchestrator.db
+mkdir -p .runtime
+BIN=orchestrator/target/release/orchestrator
+
+$BIN --db "$DB" init
+ADMIN=$($BIN --db "$DB" issue-admin-token | jq -r .token)
+
+# Tokens de papel (worker/reviewer/pm/validator)
+$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id pm-1 --agent-id pm-exodus --role pm
+$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id w-1 --agent-id worker-1 --role worker
+$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id r-1 --agent-id reviewer-1 --role reviewer
+$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id val-1 --agent-id validator-1 --role validator
+```
+
+### 3. Registrar o projeto Exodus
+
+`--repo-path` aponta para o clone/cache git que o control plane usa (na Fase B
+sera o clone gerenciado pelo adaptador GitHub; nos testes locais pode ser um repo
+local).
+
+```bash
+$BIN --db "$DB" register-project \
+  --token "$ADMIN" \
+  --project-id exodus \
+  --repo-path /caminho/para/exodus \
+  --ci-cmd "true" \
+  --smoke-test-cmd "true" \
+  --ticket-ready-mode auto \
+  --human-approval-required \
+  --github-repo ruanzerah/exodus
+```
+
+### 4. Subir o MCP
+
+```bash
+$BIN --db "$DB" serve --host 127.0.0.1 --port 8765
+curl -s http://127.0.0.1:8765/health
+```
+
+Clientes MCP usam `POST http://127.0.0.1:8765/mcp` com `Authorization: Bearer <token>`.
+
+### 5. Docker Compose (baseline local)
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build -d
+docker compose -f deploy/docker-compose.yml logs -f orchestrator
+```
+
+O compose guarda o SQLite e o workspace em volume nomeado `orchestrator-data`.
+O servico escuta apenas em `127.0.0.1:8765`.
+
+## CLI administrativo
+
+Comandos de bootstrap/operacao: `init`, `issue-admin-token`, `issue-worker-token`,
+`register-project`, `serve`, `call-tool`, `tick`, `merge-pr`, `standup`,
+`next-ready`, `sync-repo`, `prepare-checkout`/`remove-checkout`, `run-ci`,
+`run-smoke`, `list-audit`, `list-reviews`, entre outros (rode sem argumentos para
+ver a lista).
+
+`call-tool` permite chamar qualquer tool MCP com um token:
+
+```bash
+$BIN --db "$DB" call-tool --token "$ADMIN" --name decide_approval \
+  --args-json '{"project_id":"exodus","approval_ids":["AP-0001"],"decision":"approve"}'
+```
+
+## Fluxo operacional resumido
+
+1. PM/Brainstormer cria tickets (backlog ou ja ready em modo auto).
+2. Worker faz `claim_ticket`, recebe `lease` + `run` + `durable_task_id`, trabalha
+   no checkout, renova lease e abre PR (`open_pr`).
+3. Orquestrador observa novos commits, invalida reviews/aprovacoes antigas, roda
+   CI e registra validacoes/artefatos.
+4. Reviewer independente aprova ou pede mudancas.
+5. Gates tecnicos passam; pedido de aprovacao humana e enfileirado.
+6. Operador aprova/rejeita (inclusive em lote); merge queue aplica em sequencia
+   somente para o `head_sha` aprovado.
+7. Workers seguem nos proximos tickets enquanto aprovacoes aguardam.
+
+## Proximas fases
+
+- **B**: adaptador GitHub App no orquestrador (clone/fetch, push de branch, PR,
+  checks, comentarios, merge) e sincronizacao de estado.
+- **C**: `model-proxy` (gateway + adaptadores) e rule engine local de
+  modelo/effort com log de decisoes.
+- **D**: spike Pi-Bolt + Pi Durable no worker (crash/retomada) e runner completo.
+- **E**: validator deterministico (build, testes Lua, server-side, visual
+  Xvfb/XFCE/scrot, smoke) com artefatos.
+- **F/G/H**: reviewer, merge queue, OpenBot/PM e rollout de 1 -> 2 workers.
+
+Detalhes em [`docs/blueprint.md`](docs/blueprint.md).
