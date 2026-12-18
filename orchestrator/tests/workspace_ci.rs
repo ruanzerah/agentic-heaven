@@ -283,12 +283,60 @@ fn bwrap_available() -> bool {
     }
 }
 
+fn require_bwrap() {
+    assert!(
+        bwrap_available(),
+        "bubblewrap indisponivel: a CI de producao exige o sandbox (instale bubblewrap e permita user namespaces)"
+    );
+}
+
+fn process_with_marker(marker: &str) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline
+            .split(|b| *b == 0)
+            .any(|arg| String::from_utf8_lossy(arg).contains(marker))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_marker_gone(marker: &str) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        if !process_with_marker(marker) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("processo marcado {marker} sobreviveu ao encerramento do sandbox");
+}
+
+fn python_available() -> bool {
+    Command::new("python3")
+        .args(["-c", "pass"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 #[test]
 fn ci_sandbox_hides_control_plane_and_limits_writes() {
-    if !bwrap_available() {
-        eprintln!("bubblewrap indisponivel; teste de isolamento ignorado");
-        return;
-    }
+    require_bwrap();
     let fx = fixture();
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
     let info = wm
@@ -303,28 +351,199 @@ fn ci_sandbox_hides_control_plane_and_limits_writes() {
     let path = info["path"].as_str().unwrap().to_string();
     let secret = fx.base.join("control-plane-secret.txt");
     fs::write(&secret, "segredo").unwrap();
+    std::env::set_var("BANSOS_KEY", "deve-sumir");
     let script = format!(
-        "test -f app.txt && test -f /workspace/app.txt          && test ! -e {} && test ! -e /data && test ! -e /root && test ! -e /run          && if touch /usr/escape 2>/dev/null; then echo escrita-proibida-falhou; exit 9; fi          && echo ok > $HOME/local && test -f $HOME/local          && echo sandbox-ok",
+        "test -f app.txt && test -f /workspace/app.txt \
+         && test ! -e {} && test ! -e /data && test ! -e /home && test ! -e /root \
+         && test ! -e /run && test ! -e /proc && test ! -e /sys \
+         && test -z \"$BANSOS_KEY\" \
+         && if touch /usr/escape 2>/dev/null; then echo escrita-proibida-falhou; exit 9; fi \
+         && if touch /etc/escape 2>/dev/null; then echo escrita-etc-falhou; exit 10; fi \
+         && if bash -c ': >/dev/udp/192.0.2.1/53' 2>/dev/null; then echo rede-vazou; exit 11; fi \
+         && echo ok > $HOME/local && test -f $HOME/local \
+         && echo ok > /workspace/local && test -f /workspace/local \
+         && echo sandbox-ok",
         secret.display()
     );
     let result = run_ci(&path, &json!({"cmd": script}), None, None).unwrap();
+    std::env::remove_var("BANSOS_KEY");
     assert_eq!(
         result["status"], "pass",
         "sandbox falhou: {}",
         result["logs"]
     );
     assert!(result["logs"].as_str().unwrap().contains("sandbox-ok"));
-    // Codigo de CI nao consegue usar rede: nao ha interface roteavel.
-    let net = run_ci(
+}
+
+#[test]
+fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
+    require_bwrap();
+    let fx = fixture();
+    let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
+    let info = wm
+        .prepare_checkout(
+            "project-a",
+            &fx.repo.to_string_lossy(),
+            "agent-a",
+            "feat/T-0001",
+            "main",
+        )
+        .unwrap();
+    let path = info["path"].as_str().unwrap().to_string();
+
+    // Os limites declarados na configuracao aparecem no processo da CI.
+    let limits = run_ci(
         &path,
-        &json!({"cmd": "test -e /proc/net/route && cat /proc/net/route | wc -l"}),
+        &json!({
+            "cmd": "ulimit -v; ulimit -t; ulimit -f; ulimit -n; echo RLIMITS",
+            "memory_mb": 128,
+            "cpu_secs": 7,
+            "max_file_mb": 5,
+            "max_files": 64,
+            "max_processes": 40
+        }),
         None,
         None,
     )
     .unwrap();
-    // /proc/net pode existir dentro do namespace, mas sem rotas reais (so header).
-    if net["status"] == "pass" {
-        let lines = net["logs"].as_str().unwrap().trim().lines().count();
-        assert!(lines <= 1, "namespace de rede inesperado: {}", net["logs"]);
+    assert_eq!(limits["status"], "pass", "logs: {}", limits["logs"]);
+    let out = limits["logs"].as_str().unwrap();
+    assert!(out.contains("131072"), "ulimit -v esperado 131072KB: {out}");
+    assert!(out.lines().any(|l| l.trim() == "7"), "ulimit -t: {out}");
+    assert!(out.contains("10240"), "ulimit -f esperado 10240: {out}");
+    assert!(out.contains("64"), "ulimit -n: {out}");
+    assert_eq!(limits["limits"]["memory_mb"], 128);
+    assert!(out.contains("RLIMITS"));
+
+    // RLIMIT_CPU: loop infinito e morto pelo limite de CPU (nao pelo timeout).
+    let cpu_started = std::time::Instant::now();
+    let cpu = run_ci(
+        &path,
+        &json!({"cmd": "while :; do :; done", "cpu_secs": 1}),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert!(
+        cpu_started.elapsed() < std::time::Duration::from_secs(5),
+        "limite de CPU nao encerrou a CI: {}",
+        cpu["logs"]
+    );
+    assert_eq!(cpu["status"], "fail", "logs: {}", cpu["logs"]);
+    assert_eq!(cpu["timed_out"], false);
+
+    // Arquivo maior que max_file_mb e rejeitado pelo kernel.
+    let fsize = run_ci(
+        &path,
+        &json!({"cmd": "dd if=/dev/zero of=big bs=1024 count=2048 2>/dev/null && echo SHOULD_NOT_FINISH", "max_file_mb": 1}),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fsize["status"], "fail", "logs: {}", fsize["logs"]);
+
+    // Tmpfs do sandbox e limitado: nao da para encher /tmp sem limite.
+    let tmpfs = run_ci(
+        &path,
+        &json!({
+            "cmd": "dd if=/dev/zero of=/tmp/big bs=1048576 count=20 2>/dev/null && echo SHOULD_NOT_FINISH",
+            "memory_mb": 32,
+            "max_file_mb": 32
+        }),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(tmpfs["status"], "fail", "logs: {}", tmpfs["logs"]);
+
+    // Descendente em segundo plano que segura os pipes nao trava a CI.
+    let bg_started = std::time::Instant::now();
+    let bg = run_ci(
+        &path,
+        &json!({"cmd": "sleep 30 & echo bg-ok"}),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert!(bg_started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(bg["status"], "pass");
+
+    // Timeout encerra o sandbox inteiro, inclusive descendentes em background.
+    let marker = format!("ci-timeout-marker-{}", random_hex(8));
+    let cmd = format!("python3 -c 'import time; time.sleep(30)' {marker} & wait");
+    let timeout_started = std::time::Instant::now();
+    let timeout = run_ci(&path, &json!({"cmd": cmd}), Some(1), None).unwrap();
+    assert!(timeout_started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!(timeout["status"], "fail");
+    assert_eq!(timeout["timed_out"], true);
+    wait_marker_gone(&marker);
+
+    if !python_available() {
+        return;
     }
+
+    // RLIMIT_AS: alocacao maior que memory_mb falha.
+    let single_mem = run_ci(
+        &path,
+        &json!({
+            "cmd": "python3 -c 'x = b\"x\" * (200*1024*1024); print(len(x))'",
+            "memory_mb": 128
+        }),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert_eq!(single_mem["status"], "fail", "logs: {}", single_mem["logs"]);
+
+    // Limite agregado: dois processos que juntos passam de memory_mb sao
+    // encerrados pelo watchdog (mesmo cada um abaixo do RLIMIT_AS individual).
+    let agg_started = std::time::Instant::now();
+    let agg = run_ci(
+        &path,
+        &json!({
+            "cmd": "python3 -c 'import time; x = b\"x\" * (70*1024*1024); time.sleep(10)' & python3 -c 'import time; x = b\"x\" * (70*1024*1024); time.sleep(10)' & wait",
+            "memory_mb": 128
+        }),
+        Some(15),
+        None,
+    )
+    .unwrap();
+    assert!(
+        agg_started.elapsed() < std::time::Duration::from_secs(6),
+        "watchdog de memoria demorou demais: {}",
+        agg["logs"]
+    );
+    assert_eq!(agg["status"], "fail", "logs: {}", agg["logs"]);
+    assert_eq!(agg["memory_exceeded"], true, "logs: {}", agg["logs"]);
+    assert!(agg["logs"]
+        .as_str()
+        .unwrap()
+        .contains("RESOURCE LIMIT EXCEEDED (memory"));
+
+    // RLIMIT_NPROC: limite de processos impede fork em massa e o sandbox e
+    // encerrado sem deixar descendentes.
+    let fork_marker = format!("ci-fork-marker-{}", random_hex(8));
+    let fork_cmd = format!(
+        "python3 -c 'import os,time,sys\np=[]\ntry:\n while True:\n  pid=os.fork()\n  if pid==0:\n   time.sleep(10)\n   os._exit(0)\n  p.append(pid)\nexcept OSError:\n print(\"FORK_LIMIT\", len(p))\nsys.exit(0)' {fork_marker}"
+    );
+    let fork_started = std::time::Instant::now();
+    let fork = run_ci(
+        &path,
+        &json!({"cmd": fork_cmd, "max_processes": 8}),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert!(
+        fork_started.elapsed() < std::time::Duration::from_secs(5),
+        "teste de NPROC demorou demais: {}",
+        fork["logs"]
+    );
+    assert_eq!(fork["status"], "pass", "logs: {}", fork["logs"]);
+    assert!(
+        fork["logs"].as_str().unwrap().contains("FORK_LIMIT"),
+        "logs: {}",
+        fork["logs"]
+    );
+    wait_marker_gone(&fork_marker);
 }

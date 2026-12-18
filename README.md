@@ -17,7 +17,7 @@ orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo
   src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fase A
 docs/                blueprint e decisoes de arquitetura
-deploy/              compose local e configuracao de containers
+deploy/              compose local, seccomp do sandbox e configuracao de containers
 .github/workflows/   CI do proprio repo de infra
 .runtime/            (gitignored) banco, logs, checkouts e artefatos locais
 ```
@@ -64,13 +64,20 @@ deploy/              compose local e configuracao de containers
   regra aplicada, politica de contexto, fallback e detalhes).
 - **Review/CI/merge**: revisao independente, invalidacao por push, conflito via
   `git merge-tree`, CI em copia descartavel com ambiente sanitizado e sandbox
-  bubblewrap (sem rede, rootfs read-only, sem `/data`/`/home`/`/root`/`/run`;
-  falha fechado se o sandbox nao estiver disponivel), smoke com hotfix
-  automatico e auditoria. O sandbox usa user namespaces nao privilegiados
-  (`bubblewrap`); se o runtime bloquear namespaces, a CI nao executa sem
-  isolamento (rode o runner de CI num container/perfil que permita o sandbox).
-  `merge_pr_git` so marca PR/ticket como merged/done depois do `git merge`
-  real, revertendo o merge se a finalizacao falhar.
+  bubblewrap (sem rede, rootfs read-only, sem `/proc`, `/data`, `/home`, `/root`,
+  `/run` nem `/sys`; falha fechado se o sandbox nao estiver disponivel e o proprio
+  teste de isolamento falha se `bwrap` nao conseguir criar namespaces), smoke com
+  hotfix automatico e auditoria. Limites de recursos por projeto via `ci_config`
+  (defaults: `memory_mb=2048`, `cpu_secs=300`, `max_processes=256`,
+  `max_file_mb=256`, `max_files=1024`): `RLIMIT_AS`/`CPU`/`NPROC`/`FSIZE`/
+  `NOFILE`/`CORE`, tmpfs do rootfs/`/tmp` limitados, watchdog de RSS agregado da
+  arvore do sandbox e timeout que mata o grupo de processos inteiro. O compose
+  usa `deploy/seccomp-bubblewrap.json` (perfil default do Docker + somente os
+  syscalls de namespace/mount que o bubblewrap precisa) com
+  `no-new-privileges` e `cap_drop: ALL`; o runtime precisa permitir user
+  namespaces nao privilegiados. `merge_pr_git` so marca PR/ticket como
+  merged/done depois do `git merge` real, revertendo o merge se a finalizacao
+  falhar.
 
 ### Superficie MCP (28 tools + 3 read-only do PM)
 

@@ -15,6 +15,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install bubblewrap for CI sandbox tests
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Verify bubblewrap sandbox prerequisites
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns >/dev/null
+          fi
+          bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -12,6 +12,16 @@ use std::time::{Duration, Instant};
 use crate::util::random_hex;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_MEMORY_MB: u64 = 2048;
+pub const DEFAULT_CPU_SECS: u64 = 300;
+pub const DEFAULT_MAX_PROCESSES: u64 = 256;
+pub const DEFAULT_MAX_FILE_MB: u64 = 256;
+pub const DEFAULT_MAX_FILES: u64 = 1024;
+/// Tmpfs minima do rootfs do sandbox (o restante vem de mounts read-only).
+const ROOT_TMPFS_BYTES: u64 = 16 * 1024 * 1024;
+/// Folga para threads transitorias do UID/startup do bubblewrap. O limite
+/// exato de processos e aplicado dentro do user namespace pelo wrapper.
+const NPROC_STARTUP_HEADROOM: u64 = 128;
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
 /// Nunca passar segredos/ambiente do operador para a CI.
 pub const SAFE_ENV_KEYS: [&str; 4] = ["PATH", "LANG", "LC_ALL", "TERM"];
@@ -35,6 +45,47 @@ enum Confinement {
     /// Somente testes/ferramentas locais confiáveis. Nunca é usado pelo
     /// servidor MCP nem pelo runner automático de CI.
     UnconfinedForTests,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResourceLimits {
+    memory_mb: u64,
+    cpu_secs: u64,
+    max_processes: u64,
+    max_file_mb: u64,
+    max_files: u64,
+}
+
+impl ResourceLimits {
+    fn from_config(ci_config: &Value) -> Result<Self, CIError> {
+        let obj = ci_config.as_object();
+        let get = |key: &str, default: u64, min: u64| -> Result<u64, CIError> {
+            let Some(obj) = obj else {
+                return Ok(default);
+            };
+            let Some(value) = obj.get(key) else {
+                return Ok(default);
+            };
+            let Some(n) = value.as_u64() else {
+                return Err(CIError(format!(
+                    "ci_config.{key} deve ser um inteiro positivo"
+                )));
+            };
+            if n < min {
+                return Err(CIError(format!(
+                    "ci_config.{key} deve ser >= {min} (recebido {n})"
+                )));
+            }
+            Ok(n)
+        };
+        Ok(Self {
+            memory_mb: get("memory_mb", DEFAULT_MEMORY_MB, 32)?,
+            cpu_secs: get("cpu_secs", DEFAULT_CPU_SECS, 1)?,
+            max_processes: get("max_processes", DEFAULT_MAX_PROCESSES, 4)?,
+            max_file_mb: get("max_file_mb", DEFAULT_MAX_FILE_MB, 1)?,
+            max_files: get("max_files", DEFAULT_MAX_FILES, 16)?,
+        })
+    }
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -84,6 +135,9 @@ fn command_from_config(ci_config: &Value) -> Result<Option<Vec<String>>, CIError
             };
             command.push(text.to_string());
         }
+        if command.is_empty() {
+            return Err(CIError("ci_config.cmd nao pode ser lista vazia".into()));
+        }
         return Ok(Some(command));
     }
     Err(CIError(
@@ -118,9 +172,11 @@ fn append_bounded(buf: &mut Vec<u8>, data: &[u8]) {
     }
 }
 
-/// Executa CI numa copia descartavel do checkout com ambiente sanitizado e
-/// isolamento bubblewrap (namespaces sem rede, rootfs read-only, sem /data,
-/// /home, /root ou /run; apenas a copia de trabalho e um HOME/TMP vazios).
+/// Executa CI numa copia descartavel do checkout com ambiente sanitizado,
+/// limites de recursos (RLIMIT_AS/CPU/NPROC/FSIZE/NOFILE/CORE + watchdog de RSS
+/// agregado) e isolamento bubblewrap (namespaces sem rede, rootfs read-only,
+/// sem /data, /home, /root, /run ou /proc do host; apenas a copia de trabalho e
+/// um HOME/TMP vazios).
 pub fn run_ci(
     checkout_path: &str,
     ci_config: &Value,
@@ -177,6 +233,7 @@ fn run_ci_with(
             "duration_ms": 0,
         }));
     };
+    let limits = ResourceLimits::from_config(ci_config)?;
     let timeout = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
     let temp_root = std::env::temp_dir().join(format!(
         "orchestrator-ci-{}-{}",
@@ -188,6 +245,7 @@ fn run_ci_with(
         &command,
         &temp_root,
         timeout,
+        limits,
         extra_env,
         confinement,
     );
@@ -214,15 +272,144 @@ fn kill_process_group(pid: u32) {
     }
 }
 
+fn count_uid_tasks() -> u64 {
+    let uid = unsafe { libc::getuid() };
+    let mut count = 0u64;
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(status) = fs::read_to_string(path.join("status")) else {
+            continue;
+        };
+        let mut same_uid = false;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                same_uid = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    == Some(uid);
+                break;
+            }
+        }
+        if same_uid {
+            let tasks = fs::read_dir(path.join("task"))
+                .map(|dir| dir.count() as u64)
+                .unwrap_or(1)
+                .max(1);
+            count = count.saturating_add(tasks);
+        }
+    }
+    count
+}
+
+fn set_rlimit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) -> io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: soft as libc::rlim_t,
+        rlim_max: hard as libc::rlim_t,
+    };
+    if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn apply_resource_limits(limits: ResourceLimits, nproc_limit: u64) -> io::Result<()> {
+    let memory_bytes = limits.memory_mb.saturating_mul(1024 * 1024);
+    set_rlimit(libc::RLIMIT_CORE, 0, 0)?;
+    set_rlimit(libc::RLIMIT_AS, memory_bytes, memory_bytes)?;
+    set_rlimit(
+        libc::RLIMIT_CPU,
+        limits.cpu_secs,
+        limits.cpu_secs.saturating_add(1),
+    )?;
+    set_rlimit(libc::RLIMIT_NPROC, nproc_limit, nproc_limit)?;
+    let file_bytes = limits.max_file_mb.saturating_mul(1024 * 1024);
+    set_rlimit(libc::RLIMIT_FSIZE, file_bytes, file_bytes)?;
+    set_rlimit(libc::RLIMIT_NOFILE, limits.max_files, limits.max_files)?;
+    Ok(())
+}
+
+fn read_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rfind(')')?;
+    let mut fields = stat[after_comm + 1..].split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn read_rss_kb(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Soma o RSS de todos os descendentes do processo raiz (a arvore do sandbox
+/// no namespace externo), o que limita o consumo agregado mesmo sem cgroup.
+fn process_tree_rss_kb(root_pid: u32) -> u64 {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if let Some(ppid) = read_ppid(pid) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut stack = vec![root_pid];
+    let mut seen = HashSet::new();
+    let mut rss = 0u64;
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(kb) = read_rss_kb(pid) {
+            rss = rss.saturating_add(kb);
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    rss
+}
+
 fn spawn_confined(
     command: &[String],
     work: &Path,
     home: &Path,
     env: &[(String, String)],
     confinement: Confinement,
+    limits: ResourceLimits,
 ) -> Result<Child, CIError> {
+    let nproc_limit = count_uid_tasks()
+        .saturating_add(limits.max_processes)
+        .saturating_add(NPROC_STARTUP_HEADROOM);
     let mut cmd = match confinement {
         Confinement::Bubblewrap => {
+            // O rootfs do sandbox e /tmp sao tmpfs: limitar o tamanho evita que
+            // codigo nao confiavel encha a memoria/swap do host com arquivos.
+            let root_tmpfs = ROOT_TMPFS_BYTES.to_string();
+            let tmp_tmpfs = (limits.memory_mb.saturating_mul(1024 * 1024) / 2).to_string();
             let mut cmd = Command::new("bwrap");
             cmd.args([
                 "--unshare-all",
@@ -230,6 +417,10 @@ fn spawn_confined(
                 "--new-session",
                 "--cap-drop",
                 "ALL",
+                "--size",
+            ]);
+            cmd.arg(&root_tmpfs);
+            cmd.args([
                 "--tmpfs",
                 "/",
                 "--ro-bind",
@@ -253,14 +444,15 @@ fn spawn_confined(
                 "--ro-bind-try",
                 "/opt",
                 "/opt",
-                "--proc",
-                "/proc",
+                // Sem /proc: o kernel recente recusa montar procfs num user
+                // namespace dentro do container (mount_too_revealing) e expor
+                // o /proc externo vazaria os processos/mounts do control plane.
                 "--dev",
                 "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--bind",
+                "--size",
             ]);
+            cmd.arg(&tmp_tmpfs);
+            cmd.args(["--tmpfs", "/tmp", "--bind"]);
             cmd.arg(work);
             cmd.args(["/workspace", "--bind"]);
             cmd.arg(home);
@@ -268,7 +460,17 @@ fn spawn_confined(
             for (key, value) in env {
                 cmd.args(["--setenv", key, value]);
             }
+            // RLIMIT_NPROC e por UID: fora do user namespace ele incluiria os
+            // processos do operador/servidor. O wrapper baixa soft+hard para
+            // max_processes ja dentro do namespace do sandbox, antes de exec.
+            let nproc = limits.max_processes.to_string();
             cmd.arg("--");
+            cmd.arg("/bin/bash").args([
+                "-c",
+                "ulimit -S -u \"$1\" || exit 125; ulimit -H -u \"$1\" || exit 125; shift; exec -- \"$@\"",
+                "sandbox-nproc",
+            ]);
+            cmd.arg(&nproc);
             cmd.arg(&command[0]).args(&command[1..]);
             cmd.env_clear();
             cmd
@@ -286,12 +488,12 @@ fn spawn_confined(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             // Novo grupo/sessao para matar tambem descendentes no timeout.
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
+            apply_resource_limits(limits, nproc_limit)
         });
     }
     cmd.spawn().map_err(|e| match confinement {
@@ -376,6 +578,7 @@ fn run_ci_inner(
     command: &[String],
     temp_root: &Path,
     timeout: u64,
+    limits: ResourceLimits,
     extra_env: Option<&HashMap<String, String>>,
     confinement: Confinement,
 ) -> Result<Value, CIError> {
@@ -419,7 +622,7 @@ fn run_ci_inner(
     }
 
     let started = Instant::now();
-    let mut child = spawn_confined(command, &work, &home, &env, confinement)?;
+    let mut child = spawn_confined(command, &work, &home, &env, confinement, limits)?;
     let child_pid = child.id();
     let setup = (|| -> Result<(PipeSlot, PipeSlot, std::process::ChildStdout, std::process::ChildStderr), CIError> {
         let stdout_pipe = child
@@ -445,9 +648,13 @@ fn run_ci_inner(
     };
 
     let mut timed_out = false;
+    let mut memory_exceeded = false;
     let mut exit_code = 0;
     let mut child_exited = false;
     let mut drain_deadline: Option<Instant> = None;
+    let limit = Duration::from_secs(timeout);
+    let memory_limit_kb = limits.memory_mb.saturating_mul(1024);
+    let mut last_memory_check = started;
     loop {
         if !child_exited {
             match child.try_wait() {
@@ -459,8 +666,8 @@ fn run_ci_inner(
                     drain_deadline = Some(Instant::now() + Duration::from_millis(300));
                 }
                 Ok(None) => {
-                    let elapsed = started.elapsed();
-                    let limit = Duration::from_secs(timeout);
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(started);
                     if elapsed >= limit {
                         timed_out = true;
                         exit_code = 124;
@@ -468,9 +675,24 @@ fn run_ci_inner(
                         kill_process_group(child_pid);
                         let _ = child.kill();
                         let _ = child.wait();
-                        drain_deadline = Some(Instant::now() + Duration::from_millis(300));
+                        drain_deadline = Some(now + Duration::from_millis(300));
+                    } else if now.duration_since(last_memory_check) >= Duration::from_millis(50) {
+                        last_memory_check = now;
+                        if process_tree_rss_kb(child_pid) > memory_limit_kb {
+                            memory_exceeded = true;
+                            exit_code = 137;
+                            child_exited = true;
+                            kill_process_group(child_pid);
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            drain_deadline = Some(now + Duration::from_millis(300));
+                        } else {
+                            let remaining = (limit - elapsed).as_millis().min(50) as i32;
+                            poll_pipes(&mut [&mut out_slot, &mut err_slot], remaining.max(1));
+                            continue;
+                        }
                     } else {
-                        let remaining = (limit - elapsed).as_millis().min(50) as i32;
+                        let remaining = (limit - elapsed).as_millis().min(20) as i32;
                         poll_pipes(&mut [&mut out_slot, &mut err_slot], remaining.max(1));
                         continue;
                     }
@@ -506,8 +728,14 @@ fn run_ci_inner(
     if timed_out {
         logs.push_str(&format!("\nTIMEOUT after {timeout}s"));
     }
+    if memory_exceeded {
+        logs.push_str(&format!(
+            "\nRESOURCE LIMIT EXCEEDED (memory > {} MB); sandbox encerrada",
+            limits.memory_mb
+        ));
+    }
     let logs = truncate_tail(logs);
-    let status = if exit_code == 0 && !timed_out {
+    let status = if exit_code == 0 && !timed_out && !memory_exceeded {
         "pass"
     } else {
         "fail"
@@ -516,7 +744,15 @@ fn run_ci_inner(
         "status": status,
         "exit_code": exit_code,
         "timed_out": timed_out,
+        "memory_exceeded": memory_exceeded,
         "logs": logs,
         "duration_ms": started.elapsed().as_millis() as i64,
+        "limits": {
+            "memory_mb": limits.memory_mb,
+            "cpu_secs": limits.cpu_secs,
+            "max_processes": limits.max_processes,
+            "max_file_mb": limits.max_file_mb,
+            "max_files": limits.max_files,
+        },
     }))
 }

@@ -45,6 +45,12 @@ ou credenciais de outros containers.
   (Fase F; gate atual ja bloqueia conflito, CI pendente, review faltando,
   aprovacao ausente/stale/rejeitada).
 - **Smoke falho** cria ticket de hotfix e mensagem `EMERGENCY MEETING` no chat.
+- **CI sandbox** (`orchestrator/src/ci.rs`): copia descartavel, ambiente
+  sanitizado, bubblewrap sem rede/rootfs read-only/sem `/proc`, rlimits
+  (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`) + tmpfs limitados + watchdog de
+  RSS agregado + timeout que mata o grupo inteiro; falha fechado se `bwrap` nao
+  funcionar. `deploy/seccomp-bubblewrap.json` adiciona ao perfil default do
+  Docker somente os syscalls de namespace/mount usados pelo sandbox.
 
 ## Pi-Bolt + Pi Durable (Fase D)
 

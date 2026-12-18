@@ -8,6 +8,9 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+      # Perfil base do Docker + syscalls minimos para o bubblewrap criar
+      # namespaces/mounts do sandbox de CI (ver deploy/seccomp-bubblewrap.json).
+      - seccomp=./seccomp-bubblewrap.json
     cap_drop:
       - ALL
     environment:
