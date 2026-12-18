@@ -5,10 +5,11 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fase A concluida** (control plane Rust + SQLite + MCP + schema de leases,
-> aprovacoes, validacoes, artefatos e decisoes). Aprovacao humana de PR e o padrao;
-> `--no-human-approval-required` desliga so para dev/testes. As proximas fases estao em
-> [`docs/blueprint.md`](docs/blueprint.md).
+> Status: **Fases A e B concluidas** (control plane Rust + SQLite + MCP + schema de
+> leases, aprovacoes, validacoes, artefatos e decisoes; adaptador GitHub App com
+> clone/fetch/push via installation token, PR, checks, comentarios/reviews, sync e
+> merge). Aprovacao humana de PR e o padrao; `--no-human-approval-required` desliga
+> so para dev/testes. As proximas fases estao em [`docs/blueprint.md`](docs/blueprint.md).
 
 ## Estrutura
 
@@ -84,6 +85,56 @@ deploy/              compose local, seccomp do sandbox e configuracao de contain
   read-only e `cgroup: host`; o runtime precisa permitir user namespaces nao
   privilegiados. `merge_pr_git` so marca PR/ticket como merged/done depois do
   `git merge` real, revertendo o merge se a finalizacao falhar.
+
+### Fase B: GitHub App
+
+O adaptador (`orchestrator/src/github.rs` + integracao em `service.rs`/`workspace.rs`)
+usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
+
+- **Credenciais somente no control plane**: `GITHUB_APP_ID`,
+  `GITHUB_APP_INSTALLATION_ID` (opcional; resolve por repo se ausente) e
+  `GITHUB_APP_PRIVATE_KEY_B64` (recomendado) ou `GITHUB_APP_PRIVATE_KEY`.
+  O orquestrador assina um JWT RS256 curto e troca por **installation token**
+  de curta duracao (cache em memoria, escopado ao repo quando possivel). Workers
+  nunca recebem chave nem token.
+- **Git autenticado sem segredo persistido**: clone/fetch/push usam HTTPS com
+  `http.<https://host/>.extraheader` passado apenas no ambiente do processo git
+  filho (`RemoteAuth`); o token nunca entra em URL, `remote`, config persistido,
+  logs ou argumentos de processo.
+- **Projeto local-only vs GitHub**: projeto sem `github_repo` continua 100%
+  local (o `open_pr` retorna `github_sync: local_only`). Projeto com
+  `github_repo` usa o App e **falha fechado** (`github_not_configured`, HTTP
+  503) se as credenciais estiverem ausentes/invalidas, sem gravar PR orfa.
+- **`open_pr`**: importa a branch do checkout do worker para o cache do control
+  plane, publica a branch no GitHub, abre/atualiza a PR (idempotente por branch)
+  e cria o check run `orchestrator/ci` `in_progress`; a PR local guarda
+  `github_pr_number`/`github_pr_url`.
+- **`tick`**: ao observar novo `head_sha` de PR vinculada, publica a branch no
+  GitHub antes de aplicar `push_observed` (que invalida reviews/aprovacoes
+  antigas e agenda CI do novo head); `complete_ci` espelha o resultado no check
+  run `orchestrator/ci` (best-effort, com auditoria em falha).
+- **`review_pr`**: a revisao local e o gate; o resultado tambem e espelhado como
+  comentario na PR do GitHub (best-effort, auditado se falhar).
+- **`merge-pr`**: com `github_repo`, exige PR vinculada e `head_sha` remoto igual
+  ao head revisado, faz o merge pela API com `sha` esperado e depois atualiza o
+  cache da branch base a partir do remoto. `merge_pr_git` tambem recusa
+  (`head_mismatch`) se a branch tiver avancado sem `push_observed`/re-review.
+  Sem `github_repo`, mantem o merge git local com rollback em falha.
+- **Comandos administrativos**:
+  - `sync-repo --workspace-root DIR --project-id ID --github-repo owner/repo --direction pull|push`
+    (ou `--source DIR` para remotes locais);
+  - `github-sync-pr --token ADMIN --project-id ID --pr-id PR`: publica branch,
+    abre/atualiza PR e aplica `push_observed` se o head mudou;
+  - `github-sync-pr ... --from-remote`: le o head remoto, traz a branch para o
+    cache e aplica `push_observed` (invalida reviews/aprovacoes/CI antigos);
+  - `github-pr-status --token ADMIN --project-id ID --pr-id PR`: le PR, reviews
+    e check-runs remotos.
+- **Configuracao local**: copie `deploy/.env.example` para `deploy/.env`
+  (ignorado pelo git), preencha os IDs e a chave em base64
+  (`base64 -w0 app-exodus-bot.private-key.pem`), e suba o compose. O compose
+  passa essas variaveis somente ao servico `orchestrator`. Migracoes adicionam
+  as colunas novas (`prs.title/description/github_pr_number/github_pr_url`,
+  `ci_runs.github_check_run_id`) automaticamente em bancos existentes.
 
 ### Superficie MCP (28 tools + 3 read-only do PM)
 
@@ -180,8 +231,8 @@ O servico escuta apenas em `127.0.0.1:8765`.
 Comandos de bootstrap/operacao: `init`, `issue-admin-token`, `issue-worker-token`,
 `register-project`, `serve`, `call-tool`, `tick`, `merge-pr`, `standup`,
 `next-ready`, `sync-repo`, `prepare-checkout`/`remove-checkout`, `run-ci`,
-`run-smoke`, `cleanup`, `list-audit`, `list-reviews`, entre outros (rode sem
-argumentos para ver a lista).
+`run-smoke`, `cleanup`, `sync-repo`, `github-sync-pr`, `github-pr-status`,
+`list-audit`, `list-reviews`, entre outros (rode sem argumentos para ver a lista).
 
 `call-tool` permite chamar qualquer tool MCP com um token:
 
@@ -253,8 +304,6 @@ host:
 
 ## Proximas fases
 
-- **B**: adaptador GitHub App no orquestrador (clone/fetch, push de branch, PR,
-  checks, comentarios, merge) e sincronizacao de estado.
 - **C**: `model-proxy` (gateway + adaptadores) e rule engine local de
   modelo/effort com log de decisoes.
 - **D**: spike Pi-Bolt + Pi Durable no worker (crash/retomada) e runner completo.

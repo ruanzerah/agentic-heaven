@@ -1,9 +1,10 @@
 use orchestrator::ci::run_ci;
 use orchestrator::cleanup::{run_cleanup, CleanupOptions};
 use orchestrator::errors::OrchestratorError;
+use orchestrator::github::{self, GitHubApp};
 use orchestrator::mcp;
 use orchestrator::service::OrchestratorService;
-use orchestrator::workspace::WorkspaceManager;
+use orchestrator::workspace::{RemoteAuth, WorkspaceManager};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ const USAGE: &str = "uso: orchestrator [--db PATH] <comando> [opcoes]\n\
 Comandos: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
           call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |\n\
           smoke-run | standup | next-ready | sync-repo | sync-worktrees |\n\
+          github-sync-pr | github-pr-status |\n\
           prepare-checkout | remove-checkout | commit-all | diff | run-ci |\n\
           list-audit | list-reviews | cleanup [--apply] [--repo-root DIR] ...";
 
@@ -651,7 +653,6 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
             let root = req(&opts, "workspace-root")?;
             let project_id = req(&opts, "project-id")?;
-            let source = req(&opts, "source")?;
             let base_branch = opts
                 .get("base-branch")
                 .cloned()
@@ -663,6 +664,38 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let wm = WorkspaceManager::new(&root).map_err(|e| {
                 OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
             })?;
+            if let Some(raw_repo) = opts.get("github-repo") {
+                let app = GitHubApp::from_env()
+                    .map_err(|e| OrchestratorError::new("github_config", e.to_string(), 500))?;
+                let repo = github::validate_repo(raw_repo)
+                    .map_err(|e| OrchestratorError::new("validation_error", e.to_string(), 400))?;
+                let url = app
+                    .clone_url(&repo)
+                    .map_err(|e| OrchestratorError::new("github_error", e.to_string(), 502))?;
+                let token = app
+                    .installation_token_for_repo(&repo)
+                    .map_err(|e| OrchestratorError::new("github_error", e.to_string(), 502))?;
+                let header = github::git_authorization_header(&token);
+                let auth = RemoteAuth::for_url(&url, header).ok_or_else(|| {
+                    OrchestratorError::new("github_error", "url de clone do GitHub invalida", 500)
+                })?;
+                return match direction.as_str() {
+                    "pull" => wm
+                        .sync_remote_pull(&project_id, &url, &base_branch, Some(&auth))
+                        .map_err(|e| {
+                            OrchestratorError::new("sync_error", format!("repo pull: {e}"), 500)
+                        }),
+                    "push" => wm
+                        .push_base_branch_to_remote(&project_id, &base_branch, &url, Some(&auth))
+                        .map_err(|e| {
+                            OrchestratorError::new("sync_error", format!("repo push: {e}"), 500)
+                        }),
+                    other => Err(usage_err(format!(
+                        "--direction invalido: {other} (use pull|push)"
+                    ))),
+                };
+            }
+            let source = req(&opts, "source")?;
             match direction.as_str() {
                 "pull" => wm
                     .sync_repo_pull(&project_id, &source, &base_branch)
@@ -678,6 +711,26 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                     "--direction invalido: {other} (use pull|push)"
                 ))),
             }
+        }
+        "github-sync-pr" => {
+            let (opts, flags) = parse_opts(args, &["from-remote"]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let pr_id = req(&opts, "pr-id")?;
+            if flags.contains("from-remote") {
+                service.github_pull_pr_state(&ctx, &project_id, &pr_id)
+            } else {
+                service.github_sync_pr(&ctx, &project_id, &pr_id)
+            }
+        }
+        "github-pr-status" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let pr_id = req(&opts, "pr-id")?;
+            service.github_pr_status(&ctx, &project_id, &pr_id)
         }
         "sync-worktrees" => {
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;

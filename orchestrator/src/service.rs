@@ -7,8 +7,10 @@ use std::process::Command;
 use crate::ci::run_ci;
 use crate::db::{db_err, Database};
 use crate::errors::OrchestratorError;
+use crate::github::{self, GitHubApp};
 use crate::schemas::{validate_tool, ValidationError};
 use crate::util::{dumps, loads, now_plus_secs, now_utc, random_hex, token_hash};
+use crate::workspace::{RemoteAuth, WorkspaceManager};
 
 #[derive(Clone, Debug)]
 pub struct AuthContext {
@@ -83,11 +85,15 @@ fn row_to_pr(row: &Row<'_>) -> rusqlite::Result<Value> {
         "author_agent_id": row.get::<_, String>("author_agent_id")?,
         "branch": row.get::<_, String>("branch")?,
         "base_branch": row.get::<_, String>("base_branch")?,
+        "title": row.get::<_, String>("title")?,
+        "description": row.get::<_, String>("description")?,
         "head_sha": row.get::<_, String>("head_sha")?,
         "diff": row.get::<_, String>("diff_text")?,
         "status": row.get::<_, String>("status")?,
         "ci_status": row.get::<_, String>("ci_status")?,
         "merge_conflict": row.get::<_, i64>("merge_conflict")? != 0,
+        "github_pr_number": row.get::<_, Option<i64>>("github_pr_number")?,
+        "github_pr_url": row.get::<_, Option<String>>("github_pr_url")?,
         "created_at": row.get::<_, String>("created_at")?,
         "updated_at": row.get::<_, String>("updated_at")?,
     }))
@@ -274,6 +280,34 @@ fn git_run(repo_path: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+fn github_api_err(err: GitHubAppError) -> OrchestratorError {
+    OrchestratorError::new("github_error", err.to_string(), 502)
+}
+
+type GitHubAppError = github::GitHubError;
+
+fn github_config_err(err: GitHubAppError) -> OrchestratorError {
+    OrchestratorError::new("github_config", err.to_string(), 500)
+}
+
+fn workspace_err(err: crate::workspace::WorkspaceError) -> OrchestratorError {
+    OrchestratorError::new("workspace_error", format!("workspace git: {err}"), 500)
+}
+
+fn is_hex_sha(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn truncate_chars(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+fn github_pr_body(description: &str, ticket_id: &str, head_sha: &str) -> String {
+    format!(
+        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR gerenciada pelo orchestrator (app-exodus-bot); aprovacao e merge sao controlados pelo plano de controle."
+    )
+}
+
 pub struct OrchestratorService {
     pub db: Database,
 }
@@ -298,6 +332,402 @@ impl OrchestratorService {
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
             .or_else(|| self.workspace_root())
+    }
+
+    fn github_app_optional(&self) -> Result<Option<GitHubApp>, OrchestratorError> {
+        GitHubApp::from_env_optional().map_err(github_config_err)
+    }
+
+    /// Resolve o contexto GitHub do projeto. Projeto sem `github_repo` e
+    /// local-only (`Ok(None)`); com `github_repo`, exige credenciais validas
+    /// do App (falha fechado em vez de publicar silenciosamente so local).
+    fn project_github_context(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<(String, GitHubApp)>, OrchestratorError> {
+        let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
+        let raw = project["github_repo"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let repo = github::validate_repo(&raw)
+            .map_err(|e| OrchestratorError::new("validation_error", e.to_string(), 400))?;
+        let app = self.github_app_optional()?.ok_or_else(|| {
+            OrchestratorError::new(
+                "github_not_configured",
+                "projeto tem github_repo configurado mas o GitHub App nao esta configurado (GITHUB_APP_ID/GITHUB_APP_INSTALLATION_ID/GITHUB_APP_PRIVATE_KEY[_B64])",
+                503,
+            )
+        })?;
+        Ok(Some((repo, app)))
+    }
+
+    fn workspace_manager(&self) -> Result<Option<WorkspaceManager>, OrchestratorError> {
+        match self.workspace_root() {
+            Some(root) => WorkspaceManager::new(&root.to_string_lossy())
+                .map(Some)
+                .map_err(workspace_err),
+            None => Ok(None),
+        }
+    }
+
+    /// Monta URL HTTPS + header temporario de installation token. O token so
+    /// vive na memoria do processo e no ambiente do git filho (via
+    /// `http.<scope>.extraheader`), nunca em URL/remote/config persistido.
+    fn github_remote(
+        &self,
+        app: &GitHubApp,
+        repo: &str,
+    ) -> Result<(String, RemoteAuth), OrchestratorError> {
+        let url = app.clone_url(repo).map_err(github_api_err)?;
+        let token = app
+            .installation_token_for_repo(repo)
+            .map_err(github_api_err)?;
+        let header = github::git_authorization_header(&token);
+        let auth = RemoteAuth::for_url(&url, header).ok_or_else(|| {
+            OrchestratorError::new("github_error", "url de clone do GitHub invalida", 500)
+        })?;
+        Ok((url, auth))
+    }
+
+    /// Importa a branch do checkout do worker para o cache do control plane
+    /// (se necessario) e publica no GitHub App via RemoteAuth.
+    fn push_branch_to_github(
+        &self,
+        app: &GitHubApp,
+        repo: &str,
+        project_id: &str,
+        branch: &str,
+        base_branch: &str,
+        raw_repo_path: &str,
+    ) -> Result<Value, OrchestratorError> {
+        let (url, auth) = self.github_remote(app, repo)?;
+        let wm = self.workspace_manager()?.ok_or_else(|| {
+            OrchestratorError::new(
+                "workspace_not_configured",
+                "ORCHESTRATOR_WORKSPACE_ROOT ausente; necessario para push no GitHub",
+                500,
+            )
+        })?;
+        let cache = wm.repo_cache_path(project_id).map_err(workspace_err)?;
+        if !cache.join(".git").is_dir() {
+            wm.sync_remote_pull(project_id, &url, base_branch, Some(&auth))
+                .map_err(workspace_err)?;
+        }
+        match self.resolve_branch(raw_repo_path, project_id, branch) {
+            Some((path, _sha)) => {
+                if Path::new(&path) != cache.as_path() {
+                    wm.import_branch(project_id, &path, branch)
+                        .map_err(workspace_err)?;
+                }
+            }
+            None => {
+                return Err(OrchestratorError::new(
+                    "branch_not_found",
+                    format!("branch {branch} nao encontrada para push no GitHub"),
+                    404,
+                ))
+            }
+        }
+        wm.push_branch_to_remote(project_id, branch, &url, Some(&auth))
+            .map_err(workspace_err)
+    }
+
+    fn pull_base_from_github(
+        &self,
+        app: &GitHubApp,
+        repo: &str,
+        project_id: &str,
+        base_branch: &str,
+    ) -> Result<Value, OrchestratorError> {
+        let (url, auth) = self.github_remote(app, repo)?;
+        let wm = self.workspace_manager()?.ok_or_else(|| {
+            OrchestratorError::new(
+                "workspace_not_configured",
+                "ORCHESTRATOR_WORKSPACE_ROOT ausente; necessario para sync com GitHub",
+                500,
+            )
+        })?;
+        wm.sync_remote_pull(project_id, &url, base_branch, Some(&auth))
+            .map_err(workspace_err)
+    }
+
+    fn fetch_branch_from_github(
+        &self,
+        app: &GitHubApp,
+        repo: &str,
+        project_id: &str,
+        branch: &str,
+        base_branch: &str,
+    ) -> Result<String, OrchestratorError> {
+        let (url, auth) = self.github_remote(app, repo)?;
+        let wm = self.workspace_manager()?.ok_or_else(|| {
+            OrchestratorError::new(
+                "workspace_not_configured",
+                "ORCHESTRATOR_WORKSPACE_ROOT ausente; necessario para sync com GitHub",
+                500,
+            )
+        })?;
+        let cache = wm.repo_cache_path(project_id).map_err(workspace_err)?;
+        if !cache.join(".git").is_dir() {
+            wm.sync_remote_pull(project_id, &url, base_branch, Some(&auth))
+                .map_err(workspace_err)?;
+        }
+        wm.fetch_remote_branch(project_id, branch, &url, Some(&auth))
+            .map_err(workspace_err)
+    }
+
+    /// Diff e conflito da branch no cache do control plane (usado depois de
+    /// importar/puxar a branch do GitHub ou do worker).
+    fn cache_diff_state(&self, project_id: &str, base: &str, head: &str) -> (String, bool) {
+        if let Ok(Some(wm)) = self.workspace_manager() {
+            if let Ok(cache) = wm.repo_cache_path(project_id) {
+                if cache.join(".git").is_dir() {
+                    let cache_s = cache.to_string_lossy().to_string();
+                    let diff = git_output(&cache_s, &["diff", &format!("{base}...{head}")]);
+                    let conflict = detect_merge_conflict(&cache_s, &cache_s, base, head);
+                    return (diff, conflict);
+                }
+            }
+        }
+        (String::new(), false)
+    }
+
+    /// Cria/atualiza check run `orchestrator/ci` no GitHub. Best-effort: a CI
+    /// local continua sendo o gate; falhas de escrita viram auditoria.
+    fn github_ci_check(
+        &self,
+        project_id: &str,
+        ci_id: &str,
+        finish: Option<(&str, &str)>,
+        preloaded: Option<&(String, GitHubApp)>,
+    ) -> Value {
+        let prepared = self.db.with_conn(|conn| {
+            let ci = conn
+                .query_row(
+                    "SELECT pr_id, head_sha, github_check_run_id FROM ci_runs                      WHERE project_id = ?1 AND ci_id = ?2",
+                    params![project_id, ci_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((pr_id, head_sha, check_id)) = ci else {
+                return Ok(None);
+            };
+            let pr = conn
+                .query_row(
+                    "SELECT github_pr_number FROM prs WHERE project_id = ?1 AND pr_id = ?2",
+                    params![project_id, pr_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten();
+            if pr.unwrap_or(0) <= 0 {
+                return Ok(None);
+            }
+            let project = self.project(conn, project_id)?;
+            let repo = project["github_repo"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if repo.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((repo, head_sha, check_id)))
+        });
+        let (repo_raw, head_sha, check_id) = match prepared {
+            Ok(Some(value)) => value,
+            Ok(None) => return json!({"status": "skipped", "reason": "pr_sem_github"}),
+            Err(err) => return json!({"status": "failed", "error": err.message}),
+        };
+        if !is_hex_sha(&head_sha) {
+            return json!({"status": "skipped", "reason": "head_sha_invalido"});
+        }
+        let repo = match github::validate_repo(&repo_raw) {
+            Ok(repo) => repo,
+            Err(err) => return json!({"status": "failed", "error": err.to_string()}),
+        };
+        let owned_app;
+        let app: &GitHubApp = match preloaded {
+            Some((preloaded_repo, app)) if preloaded_repo == &repo => app,
+            _ => match self.github_app_optional() {
+                Ok(Some(app)) => {
+                    owned_app = app;
+                    &owned_app
+                }
+                Ok(None) => {
+                    return json!({"status": "skipped", "reason": "github_app_not_configured"})
+                }
+                Err(err) => return json!({"status": "failed", "error": err.message}),
+            },
+        };
+        let outcome = match finish {
+            None => app.create_check_run(
+                &repo,
+                "orchestrator/ci",
+                &head_sha,
+                "in_progress",
+                None,
+                None,
+                Some("CI em execucao"),
+                Some("CI local em execucao no orchestrator."),
+            ),
+            Some((status, logs)) => {
+                let conclusion = if status == "pass" {
+                    "success"
+                } else {
+                    "failure"
+                };
+                let title = if status == "pass" {
+                    "CI passou"
+                } else {
+                    "CI falhou"
+                };
+                let summary = truncate_chars(logs, 60000);
+                if let Some(id) = check_id {
+                    app.update_check_run(
+                        &repo,
+                        id as u64,
+                        "completed",
+                        Some(conclusion),
+                        Some(title),
+                        Some(&summary),
+                    )
+                } else {
+                    app.create_check_run(
+                        &repo,
+                        "orchestrator/ci",
+                        &head_sha,
+                        "completed",
+                        Some(conclusion),
+                        None,
+                        Some(title),
+                        Some(&summary),
+                    )
+                }
+            }
+        };
+        match outcome {
+            Ok(value) => {
+                let check_id = value.get("id").and_then(Value::as_i64);
+                if let Some(id) = check_id {
+                    let _ = self.db.with_tx(|conn| {
+                        conn.execute(
+                            "UPDATE ci_runs SET github_check_run_id = ?1 WHERE project_id = ?2 AND ci_id = ?3",
+                            params![id, project_id, ci_id],
+                        )
+                        .map_err(db_err)?;
+                        self.audit(
+                            conn,
+                            project_id,
+                            "orchestrator",
+                            if finish.is_some() {
+                                "github_check_sync"
+                            } else {
+                                "github_check_start"
+                            },
+                            Some(ci_id),
+                            &json!({"check_run_id": id, "head_sha": head_sha}),
+                        )?;
+                        Ok(())
+                    });
+                }
+                json!({"status": "synced", "check_run_id": check_id, "head_sha": head_sha})
+            }
+            Err(err) => {
+                let message = err.to_string();
+                let _ = self.db.with_tx(|conn| {
+                    self.audit(
+                        conn,
+                        project_id,
+                        "orchestrator",
+                        "github_check_sync_failed",
+                        Some(ci_id),
+                        &json!({"error": message}),
+                    )?;
+                    Ok(())
+                });
+                json!({"status": "failed", "error": message})
+            }
+        }
+    }
+
+    /// Espelha a revisao local como comentario na PR do GitHub (best-effort;
+    /// a revisao local e o gate e nao depende do GitHub estar no ar).
+    fn github_mirror_review(
+        &self,
+        project_id: &str,
+        pr_id: &str,
+        decision: &str,
+        comments: &Value,
+        reviewer_id: &str,
+    ) -> Value {
+        let prepared = self.db.with_conn(|conn| {
+            let project = self.project(conn, project_id)?;
+            let pr = self.pr(conn, project_id, pr_id)?;
+            let repo = project["github_repo"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let number = pr["github_pr_number"].as_i64().unwrap_or(0);
+            let head_sha = pr["head_sha"].as_str().unwrap_or("").to_string();
+            Ok((repo, number, head_sha))
+        });
+        let (repo_raw, number, head_sha) = match prepared {
+            Ok(value) => value,
+            Err(err) => return json!({"status": "failed", "error": err.message}),
+        };
+        if repo_raw.is_empty() || number <= 0 {
+            return json!({"status": "skipped", "reason": "pr_sem_github"});
+        }
+        let repo = match github::validate_repo(&repo_raw) {
+            Ok(repo) => repo,
+            Err(err) => return json!({"status": "failed", "error": err.to_string()}),
+        };
+        let app = match self.github_app_optional() {
+            Ok(Some(app)) => app,
+            Ok(None) => return json!({"status": "skipped", "reason": "github_app_not_configured"}),
+            Err(err) => return json!({"status": "failed", "error": err.message}),
+        };
+        let comments_text = truncate_chars(&dumps(comments), 30000);
+        let body = format!(
+            "Revisao independente (`{reviewer_id}`): **{decision}** para head `{head_sha}`.\n\nComentarios (JSON):\n```json\n{comments_text}\n```"
+        );
+        match app.post_comment(&repo, number as u64, &body) {
+            Ok(value) => json!({
+                "status": "synced",
+                "comment_id": value.get("id").and_then(Value::as_i64),
+                "github_pr_number": number,
+            }),
+            Err(err) => {
+                let message = err.to_string();
+                let _ = self.db.with_tx(|conn| {
+                    self.audit(
+                        conn,
+                        project_id,
+                        "orchestrator",
+                        "github_review_sync_failed",
+                        Some(pr_id),
+                        &json!({"error": message}),
+                    )?;
+                    Ok(())
+                });
+                json!({"status": "failed", "error": message})
+            }
+        }
     }
 
     /// O servico MCP de longa duracao usa o cache git `repos/<project>` quando
@@ -325,43 +755,83 @@ impl OrchestratorService {
         if branch.is_empty() || branch.contains("..") {
             return None;
         }
-        // Checkouts privados dos workers primeiro: e onde os commits novos
-        // aparecem; refs no cache podem estar defasadas (so recebem fetch no
-        // momento do merge).
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        // Checkouts privados dos workers: e onde os commits novos aparecem.
         if let Some(root) = self.workers_root() {
             let dir = root.join("worktrees").join(project_id);
             if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect();
+                paths.sort();
+                for path in paths {
                     let p = path.to_string_lossy().to_string();
                     let sha = git_output(
                         &p,
                         &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
                     );
                     if !sha.is_empty() {
-                        return Some((p, sha));
+                        candidates.push((p, sha));
                     }
                 }
             }
         }
-        let repo_path = self.effective_repo_path(project_id, repo_path);
-        if Path::new(&repo_path).is_dir() {
+        let effective = self.effective_repo_path(project_id, repo_path);
+        let mut repo_candidates = vec![effective];
+        if repo_path != repo_candidates[0] {
+            repo_candidates.push(repo_path.to_string());
+        }
+        for repo in repo_candidates {
+            if !Path::new(&repo).is_dir() || candidates.iter().any(|(p, _)| p == &repo) {
+                continue;
+            }
             let sha = git_output(
-                &repo_path,
+                &repo,
                 &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
             );
+            let sha = if !sha.is_empty() {
+                sha
+            } else {
+                git_output(&repo, &["rev-parse", "--verify", branch])
+            };
             if !sha.is_empty() {
-                return Some((repo_path.clone(), sha));
-            }
-            let sha = git_output(&repo_path, &["rev-parse", "--verify", branch]);
-            if !sha.is_empty() {
-                return Some((repo_path, sha));
+                candidates.push((repo, sha));
             }
         }
-        None
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return candidates.into_iter().next();
+        }
+        // Entre cache e worktrees, prefere o commit mais avancado (maior
+        // historico/timestamp; cache ganha empate). Assim um worktree defasado
+        // nao sobrescreve um head remoto ja sincronizado no cache.
+        let cache = self.workspace_root().map(|root| {
+            root.join("repos")
+                .join(project_id)
+                .to_string_lossy()
+                .to_string()
+        });
+        let rank = |(path, sha): &(String, String)| -> (u64, i64, u8) {
+            let count = git_output(path, &["rev-list", "--count", sha])
+                .parse::<u64>()
+                .unwrap_or(0);
+            let timestamp = git_output(path, &["log", "-1", "--format=%ct", sha])
+                .parse::<i64>()
+                .unwrap_or(0);
+            let is_cache = cache.as_deref() == Some(path.as_str());
+            (count, timestamp, if is_cache { 1 } else { 0 })
+        };
+        let mut best = candidates.remove(0);
+        for candidate in candidates {
+            if rank(&candidate) > rank(&best) {
+                best = candidate;
+            }
+        }
+        Some(best)
     }
 
     fn check(&self, name: &str, args: &Value) -> Result<(), OrchestratorError> {
@@ -1166,9 +1636,99 @@ impl OrchestratorService {
         self.require_project(ctx, project_id)?;
         let ticket_id = s(args, "ticket_id").to_string();
         let branch = s(args, "branch").to_string();
+        let title = s(args, "title").to_string();
+        let description = s(args, "description").to_string();
         let base = "main".to_string();
-        self.db.with_tx(|conn| {
-            let project = self.project(conn, project_id)?;
+
+        // Pre-validacao fora da transacao: chamadas de rede ao GitHub App nao
+        // devem segurar o lock do SQLite.
+        let project = self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            self.ticket(conn, project_id, &ticket_id)?;
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
+                    params![project_id, ticket_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if status != "in_progress" && status != "changes_requested" {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "PR exige ticket in_progress ou changes_requested",
+                    400,
+                ));
+            }
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM prs WHERE project_id = ?1 AND branch = ?2 AND status = 'open'",
+                    params![project_id, branch],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if exists.is_some() {
+                return Err(OrchestratorError::new(
+                    "conflict",
+                    "ja existe PR aberta para essa branch",
+                    409,
+                ));
+            }
+            self.project(conn, project_id)
+        })?;
+        let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
+        let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
+        let (head_sha, diff, conflict) = match self.resolve_branch(&repo_path, project_id, &branch)
+        {
+            Some((path, sha)) => {
+                let diff = git_output(&path, &["diff", &format!("{base}...{sha}")]);
+                let conflict = detect_merge_conflict(&repo_path, &path, &base, &sha);
+                (sha, diff, conflict)
+            }
+            None => ("pending".to_string(), String::new(), false),
+        };
+
+        // Publica no GitHub App antes de gravar a PR local: credenciais
+        // ausentes ou falha de push/PR abortam sem deixar estado local
+        // inconsistente. Retry e idempotente (find_open_pr por branch).
+        let github_context = self.project_github_context(project_id)?;
+        let mut github_pr: Option<(i64, String)> = None;
+        if let Some((repo, app)) = github_context.as_ref() {
+            if !is_hex_sha(&head_sha) {
+                return Err(OrchestratorError::new(
+                    "branch_not_found",
+                    format!("branch {branch} sem commit resolvivel para abrir PR no GitHub"),
+                    404,
+                ));
+            }
+            let pushed =
+                self.push_branch_to_github(app, repo, project_id, &branch, &base, &raw_repo_path)?;
+            let pushed_sha = pushed["head_sha"].as_str().unwrap_or("").to_string();
+            let body = github_pr_body(&description, &ticket_id, &pushed_sha);
+            let pr = app
+                .create_or_update_pr(repo, &branch, &base, &title, &body)
+                .map_err(github_api_err)?;
+            let number = pr
+                .get("number")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    OrchestratorError::new(
+                        "github_error",
+                        "resposta do GitHub sem numero de PR",
+                        502,
+                    )
+                })?;
+            let url = pr
+                .get("html_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            github_pr = Some((number, url));
+        }
+
+        let (result, ci_id) = self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
             let ticket = self.ticket(conn, project_id, &ticket_id)?;
             let status = ticket["status"].as_str().unwrap_or("");
             if status != "in_progress" && status != "changes_requested" {
@@ -1194,21 +1754,14 @@ impl OrchestratorService {
                 ));
             }
             let pr_id = self.next_prefixed(conn, "prs", "pr_id", project_id, "PR")?;
-            let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
-            let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
-            let (head_sha, diff, conflict) =
-                match self.resolve_branch(&repo_path, project_id, &branch) {
-                    Some((path, sha)) => {
-                        let diff = git_output(&path, &["diff", &format!("{base}...{sha}")]);
-                        let conflict = detect_merge_conflict(&repo_path, &path, &base, &sha);
-                        (sha, diff, conflict)
-                    }
-                    None => ("pending".to_string(), String::new(), false),
-                };
             let now = now_utc();
+            let (gh_number, gh_url) = match github_pr.as_ref() {
+                Some((number, url)) => (Some(*number), Some(url.clone())),
+                None => (None, None),
+            };
             conn.execute(
-                "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, head_sha, diff_text, status, ci_status, merge_conflict, created_at, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', 'pending', ?9, ?10, ?10)",
+                "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, title, description, head_sha, diff_text, status, ci_status, merge_conflict, github_pr_number, github_pr_url, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open', 'pending', ?11, ?12, ?13, ?14, ?14)",
                 params![
                     project_id,
                     pr_id,
@@ -1216,9 +1769,13 @@ impl OrchestratorService {
                     ctx.agent_id,
                     branch,
                     base,
+                    title,
+                    description,
                     head_sha,
                     diff,
                     if conflict { 1i64 } else { 0i64 },
+                    gh_number,
+                    gh_url,
                     now
                 ],
             )
@@ -1240,14 +1797,30 @@ impl OrchestratorService {
                 &ctx.agent_id,
                 "open_pr",
                 Some(&pr_id),
-                &json!({"ticket_id": ticket_id, "branch": branch}),
+                &json!({
+                    "ticket_id": ticket_id,
+                    "branch": branch,
+                    "github_pr_number": gh_number,
+                    "github_pr_url": gh_url,
+                }),
             )?;
             let mut result = self.pr(conn, project_id, &pr_id)?;
             if let Some(map) = result.as_object_mut() {
                 map.insert("ci_id".to_string(), json!(ci_id));
             }
-            Ok(result)
-        })
+            Ok((result, ci_id))
+        })?;
+        let mut result = result;
+        if let Some(map) = result.as_object_mut() {
+            if github_pr.is_some() {
+                map.insert("github_sync".to_string(), json!({"status": "synced"}));
+                let check = self.github_ci_check(project_id, &ci_id, None, github_context.as_ref());
+                map.insert("github_check".to_string(), check);
+            } else {
+                map.insert("github_sync".to_string(), json!({"status": "local_only"}));
+            }
+        }
+        Ok(result)
     }
 
     pub fn list_prs(&self, args: &Value, ctx: &AuthContext) -> Result<Value, OrchestratorError> {
@@ -1349,7 +1922,10 @@ impl OrchestratorService {
         let reviewer_id = s(args, "reviewer_id").to_string();
         let decision = s(args, "decision").to_string();
         let comments = args.get("comments").cloned().unwrap_or_else(|| json!([]));
-        self.db.with_tx(|conn| {
+        let reviewer_db = reviewer_id.clone();
+        let decision_db = decision.clone();
+        let comments_db = comments.clone();
+        let review = self.db.with_tx(move |conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
@@ -1358,14 +1934,14 @@ impl OrchestratorService {
                     400,
                 ));
             }
-            if reviewer_id == pr["author_agent_id"].as_str().unwrap_or("") {
+            if reviewer_db == pr["author_agent_id"].as_str().unwrap_or("") {
                 return Err(OrchestratorError::new(
                     "forbidden",
                     "autor nao pode revisar o proprio PR",
                     403,
                 ));
             }
-            if !ctx.is_admin() && reviewer_id != ctx.agent_id {
+            if !ctx.is_admin() && reviewer_db != ctx.agent_id {
                 return Err(OrchestratorError::new(
                     "forbidden",
                     "reviewer_id deve ser o agente autenticado",
@@ -1381,15 +1957,15 @@ impl OrchestratorService {
                     project_id,
                     review_id,
                     pr_id,
-                    reviewer_id,
+                    reviewer_db,
                     pr["head_sha"].as_str().unwrap_or(""),
-                    decision,
-                    dumps(&comments),
+                    decision_db,
+                    dumps(&comments_db),
                     now
                 ],
             )
             .map_err(db_err)?;
-            if decision == "request_changes" {
+            if decision_db == "request_changes" {
                 conn.execute(
                     "UPDATE tickets SET status = 'changes_requested', updated_at = ?1 WHERE project_id = ?2 AND ticket_id = ?3",
                     params![now, project_id, pr["ticket_id"].as_str().unwrap_or("")],
@@ -1402,7 +1978,7 @@ impl OrchestratorService {
                 &ctx.agent_id,
                 "review_pr",
                 Some(pr_id),
-                &json!({"review_id": review_id, "decision": decision, "head_sha": pr["head_sha"]}),
+                &json!({"review_id": review_id, "decision": decision_db, "head_sha": pr["head_sha"]}),
             )?;
             conn.query_row(
                 "SELECT * FROM reviews WHERE project_id = ?1 AND review_id = ?2",
@@ -1410,7 +1986,13 @@ impl OrchestratorService {
                 row_to_review,
             )
             .map_err(db_err)
-        })
+        })?;
+        let mut review = review;
+        let sync = self.github_mirror_review(project_id, pr_id, &decision, &comments, &reviewer_id);
+        if let Some(map) = review.as_object_mut() {
+            map.insert("github_sync".to_string(), sync);
+        }
+        Ok(review)
     }
 
     pub fn log_private_note(
@@ -2663,7 +3245,7 @@ impl OrchestratorService {
                 400,
             ));
         }
-        self.db.with_tx(|conn| {
+        let mut result = self.db.with_tx(|conn| {
             let row = conn
                 .query_row(
                     "SELECT * FROM ci_runs WHERE project_id = ?1 AND ci_id = ?2",
@@ -2701,15 +3283,21 @@ impl OrchestratorService {
                 &ctx.agent_id,
                 "complete_ci",
                 Some(ci_id),
-                &json!({"status": status, "head_sha": head_sha}),
+                &json!({"status": status, "head_sha": head_sha, "pr_id": pr_id}),
             )?;
             Ok(json!({
                 "project_id": project_id,
+                "pr_id": pr_id,
                 "ci_id": ci_id,
                 "status": status,
                 "head_sha": head_sha,
             }))
-        })
+        })?;
+        let sync = self.github_ci_check(project_id, ci_id, Some((status, logs)), None);
+        if let Some(map) = result.as_object_mut() {
+            map.insert("github_check".to_string(), sync);
+        }
+        Ok(result)
     }
 
     fn check_merge_gate(
@@ -3429,6 +4017,25 @@ impl OrchestratorService {
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
         })?;
         let mut actions: Vec<Value> = Vec::new();
+        let github_context = if project["github_repo"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            None
+        } else {
+            match self.project_github_context(project_id) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    actions.push(json!({
+                        "action": "github_unavailable",
+                        "error": err.message,
+                    }));
+                    None
+                }
+            }
+        };
         for pr in prs {
             let pr_id = pr["pr_id"].as_str().unwrap_or("").to_string();
             let branch = pr["branch"].as_str().unwrap_or("").to_string();
@@ -3441,6 +4048,29 @@ impl OrchestratorService {
                 checkout_path = Some(path.clone());
                 let conflict = detect_merge_conflict(&repo_path, &path, &base, &sha);
                 if sha != current_head || current_head == "pending" {
+                    if pr["github_pr_number"].as_i64().unwrap_or(0) > 0 {
+                        if let Some((repo, app)) = github_context.as_ref() {
+                            match self.push_branch_to_github(
+                                app,
+                                repo,
+                                project_id,
+                                &branch,
+                                &base,
+                                &raw_repo_path,
+                            ) {
+                                Ok(pushed) => actions.push(json!({
+                                    "action": "github_push",
+                                    "pr_id": pr_id,
+                                    "head_sha": pushed["head_sha"],
+                                })),
+                                Err(err) => actions.push(json!({
+                                    "action": "github_push_failed",
+                                    "pr_id": pr_id,
+                                    "error": err.message,
+                                })),
+                            }
+                        }
+                    }
                     let diff = git_output(&path, &["diff", &format!("{base}...{sha}")]);
                     let push =
                         self.push_observed(ctx, project_id, &pr_id, &sha, &diff, conflict)?;
@@ -3553,6 +4183,15 @@ impl OrchestratorService {
                     404,
                 )
             })?;
+        if sha != pr["head_sha"].as_str().unwrap_or("") {
+            return Err(OrchestratorError::new(
+                "head_mismatch",
+                format!(
+                    "branch {branch} avancou depois do ultimo push observado; rode tick e aguarde CI/review do novo head"
+                ),
+                409,
+            ));
+        }
         if detect_merge_conflict(&repo_path, &source, &base, &sha) {
             // Atualiza o flag para o gate de merge reportar o conflito.
             let _ = self.db.with_tx(|conn| {
@@ -3569,6 +4208,75 @@ impl OrchestratorService {
                 409,
             ));
         }
+        // Projeto com github_repo faz o merge pela API do GitHub (com
+        // expected_head_sha) e sincroniza o cache com a base remota depois.
+        if let Some((repo, app)) = self.project_github_context(project_id)? {
+            let number = pr["github_pr_number"]
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    OrchestratorError::new(
+                        "github_pr_not_linked",
+                        "PR local sem github_pr_number; rode github-sync-pr antes do merge",
+                        409,
+                    )
+                })?;
+            // Publica a branch atual antes do merge (idempotente) e confere
+            // que o head remoto e exatamente o head revisado.
+            self.push_branch_to_github(&app, &repo, project_id, &branch, &base, &raw_repo_path)?;
+            let remote = app.get_pr(&repo, number as u64).map_err(github_api_err)?;
+            let remote_head = remote
+                .get("head")
+                .and_then(|h| h.get("sha"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if remote_head != sha {
+                return Err(OrchestratorError::new(
+                    "github_head_mismatch",
+                    format!(
+                        "head remoto da PR #{number} ({remote_head}) difere do head revisado ({sha}); rode github-sync-pr"
+                    ),
+                    409,
+                ));
+            }
+            let commit_title = format!(
+                "Merge PR #{number}: {}",
+                pr["title"].as_str().unwrap_or(&branch)
+            );
+            let merge_res = app
+                .merge_pr(&repo, number as u64, &sha, Some(&commit_title))
+                .map_err(github_api_err)?;
+            let mut result = self.merge_pr(ctx, project_id, pr_id)?;
+            let base_sync = match self.pull_base_from_github(&app, &repo, project_id, &base) {
+                Ok(value) => value,
+                Err(err) => {
+                    let _ = self.db.with_tx(|conn| {
+                        self.audit(
+                            conn,
+                            project_id,
+                            &ctx.agent_id,
+                            "github_base_sync_failed",
+                            Some(pr_id),
+                            &json!({"error": err.message, "base": base}),
+                        )?;
+                        Ok(())
+                    });
+                    json!({"status": "failed", "error": err.message})
+                }
+            };
+            if let Some(map) = result.as_object_mut() {
+                map.insert("git_merged".into(), json!(false));
+                map.insert("github_merged".into(), json!(true));
+                map.insert(
+                    "merge_commit".into(),
+                    merge_res.get("sha").cloned().unwrap_or(Value::Null),
+                );
+                map.insert("github_pr_number".into(), json!(number));
+                map.insert("base_sync".into(), base_sync);
+            }
+            return Ok(result);
+        }
+
         if !(Path::new(&repo_path).join(".git").exists()
             || Path::new(&repo_path).join("HEAD").exists())
         {
@@ -3656,6 +4364,302 @@ impl OrchestratorService {
             );
         }
         Ok(result)
+    }
+
+    // ------------------------------------------------------ GitHub App sync
+    /// Sincroniza uma PR local aberta com o GitHub: garante a branch no cache,
+    /// publica no remoto, abre/atualiza a PR e atualiza head_sha local (com
+    /// invalidacao de reviews/aprovacoes) se a branch tiver avancado.
+    pub fn github_sync_pr(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        pr_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        self.require_admin(ctx)?;
+        let (pr, ticket) = self.db.with_conn(|conn| {
+            let pr = self.pr(conn, project_id, pr_id)?;
+            if pr["status"].as_str() != Some("open") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "PR nao esta aberta",
+                    400,
+                ));
+            }
+            let ticket = self.ticket(conn, project_id, pr["ticket_id"].as_str().unwrap_or(""))?;
+            Ok((pr, ticket))
+        })?;
+        let github = self.project_github_context(project_id)?.ok_or_else(|| {
+            OrchestratorError::new(
+                "validation_error",
+                "projeto sem github_repo configurado",
+                400,
+            )
+        })?;
+        let (repo, app) = (&github.0, &github.1);
+        let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
+        let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
+        let branch = pr["branch"].as_str().unwrap_or("").to_string();
+        let base = pr["base_branch"].as_str().unwrap_or("main").to_string();
+        let ticket_id = pr["ticket_id"].as_str().unwrap_or("").to_string();
+        let title = {
+            let own = pr["title"].as_str().unwrap_or("").trim().to_string();
+            if own.is_empty() {
+                ticket["title"].as_str().unwrap_or(&branch).to_string()
+            } else {
+                own
+            }
+        };
+        let description = pr["description"].as_str().unwrap_or("").to_string();
+        let previous_head = pr["head_sha"].as_str().unwrap_or("").to_string();
+
+        let pushed =
+            self.push_branch_to_github(app, repo, project_id, &branch, &base, &raw_repo_path)?;
+        let head_sha = pushed["head_sha"].as_str().unwrap_or("").to_string();
+        let (diff, conflict) = self.cache_diff_state(project_id, &base, &head_sha);
+        let mut state_sync = Value::Null;
+        let mut ci_id: Option<String> = None;
+        if head_sha != previous_head || previous_head == "pending" {
+            let observed =
+                self.push_observed(ctx, project_id, pr_id, &head_sha, &diff, conflict)?;
+            ci_id = observed["ci_id"].as_str().map(|v| v.to_string());
+            state_sync = observed;
+        }
+        let body = github_pr_body(&description, &ticket_id, &head_sha);
+        let gh_pr = app
+            .create_or_update_pr(repo, &branch, &base, &title, &body)
+            .map_err(github_api_err)?;
+        let number = gh_pr
+            .get("number")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                OrchestratorError::new("github_error", "resposta do GitHub sem numero de PR", 502)
+            })?;
+        let url = gh_pr
+            .get("html_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let now = now_utc();
+        self.db.with_tx(|conn| {
+            conn.execute(
+                "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
+                 WHERE project_id = ?4 AND pr_id = ?5",
+                params![number, url, now, project_id, pr_id],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "github_sync_pr",
+                Some(pr_id),
+                &json!({
+                    "head_sha": head_sha,
+                    "previous_head_sha": previous_head,
+                    "github_pr_number": number,
+                    "github_pr_url": url,
+                }),
+            )?;
+            Ok(())
+        })?;
+        let mut github_check = Value::Null;
+        if let Some(ci_id) = ci_id.as_deref() {
+            github_check = self.github_ci_check(project_id, ci_id, None, Some(&github));
+        }
+        Ok(json!({
+            "project_id": project_id,
+            "pr_id": pr_id,
+            "branch": branch,
+            "head_sha": head_sha,
+            "github_pr_number": number,
+            "github_pr_url": url,
+            "pushed": pushed,
+            "state_sync": state_sync,
+            "github_check": github_check,
+        }))
+    }
+
+    /// Puxa o estado da PR do GitHub (head remoto) para o control plane. Se o
+    /// head remoto mudou, atualiza a branch no cache e aplica `push_observed`
+    /// (invalida reviews/aprovacoes e agenda CI para o novo head).
+    pub fn github_pull_pr_state(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        pr_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        self.require_admin(ctx)?;
+        let pr = self.db.with_conn(|conn| {
+            let pr = self.pr(conn, project_id, pr_id)?;
+            if pr["status"].as_str() != Some("open") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "PR nao esta aberta",
+                    400,
+                ));
+            }
+            Ok(pr)
+        })?;
+        let github = self.project_github_context(project_id)?.ok_or_else(|| {
+            OrchestratorError::new(
+                "validation_error",
+                "projeto sem github_repo configurado",
+                400,
+            )
+        })?;
+        let (repo, app) = (&github.0, &github.1);
+        let branch = pr["branch"].as_str().unwrap_or("").to_string();
+        let base = pr["base_branch"].as_str().unwrap_or("main").to_string();
+        let local_head = pr["head_sha"].as_str().unwrap_or("").to_string();
+        let number = match pr["github_pr_number"].as_i64().filter(|n| *n > 0) {
+            Some(n) => n,
+            None => app
+                .find_open_pr(repo, &branch, &base)
+                .map_err(github_api_err)?
+                .and_then(|item| item.get("number").and_then(Value::as_i64))
+                .ok_or_else(|| {
+                    OrchestratorError::new(
+                        "github_pr_not_linked",
+                        "PR local sem github_pr_number e sem PR aberta correspondente no GitHub; rode github-sync-pr",
+                        409,
+                    )
+                })?,
+        };
+        let remote = app.get_pr(repo, number as u64).map_err(github_api_err)?;
+        let remote_head = remote
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if remote_head.is_empty() {
+            return Err(OrchestratorError::new(
+                "github_error",
+                "PR remota sem head.sha",
+                502,
+            ));
+        }
+        let url = remote
+            .get("html_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let now = now_utc();
+        if remote_head == local_head {
+            self.db.with_tx(|conn| {
+                conn.execute(
+                    "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
+                     WHERE project_id = ?4 AND pr_id = ?5",
+                    params![number, url, now, project_id, pr_id],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })?;
+            return Ok(json!({
+                "project_id": project_id,
+                "pr_id": pr_id,
+                "action": "unchanged",
+                "head_sha": local_head,
+                "github_pr_number": number,
+                "github_pr_url": url,
+            }));
+        }
+        let fetched_sha = self.fetch_branch_from_github(app, repo, project_id, &branch, &base)?;
+        let (diff, conflict) = self.cache_diff_state(project_id, &base, &remote_head);
+        let observed = self.push_observed(ctx, project_id, pr_id, &remote_head, &diff, conflict)?;
+        self.db.with_tx(|conn| {
+            conn.execute(
+                "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
+                 WHERE project_id = ?4 AND pr_id = ?5",
+                params![number, url, now, project_id, pr_id],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "github_pull_pr_state",
+                Some(pr_id),
+                &json!({
+                    "github_pr_number": number,
+                    "local_head_sha": local_head,
+                    "remote_head_sha": remote_head,
+                    "fetched_sha": fetched_sha,
+                }),
+            )?;
+            Ok(())
+        })?;
+        Ok(json!({
+            "project_id": project_id,
+            "pr_id": pr_id,
+            "action": "push_observed",
+            "head_sha": remote_head,
+            "fetched_sha": fetched_sha,
+            "invalidated_reviews": observed["invalidated_reviews"],
+            "invalidated_approvals": observed["invalidated_approvals"],
+            "ci_id": observed["ci_id"],
+            "github_pr_number": number,
+            "github_pr_url": url,
+        }))
+    }
+
+    /// Le estado remoto da PR (dados, reviews e check-runs) via GitHub App.
+    pub fn github_pr_status(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        pr_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        self.require_admin(ctx)?;
+        let pr = self.db.with_conn(|conn| self.pr(conn, project_id, pr_id))?;
+        let github = self.project_github_context(project_id)?.ok_or_else(|| {
+            OrchestratorError::new(
+                "validation_error",
+                "projeto sem github_repo configurado",
+                400,
+            )
+        })?;
+        let (repo, app) = (&github.0, &github.1);
+        let number = pr["github_pr_number"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    "github_pr_not_linked",
+                    "PR local sem github_pr_number; rode github-sync-pr",
+                    409,
+                )
+            })?;
+        let remote = app.get_pr(repo, number as u64).map_err(github_api_err)?;
+        let head_sha = remote
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .and_then(Value::as_str)
+            .map(|v| v.to_string())
+            .filter(|v| is_hex_sha(v))
+            .or_else(|| {
+                pr["head_sha"]
+                    .as_str()
+                    .filter(|v| is_hex_sha(v))
+                    .map(|v| v.to_string())
+            });
+        let reviews = app
+            .list_reviews(repo, number as u64)
+            .map_err(github_api_err)?;
+        let check_runs = match head_sha.as_deref() {
+            Some(sha) => app.list_check_runs(repo, sha).map_err(github_api_err)?,
+            None => json!({"total_count": 0, "check_runs": []}),
+        };
+        Ok(json!({
+            "project_id": project_id,
+            "pr_id": pr_id,
+            "github_pr_number": number,
+            "pr": remote,
+            "reviews": reviews,
+            "check_runs": check_runs,
+        }))
     }
 
     // ------------------------------------------------------------ MCP entry

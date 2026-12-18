@@ -69,7 +69,37 @@ fn safe_ref(value: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
 }
 
-fn base_git(home: &Path) -> Command {
+/// Autorizacao temporaria de rede para um comando git (ex.: installation token
+/// do GitHub App). O header entra apenas no ambiente do processo via
+/// `http.<scope>.extraheader`; nunca vai para URL/remote/config persistido.
+#[derive(Debug, Clone)]
+pub struct RemoteAuth {
+    pub scope: String,
+    pub header: String,
+}
+
+impl RemoteAuth {
+    pub fn for_url(url: &str, header: impl Into<String>) -> Option<Self> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let host = rest.split('/').next()?;
+        if host.is_empty() {
+            return None;
+        }
+        let scheme = if url.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        Some(Self {
+            scope: format!("{scheme}://{host}/"),
+            header: header.into(),
+        })
+    }
+}
+
+fn base_git_auth(home: &Path, auth: Option<&RemoteAuth>) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
     cmd.env(
@@ -84,15 +114,28 @@ fn base_git(home: &Path) -> Command {
     cmd.env("GIT_CONFIG_COUNT", "1");
     cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
     cmd.env("GIT_CONFIG_VALUE_0", "*");
+    if let Some(auth) = auth {
+        cmd.env("GIT_CONFIG_COUNT", "2");
+        cmd.env(
+            "GIT_CONFIG_KEY_1",
+            format!("http.{}.extraheader", auth.scope),
+        );
+        cmd.env("GIT_CONFIG_VALUE_1", &auth.header);
+    }
     cmd
 }
 
-fn git_output(
+fn base_git(home: &Path) -> Command {
+    base_git_auth(home, None)
+}
+
+fn git_output_auth(
     cwd: &Path,
     args: &[&str],
     home: &Path,
+    auth: Option<&RemoteAuth>,
 ) -> Result<(bool, String, String), WorkspaceError> {
-    let mut cmd = base_git(home);
+    let mut cmd = base_git_auth(home, auth);
     cmd.arg("-C").arg(cwd).args(args);
     let out = cmd
         .output()
@@ -102,6 +145,14 @@ fn git_output(
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
     ))
+}
+
+fn git_output(
+    cwd: &Path,
+    args: &[&str],
+    home: &Path,
+) -> Result<(bool, String, String), WorkspaceError> {
+    git_output_auth(cwd, args, home, None)
 }
 
 pub struct WorkspaceManager {
@@ -340,6 +391,29 @@ impl WorkspaceManager {
         source_repo: &str,
         base_branch: &str,
     ) -> Result<Value, WorkspaceError> {
+        self.sync_pull_source(project_id, source_repo, base_branch, None, false)
+    }
+
+    /// Sincroniza o cache git diretamente de um remote HTTPS (GitHub App),
+    /// autenticando com header temporario via `RemoteAuth`.
+    pub fn sync_remote_pull(
+        &self,
+        project_id: &str,
+        remote_url: &str,
+        base_branch: &str,
+        auth: Option<&RemoteAuth>,
+    ) -> Result<Value, WorkspaceError> {
+        self.sync_pull_source(project_id, remote_url, base_branch, auth, true)
+    }
+
+    fn sync_pull_source(
+        &self,
+        project_id: &str,
+        source_repo: &str,
+        base_branch: &str,
+        auth: Option<&RemoteAuth>,
+        remote: bool,
+    ) -> Result<Value, WorkspaceError> {
         if !safe_id(project_id) {
             return Err(WorkspaceError(format!("project_id invalido: {project_id}")));
         }
@@ -348,21 +422,28 @@ impl WorkspaceManager {
                 "base_branch invalida: {base_branch}"
             )));
         }
-        let source = PathBuf::from(source_repo);
-        if !source.is_dir() {
-            return Err(WorkspaceError(format!(
-                "repo de origem nao existe: {}",
-                source.display()
-            )));
-        }
-        if !(source.join(".git").exists() || source.join("HEAD").exists()) {
-            return Err(WorkspaceError(format!(
-                "repo de origem nao e git: {}",
-                source.display()
-            )));
+        if remote {
+            if !(source_repo.starts_with("https://") || source_repo.starts_with("http://")) {
+                return Err(WorkspaceError(format!(
+                    "remote invalido (use https://): {source_repo}"
+                )));
+            }
+        } else {
+            let source = PathBuf::from(source_repo);
+            if !source.is_dir() {
+                return Err(WorkspaceError(format!(
+                    "repo de origem nao existe: {}",
+                    source.display()
+                )));
+            }
+            if !(source.join(".git").exists() || source.join("HEAD").exists()) {
+                return Err(WorkspaceError(format!(
+                    "repo de origem nao e git: {}",
+                    source.display()
+                )));
+            }
         }
         let dest = self.repo_cache_path(project_id)?;
-        let source_str = source.to_string_lossy().to_string();
         let mut cloned = false;
         if !dest.join(".git").is_dir() {
             if dest.exists() {
@@ -375,12 +456,12 @@ impl WorkspaceManager {
                     WorkspaceError(format!("nao consegui criar diretorio do cache: {e}"))
                 })?;
             }
-            let mut cmd = base_git(&self.root);
+            let mut cmd = base_git_auth(&self.root, auth);
             cmd.arg("clone")
                 .arg("--no-hardlinks")
                 .arg("--branch")
                 .arg(base_branch)
-                .arg(&source)
+                .arg(source_repo)
                 .arg(&dest);
             let out = cmd
                 .output()
@@ -401,9 +482,16 @@ impl WorkspaceManager {
             }
             cloned = true;
         } else {
+            if remote {
+                let _ = git_output(&dest, &["remote", "set-url", "origin", source_repo], &dest);
+            }
             let refspec = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
-            let (ok, _, stderr) =
-                git_output(&dest, &["fetch", "--no-tags", &source_str, &refspec], &dest)?;
+            let (ok, _, stderr) = git_output_auth(
+                &dest,
+                &["fetch", "--no-tags", source_repo, &refspec],
+                &dest,
+                auth,
+            )?;
             if !ok {
                 return Err(WorkspaceError(format!(
                     "falha ao atualizar cache {project_id}: {}",
@@ -442,6 +530,193 @@ impl WorkspaceManager {
             "head_sha": sha,
             "cloned": cloned,
         }))
+    }
+
+    /// Traz uma branch de um checkout local (ex.: worker) para o cache do
+    /// control plane antes de publicar/abrir PR.
+    pub fn import_branch(
+        &self,
+        project_id: &str,
+        source_repo: &str,
+        branch: &str,
+    ) -> Result<String, WorkspaceError> {
+        if !valid_branch(branch) {
+            return Err(WorkspaceError(format!("branch invalida: {branch}")));
+        }
+        let dest = self.repo_cache_path(project_id)?;
+        if !dest.join(".git").is_dir() {
+            return Err(WorkspaceError(format!(
+                "cache do projeto {project_id} nao existe"
+            )));
+        }
+        let source = PathBuf::from(source_repo);
+        if !source.is_dir() {
+            return Err(WorkspaceError(format!(
+                "repo de origem nao existe: {}",
+                source.display()
+            )));
+        }
+        if source != dest {
+            let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
+            let source_str = source.to_string_lossy().to_string();
+            let (ok, _, stderr) =
+                git_output(&dest, &["fetch", "--no-tags", &source_str, &refspec], &dest)?;
+            if !ok {
+                return Err(WorkspaceError(format!(
+                    "falha ao importar branch {branch}: {}",
+                    stderr.chars().take(1000).collect::<String>()
+                )));
+            }
+        }
+        let (ok, sha, stderr) = git_output(
+            &dest,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            &dest,
+        )?;
+        if !ok {
+            return Err(WorkspaceError(format!(
+                "branch {branch} ausente no cache: {}",
+                stderr.chars().take(1000).collect::<String>()
+            )));
+        }
+        Ok(sha)
+    }
+
+    /// Publica uma branch de feature do cache no remote HTTPS (GitHub App)
+    /// usando header temporario de autorizacao.
+    pub fn push_branch_to_remote(
+        &self,
+        project_id: &str,
+        branch: &str,
+        remote_url: &str,
+        auth: Option<&RemoteAuth>,
+    ) -> Result<Value, WorkspaceError> {
+        if !valid_branch(branch) {
+            return Err(WorkspaceError(format!("branch invalida: {branch}")));
+        }
+        self.push_ref_to_remote(project_id, branch, remote_url, auth)
+    }
+
+    /// Publica a branch base (ex.: main) do cache no remote HTTPS; usada
+    /// quando o merge acontece no repo canonico local e precisa refletir no
+    /// GitHub, ou em sincronizacao administrativa.
+    pub fn push_base_branch_to_remote(
+        &self,
+        project_id: &str,
+        branch: &str,
+        remote_url: &str,
+        auth: Option<&RemoteAuth>,
+    ) -> Result<Value, WorkspaceError> {
+        if !safe_ref(branch) {
+            return Err(WorkspaceError(format!("branch base invalida: {branch}")));
+        }
+        self.push_ref_to_remote(project_id, branch, remote_url, auth)
+    }
+
+    fn push_ref_to_remote(
+        &self,
+        project_id: &str,
+        branch: &str,
+        remote_url: &str,
+        auth: Option<&RemoteAuth>,
+    ) -> Result<Value, WorkspaceError> {
+        if !(remote_url.starts_with("https://") || remote_url.starts_with("http://")) {
+            return Err(WorkspaceError(format!(
+                "remote invalido (use https://): {remote_url}"
+            )));
+        }
+        let dest = self.repo_cache_path(project_id)?;
+        if !dest.join(".git").is_dir() {
+            return Err(WorkspaceError(format!(
+                "cache do projeto {project_id} nao existe"
+            )));
+        }
+        let (ok, sha, stderr) = git_output(
+            &dest,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            &dest,
+        )?;
+        if !ok {
+            return Err(WorkspaceError(format!(
+                "branch {branch} ausente no cache: {}",
+                stderr.chars().take(1000).collect::<String>()
+            )));
+        }
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let (ok, out, stderr) = git_output_auth(
+            &dest,
+            &["push", "--porcelain", remote_url, &refspec],
+            &dest,
+            auth,
+        )?;
+        if !ok {
+            return Err(WorkspaceError(format!(
+                "git push de {branch} falhou (rebase/atualize a branch): {}",
+                stderr.chars().take(1200).collect::<String>()
+            )));
+        }
+        Ok(json!({
+            "project_id": project_id,
+            "branch": branch,
+            "head_sha": sha,
+            "remote": remote_url,
+            "detail": out.chars().take(2000).collect::<String>(),
+        }))
+    }
+
+    /// Atualiza o cache com a branch remota de uma PR (GitHub) e devolve o SHA.
+    pub fn fetch_remote_branch(
+        &self,
+        project_id: &str,
+        branch: &str,
+        remote_url: &str,
+        auth: Option<&RemoteAuth>,
+    ) -> Result<String, WorkspaceError> {
+        if !valid_branch(branch) {
+            return Err(WorkspaceError(format!("branch invalida: {branch}")));
+        }
+        if !(remote_url.starts_with("https://") || remote_url.starts_with("http://")) {
+            return Err(WorkspaceError(format!(
+                "remote invalido (use https://): {remote_url}"
+            )));
+        }
+        let dest = self.repo_cache_path(project_id)?;
+        if !dest.join(".git").is_dir() {
+            return Err(WorkspaceError(format!(
+                "cache do projeto {project_id} nao existe"
+            )));
+        }
+        let refspec = format!(
+            "+refs/heads/{branch}:refs/remotes/origin/{branch} +refs/heads/{branch}:refs/heads/{branch}"
+        );
+        let (ok, _, stderr) = git_output_auth(
+            &dest,
+            &["fetch", "--no-tags", remote_url, &refspec],
+            &dest,
+            auth,
+        )?;
+        if !ok {
+            return Err(WorkspaceError(format!(
+                "falha ao buscar branch remota {branch}: {}",
+                stderr.chars().take(1000).collect::<String>()
+            )));
+        }
+        let (ok, sha, stderr) = git_output(
+            &dest,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+            &dest,
+        )?;
+        if !ok {
+            return Err(WorkspaceError(format!(
+                "branch remota {branch} sem SHA: {}",
+                stderr.chars().take(1000).collect::<String>()
+            )));
+        }
+        Ok(sha)
     }
 
     /// Leva a branch base do cache de volta ao repo de origem
@@ -637,5 +912,81 @@ impl WorkspaceManager {
                 .map_err(|e| WorkspaceError(format!("nao consegui remover checkout: {e}")))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    fn env_map(cmd: &Command) -> HashMap<String, OsString> {
+        cmd.get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().to_string(), v?.to_os_string())))
+            .collect()
+    }
+
+    #[test]
+    fn git_auth_env_scopes_header_and_never_puts_token_in_args() {
+        let auth = RemoteAuth::for_url(
+            "https://github.com/ruanzerah/exodus.git",
+            "Authorization: Basic c2VjcmV0",
+        )
+        .expect("https auth");
+        assert_eq!(auth.scope, "https://github.com/");
+        let cmd = base_git_auth(Path::new("/tmp"), Some(&auth));
+        let env = env_map(&cmd);
+        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "2");
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_1").unwrap(),
+            "http.https://github.com/.extraheader"
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_1").unwrap(),
+            "Authorization: Basic c2VjcmV0"
+        );
+        // O token/chave nao aparece nos argumentos do processo.
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(args.is_empty());
+        // Sem auth, apenas safe.directory e configurado.
+        let plain = base_git_auth(Path::new("/tmp"), None);
+        let plain_env = env_map(&plain);
+        assert_eq!(plain_env.get("GIT_CONFIG_COUNT").unwrap(), "1");
+        assert!(!plain_env.contains_key("GIT_CONFIG_KEY_1"));
+    }
+
+    #[test]
+    fn remote_auth_rejects_non_http_urls() {
+        assert!(RemoteAuth::for_url("git@github.com:owner/repo.git", "x").is_none());
+        assert!(RemoteAuth::for_url("file:///tmp/repo", "x").is_none());
+        assert!(RemoteAuth::for_url("https:///nohost", "x").is_none());
+    }
+
+    #[test]
+    fn push_helpers_validate_branch_names() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orch-ws-auth-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let wm = WorkspaceManager::new(&tmp.to_string_lossy()).unwrap();
+        let err = wm
+            .push_branch_to_remote("proj", "main", "https://github.com/o/r.git", None)
+            .unwrap_err();
+        assert!(err.0.contains("branch invalida"), "{err}");
+        let err = wm
+            .push_base_branch_to_remote("proj", "main;rm -rf", "https://github.com/o/r.git", None)
+            .unwrap_err();
+        assert!(err.0.contains("branch base invalida"), "{err}");
+        let err = wm
+            .push_base_branch_to_remote("proj", "main", "https://github.com/o/r.git", None)
+            .unwrap_err();
+        assert!(err.0.contains("cache do projeto proj nao existe"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

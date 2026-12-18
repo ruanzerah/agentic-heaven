@@ -104,6 +104,20 @@ Credenciais do App ficam fora do git e fora dos workers; somente a infra gera
 installation tokens de curta duracao. Acoes: clone/fetch, push de branch, abrir/
 atualizar PR, checks/status, comentarios, leitura de reviews/aprovacoes e merge.
 
+Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
+- JWT RS256 + installation token com cache em memoria; credenciais lidas apenas
+  no control plane (`GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
+  `GITHUB_APP_PRIVATE_KEY_B64`/`GITHUB_APP_PRIVATE_KEY`).
+- Git HTTPS autenticado via `RemoteAuth` (`http.<scope>.extraheader` no ambiente
+  do processo git), sem token em URL, remote, config persistido ou argumentos.
+- `open_pr` publica branch + abre/atualiza PR + check run inicial; `tick`
+  publica novos heads e mantem o check run da CI; `review_pr` espelha comentario;
+  `merge-pr` faz merge pela API com `sha` esperado e sincroniza a base.
+- `sync-repo --github-repo`, `github-sync-pr [--from-remote]` e
+  `github-pr-status` cobrem clone/fetch/push, sync bidirecional e leitura de
+  reviews/checks. Projeto com `github_repo` falha fechado sem credenciais;
+  projeto sem `github_repo` permanece local-only.
+
 ## Validacao (Fase E)
 
 - Deterministica, separada dos agentes e fora do repo do Exodus.
@@ -140,7 +154,7 @@ atualizar PR, checks/status, comentarios, leitura de reviews/aprovacoes e merge.
 ## Ordem de implementacao
 
 - [x] Fase A — repo, orquestrador Rust adaptado, schema e MCP + testes.
-- [ ] Fase B — adaptador GitHub App.
+- [x] Fase B — adaptador GitHub App.
 - [ ] Fase C — model-proxy + sync de catalogo + rule engine.
 - [ ] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
 - [ ] Fase E — validator deterministico + artefatos.

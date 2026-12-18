@@ -9,6 +9,33 @@ pub fn db_err(err: rusqlite::Error) -> OrchestratorError {
     OrchestratorError::new("internal_error", format!("erro de banco: {err}"), 500)
 }
 
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> Result<(), OrchestratorError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(db_err)?;
+    let mut exists = false;
+    for name in rows {
+        if name.map_err(db_err)? == column {
+            exists = true;
+            break;
+        }
+    }
+    drop(stmt);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 pub struct Database {
     pub path: String,
 }
@@ -45,6 +72,14 @@ impl Database {
     pub fn migrate(&self) -> Result<(), OrchestratorError> {
         let conn = self.connect()?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        // Bancos criados em fases anteriores recebem as colunas novas de
+        // estado GitHub sem perder dados (CREATE TABLE IF NOT EXISTS nao
+        // altera tabelas existentes).
+        add_column_if_missing(&conn, "prs", "title", "TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(&conn, "prs", "description", "TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(&conn, "prs", "github_pr_number", "INTEGER")?;
+        add_column_if_missing(&conn, "prs", "github_pr_url", "TEXT")?;
+        add_column_if_missing(&conn, "ci_runs", "github_check_run_id", "INTEGER")?;
         Ok(())
     }
 
