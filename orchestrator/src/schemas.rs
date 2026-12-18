@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
 pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 
-pub const TOOL_NAMES: [&str; 28] = [
+pub const TOOL_NAMES: [&str; 29] = [
     "register_project",
     "list_projects",
     "update_project",
@@ -32,6 +32,7 @@ pub const TOOL_NAMES: [&str; 28] = [
     "list_artifacts",
     "record_decision",
     "list_decisions",
+    "select_model",
 ];
 
 /// Ferramentas extras de leitura do repo, expostas apenas para o papel `pm`
@@ -72,11 +73,46 @@ pub fn tool_description(name: &str) -> &'static str {
         "list_artifacts" => "Lista artefatos do projeto com filtros ticket/pr/validation/kind.",
         "record_decision" => "Registra decisao determinista de modelo/effort (admin).",
         "list_decisions" => "Lista decisoes de modelo registradas no projeto.",
+        "select_model" => "Executa o rule engine deterministico (alias/effort) e registra a decisao (admin/operador ou papel para o proprio papel).",
         "list_files" => "PM (read-only): lista arquivos do repo do projeto.",
         "read_file" => "PM (read-only): le um arquivo do repo do projeto.",
         "search_code" => "PM (read-only): busca texto no repo do projeto.",
         _ => "",
     }
+}
+
+fn model_override_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["alias"],
+        "additionalProperties": false,
+        "properties": {
+            "alias": {"type": "string", "minLength": 1, "maxLength": 64},
+            "effort": {"type": "string", "minLength": 1, "maxLength": 32},
+            "ignore_budget": {"type": "boolean"}
+        }
+    })
+}
+
+/// Politica de override manual de modelo (por papel); o engine deterministico
+/// aplica esse override antes das regras de budget/disponibilidade.
+pub fn model_policy_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "overrides": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "worker": model_override_schema(),
+                    "reviewer": model_override_schema(),
+                    "validator": model_override_schema(),
+                    "pm": model_override_schema()
+                }
+            }
+        }
+    })
 }
 
 /// JSON schema estrito (additionalProperties: false) de cada tool MCP.
@@ -94,7 +130,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},
                 "ticket_ready_mode": {"enum": ["auto", "manual"]},
                 "human_approval_required": {"type": "boolean"},
-                "github_repo": {"type": "string", "maxLength": 200}
+                "github_repo": {"type": "string", "maxLength": 200},
+                "model_policy": model_policy_schema()
             }
         }),
         "list_projects" => json!({
@@ -113,7 +150,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},
                 "ticket_ready_mode": {"enum": ["auto", "manual"]},
                 "human_approval_required": {"type": "boolean"},
-                "github_repo": {"type": "string", "maxLength": 200}
+                "github_repo": {"type": "string", "maxLength": 200},
+                "model_policy": model_policy_schema()
             }
         }),
         "create_ticket" => json!({
@@ -478,6 +516,30 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "ticket_id": {"type": "string"},
                 "role": {"type": "string"},
                 "stage": {"type": "string"}
+            }
+        }),
+        "select_model" => json!({
+            "type": "object",
+            "required": ["project_id", "role"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "role": {"enum": ["worker", "reviewer", "validator", "pm"]},
+                "stage": {"type": "string", "maxLength": 64},
+                "ticket_id": {"type": "string", "maxLength": 64},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "difficulty": {"enum": ["easy", "normal", "hard"]},
+                "attempts": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "failures": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "diff_lines": {"type": "integer", "minimum": 0, "maximum": 100000000},
+                "diff_files": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "areas": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                },
+                "visual_validation": {"type": "boolean"},
+                "manual_override": {"type": "string", "minLength": 1, "maxLength": 160}
             }
         }),
         _ => return None,

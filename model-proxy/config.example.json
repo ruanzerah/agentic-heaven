@@ -1,0 +1,62 @@
+{
+  "providers": [
+    {
+      "id": "provider-a",
+      "name": "Provider A (exemplo chat-completions)",
+      "base_url": "https://api.provider-a.example/v1",
+      "wire": "chat",
+      "api_key_env": "PROVIDER_A_API_KEY",
+      "rate_limit_rpm": 20,
+      "max_concurrent": 1
+    },
+    {
+      "id": "provider-b",
+      "name": "Provider B (exemplo responses-only)",
+      "base_url": "https://api.provider-b.example/v1",
+      "wire": "responses",
+      "api_key_env": "PROVIDER_B_API_KEY",
+      "rate_limit_rpm": 20,
+      "max_concurrent": 1
+    },
+    {
+      "id": "provider-c",
+      "name": "Provider C (fallback barato)",
+      "base_url": "https://api.provider-c.example/v1",
+      "wire": "chat",
+      "api_key_env": "PROVIDER_C_API_KEY",
+      "rate_limit_rpm": 60,
+      "max_concurrent": 2
+    }
+  ],
+  "aliases": {
+    "planner": [
+      { "provider": "provider-b", "model": "modelo-forte", "effort": "high" },
+      { "provider": "provider-a", "model": "modelo-forte", "effort": "high" }
+    ],
+    "worker-fast": [
+      { "provider": "provider-c", "model": "modelo-barato", "effort": "low" }
+    ],
+    "worker-standard": [
+      { "provider": "provider-a", "model": "modelo-padrao", "effort": "medium" },
+      { "provider": "provider-c", "model": "modelo-barato", "effort": "medium" }
+    ],
+    "worker-deep": [
+      { "provider": "provider-b", "model": "modelo-forte", "effort": "high" },
+      { "provider": "provider-a", "model": "modelo-padrao", "effort": "high" }
+    ],
+    "reviewer": [
+      { "provider": "provider-b", "model": "modelo-revisor", "effort": "high" },
+      { "provider": "provider-a", "model": "modelo-padrao", "effort": "high" }
+    ],
+    "reviewer-deep": [
+      { "provider": "provider-b", "model": "modelo-forte", "effort": "high" },
+      { "provider": "provider-a", "model": "modelo-forte", "effort": "high" }
+    ],
+    "validator": [
+      { "provider": "provider-c", "model": "modelo-barato", "effort": "low" }
+    ],
+    "budget": [
+      { "provider": "provider-c", "model": "modelo-barato", "effort": "low" }
+    ]
+  }
+}

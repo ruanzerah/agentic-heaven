@@ -1,0 +1,767 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  createModelProxy,
+  createRateLimiter,
+  validateBaseUrl,
+  normalizeAlias,
+} = require('../server');
+
+function startServer(handler) {
+  return new Promise((resolve) => {
+    const calls = [];
+    const server = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try {
+        json = raw ? JSON.parse(raw) : null;
+      } catch {
+        json = null;
+      }
+      const call = { method: req.method, url: req.url, headers: req.headers, raw, json };
+      calls.push(call);
+      try {
+        await handler(req, res, call, calls);
+      } catch (error) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: String((error && error.message) || error) }));
+      }
+    });
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        server,
+        calls,
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+async function startProxy(options = {}) {
+  const dataDir = options.dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-test-'));
+  const ownsDir = !options.dataDir;
+  const proxy = createModelProxy({
+    allowInsecure: true,
+    syncSecs: 0,
+    retryBaseMs: 2,
+    env: {},
+    ...options,
+    dataDir,
+  });
+  await new Promise((resolve) => proxy.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${proxy.server.address().port}`;
+  return {
+    proxy,
+    base,
+    dataDir,
+    close: async () => {
+      await proxy.close();
+      proxy.server.closeAllConnections?.();
+      if (ownsDir) fs.rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function jsonRequest(url, { method = 'GET', token, body } = {}) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { status: response.status, headers: response.headers, text, json };
+}
+
+function sendChatOk(res, content = 'ok', usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, extra = {}) {
+  const payload = {
+    id: 'chatcmpl-test',
+    object: 'chat.completion',
+    created: 1700000000,
+    model: 'upstream-model',
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', content, ...extra },
+        finish_reason: extra.tool_calls ? 'tool_calls' : 'stop',
+      },
+    ],
+    usage,
+  };
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(payload));
+}
+
+function responsesSse(res) {
+  const events = [
+    { type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } },
+    { type: 'response.output_text.delta', delta: 'hello ' },
+    { type: 'response.output_text.delta', delta: 'world' },
+    {
+      type: 'response.output_item.added',
+      item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'run', arguments: '' },
+    },
+    { type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: '{"x":1}' },
+    {
+      type: 'response.output_item.done',
+      item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'run', arguments: '{"x":1}' },
+    },
+    {
+      type: 'response.completed',
+      response: {
+        id: 'resp_1',
+        status: 'completed',
+        output: [],
+        usage: { input_tokens: 12, output_tokens: 7, total_tokens: 19 },
+      },
+    },
+  ];
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  for (const event of events) {
+    res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  }
+  res.end('data: [DONE]\n\n');
+}
+
+function parseSse(text) {
+  return text
+    .split('\n\n')
+    .map((chunk) => chunk.trim())
+    .filter(Boolean)
+    .map((chunk) => {
+      const dataLines = chunk
+        .split('\n')
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim());
+      if (!dataLines.length) return null;
+      const data = dataLines.join('\n');
+      if (data === '[DONE]') return { done: true };
+      return JSON.parse(data);
+    })
+    .filter(Boolean);
+}
+
+test('validacao de providers/aliases e segredos nunca expostos', async () => {
+  assert.throws(() => validateBaseUrl('http://insecure.example/v1', false));
+  assert.throws(() => validateBaseUrl('ftp://example.com/v1', false));
+  assert.throws(() => validateBaseUrl('https://user:pass@example.com/v1', false));
+  assert.equal(validateBaseUrl('https://api.example.com/v1/', false), 'https://api.example.com/v1');
+  assert.throws(() => normalizeAlias({ targets: [] }));
+
+  const upstream = await startServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [] }));
+  });
+  const proxy = await startProxy({
+    adminToken: 'admin-secret',
+    env: { TEST_CHAT_KEY: 'super-secret-key' },
+    config: {
+      providers: [
+        {
+          id: 'chat',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'TEST_CHAT_KEY',
+        },
+      ],
+      aliases: {
+        'worker-fast': [{ provider: 'chat', model: 'm1', effort: 'low' }],
+      },
+    },
+  });
+  try {
+    const health = await jsonRequest(`${proxy.base}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.json.status, 'ok');
+
+    const unauth = await jsonRequest(`${proxy.base}/admin/status`);
+    assert.equal(unauth.status, 401);
+    const wrong = await jsonRequest(`${proxy.base}/admin/status`, { token: 'wrong' });
+    assert.equal(wrong.status, 401);
+
+    const status = await jsonRequest(`${proxy.base}/admin/status`, { token: 'admin-secret' });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.providers[0].key_configured, true);
+    assert.equal(status.json.aliases['worker-fast'].available, true);
+    assert.equal(JSON.stringify(status.json).includes('super-secret-key'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(status.json.providers[0], 'api_key'), false);
+
+    const created = await jsonRequest(`${proxy.base}/admin/providers`, {
+      method: 'POST',
+      token: 'admin-secret',
+      body: {
+        id: 'extra',
+        base_url: 'https://api.example.com/v1',
+        api_key: 'sk-extra-secret',
+        wire: 'chat',
+        rate_limit_rpm: 20,
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.provider.key_configured, true);
+    assert.equal(JSON.stringify(created.json).includes('sk-extra-secret'), false);
+
+    const listed = await jsonRequest(`${proxy.base}/admin/providers`, { token: 'admin-secret' });
+    assert.equal(listed.json.providers.length, 2);
+    assert.equal(JSON.stringify(listed.json).includes('sk-extra-secret'), false);
+
+    const invalid = await jsonRequest(`${proxy.base}/admin/providers`, {
+      method: 'POST',
+      token: 'admin-secret',
+      body: { id: 'bad', base_url: 'ftp://nope/v1' },
+    });
+    assert.equal(invalid.status, 400);
+
+    const alias = await jsonRequest(`${proxy.base}/admin/aliases`, {
+      method: 'POST',
+      token: 'admin-secret',
+      body: { name: 'extra-alias', targets: ['extra/gpt-x'] },
+    });
+    assert.equal(alias.status, 201);
+    assert.equal(alias.json.alias.targets[0].provider, 'extra');
+
+    const conflict = await jsonRequest(`${proxy.base}/admin/providers/extra`, {
+      method: 'DELETE',
+      token: 'admin-secret',
+    });
+    assert.equal(conflict.status, 409);
+
+    const deleteAlias = await jsonRequest(`${proxy.base}/admin/aliases/extra-alias`, {
+      method: 'DELETE',
+      token: 'admin-secret',
+    });
+    assert.equal(deleteAlias.status, 200);
+    const deleteProvider = await jsonRequest(`${proxy.base}/admin/providers/extra`, {
+      method: 'DELETE',
+      token: 'admin-secret',
+    });
+    assert.equal(deleteProvider.status, 200);
+
+    const providersFile = path.join(proxy.dataDir, 'providers.json');
+    assert.equal(fs.statSync(providersFile).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(providersFile, 'utf8').includes('super-secret-key'), false);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+
+  const noAdmin = await startProxy({ config: { providers: [], aliases: {} } });
+  try {
+    const disabled = await jsonRequest(`${noAdmin.base}/admin/status`, { token: 'any' });
+    assert.equal(disabled.status, 503);
+  } finally {
+    await noAdmin.close();
+  }
+});
+
+test('estado de providers/aliases persiste entre reinicios', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-persist-'));
+  const config = {
+    providers: [
+      { id: 'p1', base_url: 'https://api.example.com/v1', api_key_env: 'P1_KEY', wire: 'chat' },
+    ],
+    aliases: { a1: [{ provider: 'p1', model: 'model-1', effort: 'medium' }] },
+  };
+  const first = await startProxy({ dataDir, env: { P1_KEY: 'k' }, config, adminToken: 'adm' });
+  try {
+    const alias = await jsonRequest(`${first.base}/admin/aliases`, {
+      method: 'POST',
+      token: 'adm',
+      body: { name: 'a2', targets: ['p1/model-2'] },
+    });
+    assert.equal(alias.status, 201);
+  } finally {
+    await first.close();
+  }
+  const second = await startProxy({ dataDir, env: { P1_KEY: 'k' }, adminToken: 'adm' });
+  try {
+    const status = await jsonRequest(`${second.base}/admin/status`, { token: 'adm' });
+    assert.equal(status.json.providers.length, 1);
+    assert.ok(status.json.aliases.a1);
+    assert.ok(status.json.aliases.a2);
+  } finally {
+    await second.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em falha', async () => {
+  let fail = false;
+  const upstream = await startServer((req, res) => {
+    if (req.url !== '/v1/models') {
+      res.writeHead(404).end();
+      return;
+    }
+    if (fail) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'indisponivel' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        data: [
+          {
+            id: 'm-cheap',
+            name: 'Cheap Model',
+            context_window: 128000,
+            max_output_tokens: 8192,
+            supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
+            pricing: { input_per_million: 0.1, output_per_million: 0.2 },
+          },
+          { id: 'm-big', context_length: 200000 },
+        ],
+      }),
+    );
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { CAT_KEY: 'cat-secret' },
+    config: {
+      providers: [
+        { id: 'cat', base_url: `${upstream.url}/v1`, wire: 'chat', api_key_env: 'CAT_KEY' },
+      ],
+      aliases: { 'worker-fast': ['cat/m-cheap'] },
+    },
+  });
+  try {
+    const sync = await jsonRequest(`${proxy.base}/admin/sync-catalog`, {
+      method: 'POST',
+      token: 'adm',
+    });
+    assert.equal(sync.status, 200);
+    assert.equal(sync.json.providers.cat.ok, true);
+    assert.equal(sync.json.providers.cat.model_count, 2);
+
+    const models = await jsonRequest(`${proxy.base}/v1/models`);
+    assert.equal(models.status, 200);
+    const alias = models.json.data.find((m) => m.id === 'worker-fast');
+    assert.equal(alias.type, 'alias');
+    const cheap = models.json.data.find((m) => m.id === 'cat/m-cheap');
+    assert.ok(cheap);
+    assert.equal(cheap.context_window, 128000);
+    assert.deepEqual(cheap.reasoning_efforts, ['low', 'high']);
+    assert.deepEqual(cheap.pricing, { input_per_million: 0.1, output_per_million: 0.2 });
+    const big = models.json.data.find((m) => m.id === 'cat/m-big');
+    assert.equal(big.context_window, 200000);
+
+    fail = true;
+    const failedSync = await jsonRequest(`${proxy.base}/admin/sync-catalog`, {
+      method: 'POST',
+      token: 'adm',
+    });
+    assert.equal(failedSync.status, 200);
+    assert.equal(failedSync.json.providers.cat.ok, false);
+    const catalog = await jsonRequest(`${proxy.base}/admin/catalog`, { token: 'adm' });
+    assert.equal(catalog.json.providers.cat.ok, false);
+    assert.ok(catalog.json.providers.cat.error);
+    assert.ok(catalog.json.models.some((m) => m.id === 'm-cheap'));
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', async () => {
+  const cheap = await startServer((req, res) => sendChatOk(res, 'from cheap'));
+  const bad = await startServer((req, res) => {
+    res.writeHead(403, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'forbidden' } }));
+  });
+  let retryHits = 0;
+  const retry = await startServer((req, res) => {
+    retryHits += 1;
+    if (retryHits === 1) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'temporario' }));
+      return;
+    }
+    sendChatOk(res, 'after retry');
+  });
+
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { CHEAP_KEY: 'cheap-key', BAD_KEY: 'bad-key', RETRY_KEY: 'retry-key' },
+    config: {
+      providers: [
+        { id: 'cheap', base_url: `${cheap.url}/v1`, wire: 'chat', api_key_env: 'CHEAP_KEY' },
+        { id: 'bad', base_url: `${bad.url}/v1`, wire: 'chat', api_key_env: 'BAD_KEY' },
+        { id: 'retry', base_url: `${retry.url}/v1`, wire: 'chat', api_key_env: 'RETRY_KEY' },
+      ],
+      aliases: {
+        'worker-fast': [{ provider: 'cheap', model: 'cheap-model', effort: 'low' }],
+        'worker-standard': [
+          'bad/denied',
+          { provider: 'cheap', model: 'improved-model', effort: 'medium' },
+        ],
+        'retry-alias': ['retry/flaky'],
+        budget: ['cheap/cheap-model'],
+      },
+    },
+  });
+  try {
+    const first = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: {
+        model: 'worker-fast',
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'hi' },
+        ],
+      },
+    });
+    assert.equal(first.status, 200);
+    assert.equal(first.json.choices[0].message.content, 'from cheap');
+    assert.equal(JSON.stringify(first.json).includes('cheap-key'), false);
+    const cheapCall = cheap.calls.at(-1);
+    assert.equal(cheapCall.url, '/v1/chat/completions');
+    assert.equal(cheapCall.headers.authorization, 'Bearer cheap-key');
+    assert.equal(cheapCall.json.model, 'cheap-model');
+    assert.equal(cheapCall.json.reasoning_effort, 'low');
+    assert.equal(cheapCall.json.messages[0].content, 'sys');
+
+    const fallback = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'worker-standard', messages: [{ role: 'user', content: 'fallback?' }] },
+    });
+    assert.equal(fallback.status, 200);
+    assert.equal(fallback.json.choices[0].message.content, 'from cheap');
+    const badChatCalls = bad.calls.filter((c) => c.url === '/v1/chat/completions');
+    assert.equal(badChatCalls.length, 1);
+    assert.equal(badChatCalls[0].json.model, 'denied');
+    assert.equal(cheap.calls.at(-1).json.model, 'improved-model');
+    assert.equal(cheap.calls.at(-1).json.reasoning_effort, 'medium');
+
+    const retried = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'retry-alias', messages: [{ role: 'user', content: 'retry' }] },
+    });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.json.choices[0].message.content, 'after retry');
+    assert.equal(retryHits, 2);
+    assert.equal(retry.calls.at(-1).json.model, 'flaky');
+
+    const missing = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'nao-existe', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(missing.status, 404);
+
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.json.requests, 3);
+    assert.equal(usage.json.input_tokens, 30);
+    assert.equal(usage.json.output_tokens, 15);
+    assert.equal(usage.json.by_alias['worker-fast'].requests, 1);
+    assert.equal(usage.json.by_alias['worker-standard'].requests, 1);
+    assert.equal(usage.json.by_alias['retry-alias'].requests, 1);
+    assert.equal(usage.json.by_provider.cheap.requests, 2);
+    assert.equal(usage.json.by_provider.retry.requests, 1);
+    assert.equal(usage.json.by_provider.bad, undefined);
+  } finally {
+    await proxy.close();
+    await Promise.all([cheap.close(), bad.close(), retry.close()]);
+  }
+});
+
+test('provider responses-only: chat vira responses (non-stream e stream) com tools', async () => {
+  const upstream = await startServer((req, res, call) => {
+    assert.equal(req.url, '/v1/responses');
+    assert.equal(call.headers.authorization, 'Bearer resp-key');
+    assert.equal(call.json.model, 'resp-model');
+    assert.equal(call.json.instructions, 'Be terse');
+    assert.equal(call.json.reasoning.effort, 'high');
+    assert.equal(call.json.stream, true);
+    assert.equal(call.json.tools[0].type, 'function');
+    assert.equal(call.json.tools[0].name, 'run');
+    assert.equal(call.json.tool_choice.name, 'run');
+    responsesSse(res);
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { RESP_KEY: 'resp-key' },
+    config: {
+      providers: [
+        { id: 'resp', base_url: `${upstream.url}/v1`, wire: 'responses', api_key_env: 'RESP_KEY' },
+      ],
+      aliases: {
+        'worker-deep': [{ provider: 'resp', model: 'resp-model', effort: 'high' }],
+      },
+    },
+  });
+  try {
+    const body = {
+      model: 'worker-deep',
+      messages: [
+        { role: 'system', content: 'Be terse' },
+        { role: 'user', content: 'use tool' },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: { name: 'run', description: 'run', parameters: { type: 'object' } },
+        },
+      ],
+      tool_choice: { type: 'function', function: { name: 'run' } },
+    };
+    const collected = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body,
+    });
+    assert.equal(collected.status, 200);
+    assert.equal(collected.json.choices[0].message.content, 'hello world');
+    assert.equal(collected.json.choices[0].message.tool_calls[0].function.name, 'run');
+    assert.equal(collected.json.choices[0].message.tool_calls[0].function.arguments, '{"x":1}');
+    assert.equal(collected.json.choices[0].finish_reason, 'tool_calls');
+    assert.equal(collected.json.usage.prompt_tokens, 12);
+    assert.equal(collected.json.usage.completion_tokens, 7);
+
+    const streamed = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { ...body, stream: true },
+    });
+    assert.equal(streamed.status, 200);
+    const events = parseSse(streamed.text).filter((e) => !e.done);
+    const text = events
+      .map((e) => e.choices?.[0]?.delta?.content || '')
+      .join('');
+    assert.equal(text, 'hello world');
+    const toolChunks = events.filter((e) => e.choices?.[0]?.delta?.tool_calls);
+    assert.ok(toolChunks.some((e) => e.choices[0].delta.tool_calls[0].function.name === 'run'));
+    assert.ok(
+      toolChunks.some(
+        (e) => e.choices[0].delta.tool_calls[0].function.arguments === '{"x":1}',
+      ),
+    );
+    const final = events.at(-1);
+    assert.equal(final.choices[0].finish_reason, 'tool_calls');
+    assert.equal(final.usage.completion_tokens, 7);
+    assert.ok(streamed.text.includes('data: [DONE]'));
+
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.json.requests, 2);
+    assert.equal(usage.json.input_tokens, 24);
+    assert.equal(usage.json.output_tokens, 14);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('provider chat-only: cliente /v1/responses recebe resposta convertida', async () => {
+  const upstream = await startServer((req, res, call) => {
+    assert.equal(req.url, '/v1/chat/completions');
+    assert.equal(call.json.model, 'chat-model');
+    assert.equal(call.json.reasoning_effort, 'medium');
+    assert.equal(call.json.messages[0].role, 'system');
+    assert.equal(call.json.messages[0].content, 'sys');
+    assert.equal(call.json.messages[1].content, 'hello');
+    assert.equal(call.json.tools[0].function.name, 'do');
+    sendChatOk(
+      res,
+      'answer',
+      { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
+      {
+        tool_calls: [
+          { id: 'call_x', type: 'function', function: { name: 'do', arguments: '{"a":2}' } },
+        ],
+      },
+    );
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { CHAT_KEY: 'chat-key' },
+    config: {
+      providers: [
+        { id: 'chatonly', base_url: `${upstream.url}/v1`, wire: 'chat', api_key_env: 'CHAT_KEY' },
+      ],
+      aliases: { planner: [{ provider: 'chatonly', model: 'chat-model' }] },
+    },
+  });
+  try {
+    const request = {
+      model: 'planner',
+      instructions: 'sys',
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+      tools: [{ type: 'function', name: 'do', description: '', parameters: { type: 'object' } }],
+      reasoning: { effort: 'medium' },
+    };
+    const response = await jsonRequest(`${proxy.base}/v1/responses`, {
+      method: 'POST',
+      body: request,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.object, 'response');
+    assert.equal(response.json.status, 'completed');
+    const message = response.json.output.find((item) => item.type === 'message');
+    assert.equal(message.content[0].text, 'answer');
+    const toolCall = response.json.output.find((item) => item.type === 'function_call');
+    assert.equal(toolCall.name, 'do');
+    assert.equal(toolCall.arguments, '{"a":2}');
+    assert.equal(toolCall.call_id, 'call_x');
+    assert.equal(response.json.usage.input_tokens, 9);
+    assert.equal(response.json.usage.output_tokens, 4);
+
+    const streamed = await jsonRequest(`${proxy.base}/v1/responses`, {
+      method: 'POST',
+      body: { ...request, stream: true },
+    });
+    assert.equal(streamed.status, 200);
+    assert.ok(streamed.text.includes('event: response.created'));
+    assert.ok(streamed.text.includes('response.output_text.delta'));
+    assert.ok(streamed.text.includes('event: response.completed'));
+    const completed = parseSse(streamed.text)
+      .filter((e) => e.type === 'response.completed')
+      .at(-1);
+    assert.equal(completed.response.status, 'completed');
+    assert.equal(completed.response.usage.input_tokens, 9);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('budget esgotado bloqueia aliases caros e libera alias de downgrade', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: 'expensive',
+              pricing: { input_per_million: 1000000, output_per_million: 1000000 },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    sendChatOk(res, 'ok', { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 1,
+    budgetAlias: 'budget',
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        { id: 'p', base_url: `${upstream.url}/v1`, wire: 'chat', api_key_env: 'KEY' },
+      ],
+      aliases: {
+        'worker-fast': ['p/expensive'],
+        budget: ['p/expensive'],
+      },
+    },
+  });
+  try {
+    await jsonRequest(`${proxy.base}/admin/sync-catalog`, { method: 'POST', token: 'adm' });
+    const first = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'worker-fast', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(first.status, 200);
+
+    const blocked = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'worker-fast', messages: [{ role: 'user', content: 'y' }] },
+    });
+    assert.equal(blocked.status, 402);
+    assert.equal(blocked.json.error.type, 'budget_exhausted');
+
+    const downgraded = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'budget', messages: [{ role: 'user', content: 'z' }] },
+    });
+    assert.equal(downgraded.status, 200);
+    const chatCalls = upstream.calls.filter((c) => c.url === '/v1/chat/completions');
+    assert.equal(chatCalls.length, 2);
+
+    const status = await jsonRequest(`${proxy.base}/admin/status`, { token: 'adm' });
+    assert.equal(status.json.budget.exhausted, true);
+    assert.equal(status.json.budget.alias, 'budget');
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar o mesmo provider', async () => {
+  const badjson = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('nao-e-json');
+  });
+  const good = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    sendChatOk(res, 'from fallback');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { BAD_KEY: 'bad-key', GOOD_KEY: 'good-key' },
+    config: {
+      providers: [
+        { id: 'badjson', base_url: `${badjson.url}/v1`, wire: 'chat', api_key_env: 'BAD_KEY' },
+        { id: 'good', base_url: `${good.url}/v1`, wire: 'chat', api_key_env: 'GOOD_KEY' },
+      ],
+      aliases: { 'worker-standard': ['badjson/broken', 'good/ok'] },
+    },
+  });
+  try {
+    const response = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'worker-standard', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.choices[0].message.content, 'from fallback');
+    const brokenCalls = badjson.calls.filter((c) => c.url === '/v1/chat/completions');
+    assert.equal(brokenCalls.length, 1);
+  } finally {
+    await proxy.close();
+    await Promise.all([badjson.close(), good.close()]);
+  }
+});
+
+test('rate limiter serializa chamadas respeitando o intervalo', async () => {
+  const limiter = createRateLimiter(600, 2);
+  const stamps = [];
+  const task = (id) =>
+    limiter(async () => {
+      stamps.push({ id, at: Date.now() });
+    });
+  await Promise.all([task(1), task(2)]);
+  assert.equal(stamps.length, 2);
+  assert.equal(stamps[0].id, 1);
+  assert.equal(stamps[1].id, 2);
+  assert.ok(stamps[1].at - stamps[0].at >= 80, `intervalo curto demais: ${stamps[1].at - stamps[0].at}ms`);
+
+  const unlimited = createRateLimiter(0);
+  const start = Date.now();
+  await Promise.all([unlimited(() => {}), unlimited(() => {})]);
+  assert.ok(Date.now() - start < 50);
+});

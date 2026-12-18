@@ -31,3 +31,16 @@ jobs:
           workspaces: orchestrator
       - run: cargo test --locked
       - run: cargo build --release --locked
+
+  model-proxy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: model-proxy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --check server.js && node --check translate.js
+      - run: npm test

@@ -5,18 +5,22 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fases A e B concluidas** (control plane Rust + SQLite + MCP + schema de
-> leases, aprovacoes, validacoes, artefatos e decisoes; adaptador GitHub App com
-> clone/fetch/push via installation token, PR, checks, comentarios/reviews, sync e
-> merge). Aprovacao humana de PR e o padrao; `--no-human-approval-required` desliga
-> so para dev/testes. As proximas fases estao em [`docs/blueprint.md`](docs/blueprint.md).
+> Status: **Fases A, B e C concluidas** (control plane Rust + SQLite + MCP +
+> schema de leases, aprovacoes, validacoes, artefatos e decisoes; adaptador
+> GitHub App com clone/fetch/push via installation token, PR, checks,
+> comentarios/reviews, sync e merge; model-proxy em container separado com
+> aliases/fallback/rate-limit/budget/catalogo e rule engine deterministico de
+> modelo/effort registrado em `decisions`). Aprovacao humana de PR e o padrao;
+> `--no-human-approval-required` desliga so para dev/testes. As proximas fases
+> estao em [`docs/blueprint.md`](docs/blueprint.md).
 
 ## Estrutura
 
 ```text
 orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo)
   src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
-  tests/             testes de dominio, MCP, CLI, workspace/CI e Fase A
+  tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
+model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
 .github/workflows/   CI do proprio repo de infra
@@ -61,8 +65,13 @@ deploy/              compose local, seccomp do sandbox e configuracao de contain
 - **Validacoes e artefatos**: `request_validation`, `record_validation`,
   `list_validations`, `register_artifact`, `list_artifacts` (prints, logs,
   relatorios ligados a ticket/PR/validacao).
-- **Decisoes de modelo**: `record_decision`, `list_decisions` (alias, effort,
-  regra aplicada, politica de contexto, fallback e detalhes).
+- **Decisoes de modelo**: `select_model` executa o rule engine deterministico
+  (alias, effort, regra aplicada, politica de contexto, fallback e detalhes) e
+  persiste em `decisions`; `record_decision`, `list_decisions` continuam
+  disponiveis para decisoes manuais/auditoria. `claim_ticket` seleciona e
+  registra automaticamente a decisao do worker na mesma transacao do claim.
+  `model_policy` no projeto permite overrides persistentes por papel
+  (`overrides.<role> = {alias, effort?, ignore_budget?}`).
 - **Review/CI/merge**: revisao independente, invalidacao por push, conflito via
   `git merge-tree`, CI em copia descartavel com ambiente sanitizado e sandbox
   bubblewrap (sem rede, rootfs read-only, sem `/proc`, `/data`, `/home`, `/root`,
@@ -136,7 +145,65 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   as colunas novas (`prs.title/description/github_pr_number/github_pr_url`,
   `ci_runs.github_check_run_id`) automaticamente em bancos existentes.
 
-### Superficie MCP (28 tools + 3 read-only do PM)
+### Fase C: model-proxy e rule engine
+
+**Model-proxy** (`model-proxy/`, container Node separado):
+
+- Os agentes conhecem apenas `MODEL_PROXY_URL` (ex.: `http://model-proxy:4000/v1`);
+  chaves de provider e token admin ficam somente no container do proxy.
+- Rotas OpenAI-compatible `/v1/chat/completions` e `/v1/responses`, `/v1/models`
+  e `/health`. Providers configurados por `wire` (`chat`, `responses`, `auto`)
+  sao adaptados nos dois sentidos (incluindo streaming SSE e tools); providers
+  `responses-only` recebem traducao automatica.
+- Aliases (`planner`, `worker-fast`, `worker-standard`, `worker-deep`, `reviewer`,
+  `reviewer-deep`, `validator`, `budget`, ou adicionados pelo operador) apontam
+  para uma lista ordenada de targets com fallback, injetam `effort`
+  (`reasoning_effort`/`reasoning.effort`) e suportam override de headers/UA.
+- Rate limit por provider (RPM + concorrencia, fila FIFO), retry no mesmo
+  target para 429/502/503/504 e fallback para o proximo target em erros
+  elegiveis.
+- API admin em `/admin/*` protegida por `MODEL_PROXY_ADMIN_TOKEN`
+  (`/admin/status`, CRUD de providers/aliases, `/admin/sync-catalog`,
+  `/admin/catalog`, `/admin/usage`); providers/aliases persistem no volume em
+  JSON `0600`, chaves nunca aparecem no status.
+- Catalogo sincronizado dos endpoints `/models` dos providers (startup, a cada
+  `MODEL_PROXY_CATALOG_SYNC_SECS` e sob demanda), normalizando contexto,
+  esforcos de reasoning e pricing; falha preserva o ultimo catalogo bom.
+- Uso/custo por alias/provider; com `MODEL_PROXY_BUDGET_USD` esgotado, aliases
+  caros recebem HTTP 402 `budget_exhausted` e apenas o alias
+  `MODEL_PROXY_BUDGET_ALIAS` (default `budget`) continua liberado.
+- Configuracao de seed em `model-proxy/config.example.json`; o compose sobe o
+  servico `model-proxy` com volume proprio e injeta `MODEL_PROXY_ADMIN_URL`/
+  `MODEL_PROXY_ADMIN_TOKEN` apenas no `orchestrator`.
+
+**Rule engine deterministico** (`orchestrator/src/rule_engine.rs`):
+
+- Precedencia: regras base por papel/fatos -> override manual (argumento admin
+  `manual_override` `alias[:effort]` ou politica `model_policy.overrides.<role>`)
+  -> budget esgotado no proxy (downgrade para o alias budget + effort `low`,
+  salvo override com `ignore_budget`) -> disponibilidade no proxy (cadeia de
+  fallback; falha fechado `model_unavailable` HTTP 503 se nenhum alias estiver
+  disponivel).
+- Worker pontua dificuldade (`easy=1`, `normal=2`, `hard=3`) + tentativas/falhas
+  + tamanho do diff (linhas/arquivos) + areas de risco (`server`, `protocol`,
+  `database`, `auth`, `client`, `ci`, ...) + validacao visual: `<=2` ->
+  `worker-fast/low`, `3..4` -> `worker-standard/medium`, `>=5` ->
+  `worker-deep/high`; `attempts>=3` ou `failures>=2` forca
+  `worker-deep/high` (`worker_retry_escalation`).
+- Reviewer parte de `reviewer/high`, sobe para `reviewer-deep/high` em diff
+  complexo/visual/retry/area de risco; validator usa effort `low` (ou `medium`
+  com validacao visual); PM usa `planner/high`; papel desconhecido cai em
+  `worker-standard/medium`.
+- O snapshot de disponibilidade/budget vem de `/admin/status` do proxy usando
+  `MODEL_PROXY_ADMIN_URL`/`MODEL_PROXY_ADMIN_TOKEN` (ou derivado de
+  `MODEL_PROXY_URL`); sem proxy configurado/alcançavel a checagem e registrada
+  como nao verificada e as regras deterministicas seguem. Com proxy
+  configurado, alias ausente/falso e indisponivel.
+- Cada decisao e gravada em `decisions` com regra aplicada, contexto limpo,
+  fallback e metadados do proxy; `select_model` so aceita papel igual ao token
+  (ou admin) e `manual_override` exige token admin.
+
+### Superficie MCP (29 tools + 3 read-only do PM)
 
 Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
 `get_tickets`, `update_ticket_status`, `read_chat`, `post_chat`, `open_pr`,
@@ -144,7 +211,7 @@ Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
 `claim_ticket`, `renew_lease`, `release_lease`, `list_agent_runs`,
 `request_approval`, `list_approvals`, `decide_approval`, `request_validation`,
 `record_validation`, `list_validations`, `register_artifact`, `list_artifacts`,
-`record_decision`, `list_decisions`.
+`record_decision`, `list_decisions`, `select_model`.
 
 Somente papel `pm`: `list_files`, `read_file`, `search_code` (read-only, restritos
 ao `repo_path` do projeto).
@@ -223,8 +290,35 @@ o diretorio ao usuario do host; o compose o monta em `/ci-cgroup` (ajuste
 execucao de CI. Sem cgroup delegado, a CI falha fechada (o servidor MCP sobe,
 mas `run-ci`/`wait_for_ci` retornam erro explicando como configurar).
 
-O compose guarda o SQLite e o workspace em volume nomeado `orchestrator-data`.
-O servico escuta apenas em `127.0.0.1:8765`.
+O compose guarda o SQLite e o workspace no volume `orchestrator-data` e o
+estado do model-proxy em `model-proxy-data`. O `orchestrator` escuta apenas em
+`127.0.0.1:8765` e o `model-proxy` em `127.0.0.1:4000` (rede interna do compose
+na porta 4000). Copie `deploy/.env.example` para `deploy/.env` e defina
+`MODEL_PROXY_ADMIN_TOKEN` (compartilhado entre os servicos), budget opcional e
+as chaves dos providers.
+
+### 6. Model-proxy (API admin e providers)
+
+O seed padrao e `model-proxy/config.example.json` (providers de exemplo com
+`api_key_env`); providers/aliases reais podem ser adicionados ou trocados via
+API admin sem reiniciar (persistidos em `model-proxy-data`):
+
+```bash
+ADMIN_TOKEN=$MODEL_PROXY_ADMIN_TOKEN
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:4000/admin/status
+curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  http://127.0.0.1:4000/admin/providers \
+  -d '{"id":"meu-provider","base_url":"https://api.exemplo.com/v1","wire":"chat","api_key_env":"MEU_PROVIDER_API_KEY"}'
+curl -s -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  http://127.0.0.1:4000/admin/aliases/worker-fast \
+  -d '{"targets":[{"provider":"meu-provider","model":"modelo-barato","effort":"low"}]}'
+curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:4000/admin/sync-catalog
+```
+
+Para consultar o modelo/effort escolhido antes de trabalhar, o agente chama
+`select_model` via MCP (ou simplesmente `claim_ticket`, que ja retorna
+`model_decision`); o operador pode sobrescrever por papel via `update_project`
+(`model_policy`) ou `select_model` com token admin (`manual_override`).
 
 ## CLI administrativo
 
@@ -304,8 +398,6 @@ host:
 
 ## Proximas fases
 
-- **C**: `model-proxy` (gateway + adaptadores) e rule engine local de
-  modelo/effort com log de decisoes.
 - **D**: spike Pi-Bolt + Pi Durable no worker (crash/retomada) e runner completo.
 - **E**: validator deterministico (build, testes Lua, server-side, visual
   Xvfb/XFCE/scrot, smoke) com artefatos.

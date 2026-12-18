@@ -80,6 +80,12 @@ impl Database {
         add_column_if_missing(&conn, "prs", "github_pr_number", "INTEGER")?;
         add_column_if_missing(&conn, "prs", "github_pr_url", "TEXT")?;
         add_column_if_missing(&conn, "ci_runs", "github_check_run_id", "INTEGER")?;
+        add_column_if_missing(
+            &conn,
+            "projects",
+            "model_policy_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
         Ok(())
     }
 

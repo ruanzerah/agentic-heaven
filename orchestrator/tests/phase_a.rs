@@ -976,7 +976,9 @@ fn validations_artifacts_and_model_decisions() {
             }),
         )
         .unwrap();
-    assert_eq!(decision["decision_id"], 1);
+    // O claim_ticket ja registrou a decisao automatica do rule engine
+    // (decision_id 1); as decisoes manuais abaixo continuam a sequencia.
+    assert_eq!(decision["decision_id"], 2);
     assert_eq!(decision["model_alias"], "default");
     assert_eq!(decision["details"]["attempt"], 1);
     f.service
@@ -997,7 +999,8 @@ fn validations_artifacts_and_model_decisions() {
         .service
         .call_tool(&worker, "list_decisions", &json!({"project_id": "proj"}))
         .unwrap();
-    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[0]["rule_applied"], "worker_tier_fast");
     let filtered = f
         .service
         .call_tool(
@@ -1006,8 +1009,9 @@ fn validations_artifacts_and_model_decisions() {
             &json!({"project_id": "proj", "role": "worker", "ticket_id": t1["ticket_id"]}),
         )
         .unwrap();
-    assert_eq!(filtered.as_array().unwrap().len(), 1);
-    assert_eq!(filtered[0]["rule_applied"], "base:difficulty=normal");
+    assert_eq!(filtered.as_array().unwrap().len(), 2);
+    assert_eq!(filtered[0]["rule_applied"], "worker_tier_fast");
+    assert_eq!(filtered[1]["rule_applied"], "base:difficulty=normal");
 
     // Escopo entre projetos continua valendo para as novas tabelas.
     f.register_project("outro", json!({}));

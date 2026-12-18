@@ -1,0 +1,14 @@
+{
+  "name": "exodus-model-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Gateway unico de modelos/providers para os agentes da infraestrutura do Exodus",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js"
+  }
+}

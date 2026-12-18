@@ -35,6 +35,15 @@ services:
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
       GITHUB_WEB_URL: ${GITHUB_WEB_URL:-https://github.com}
+      # Model-proxy (Fase C). O orquestrador so precisa do endpoint admin
+      # para consultar disponibilidade/budget no rule engine; agentes recebem
+      # apenas MODEL_PROXY_URL (sem token admin nem chaves de provider).
+      MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_ADMIN_URL: http://model-proxy:4000/admin/status
+      MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
+    depends_on:
+      model-proxy:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
@@ -51,5 +60,45 @@ services:
       retries: 5
       start_period: 5s
 
+  model-proxy:
+    build:
+      context: ../model-proxy
+    image: exodus-infra/model-proxy:local
+    restart: unless-stopped
+    # Gateway unico de providers/modelos. Escuta na rede interna do compose
+    # (porta 4000) e apenas em 127.0.0.1 no host para administracao local.
+    # Chaves de provider ficam somente aqui (env ou estado 0600 no volume);
+    # workers nunca recebem estas credenciais.
+    environment:
+      MODEL_PROXY_PORT: "4000"
+      MODEL_PROXY_BIND: 0.0.0.0
+      MODEL_PROXY_DATA_DIR: /data
+      MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
+      MODEL_PROXY_CONFIG_FILE: /config/config.json
+      MODEL_PROXY_BUDGET_USD: ${MODEL_PROXY_BUDGET_USD:-0}
+      MODEL_PROXY_BUDGET_ALIAS: ${MODEL_PROXY_BUDGET_ALIAS:-budget}
+      # Exemplo: providers do config.example.json leem estas chaves do env.
+      # Providers adicionados via /admin/providers podem usar api_key_env
+      # (declare aqui/em override do compose) ou api_key (persistida 0600).
+      PROVIDER_A_API_KEY: ${PROVIDER_A_API_KEY:-}
+      PROVIDER_B_API_KEY: ${PROVIDER_B_API_KEY:-}
+      PROVIDER_C_API_KEY: ${PROVIDER_C_API_KEY:-}
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - model-proxy-data:/data
+      # Seed inicial de providers/aliases. Depois do primeiro boot o estado
+      # fica persistido em model-proxy-data (alteracoes via API admin) e o
+      # seed nao e reaplicado. Aponte MODEL_PROXY_CONFIG_FILE para outro JSON
+      # se quiser subir com um seed proprio.
+      - ${MODEL_PROXY_CONFIG_FILE:-../model-proxy/config.example.json}:/config/config.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
 volumes:
   orchestrator-data:
+  model-proxy-data:

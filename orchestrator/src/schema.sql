@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS projects (
   ticket_ready_mode TEXT NOT NULL DEFAULT 'manual' CHECK (ticket_ready_mode IN ('auto','manual')),
   human_approval_required INTEGER NOT NULL DEFAULT 1 CHECK (human_approval_required IN (0,1)),
   github_repo TEXT NOT NULL DEFAULT '',
+  model_policy_json TEXT NOT NULL DEFAULT '{}',
   round INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL,

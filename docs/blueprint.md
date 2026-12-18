@@ -76,16 +76,17 @@ ou credenciais de outros containers.
 ## Model proxy e rule engine (Fase C)
 
 - Gateway unico em container separado; agentes so recebem `MODEL_PROXY_URL`.
-- Hibrido: **LiteLLM** para roteamento/aliases/fallback/budget/usage e
-  **adaptadores estilo `api-proxy.js`** para providers especiais (Responses-only,
-  reescrita de UA/headers, rate-limit serializado, bridges).
-- Sync de catalogo: consulta endpoints de modelos de todos os providers
-  configurados, normaliza metadados/capacidades e persiste; atualiza no startup,
-  mudanca de config, periodo e sob demanda. `/v1/models` e MCP expõem o catalogo.
-- Rule engine local e deterministico no orquestrador escolhe alias + effort por
-  papel, dificuldade, tentativas/falhas, tamanho do diff, area, validacao visual,
-  override manual, disponibilidade e budget. Toda decisao vai para `decisions`
-  via `record_decision`/`list_decisions`.
+- Implementado em `model-proxy/` (Node sem dependencias externas): rotas
+  `/v1/chat/completions` e `/v1/responses`, aliases com fallback/effort,
+  adaptadores chat<->responses (streaming SSE + tools), headers/UA por provider,
+  rate-limit e concorrencia por provider, retry/fallback, API admin com token,
+  sync de catalogo com preservacao do ultimo catalogo bom, uso/custo por
+  alias/provider e budget com bloqueio 402 exceto no alias de downgrade.
+- Rule engine local e deterministico no orquestrador (`rule_engine.rs`) escolhe
+  alias + effort por papel, dificuldade, tentativas/falhas, tamanho do diff,
+  area, validacao visual, override manual/politica do projeto, disponibilidade
+  e budget lidos de `/admin/status`. Toda decisao vai para `decisions` via
+  `select_model`/`claim_ticket` e pode ser consultada com `list_decisions`.
 
 ## GitHub App (Fase B)
 
@@ -155,7 +156,7 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 
 - [x] Fase A — repo, orquestrador Rust adaptado, schema e MCP + testes.
 - [x] Fase B — adaptador GitHub App.
-- [ ] Fase C — model-proxy + sync de catalogo + rule engine.
+- [x] Fase C — model-proxy + sync de catalogo + rule engine.
 - [ ] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
 - [ ] Fase E — validator deterministico + artefatos.
 - [ ] Fase F — reviewer completo + fila de aprovacao + merge queue.

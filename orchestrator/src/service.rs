@@ -1,13 +1,16 @@
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::ci::run_ci;
 use crate::db::{db_err, Database};
 use crate::errors::OrchestratorError;
 use crate::github::{self, GitHubApp};
+use crate::rule_engine::{self, Availability, ManualOverride, RuleDecision, RuleInput};
 use crate::schemas::{validate_tool, ValidationError};
 use crate::util::{dumps, loads, now_plus_secs, now_utc, random_hex, token_hash};
 use crate::workspace::{RemoteAuth, WorkspaceManager};
@@ -36,6 +39,7 @@ fn i(args: &Value, key: &str) -> i64 {
 
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
     let ci_config_json: String = row.get("ci_config_json")?;
+    let model_policy_json: String = row.get("model_policy_json")?;
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
         "repo_path": row.get::<_, String>("repo_path")?,
@@ -45,6 +49,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
         "ticket_ready_mode": row.get::<_, String>("ticket_ready_mode")?,
         "human_approval_required": row.get::<_, i64>("human_approval_required")? != 0,
         "github_repo": row.get::<_, String>("github_repo")?,
+        "model_policy": loads(&model_policy_json, json!({})),
         "round": row.get::<_, i64>("round")?,
         "status": row.get::<_, String>("status")?,
         "created_at": row.get::<_, String>("created_at")?,
@@ -213,6 +218,271 @@ fn row_to_decision(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+fn rule_error(err: rule_engine::RuleError) -> OrchestratorError {
+    let status = if err.code == "model_unavailable" {
+        503
+    } else {
+        400
+    };
+    OrchestratorError::new(&err.code, err.message, status)
+}
+
+fn project_model_override(
+    project: &Value,
+    role: &str,
+) -> Result<Option<ManualOverride>, OrchestratorError> {
+    let normalized = role.trim().to_ascii_lowercase();
+    let policy_role = match normalized.as_str() {
+        "planner" | "brainstormer" => "pm",
+        other => other,
+    };
+    let Some(overrides) = project
+        .get("model_policy")
+        .and_then(|v| v.get("overrides"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    let Some(override_value) = overrides.get(policy_role) else {
+        return Ok(None);
+    };
+    if override_value.is_null() {
+        return Ok(None);
+    }
+    let alias = override_value
+        .get("alias")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if alias.is_empty() {
+        return Ok(None);
+    }
+    let effort = override_value
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty());
+    let spec = match effort {
+        Some(effort) => format!("{alias}:{effort}"),
+        None => alias.to_string(),
+    };
+    let ignore_budget = override_value
+        .get("ignore_budget")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    rule_engine::parse_manual_override(&spec, "project_policy", ignore_budget)
+        .map(Some)
+        .map_err(rule_error)
+}
+
+fn diff_stats(diff: &str) -> (u64, u64) {
+    let mut lines: u64 = 0;
+    let mut files: u64 = 0;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            lines += 1;
+        }
+    }
+    if files == 0 {
+        files = diff
+            .lines()
+            .filter(|line| line.starts_with("+++ ") && *line != "+++ /dev/null")
+            .count() as u64;
+    }
+    (lines, files)
+}
+
+fn push_area(areas: &mut Vec<String>, area: &str) {
+    if !area.is_empty() && !areas.iter().any(|existing| existing == area) {
+        areas.push(area.to_string());
+    }
+}
+
+fn derive_areas(target_files: &[String]) -> Vec<String> {
+    let mut areas: Vec<String> = Vec::new();
+    for raw in target_files {
+        let path = raw.trim().trim_start_matches("./").to_ascii_lowercase();
+        if path.is_empty() {
+            continue;
+        }
+        let normalized = path.replace('.', "-");
+        if let Some(first) = normalized.split('/').next() {
+            if !first.is_empty() && first != ".." && !first.contains('\\') {
+                push_area(&mut areas, first);
+            }
+        }
+        if path.contains("protocol")
+            || path.contains("packet")
+            || path.contains("network")
+            || path.contains("socket")
+        {
+            push_area(&mut areas, "protocol");
+        }
+        if path.contains("schema")
+            || path.contains("database")
+            || path.ends_with(".sql")
+            || path.contains("/db")
+        {
+            push_area(&mut areas, "database");
+        }
+        if path.contains("auth") || path.contains("secret") || path.contains("token") {
+            push_area(&mut areas, "auth");
+        }
+        if path.contains("client")
+            || path.contains("sprite")
+            || path.contains("render")
+            || path.contains("interface")
+            || path.contains("/ui")
+        {
+            push_area(&mut areas, "client");
+        }
+        if path.contains("server") || path.starts_with("src/") {
+            push_area(&mut areas, "server");
+        }
+        if path.contains(".github")
+            || path.contains("/ci")
+            || path.ends_with(".yml")
+            || path.ends_with(".yaml")
+        {
+            push_area(&mut areas, "ci");
+        }
+    }
+    areas.sort();
+    areas.dedup();
+    areas.truncate(20);
+    areas
+}
+
+fn ticket_text_visual(ticket: &Value) -> bool {
+    let mut text = String::new();
+    for key in ["title", "description", "type"] {
+        if let Some(value) = ticket.get(key).and_then(Value::as_str) {
+            text.push(' ');
+            text.push_str(value);
+        }
+    }
+    for key in ["acceptance_criteria", "target_files"] {
+        if let Some(items) = ticket.get(key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(value) = item.as_str() {
+                    text.push(' ');
+                    text.push_str(value);
+                }
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "visual",
+        "screenshot",
+        "scrot",
+        "xvfb",
+        "render",
+        "sprite",
+        "interface",
+        "tela",
+        "pixel",
+        "print",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword))
+}
+
+fn ticket_visual_signals(
+    conn: &Connection,
+    project_id: &str,
+    ticket_id: &str,
+    ticket: &Value,
+) -> Result<bool, OrchestratorError> {
+    if ticket_text_visual(ticket) {
+        return Ok(true);
+    }
+    if ticket_id.is_empty() {
+        return Ok(false);
+    }
+    let validation_visual: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM validations WHERE project_id = ?1 AND ticket_id = ?2 \
+             AND (LOWER(phases_json) LIKE '%visual%' OR LOWER(summary) LIKE '%visual%')",
+            params![project_id, ticket_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if validation_visual > 0 {
+        return Ok(true);
+    }
+    let artifact_visual: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE project_id = ?1 AND ticket_id = ?2 \
+             AND (LOWER(kind) IN ('print','screenshot','visual') OR LOWER(mime) LIKE 'image/%')",
+            params![project_id, ticket_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(artifact_visual > 0)
+}
+
+fn count_ticket_failures(
+    conn: &Connection,
+    project_id: &str,
+    ticket_id: &str,
+) -> Result<u32, OrchestratorError> {
+    if ticket_id.is_empty() {
+        return Ok(0);
+    }
+    let review_failures: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM reviews r JOIN prs p \
+             ON p.project_id = r.project_id AND p.pr_id = r.pr_id \
+             WHERE r.project_id = ?1 AND p.ticket_id = ?2 AND r.decision = 'request_changes'",
+            params![project_id, ticket_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let validation_failures: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM validations WHERE project_id = ?1 AND ticket_id = ?2 AND status = 'fail'",
+            params![project_id, ticket_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    Ok(review_failures.saturating_add(validation_failures).max(0) as u32)
+}
+
+fn latest_pr_for_ticket(
+    conn: &Connection,
+    project_id: &str,
+    ticket_id: &str,
+) -> Result<Option<Value>, OrchestratorError> {
+    if ticket_id.is_empty() {
+        return Ok(None);
+    }
+    let latest: Option<String> = conn
+        .query_row(
+            "SELECT pr_id FROM prs WHERE project_id = ?1 AND ticket_id = ?2 \
+             ORDER BY created_at DESC, pr_id DESC LIMIT 1",
+            params![project_id, ticket_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    match latest {
+        Some(pr_id) => conn
+            .query_row(
+                "SELECT * FROM prs WHERE project_id = ?1 AND pr_id = ?2",
+                params![project_id, pr_id],
+                row_to_pr,
+            )
+            .optional()
+            .map_err(db_err),
+        None => Ok(None),
+    }
+}
+
 fn git_output(repo_path: &str, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
@@ -364,6 +634,193 @@ impl OrchestratorService {
             )
         })?;
         Ok(Some((repo, app)))
+    }
+
+    // ------------------------------------------------- modelos / rule engine
+    fn model_proxy_status_url() -> Option<String> {
+        if let Ok(value) = std::env::var("MODEL_PROXY_ADMIN_URL") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let base = std::env::var("MODEL_PROXY_URL")
+            .ok()?
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if base.is_empty() {
+            return None;
+        }
+        let base = base
+            .strip_suffix("/v1")
+            .unwrap_or(&base)
+            .trim_end_matches('/');
+        Some(format!("{base}/admin/status"))
+    }
+
+    /// Consulta `/admin/status` do model-proxy (best-effort). `None` significa
+    /// que o proxy nao esta configurado ou nao respondeu; o engine entao segue
+    /// apenas com as regras deterministicas. Quando o snapshot e obtido, o
+    /// engine respeita budget e disponibilidade dos aliases (falha fechado se
+    /// nenhum alias estiver disponivel).
+    fn model_proxy_availability(&self) -> (Option<Availability>, Value) {
+        let Some(url) = Self::model_proxy_status_url() else {
+            return (None, json!({"configured": false, "checked": false}));
+        };
+        let token = std::env::var("MODEL_PROXY_ADMIN_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let timeout_ms = std::env::var("ORCHESTRATOR_MODEL_PROXY_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(1500);
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(timeout_ms))
+            .build()
+        {
+            Ok(client) => client,
+            Err(err) => {
+                return (
+                    None,
+                    json!({"configured": true, "checked": false, "error": format!("client: {err}")}),
+                );
+            }
+        };
+        let mut request = client.get(&url).header("accept", "application/json");
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = match request.send() {
+            Ok(response) => response,
+            Err(err) => {
+                return (
+                    None,
+                    json!({"configured": true, "checked": false, "error": format!("request: {err}")}),
+                );
+            }
+        };
+        let status_code = response.status();
+        if !status_code.is_success() {
+            return (
+                None,
+                json!({"configured": true, "checked": false, "error": format!("HTTP {}", status_code.as_u16())}),
+            );
+        }
+        let body: Value = match response.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return (
+                    None,
+                    json!({"configured": true, "checked": false, "error": format!("json: {err}")}),
+                );
+            }
+        };
+        let Some(aliases_obj) = body.get("aliases").and_then(Value::as_object) else {
+            return (
+                None,
+                json!({"configured": true, "checked": false, "error": "resposta sem mapa de aliases"}),
+            );
+        };
+        let mut aliases = BTreeMap::new();
+        for (name, value) in aliases_obj {
+            let available = value
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            aliases.insert(name.clone(), available);
+        }
+        let budget_exhausted = body
+            .pointer("/budget/exhausted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let budget_alias = body
+            .pointer("/budget/alias")
+            .and_then(Value::as_str)
+            .map(|v| v.to_string())
+            .filter(|v| !v.is_empty());
+        let unavailable: Vec<String> = aliases
+            .iter()
+            .filter(|(_, available)| !**available)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let meta = json!({
+            "configured": true,
+            "checked": true,
+            "unavailable_aliases": unavailable,
+            "budget_exhausted": budget_exhausted,
+            "budget_alias": budget_alias,
+        });
+        (
+            Some(Availability {
+                aliases,
+                budget_exhausted,
+                budget_alias,
+            }),
+            meta,
+        )
+    }
+
+    fn insert_model_decision(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        ticket_id: &str,
+        agent_id: &str,
+        role: &str,
+        stage: &str,
+        decision: &RuleDecision,
+        availability_meta: &Value,
+    ) -> Result<Value, OrchestratorError> {
+        let decision_id = self.next_int(conn, "decisions", "decision_id", project_id)?;
+        let now = now_utc();
+        let mut details = decision.details.clone();
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("proxy".to_string(), availability_meta.clone());
+        }
+        conn.execute(
+            "INSERT INTO decisions(project_id, decision_id, ticket_id, agent_id, role, stage, model_alias, effort, rule_applied, context_policy, fallback_alias, details_json, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                project_id,
+                decision_id,
+                ticket_id,
+                agent_id,
+                role,
+                stage,
+                decision.model_alias,
+                decision.effort,
+                decision.rule_applied,
+                decision.context_policy,
+                decision.fallback_alias,
+                dumps(&details),
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        self.audit(
+            conn,
+            project_id,
+            agent_id,
+            "select_model",
+            Some(&decision_id.to_string()),
+            &json!({
+                "ticket_id": ticket_id,
+                "role": role,
+                "stage": stage,
+                "model_alias": decision.model_alias,
+                "effort": decision.effort,
+                "rule_applied": decision.rule_applied,
+            }),
+        )?;
+        conn.query_row(
+            "SELECT * FROM decisions WHERE project_id = ?1 AND decision_id = ?2",
+            params![project_id, decision_id],
+            row_to_decision,
+        )
+        .map_err(db_err)
     }
 
     fn workspace_manager(&self) -> Result<Option<WorkspaceManager>, OrchestratorError> {
@@ -1143,6 +1600,10 @@ impl OrchestratorService {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let github_repo = s(args, "github_repo").to_string();
+        let model_policy = args
+            .get("model_policy")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let now = now_utc();
         self.db.with_tx(|conn| {
             let exists: Option<i64> = conn
@@ -1161,8 +1622,8 @@ impl OrchestratorService {
                 ));
             }
             conn.execute(
-                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, round, status, created_at, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 'active', ?9, ?10)",
+                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, round, status, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'active', ?10, ?11)",
                 params![
                     project_id,
                     repo_path,
@@ -1172,6 +1633,7 @@ impl OrchestratorService {
                     ticket_ready_mode,
                     if human_approval_required { 1i64 } else { 0i64 },
                     github_repo,
+                    dumps(&model_policy),
                     now,
                     now
                 ],
@@ -1209,6 +1671,7 @@ impl OrchestratorService {
             "ticket_ready_mode",
             "human_approval_required",
             "github_repo",
+            "model_policy",
         ] {
             if args.get(key).is_some() {
                 changed.push(key);
@@ -1250,10 +1713,14 @@ impl OrchestratorService {
                 .and_then(Value::as_str)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| current["github_repo"].as_str().unwrap_or("").to_string());
+            let model_policy = args
+                .get("model_policy")
+                .cloned()
+                .unwrap_or_else(|| current["model_policy"].clone());
             conn.execute(
                 "UPDATE projects SET ci_config_json = ?1, smoke_test_cmd = ?2, required_approvals = ?3, \
-                 ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, updated_at = ?7 \
-                 WHERE project_id = ?8",
+                 ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, \
+                 model_policy_json = ?7, updated_at = ?8 WHERE project_id = ?9",
                 params![
                     dumps(&ci_config),
                     smoke_test_cmd,
@@ -1261,6 +1728,7 @@ impl OrchestratorService {
                     ticket_ready_mode,
                     if human_approval_required { 1i64 } else { 0i64 },
                     github_repo,
+                    dumps(&model_policy),
                     now_utc(),
                     project_id
                 ],
@@ -2072,9 +2540,10 @@ impl OrchestratorService {
             .get("durable_task_id")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
+        let (model_availability, model_meta) = self.model_proxy_availability();
 
         self.db.with_tx(|conn| {
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
             let now = now_utc();
 
             // Leases expirados sao abandonados e liberados antes de escolher o proximo ticket.
@@ -2211,6 +2680,42 @@ impl OrchestratorService {
                 .unwrap_or_else(|| format!("{project_id}/{ticket_id}/attempt-{attempt}"));
             let expires_at = now_plus_secs(lease_seconds);
 
+            // Selecao deterministica de modelo/effort registrada em `decisions`
+            // na mesma transacao do claim (se falhar, o ticket nao e reivindicado).
+            let failures = count_ticket_failures(conn, project_id, &ticket_id)?;
+            let latest_diff = latest_pr_for_ticket(conn, project_id, &ticket_id)?
+                .and_then(|pr| pr["diff"].as_str().map(|v| v.to_string()))
+                .unwrap_or_default();
+            let (diff_lines, diff_files) = diff_stats(&latest_diff);
+            let target_files: Vec<String> = ticket["target_files"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let areas = derive_areas(&target_files);
+            let visual_validation = ticket_visual_signals(conn, project_id, &ticket_id, &ticket)?;
+            let manual_override = project_model_override(&project, "worker")?;
+            let rule_input = RuleInput {
+                role: "worker".to_string(),
+                stage: "implement".to_string(),
+                difficulty: ticket["difficulty"].as_str().unwrap_or("normal").to_string(),
+                ticket_type: ticket["type"].as_str().unwrap_or("feature").to_string(),
+                priority: ticket["priority"].as_str().unwrap_or("medium").to_string(),
+                attempts: attempt.max(0) as u32,
+                failures,
+                diff_lines,
+                diff_files,
+                areas,
+                visual_validation,
+                manual_override,
+                availability: model_availability.clone(),
+            };
+            let decision = rule_engine::select(&rule_input).map_err(rule_error)?;
+
             conn.execute(
                 "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
                  WHERE project_id = ?2 AND ticket_id = ?3 AND status = 'running'",
@@ -2258,13 +2763,31 @@ impl OrchestratorService {
                 params![ctx.agent_id, attempt, now, project_id, ticket_id],
             )
             .map_err(db_err)?;
+            let model_decision = self.insert_model_decision(
+                conn,
+                project_id,
+                &ticket_id,
+                &ctx.agent_id,
+                "worker",
+                "implement",
+                &decision,
+                &model_meta,
+            )?;
             self.audit(
                 conn,
                 project_id,
                 &ctx.agent_id,
                 "claim_ticket",
                 Some(&ticket_id),
-                &json!({"run_id": run_id, "attempt": attempt, "durable_task_id": durable_task_id, "expires_at": expires_at}),
+                &json!({
+                    "run_id": run_id,
+                    "attempt": attempt,
+                    "durable_task_id": durable_task_id,
+                    "expires_at": expires_at,
+                    "model_decision_id": model_decision["decision_id"],
+                    "model_alias": model_decision["model_alias"],
+                    "effort": model_decision["effort"],
+                }),
             )?;
             let ticket = self.ticket(conn, project_id, &ticket_id)?;
             let lease = conn
@@ -2281,7 +2804,12 @@ impl OrchestratorService {
                     row_to_run,
                 )
                 .map_err(db_err)?;
-            Ok(json!({"ticket": ticket, "lease": lease, "run": run}))
+            Ok(json!({
+                "ticket": ticket,
+                "lease": lease,
+                "run": run,
+                "model_decision": model_decision,
+            }))
         })
     }
 
@@ -3039,6 +3567,223 @@ impl OrchestratorService {
     }
 
     // ---------------------------------------------------- model decision log
+    pub fn select_model(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("select_model", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        let role = s(args, "role").trim().to_ascii_lowercase();
+        if !ctx.is_admin() {
+            let own_role = match ctx.role.as_str() {
+                "worker" => "worker",
+                "reviewer" => "reviewer",
+                "validator" => "validator",
+                "pm" => "pm",
+                _ => "",
+            };
+            if own_role.is_empty() || own_role != role {
+                return Err(OrchestratorError::new(
+                    "forbidden",
+                    format!(
+                        "token {} so pode selecionar modelo para o proprio papel ({})",
+                        ctx.role,
+                        if own_role.is_empty() {
+                            "sem papel"
+                        } else {
+                            own_role
+                        }
+                    ),
+                    403,
+                ));
+            }
+            if args
+                .get("manual_override")
+                .and_then(Value::as_str)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return Err(OrchestratorError::new(
+                    "forbidden",
+                    "manual_override exige token admin",
+                    403,
+                ));
+            }
+        }
+        let explicit_override = args
+            .get("manual_override")
+            .and_then(Value::as_str)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|spec| rule_engine::parse_manual_override(spec, "request", false))
+            .transpose()
+            .map_err(rule_error)?;
+
+        let (mut input, ticket_id, _pr_id) = self.db.with_conn(|conn| {
+            let project = self.project(conn, project_id)?;
+            let mut ticket_id = s(args, "ticket_id").to_string();
+            let mut pr_id = s(args, "pr_id").to_string();
+            let mut pr_value: Option<Value> = None;
+            if !pr_id.is_empty() {
+                let pr = self.pr(conn, project_id, &pr_id)?;
+                if ticket_id.is_empty() {
+                    ticket_id = pr["ticket_id"].as_str().unwrap_or("").to_string();
+                }
+                pr_value = Some(pr);
+            }
+            let ticket = if !ticket_id.is_empty() {
+                Some(self.ticket(conn, project_id, &ticket_id)?)
+            } else {
+                None
+            };
+            if pr_value.is_none() && !ticket_id.is_empty() {
+                pr_value = latest_pr_for_ticket(conn, project_id, &ticket_id)?;
+                if let Some(pr) = &pr_value {
+                    pr_id = pr["pr_id"].as_str().unwrap_or("").to_string();
+                }
+            }
+            let ticket_attempts = ticket
+                .as_ref()
+                .and_then(|t| t["attempts"].as_i64())
+                .unwrap_or(0)
+                .max(0) as u32;
+            let default_attempts = if role == "worker" && ticket.is_some() {
+                ticket_attempts + 1
+            } else {
+                ticket_attempts
+            };
+            let attempts = args
+                .get("attempts")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(1000) as u32)
+                .unwrap_or(default_attempts);
+            let derived_failures = if ticket_id.is_empty() {
+                0
+            } else {
+                count_ticket_failures(conn, project_id, &ticket_id)?
+            };
+            let failures = args
+                .get("failures")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(1000) as u32)
+                .unwrap_or(derived_failures);
+            let diff = pr_value
+                .as_ref()
+                .and_then(|pr| pr["diff"].as_str())
+                .unwrap_or("");
+            let (derived_lines, derived_files) = diff_stats(diff);
+            let diff_lines = args
+                .get("diff_lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(derived_lines);
+            let diff_files = args
+                .get("diff_files")
+                .and_then(Value::as_u64)
+                .unwrap_or(derived_files);
+            let mut areas: Vec<String> = args
+                .get("areas")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if areas.is_empty() {
+                let target_files: Vec<String> = ticket
+                    .as_ref()
+                    .and_then(|t| t["target_files"].as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                areas = derive_areas(&target_files);
+            }
+            areas.sort();
+            areas.dedup();
+            areas.truncate(50);
+            let visual_validation = match args.get("visual_validation").and_then(Value::as_bool) {
+                Some(value) => value,
+                None => match ticket.as_ref() {
+                    Some(ticket) => ticket_visual_signals(conn, project_id, &ticket_id, ticket)?,
+                    None => false,
+                },
+            };
+            let manual_override = if explicit_override.is_some() {
+                explicit_override.clone()
+            } else {
+                project_model_override(&project, &role)?
+            };
+            let input = RuleInput {
+                role: role.clone(),
+                stage: args
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                difficulty: args
+                    .get("difficulty")
+                    .and_then(Value::as_str)
+                    .map(|v| v.to_string())
+                    .or_else(|| {
+                        ticket
+                            .as_ref()
+                            .and_then(|t| t["difficulty"].as_str().map(|v| v.to_string()))
+                    })
+                    .unwrap_or_else(|| "normal".to_string()),
+                ticket_type: ticket
+                    .as_ref()
+                    .and_then(|t| t["type"].as_str())
+                    .unwrap_or("feature")
+                    .to_string(),
+                priority: ticket
+                    .as_ref()
+                    .and_then(|t| t["priority"].as_str())
+                    .unwrap_or("medium")
+                    .to_string(),
+                attempts,
+                failures,
+                diff_lines,
+                diff_files,
+                areas,
+                visual_validation,
+                manual_override,
+                availability: None,
+            };
+            Ok((input, ticket_id, pr_id))
+        })?;
+        let (availability, availability_meta) = self.model_proxy_availability();
+        input.availability = availability;
+        let decision = rule_engine::select(&input).map_err(rule_error)?;
+        let stage = decision.details["inputs"]["stage"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string();
+        self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
+            self.insert_model_decision(
+                conn,
+                project_id,
+                &ticket_id,
+                &ctx.agent_id,
+                &role,
+                &stage,
+                &decision,
+                &availability_meta,
+            )
+        })
+    }
+
     pub fn record_decision(
         &self,
         args: &Value,
@@ -4699,6 +5444,7 @@ impl OrchestratorService {
             "list_artifacts" => self.list_artifacts(arguments, ctx),
             "record_decision" => self.record_decision(arguments, ctx),
             "list_decisions" => self.list_decisions(arguments, ctx),
+            "select_model" => self.select_model(arguments, ctx),
             "list_files" => self.pm_list_files(arguments, ctx),
             "read_file" => self.pm_read_file(arguments, ctx),
             "search_code" => self.pm_search_code(arguments, ctx),
