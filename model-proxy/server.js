@@ -908,8 +908,7 @@ class UsageTracker {
 // removidos da fila via AbortSignal.
 function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
   const value = Number(rpm);
-  if (!Number.isFinite(value) || value <= 0) return (fn) => Promise.resolve().then(fn);
-  const minInterval = 60000 / value;
+  const minInterval = Number.isFinite(value) && value > 0 ? 60000 / value : 0;
   const concurrency = Number.isFinite(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : Infinity;
   const maxQueue =
     Number.isFinite(Number(limits.maxQueue)) && Number(limits.maxQueue) >= 0
@@ -962,16 +961,20 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
       return;
     }
     active += 1;
-    nextAt = Date.now() + minInterval;
-    Promise.resolve()
-      .then(item.fn)
-      .then(item.resolve, item.reject)
-      .finally(() => {
-        active -= 1;
-        pump();
-      });
+    if (minInterval > 0) nextAt = Date.now() + minInterval;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      active -= 1;
+      pump();
+    };
+    item.grant(release);
   };
-  return (fn, options = {}) =>
+  // acquire() ocupa um slot de concorrencia/RPM e devolve { release }; o slot
+  // fica retido ate o chamador terminar de consumir a resposta upstream
+  // (streaming incluso) e chamar release().
+  const acquire = (options = {}) =>
     new Promise((resolve, reject) => {
       const signal = options.signal || null;
       const bytes = Math.max(0, Number(options.bytes) || 0);
@@ -990,7 +993,14 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
         reject(error);
         return;
       }
-      const item = { fn, resolve, reject, bytes, cancelled: false, signal, onAbort: null };
+      const item = {
+        bytes,
+        cancelled: false,
+        signal,
+        onAbort: null,
+        grant: (release) => resolve({ release }),
+        reject,
+      };
       if (signal) {
         item.onAbort = () => {
           removeQueued(item);
@@ -1004,6 +1014,19 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
       queuedBytes += bytes;
       pump();
     });
+  const limiter = (fn, options = {}) =>
+    acquire(options).then(({ release }) => {
+      let result;
+      try {
+        result = Promise.resolve().then(fn);
+      } catch (error) {
+        release();
+        return Promise.reject(error);
+      }
+      return result.finally(release);
+    });
+  limiter.acquire = acquire;
+  return limiter;
 }
 
 function upstreamRequest({ provider, key, endpoint, bodyBuffer, wantStream, timeoutMs, abortSignal }) {
@@ -1411,6 +1434,13 @@ function createModelProxy(options = {}) {
           upstreamEndpoint = '/chat/completions';
           const chat = { ...body, model: target.model };
           if (target.effort && !chat.reasoning_effort) chat.reasoning_effort = target.effort;
+          if (enforceBudget && chat.stream === true) {
+            // Providers OpenAI-compatible normalmente so enviam usage no
+            // streaming quando include_usage esta habilitado.
+            chat.stream_options = isPlainObject(chat.stream_options)
+              ? { ...chat.stream_options, include_usage: true }
+              : { include_usage: true };
+          }
           upstreamBody = chat;
           mode = body.stream === true ? 'chat-stream' : 'chat-json';
         }
@@ -1450,58 +1480,19 @@ function createModelProxy(options = {}) {
           }
           reservationId = reserved.id;
         }
-        let upstream;
-        let upstreamStarted = false;
+        let slot;
         try {
-          upstream = await limiterFor(provider)(
-            async () => {
-              if (clientDisconnected) {
-                const error = new Error('cliente desconectou antes do envio');
-                error.clientDisconnected = true;
-                throw error;
-              }
-              // Revalida o budget depois da fila do rate limiter: reservas de
-              // chamadas concorrentes/anteriores podem ter esgotado o limite
-              // enquanto esta chamada esperava.
-              if (enforceBudget && !usage.canSendWithinBudget()) {
-                const error = new Error(
-                  `budget do model-proxy esgotado durante a fila (limite ${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
-                );
-                error.budgetExhausted = true;
-                throw error;
-              }
-              upstreamStarted = true;
-              return upstreamRequest({
-                provider,
-                key,
-                endpoint: upstreamEndpoint,
-                bodyBuffer,
-                wantStream: wantStreamUpstream,
-                timeoutMs,
-                abortSignal: clientAbort.signal,
-              });
-            },
-            { bytes: bodyBuffer.length, signal: clientAbort.signal },
-          );
+          slot = await limiterFor(provider).acquire({
+            bytes: bodyBuffer.length,
+            signal: clientAbort.signal,
+          });
         } catch (error) {
           usage.release(reservationId);
-          if ((error && error.clientDisconnected) || clientDisconnected) {
-            // O cliente sumiu: se a requisicao chegou a ser enviada ao provider,
-            // contabiliza a estimativa conservadora da reserva para o budget.
-            if (upstreamStarted) {
-              recordEstimate(provider, target, 499, pricing, budgetEstimate);
-            }
-            return;
-          }
-          if (error && error.budgetExhausted) {
-            apiError(res, 402, error.message, 'budget_exhausted');
-            return;
-          }
+          if ((error && error.clientDisconnected) || clientDisconnected) return;
           if (error && error.queueFull) {
             lastError = `fila do provider ${provider.id} cheia: ${error.message}`;
             lastErrorType = 'queue_full';
             attempted = true;
-            if (hasNext) break;
             break;
           }
           lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
@@ -1513,216 +1504,272 @@ function createModelProxy(options = {}) {
           }
           break;
         }
-        const upstreamRes = upstream.res;
-        const statusCode = upstreamRes.statusCode || 502;
-        if (statusCode >= 200 && statusCode < 300) {
-          const usageParser = createSseUsageParser();
-          const recordAndFinish = (input, output) => {
-            usage.record({
-              alias: resolved.alias,
-              provider: provider.id,
-              model: target.model,
-              input,
-              output,
-              status: statusCode,
-              endpoint,
-              latencyMs: Date.now() - started,
-              pricing,
-            });
+        try {
+          if (clientDisconnected) return;
+          // Revalida o budget depois da fila do rate limiter: reservas de
+          // chamadas concorrentes/anteriores podem ter esgotado o limite
+          // enquanto esta chamada esperava.
+          if (enforceBudget && !usage.canSendWithinBudget()) {
             usage.release(reservationId);
-          };
+            apiError(
+              res,
+              402,
+              `budget do model-proxy esgotado durante a fila (limite ${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
+              'budget_exhausted',
+            );
+            return;
+          }
+          let upstream;
           try {
-            if (mode === 'translate-chat-stream' || mode === 'translate-chat-collect') {
-              const modelName = clientModel || target.model;
-              const responseHeaders = copyResponseHeaders(upstreamRes.headers);
-              if (mode === 'translate-chat-stream') {
+            upstream = await upstreamRequest({
+              provider,
+              key,
+              endpoint: upstreamEndpoint,
+              bodyBuffer,
+              wantStream: wantStreamUpstream,
+              timeoutMs,
+              abortSignal: clientAbort.signal,
+            });
+          } catch (error) {
+            usage.release(reservationId);
+            if ((error && error.clientDisconnected) || clientDisconnected) {
+              // O cliente sumiu: a requisicao chegou a ser iniciada no
+              // provider; contabiliza a estimativa conservadora da reserva.
+              recordEstimate(provider, target, 499, pricing, budgetEstimate);
+              return;
+            }
+            lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
+            lastErrorType = 'proxy_error';
+            attempted = true;
+            if (attempt < maxAttempts) {
+              slot.release();
+              slot = null;
+              await new Promise((r) => setTimeout(r, retryBaseMs * 2 ** (attempt - 1)));
+              continue;
+            }
+            break;
+          }
+          const upstreamRes = upstream.res;
+          const statusCode = upstreamRes.statusCode || 502;
+          if (statusCode >= 200 && statusCode < 300) {
+            const usageParser = createSseUsageParser();
+            const recordAndFinish = (input, output) => {
+              let inTokens = Number(input) || 0;
+              let outTokens = Number(output) || 0;
+              if (enforceBudget) {
+                // Sem dados de uso do provider, cobra a estimativa reservada
+                // para nao liberar budget de uma chamada que pode ter custado.
+                if (inTokens <= 0) inTokens = budgetEstimate.inputTokens;
+                if (outTokens <= 0) outTokens = budgetEstimate.outputTokens;
+              }
+              usage.record({
+                alias: resolved.alias,
+                provider: provider.id,
+                model: target.model,
+                input: inTokens,
+                output: outTokens,
+                status: statusCode,
+                endpoint,
+                latencyMs: Date.now() - started,
+                pricing,
+              });
+              usage.release(reservationId);
+            };
+            try {
+              if (mode === 'translate-chat-stream' || mode === 'translate-chat-collect') {
+                const modelName = clientModel || target.model;
+                const responseHeaders = copyResponseHeaders(upstreamRes.headers);
+                if (mode === 'translate-chat-stream') {
+                  delete responseHeaders['content-length'];
+                  responseHeaders['content-type'] = 'text/event-stream';
+                  res.writeHead(200, responseHeaders);
+                  const transformer = translate.makeSseTransformer(modelName);
+                  let sseBuf = '';
+                  for await (const chunk of upstreamRes) {
+                    usageParser.feed(chunk);
+                    sseBuf += chunk.toString('utf8');
+                    let idx;
+                    while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
+                      const rawEvent = sseBuf.slice(0, idx);
+                      sseBuf = sseBuf.slice(idx + 2);
+                      const dataLines = rawEvent.split('\n').filter((l) => l.startsWith('data:'));
+                      if (!dataLines.length) continue;
+                      const dataStr = dataLines.map((l) => l.slice(5).trim()).join('\n');
+                      if (!dataStr || dataStr === '[DONE]') continue;
+                      let event;
+                      try {
+                        event = JSON.parse(dataStr);
+                      } catch {
+                        continue;
+                      }
+                      const out = transformer.feed(event);
+                      if (out) res.write(out);
+                    }
+                  }
+                  if (!res.writableEnded) res.end();
+                  const u = usageParser.result();
+                  recordAndFinish(u.input, u.output);
+                } else {
+                  const collector = translate.makeCollector(modelName);
+                  let sseBuf = '';
+                  for await (const chunk of upstreamRes) {
+                    usageParser.feed(chunk);
+                    sseBuf += chunk.toString('utf8');
+                    let idx;
+                    while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
+                      const rawEvent = sseBuf.slice(0, idx);
+                      sseBuf = sseBuf.slice(idx + 2);
+                      const dataLines = rawEvent.split('\n').filter((l) => l.startsWith('data:'));
+                      if (!dataLines.length) continue;
+                      const dataStr = dataLines.map((l) => l.slice(5).trim()).join('\n');
+                      if (!dataStr || dataStr === '[DONE]') continue;
+                      let event;
+                      try {
+                        event = JSON.parse(dataStr);
+                      } catch {
+                        continue;
+                      }
+                      collector.feed(event);
+                    }
+                  }
+                  const finished = collector.finish();
+                  const u = usageParser.result();
+                  const chatUsage = finished.usage;
+                  recordAndFinish(
+                    u.input || (chatUsage ? chatUsage.prompt_tokens : 0),
+                    u.output || (chatUsage ? chatUsage.completion_tokens : 0),
+                  );
+                  sendJson(res, 200, finished);
+                }
+              } else if (mode === 'responses-stream' || mode === 'chat-stream') {
+                const responseHeaders = copyResponseHeaders(upstreamRes.headers);
                 delete responseHeaders['content-length'];
-                responseHeaders['content-type'] = 'text/event-stream';
+                if (!responseHeaders['content-type']) {
+                  responseHeaders['content-type'] = 'text/event-stream';
+                }
                 res.writeHead(200, responseHeaders);
-                const transformer = translate.makeSseTransformer(modelName);
-                let sseBuf = '';
                 for await (const chunk of upstreamRes) {
                   usageParser.feed(chunk);
-                  sseBuf += chunk.toString('utf8');
-                  let idx;
-                  while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
-                    const rawEvent = sseBuf.slice(0, idx);
-                    sseBuf = sseBuf.slice(idx + 2);
-                    const dataLines = rawEvent.split('\n').filter((l) => l.startsWith('data:'));
-                    if (!dataLines.length) continue;
-                    const dataStr = dataLines.map((l) => l.slice(5).trim()).join('\n');
-                    if (!dataStr || dataStr === '[DONE]') continue;
-                    let event;
-                    try {
-                      event = JSON.parse(dataStr);
-                    } catch {
-                      continue;
-                    }
-                    const out = transformer.feed(event);
-                    if (out) res.write(out);
-                  }
+                  res.write(chunk);
                 }
                 if (!res.writableEnded) res.end();
                 const u = usageParser.result();
                 recordAndFinish(u.input, u.output);
-              } else {
-                const collector = translate.makeCollector(modelName);
-                let sseBuf = '';
-                for await (const chunk of upstreamRes) {
-                  usageParser.feed(chunk);
-                  sseBuf += chunk.toString('utf8');
-                  let idx;
-                  while ((idx = sseBuf.indexOf('\n\n')) >= 0) {
-                    const rawEvent = sseBuf.slice(0, idx);
-                    sseBuf = sseBuf.slice(idx + 2);
-                    const dataLines = rawEvent.split('\n').filter((l) => l.startsWith('data:'));
-                    if (!dataLines.length) continue;
-                    const dataStr = dataLines.map((l) => l.slice(5).trim()).join('\n');
-                    if (!dataStr || dataStr === '[DONE]') continue;
-                    let event;
-                    try {
-                      event = JSON.parse(dataStr);
-                    } catch {
-                      continue;
-                    }
-                    collector.feed(event);
-                  }
+              } else if (mode === 'responses-json' || mode === 'chat-json') {
+                const buf = await readResponseBody(upstreamRes);
+                const parsed = JSON.parse(buf.toString('utf8') || '{}');
+                const u = normalizeUsage(parsed.usage) || { input: 0, output: 0 };
+                recordAndFinish(u.input, u.output);
+                const responseHeaders = copyResponseHeaders(upstreamRes.headers);
+                responseHeaders['content-length'] = buf.length;
+                if (!responseHeaders['content-type']) responseHeaders['content-type'] = 'application/json';
+                res.writeHead(200, responseHeaders);
+                res.end(buf);
+              } else if (mode === 'reverse-chat-json') {
+                const buf = await readResponseBody(upstreamRes);
+                const chat = JSON.parse(buf.toString('utf8') || '{}');
+                const u = normalizeUsage(chat.usage) || { input: 0, output: 0 };
+                recordAndFinish(u.input, u.output);
+                const response = translate.chatCompletionToResponse(chat, clientModel || target.model);
+                if (body.stream === true) {
+                  const payload = translate.responseToSse(response);
+                  res.writeHead(200, {
+                    'content-type': 'text/event-stream',
+                    'cache-control': 'no-store',
+                  });
+                  res.end(payload);
+                } else {
+                  sendJson(res, 200, response);
                 }
-                const finished = collector.finish();
-                const u = usageParser.result();
-                const chatUsage = finished.usage;
-                recordAndFinish(
-                  u.input || (chatUsage ? chatUsage.prompt_tokens : 0),
-                  u.output || (chatUsage ? chatUsage.completion_tokens : 0),
-                );
-                sendJson(res, 200, finished);
               }
-            } else if (mode === 'responses-stream' || mode === 'chat-stream') {
-              const responseHeaders = copyResponseHeaders(upstreamRes.headers);
-              delete responseHeaders['content-length'];
-              if (!responseHeaders['content-type']) {
-                responseHeaders['content-type'] = 'text/event-stream';
-              }
-              res.writeHead(200, responseHeaders);
-              for await (const chunk of upstreamRes) {
-                usageParser.feed(chunk);
-                res.write(chunk);
-              }
-              if (!res.writableEnded) res.end();
-              const u = usageParser.result();
-              recordAndFinish(u.input, u.output);
-            } else if (mode === 'responses-json' || mode === 'chat-json') {
-              const buf = await readResponseBody(upstreamRes);
-              const parsed = JSON.parse(buf.toString('utf8') || '{}');
-              const u = normalizeUsage(parsed.usage) || { input: 0, output: 0 };
-              recordAndFinish(u.input, u.output);
-              const responseHeaders = copyResponseHeaders(upstreamRes.headers);
-              responseHeaders['content-length'] = buf.length;
-              if (!responseHeaders['content-type']) responseHeaders['content-type'] = 'application/json';
-              res.writeHead(200, responseHeaders);
-              res.end(buf);
-            } else if (mode === 'reverse-chat-json') {
-              const buf = await readResponseBody(upstreamRes);
-              const chat = JSON.parse(buf.toString('utf8') || '{}');
-              const u = normalizeUsage(chat.usage) || { input: 0, output: 0 };
-              recordAndFinish(u.input, u.output);
-              const response = translate.chatCompletionToResponse(chat, clientModel || target.model);
-              if (body.stream === true) {
-                const payload = translate.responseToSse(response);
-                res.writeHead(200, {
-                  'content-type': 'text/event-stream',
-                  'cache-control': 'no-store',
-                });
-                res.end(payload);
-              } else {
-                sendJson(res, 200, response);
-              }
-            }
-          } catch (error) {
-            if (res.headersSent || clientDisconnected) {
-              // Streaming iniciado e interrompido (cliente desconectou ou
-              // provider caiu): o provider pode ter cobrado a entrada e a
-              // geracao parcial. Usa o uso parcial se disponivel; senao
-              // contabiliza a estimativa conservadora da reserva.
+            } catch (error) {
+              // Qualquer falha apos receber 2xx do upstream (inclusive antes
+              // dos headers do cliente, ex. translate-chat-collect) pode ter
+              // consumo cobrado pelo provider; contabiliza uso parcial ou a
+              // estimativa conservadora da reserva.
               const partial = usageParser.result();
               if (partial.input > 0 || partial.output > 0) {
                 recordAndFinish(partial.input, partial.output);
               } else {
                 recordAndFinish(budgetEstimate.inputTokens, budgetEstimate.outputTokens);
               }
+              usage.release(reservationId);
+              if (clientDisconnected) return;
+              if (!res.headersSent) {
+                lastError = `erro ao processar resposta de ${provider.id}: ${error.message || error}`;
+              } else {
+                try {
+                  res.destroy();
+                } catch {}
+                lastError = `stream interrompido de ${provider.id}: ${error.message || error}`;
+              }
+              if (hasNext && !res.headersSent) continue targetLoop;
+              if (!res.headersSent) apiError(res, 502, lastError, 'upstream_error');
+              return;
             }
             usage.release(reservationId);
-            if (clientDisconnected) return;
-            if (!res.headersSent) {
-              lastError = `erro ao processar resposta de ${provider.id}: ${error.message || error}`;
-            } else {
-              try {
-                res.destroy();
-              } catch {}
-              lastError = `stream interrompido de ${provider.id}: ${error.message || error}`;
-            }
-            if (hasNext && !res.headersSent) continue targetLoop;
-            if (!res.headersSent) apiError(res, 502, lastError, 'upstream_error');
             return;
           }
-          usage.release(reservationId);
-          return;
-        }
 
-        // Resposta de erro do upstream: retry no mesmo target ou fallback.
-        attempted = true;
-        let errorBuf;
-        try {
-          errorBuf = await readResponseBody(upstreamRes, 1024 * 1024);
-        } catch {
-          errorBuf = Buffer.alloc(0);
-        }
-        usage.release(reservationId);
-        const errorText = errorBuf.toString('utf8');
-        lastError = `HTTP ${statusCode} de ${provider.id}: ${errorText.slice(0, 300)}`;
-        lastErrorType = 'proxy_error';
-        if (RETRYABLE_SAME_TARGET.has(statusCode) && attempt < maxAttempts) {
-          const retryAfter = Number(upstreamRes.headers['retry-after']);
-          const delay = Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1000, 10000)
-            : retryBaseMs * 2 ** (attempt - 1);
-          await new Promise((r) => setTimeout(r, delay));
-          continue;
-        }
-        if (FALLBACK_STATUSES.has(statusCode) && hasNext) {
-          break;
-        }
-        // Erro final para o cliente (sem expor chave; corpo do upstream e seguro).
-        usage.record({
-          alias: resolved.alias,
-          provider: provider.id,
-          model: target.model,
-          input: 0,
-          output: 0,
-          status: statusCode,
-          endpoint,
-          latencyMs: Date.now() - started,
-          pricing,
-        });
-        if (!res.headersSent) {
-          const headers = copyResponseHeaders(upstreamRes.headers);
-          const contentType = headers['content-type'];
-          res.writeHead(statusCode, contentType ? { 'content-type': contentType } : { 'content-type': 'application/json' });
-          if (contentType && contentType.includes('application/json') && errorText) {
-            res.end(errorText);
-          } else {
-            let payload = errorText;
-            try {
-              JSON.parse(errorText);
-            } catch {
-              payload = JSON.stringify({
-                error: { message: `upstream ${provider.id} retornou HTTP ${statusCode}`, type: 'upstream_error' },
-              });
-            }
-            res.end(payload);
+          // Resposta de erro do upstream: retry no mesmo target ou fallback.
+          attempted = true;
+          let errorBuf;
+          try {
+            errorBuf = await readResponseBody(upstreamRes, 1024 * 1024);
+          } catch {
+            errorBuf = Buffer.alloc(0);
           }
+          usage.release(reservationId);
+          const errorText = errorBuf.toString('utf8');
+          lastError = `HTTP ${statusCode} de ${provider.id}: ${errorText.slice(0, 300)}`;
+          lastErrorType = 'proxy_error';
+          if (RETRYABLE_SAME_TARGET.has(statusCode) && attempt < maxAttempts) {
+            const retryAfter = Number(upstreamRes.headers['retry-after']);
+            const delay = Number.isFinite(retryAfter) && retryAfter > 0
+              ? Math.min(retryAfter * 1000, 10000)
+              : retryBaseMs * 2 ** (attempt - 1);
+            slot.release();
+            slot = null;
+            await new Promise((r) => setTimeout(r, delay));
+            continue;
+          }
+          if (FALLBACK_STATUSES.has(statusCode) && hasNext) {
+            break;
+          }
+          // Erro final para o cliente (sem expor chave; corpo do upstream e seguro).
+          usage.record({
+            alias: resolved.alias,
+            provider: provider.id,
+            model: target.model,
+            input: 0,
+            output: 0,
+            status: statusCode,
+            endpoint,
+            latencyMs: Date.now() - started,
+            pricing,
+          });
+          if (!res.headersSent) {
+            const headers = copyResponseHeaders(upstreamRes.headers);
+            const contentType = headers['content-type'];
+            res.writeHead(statusCode, contentType ? { 'content-type': contentType } : { 'content-type': 'application/json' });
+            if (contentType && contentType.includes('application/json') && errorText) {
+              res.end(errorText);
+            } else {
+              let payload = errorText;
+              try {
+                JSON.parse(errorText);
+              } catch {
+                payload = JSON.stringify({
+                  error: { message: `upstream ${provider.id} retornou HTTP ${statusCode}`, type: 'upstream_error' },
+                });
+              }
+              res.end(payload);
+            }
+          }
+          return;
+        } finally {
+          if (slot) slot.release();
         }
-        return;
       }
       if (attempted) {
         log(lastError);

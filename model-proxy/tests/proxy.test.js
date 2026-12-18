@@ -1201,3 +1201,186 @@ test('cliente desconectado e removido da fila e libera espaco', async () => {
     await upstream.close();
   }
 });
+
+test('limiter aplica max_concurrent sem RPM e mantem slot durante streaming', async () => {
+  const limiter = createRateLimiter(0, 1);
+  const first = await limiter.acquire({});
+  let secondResolved = false;
+  const secondPromise = limiter.acquire({}).then((slot) => {
+    secondResolved = true;
+    return slot;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(secondResolved, false);
+  first.release();
+  const second = await secondPromise;
+  assert.equal(secondResolved, true);
+  second.release();
+
+  let active = 0;
+  let maxActive = 0;
+  const upstream = await startServer(async (req, res, call) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    try {
+      if (req.url === '/v1/chat/completions' && call.json && call.json.stream === true) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"a"}}]}\n\n',
+        );
+        await new Promise((r) => setTimeout(r, 120));
+        res.end('data: [DONE]\n\n');
+      } else {
+        await new Promise((r) => setTimeout(r, 40));
+        sendChatOk(res, 'ok');
+      }
+    } finally {
+      active -= 1;
+    }
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          rate_limit_rpm: 0,
+          max_concurrent: 1,
+        },
+      ],
+      aliases: { a: ['p/m'] },
+    },
+  });
+  try {
+    const firstStream = jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'a', stream: true, messages: [{ role: 'user', content: 'x' }] },
+    });
+    for (let i = 0; i < 50; i += 1) {
+      if (upstream.calls.some((c) => c.url === '/v1/chat/completions')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const secondReq = jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'a', messages: [{ role: 'user', content: 'y' }] },
+    });
+    const [firstRes, secondRes] = await Promise.all([firstStream, secondReq]);
+    assert.equal(firstRes.status, 200);
+    assert.equal(secondRes.status, 200);
+    assert.equal(maxActive, 1);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('streaming chat com budget pede include_usage e estima custo se provider omitir usage', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n',
+    );
+    res.end('data: [DONE]\n\n');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 100,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'p',
+          base_url: `${upstream.url}/v1`,
+          wire: 'chat',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
+      ],
+      aliases: { a: ['p/m'] },
+    },
+  });
+  try {
+    const res = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: {
+        model: 'a',
+        stream: true,
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'hello world' }],
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.text.includes('hi'));
+    const chatCall = upstream.calls.find((c) => c.url === '/v1/chat/completions');
+    assert.ok(chatCall.json.stream_options);
+    assert.equal(chatCall.json.stream_options.include_usage, true);
+
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.json.requests, 1);
+    assert.ok(usage.json.cost_usd > 0, 'custo zero apesar de budget ativo');
+    assert.equal(usage.json.budget_reserved_usd, 0);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('falha de stream upstream antes dos headers do cliente contabiliza reserva', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(
+      'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+    );
+    setTimeout(() => res.destroy(), 20);
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm',
+    budgetUsd: 100,
+    env: { KEY: 'k' },
+    config: {
+      providers: [
+        {
+          id: 'resp',
+          base_url: `${upstream.url}/v1`,
+          wire: 'responses',
+          api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        },
+      ],
+      aliases: { a: ['resp/m'] },
+    },
+  });
+  try {
+    const res = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      body: { model: 'a', max_tokens: 32, messages: [{ role: 'user', content: 'hello' }] },
+    });
+    assert.equal(res.status, 502);
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.json.requests, 1);
+    assert.ok(usage.json.cost_usd > 0, 'falha antes dos headers nao foi cobrada');
+    assert.equal(usage.json.budget_reserved_usd, 0);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});

@@ -161,10 +161,11 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   (`reasoning_effort`/`reasoning.effort`) e suportam override de headers/UA.
 - Rate limit por provider (RPM + concorrencia, fila FIFO limitada por
   quantidade (`MODEL_PROXY_MAX_QUEUE`, default 32) e bytes
-  (`MODEL_PROXY_MAX_QUEUE_BYTES`, default 64 MiB): excesso recebe HTTP 429
-  `queue_full` e requisicoes de clientes desconectados saem da fila; retry no
-  mesmo target para 429/502/503/504 e fallback para o proximo target em erros
-  elegiveis.
+  (`MODEL_PROXY_MAX_QUEUE_BYTES`, default 64 MiB): `max_concurrent` vale mesmo
+  sem RPM e o slot fica retido ate o fim do consumo da resposta/streaming;
+  excesso recebe HTTP 429 `queue_full` e requisicoes de clientes desconectados
+  saem da fila; retry no mesmo target para 429/502/503/504 e fallback para o
+  proximo target em erros elegiveis.
 - API admin em `/admin/*` protegida por `MODEL_PROXY_ADMIN_TOKEN`
   (`/admin/status`, CRUD de providers/aliases, `/admin/sync-catalog`,
   `/admin/catalog`, `/admin/usage`); providers/aliases persistem no volume em
@@ -180,10 +181,12 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   `pricing_missing` e ficam indisponiveis no `/admin/status`; configure preco
   via `target.pricing` (por modelo no alias), `provider.pricing` (fallback) ou
   pricing do catalogo sincronizado (precos parciais sem entrada e saida sao
-  rejeitados/ignorados). Desconexao no meio de streaming contabiliza o uso
-  parcial disponivel ou a estimativa conservadora da reserva. Esgotado o
-  budget, aliases caros recebem HTTP 402 `budget_exhausted` e apenas o alias
-  `MODEL_PROXY_BUDGET_ALIAS` (default `budget`) continua liberado.
+  rejeitados/ignorados). Com budget ativo, streaming de chat pede
+  `stream_options.include_usage` ao provider; se o uso vier ausente, ou em
+  desconexao/falha de stream antes ou depois dos headers do cliente, o proxy
+  contabiliza o uso parcial disponivel ou a estimativa conservadora da reserva.
+  Esgotado o budget, aliases caros recebem HTTP 402 `budget_exhausted` e apenas
+  o alias `MODEL_PROXY_BUDGET_ALIAS` (default `budget`) continua liberado.
 - Configuracao de seed em `model-proxy/config.example.json`; o compose sobe o
   servico `model-proxy` com volume proprio e injeta `MODEL_PROXY_ADMIN_URL`/
   `MODEL_PROXY_ADMIN_TOKEN` apenas no `orchestrator`.

@@ -82,10 +82,13 @@ ou credenciais de outros containers.
   rate-limit e concorrencia por provider, retry/fallback, API admin com token,
   sync de catalogo com preservacao do ultimo catalogo bom, uso/custo por
   alias/provider e budget com reserva estimada antes da fila/revalidacao,
-  bloqueio de modelos sem pricing completo (402 `pricing_missing`), cobranca
-  conservadora em desconexao de streaming, fila de rate limit limitada por
-  quantidade/bytes (429 `queue_full`, remocao de clientes desconectados) e
-  bloqueio 402 `budget_exhausted` exceto no alias de downgrade.
+  bloqueio de modelos sem pricing completo (402 `pricing_missing`),
+  `stream_options.include_usage` e estimativa reservada quando falta uso,
+  cobranca conservadora em desconexao/falha de streaming (inclusive antes dos
+  headers do cliente), concorrencia valendo sem RPM e retida ate o fim do
+  streaming, fila de rate limit limitada por quantidade/bytes (429 `queue_full`,
+  remocao de clientes desconectados) e bloqueio 402 `budget_exhausted` exceto
+  no alias de downgrade.
 - Rule engine local e deterministico no orquestrador (`rule_engine.rs`) escolhe
   alias + effort por papel, dificuldade, tentativas/falhas, tamanho do diff,
   area, validacao visual, override manual/politica do projeto, disponibilidade
