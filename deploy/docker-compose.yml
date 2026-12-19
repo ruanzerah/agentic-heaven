@@ -47,6 +47,10 @@ services:
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_ADMIN_URL: http://model-proxy:4000/admin/status
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
+      # Artefatos (Fase E/G): raiz para read_artifact (OpenBot/PM leem prints e
+      # logs registrados). Mesmo volume publicado pelo validator em /artifacts,
+      # montado read-only aqui no mesmo caminho (paths registrados sao absolutos).
+      ORCHESTRATOR_ARTIFACTS_ROOT: /artifacts
     depends_on:
       model-proxy:
         condition: service_healthy
@@ -61,6 +65,7 @@ services:
       # Criado por deploy/setup-ci-cgroup.sh no host (root, cgroup v2 com
       # cpu/memory/pids habilitados em subtree_control).
       - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}:/ci-cgroup:rw
+      - validator-artifacts:/artifacts:ro
     tmpfs:
       - /tmp:size=64m,mode=1777
     healthcheck:
@@ -252,6 +257,91 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777
 
+  # PM/Brainstormer (Fase G). Token proprio escopado ao projeto (PM_TOKEN,
+  # papel pm); sem chaves de provider, token admin ou token GitHub App.
+  # Supervisor root read-only (apenas SETUID/SETGID) segura o token, fala MCP
+  # com a superficie fechada do papel pm e persiste cursor/turno em pm-state
+  # (root 0700). O filho que chama o model-proxy roda como uid/gid 10001 via
+  # setpriv --clear-groups com ambiente sanitizado. Conversa apenas via chat
+  # do control plane (OpenBot do dono); nao implementa, nao revisa, nao aprova.
+  pm:
+    build:
+      context: ../pm
+    image: exodus-infra/pm:local
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    environment:
+      ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
+      PM_TOKEN: ${PM_TOKEN:-}
+      PM_PROJECT_ID: ${PM_PROJECT_ID:-exodus}
+      PM_AGENT_ID: ${PM_AGENT_ID:-pm-exodus}
+      MODEL_PROXY_URL: http://model-proxy:4000/v1
+      PM_WORK_DIR: /work
+      PM_STATE_DIR: /state
+      PM_POLL_MS: ${PM_POLL_MS:-2000}
+      PM_LOG_LEVEL: ${PM_LOG_LEVEL:-info}
+      PM_CHILD_UID: "10001"
+      PM_CHILD_GID: "10001"
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+      model-proxy:
+        condition: service_healthy
+    volumes:
+      - pm-work:/work
+      - pm-state:/state
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
+  # OpenBot (Fase G): container proprio, UI/mobile do operador. Token owner
+  # escopado (OWNER_TOKEN, papel owner): chat como owner, aprovacoes, gate
+  # manual backlog->ready, status/artefatos/prints. Nao guarda estado de
+  # dominio; se cair, tickets/git/control plane continuam funcionando.
+  openbot:
+    build:
+      context: ../openbot
+    image: exodus-infra/openbot:local
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
+      OWNER_TOKEN: ${OWNER_TOKEN:-}
+      OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-exodus}
+      OPENBOT_BIND: 0.0.0.0
+      OPENBOT_PORT: "8080"
+      # Opcional: token de acesso da UI/API (o navegador envia Bearer ou
+      # ?token= nas imagens). Vazio desabilita (use apenas em rede confiavel).
+      OPENBOT_ACCESS_TOKEN: ${OPENBOT_ACCESS_TOKEN:-}
+      OPENBOT_LOG_LEVEL: ${OPENBOT_LOG_LEVEL:-info}
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${OPENBOT_HOST_PORT:-8089}:8080"
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
 volumes:
   orchestrator-data:
   orchestrator-workspace:
@@ -260,3 +350,5 @@ volumes:
   validator-work:
   validator-artifacts:
   reviewer-work:
+  pm-work:
+  pm-state:

@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1511,7 +1512,7 @@ impl OrchestratorService {
         role: &str,
         worktree_path: &str,
     ) -> Result<String, OrchestratorError> {
-        if !matches!(role, "worker" | "reviewer" | "pm" | "validator") {
+        if !matches!(role, "worker" | "reviewer" | "pm" | "validator" | "owner") {
             return Err(OrchestratorError::new(
                 "validation_error",
                 "role invalido",
@@ -1602,6 +1603,59 @@ impl OrchestratorService {
     }
 
     // -------------------------------------------------------------- helpers
+    fn mutation_request(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        request_id: Option<&str>,
+        tool: &str,
+    ) -> Result<Option<Value>, OrchestratorError> {
+        let Some(request_id) = request_id else {
+            return Ok(None);
+        };
+        let stored: Option<(String, String)> = conn
+            .query_row(
+                "SELECT tool, response_json FROM mutation_requests WHERE project_id = ?1 AND request_id = ?2",
+                params![project_id, request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((stored_tool, raw)) = stored else {
+            return Ok(None);
+        };
+        if stored_tool != tool {
+            return Err(OrchestratorError::new(
+                "conflict",
+                format!(
+                    "request_id {request_id} ja usado pela tool {stored_tool}; nao pode ser reutilizado em {tool}"
+                ),
+                409,
+            ));
+        }
+        Ok(Some(loads(&raw, Value::Null)))
+    }
+
+    fn store_mutation_request(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        request_id: Option<&str>,
+        tool: &str,
+        response: &Value,
+    ) -> Result<(), OrchestratorError> {
+        let Some(request_id) = request_id else {
+            return Ok(());
+        };
+        conn.execute(
+            "INSERT INTO mutation_requests(project_id, request_id, tool, response_json, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![project_id, request_id, tool, dumps(response), now_utc()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     fn audit(
         &self,
         conn: &Connection,
@@ -1661,6 +1715,72 @@ impl OrchestratorService {
                 "operacao exclusiva do operador/admin",
                 403,
             ))
+        }
+    }
+
+    /// Operador humano via OpenBot (role owner) ou admin: aprovacoes e gate
+    /// manual de ready. Sempre combinado com require_project/require_pm.
+    fn require_operator(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
+        if ctx.is_admin() || ctx.role == "owner" {
+            Ok(())
+        } else {
+            Err(OrchestratorError::new(
+                "forbidden",
+                "operacao exclusiva do operador/admin ou owner (OpenBot)",
+                403,
+            ))
+        }
+    }
+
+    /// Lista fechada de tools por papel para os papeis com superficie propria.
+    /// Os demais papeis mantem as verificacoes especificas de cada tool.
+    fn role_allows_tool(role: &str, name: &str) -> bool {
+        match role {
+            "pm" => matches!(
+                name,
+                "list_projects"
+                    | "create_ticket"
+                    | "get_tickets"
+                    | "update_ticket"
+                    | "update_ticket_status"
+                    | "read_chat"
+                    | "post_chat"
+                    | "list_prs"
+                    | "get_pr_diff"
+                    | "wait_for_ci"
+                    | "list_approvals"
+                    | "list_validations"
+                    | "list_review_tasks"
+                    | "list_merge_queue"
+                    | "list_artifacts"
+                    | "read_artifact"
+                    | "log_private_note"
+                    | "list_decisions"
+                    | "select_model"
+                    | "list_files"
+                    | "read_file"
+                    | "search_code"
+            ),
+            "owner" => matches!(
+                name,
+                "list_projects"
+                    | "get_tickets"
+                    | "update_ticket_status"
+                    | "read_chat"
+                    | "post_chat"
+                    | "list_prs"
+                    | "get_pr_diff"
+                    | "wait_for_ci"
+                    | "list_approvals"
+                    | "decide_approval"
+                    | "list_validations"
+                    | "list_review_tasks"
+                    | "list_merge_queue"
+                    | "list_artifacts"
+                    | "read_artifact"
+                    | "list_decisions"
+            ),
+            _ => true,
         }
     }
 
@@ -1990,6 +2110,7 @@ impl OrchestratorService {
         self.check("create_ticket", args)?;
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
+        let request_id = args.get("request_id").and_then(Value::as_str);
         let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
         let depends_on = payload
             .get("depends_on")
@@ -2025,6 +2146,9 @@ impl OrchestratorService {
             .to_string();
         let now = now_utc();
         self.db.with_tx(|conn| {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "create_ticket")? {
+                return Ok(prev);
+            }
             let project = self.project(conn, project_id)?;
             if requested_status == "ready" {
                 let auto_mode = project["ticket_ready_mode"].as_str() == Some("auto");
@@ -2090,7 +2214,9 @@ impl OrchestratorService {
                     "priority": priority
                 }),
             )?;
-            self.ticket(conn, project_id, &ticket_id)
+            let created = self.ticket(conn, project_id, &ticket_id)?;
+            self.store_mutation_request(conn, project_id, request_id, "create_ticket", &created)?;
+            Ok(created)
         })
     }
 
@@ -2141,6 +2267,122 @@ impl OrchestratorService {
         })
     }
 
+    pub fn update_ticket(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("update_ticket", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        if !(ctx.is_admin() || ctx.role == "pm") {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "update_ticket exige admin ou PM",
+                403,
+            ));
+        }
+        let ticket_id = s(args, "ticket_id");
+        let request_id = args.get("request_id").and_then(Value::as_str);
+        let changes = args
+            .get("changes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if changes.is_empty() {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "changes nao pode ser vazio",
+                400,
+            ));
+        }
+        self.db.with_tx(|conn| {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket")? {
+                return Ok(prev);
+            }
+            self.project(conn, project_id)?;
+            let ticket = self.ticket(conn, project_id, ticket_id)?;
+            let status = ticket["status"].as_str().unwrap_or("").to_string();
+            if !matches!(status.as_str(), "backlog" | "ready" | "blocked") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!("ticket em {status} nao pode ser editado"),
+                    400,
+                ));
+            }
+            if let Some(deps) = changes.get("depends_on").and_then(Value::as_array) {
+                for dep in deps {
+                    let dep = dep.as_str().unwrap_or("");
+                    if dep == ticket_id {
+                        return Err(OrchestratorError::new(
+                            "validation_error",
+                            "ticket nao pode depender de si mesmo",
+                            400,
+                        ));
+                    }
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
+                            params![project_id, dep],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    if exists.is_none() {
+                        return Err(OrchestratorError::new(
+                            "validation_error",
+                            format!("depends_on inexistente no projeto: {dep}"),
+                            400,
+                        ));
+                    }
+                }
+            }
+            let pick = |key: &str| changes.get(key).cloned().unwrap_or_else(|| ticket[key].clone());
+            let ticket_type = pick("type").as_str().unwrap_or("").to_string();
+            let title = pick("title").as_str().unwrap_or("").to_string();
+            let description = pick("description").as_str().unwrap_or("").to_string();
+            let target_files = pick("target_files");
+            let contracts = pick("contracts");
+            let acceptance = pick("acceptance_criteria");
+            let depends_on = pick("depends_on");
+            let difficulty = pick("difficulty").as_str().unwrap_or("normal").to_string();
+            let priority = pick("priority").as_str().unwrap_or("medium").to_string();
+            conn.execute(
+                "UPDATE tickets SET type = ?1, title = ?2, description = ?3, target_files_json = ?4, \
+                 contracts_json = ?5, acceptance_json = ?6, depends_on_json = ?7, difficulty = ?8, \
+                 priority = ?9, updated_at = ?10 WHERE project_id = ?11 AND ticket_id = ?12",
+                params![
+                    ticket_type,
+                    title,
+                    description,
+                    dumps(&target_files),
+                    dumps(&contracts),
+                    dumps(&acceptance),
+                    dumps(&depends_on),
+                    difficulty,
+                    priority,
+                    now_utc(),
+                    project_id,
+                    ticket_id
+                ],
+            )
+            .map_err(db_err)?;
+            let mut changed: Vec<String> = changes.keys().cloned().collect();
+            changed.sort();
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "update_ticket",
+                Some(ticket_id),
+                &json!({"fields": changed, "status": status}),
+            )?;
+            let updated = self.ticket(conn, project_id, ticket_id)?;
+            self.store_mutation_request(conn, project_id, request_id, "update_ticket", &updated)?;
+            Ok(updated)
+        })
+    }
+
     pub fn update_ticket_status(
         &self,
         args: &Value,
@@ -2152,10 +2394,21 @@ impl OrchestratorService {
         let ticket_id = s(args, "ticket_id");
         let target = s(args, "status").to_string();
         let reason = s(args, "reason").to_string();
+        let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket_status")? {
+                return Ok(prev);
+            }
             let ticket = self.ticket(conn, project_id, ticket_id)?;
             let current = ticket["status"].as_str().unwrap_or("").to_string();
             if target == current {
+                self.store_mutation_request(
+                    conn,
+                    project_id,
+                    request_id,
+                    "update_ticket_status",
+                    &ticket,
+                )?;
                 return Ok(ticket);
             }
             let allowed: &[&str] = match current.as_str() {
@@ -2174,11 +2427,25 @@ impl OrchestratorService {
                     400,
                 ));
             }
+            if !ctx.is_admin()
+                && matches!(ctx.role.as_str(), "pm" | "owner")
+                && !(current == "backlog" && target == "ready")
+            {
+                return Err(OrchestratorError::new(
+                    "forbidden",
+                    format!(
+                        "papel {} so pode promover ticket backlog -> ready",
+                        ctx.role
+                    ),
+                    403,
+                ));
+            }
             if current == "backlog" && target == "ready" && !ctx.is_admin() {
                 let project = self.project(conn, project_id)?;
                 let pm_auto = ctx.role == "pm"
                     && project["ticket_ready_mode"].as_str() == Some("auto");
-                if !pm_auto {
+                let owner_operator = ctx.role == "owner";
+                if !pm_auto && !owner_operator {
                     return Err(OrchestratorError::new(
                         "forbidden",
                         "gate backlog -> ready exige operador/admin (ou PM em ticket_ready_mode=auto)",
@@ -2239,7 +2506,15 @@ impl OrchestratorService {
                 Some(ticket_id),
                 &json!({"from": current, "to": target, "reason": reason}),
             )?;
-            self.ticket(conn, project_id, ticket_id)
+            let updated = self.ticket(conn, project_id, ticket_id)?;
+            self.store_mutation_request(
+                conn,
+                project_id,
+                request_id,
+                "update_ticket_status",
+                &updated,
+            )?;
+            Ok(updated)
         })
     }
 
@@ -2278,7 +2553,32 @@ impl OrchestratorService {
         self.require_project(ctx, project_id)?;
         let sender = s(args, "sender").to_string();
         let message = s(args, "message").to_string();
+        if ctx.role == "owner" && sender != "owner" {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "token owner (OpenBot) so publica como sender=owner",
+                403,
+            ));
+        }
+        if ctx.role == "pm" && sender != "pm" {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "token pm so publica como sender=pm",
+                403,
+            ));
+        }
+        if !ctx.is_admin() && ctx.role != "owner" && sender == "owner" {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "sender=owner e reservado ao operador (owner/admin)",
+                403,
+            ));
+        }
+        let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "post_chat")? {
+                return Ok(prev);
+            }
             self.project(conn, project_id)?;
             let message_id = self.next_int(conn, "chat_messages", "message_id", project_id)?;
             let now = now_utc();
@@ -2295,13 +2595,15 @@ impl OrchestratorService {
                 Some(&message_id.to_string()),
                 &json!({"sender": sender}),
             )?;
-            Ok(json!({
+            let posted = json!({
                 "project_id": project_id,
                 "message_id": message_id,
                 "sender": sender,
                 "message": message,
                 "created_at": now,
-            }))
+            });
+            self.store_mutation_request(conn, project_id, request_id, "post_chat", &posted)?;
+            Ok(posted)
         })
     }
 
@@ -4395,8 +4697,9 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("decide_approval", args)?;
-        self.require_admin(ctx)?;
+        self.require_operator(ctx)?;
         let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
         let decision = s(args, "decision");
         let new_status = if decision == "approve" {
             "approved"
@@ -5057,6 +5360,187 @@ impl OrchestratorService {
             let artifacts = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
             Ok(Value::Array(artifacts))
         })
+    }
+
+    pub fn read_artifact(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("read_artifact", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        if !(ctx.is_admin() || ctx.role == "pm" || ctx.role == "owner") {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "read_artifact exige admin, PM ou operador (owner)",
+                403,
+            ));
+        }
+        let artifact_id = s(args, "artifact_id");
+        let artifact = self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            conn.query_row(
+                "SELECT * FROM artifacts WHERE project_id = ?1 AND artifact_id = ?2",
+                params![project_id, artifact_id],
+                row_to_artifact,
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    "not_found",
+                    format!("artefato nao encontrado: {artifact_id}"),
+                    404,
+                )
+            })
+        })?;
+        let raw_root = std::env::var("ORCHESTRATOR_ARTIFACTS_ROOT").unwrap_or_default();
+        let root_raw = raw_root.trim();
+        if root_raw.is_empty() {
+            return Err(OrchestratorError::new(
+                "artifacts_not_configured",
+                "ORCHESTRATOR_ARTIFACTS_ROOT nao configurado",
+                503,
+            ));
+        }
+        let root = fs::canonicalize(root_raw).map_err(|_| {
+            OrchestratorError::new(
+                "artifacts_not_configured",
+                "ORCHESTRATOR_ARTIFACTS_ROOT nao existe",
+                503,
+            )
+        })?;
+        if !root.is_dir() {
+            return Err(OrchestratorError::new(
+                "artifacts_not_configured",
+                "ORCHESTRATOR_ARTIFACTS_ROOT nao e diretorio",
+                503,
+            ));
+        }
+        let raw_path = artifact["path"].as_str().unwrap_or("");
+        if raw_path.trim().is_empty() {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "artefato sem path",
+                400,
+            ));
+        }
+        let path_obj = Path::new(raw_path);
+        if path_obj.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) && !path_obj.is_absolute()
+        }) {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "path de artefato invalido",
+                400,
+            ));
+        }
+        if path_obj
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "path de artefato invalido",
+                400,
+            ));
+        }
+        let candidate = if path_obj.is_absolute() {
+            path_obj.to_path_buf()
+        } else {
+            root.join(path_obj)
+        };
+        let meta = fs::symlink_metadata(&candidate).map_err(|_| {
+            OrchestratorError::new(
+                "not_found",
+                format!("arquivo de artefato nao encontrado: {raw_path}"),
+                404,
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "artefato nao pode ser symlink",
+                403,
+            ));
+        }
+        if !meta.is_file() {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "artefato nao e arquivo regular",
+                400,
+            ));
+        }
+        let resolved = fs::canonicalize(&candidate).map_err(|_| {
+            OrchestratorError::new(
+                "not_found",
+                format!("arquivo de artefato nao encontrado: {raw_path}"),
+                404,
+            )
+        })?;
+        if !resolved.starts_with(&root) {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "artefato fora do diretorio de artefatos configurado",
+                403,
+            ));
+        }
+        let byte_len = meta.len();
+        let max_bytes: u64 = 8 * 1024 * 1024;
+        if byte_len > max_bytes {
+            return Err(OrchestratorError::new(
+                "too_large",
+                format!("artefato excede {max_bytes} bytes: {byte_len}"),
+                413,
+            ));
+        }
+        let bytes = fs::read(&resolved).map_err(|err| {
+            OrchestratorError::new(
+                "internal_error",
+                format!("falha ao ler artefato: {err}"),
+                500,
+            )
+        })?;
+        let mime = artifact["mime"].as_str().unwrap_or("").to_string();
+        let kind = artifact["kind"].as_str().unwrap_or("").to_string();
+        let is_text = mime.starts_with("text/")
+            || mime == "application/json"
+            || mime.ends_with("+json")
+            || mime == "application/javascript"
+            || (mime.is_empty() && matches!(kind.as_str(), "log" | "report" | "text"));
+        let text_limit: usize = 2 * 1024 * 1024;
+        let (encoding, content) = if is_text && bytes.len() <= text_limit {
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) => ("utf8".to_string(), Value::String(text)),
+                Err(_) => (
+                    "base64".to_string(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                ),
+            }
+        } else {
+            (
+                "base64".to_string(),
+                Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            )
+        };
+        Ok(json!({
+            "project_id": project_id,
+            "artifact_id": artifact["artifact_id"],
+            "ticket_id": artifact["ticket_id"],
+            "pr_id": artifact["pr_id"],
+            "validation_id": artifact["validation_id"],
+            "kind": kind,
+            "mime": mime,
+            "bytes": bytes.len(),
+            "encoding": encoding,
+            "content": content,
+            "metadata": artifact["metadata"],
+            "created_at": artifact["created_at"],
+        }))
     }
 
     // ---------------------------------------------------- model decision log
@@ -7681,6 +8165,13 @@ impl OrchestratorService {
         name: &str,
         arguments: &Value,
     ) -> Result<Value, OrchestratorError> {
+        if !Self::role_allows_tool(&ctx.role, name) {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                format!("tool {name} nao permitida para o papel {}", ctx.role),
+                403,
+            ));
+        }
         self.check(name, arguments)?;
         match name {
             "register_project" => self.register_project(arguments, ctx),
@@ -7688,6 +8179,7 @@ impl OrchestratorService {
             "update_project" => self.update_project(arguments, ctx),
             "create_ticket" => self.create_ticket(arguments, ctx),
             "get_tickets" => self.get_tickets(arguments, ctx),
+            "update_ticket" => self.update_ticket(arguments, ctx),
             "update_ticket_status" => self.update_ticket_status(arguments, ctx),
             "read_chat" => self.read_chat(arguments, ctx),
             "post_chat" => self.post_chat(arguments, ctx),
@@ -7710,6 +8202,7 @@ impl OrchestratorService {
             "list_validations" => self.list_validations(arguments, ctx),
             "register_artifact" => self.register_artifact(arguments, ctx),
             "list_artifacts" => self.list_artifacts(arguments, ctx),
+            "read_artifact" => self.read_artifact(arguments, ctx),
             "record_decision" => self.record_decision(arguments, ctx),
             "list_decisions" => self.list_decisions(arguments, ctx),
             "select_model" => self.select_model(arguments, ctx),

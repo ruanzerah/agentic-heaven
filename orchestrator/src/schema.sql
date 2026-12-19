@@ -326,3 +326,16 @@ CREATE TABLE IF NOT EXISTS merge_queue (
 
 CREATE INDEX IF NOT EXISTS idx_review_tasks_pr ON review_tasks(project_id, pr_id, head_sha, status);
 CREATE INDEX IF NOT EXISTS idx_merge_queue_status ON merge_queue(project_id, status, queue_id);
+
+-- Idempotencia de mutacoes do PM/operador: request_id deterministico devolve
+-- a resposta original sem repetir o efeito (ex.: criar ticket duplicado apos
+-- crash/restart do runner entre a chamada MCP e a gravacao do estado local).
+CREATE TABLE IF NOT EXISTS mutation_requests (
+  project_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, request_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);

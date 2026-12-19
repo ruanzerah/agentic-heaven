@@ -235,12 +235,24 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   provider/GitHub/admin, `SETUID`/`SETGID`, volume `/work` uid/gid `10001`);
   testes Rust `phase_f` e `reviewer` (`npm test`) no CI.
 
-## OpenBot (Fase G)
+## PM/Brainstormer e OpenBot (Fase G)
 
-- Container proprio; cliente mobile do dono.
-- Uso: conversar com PM/Brainstormer, ver status/artefatos/prints e
-  aprovar/rejeitar PRs na fila.
-- Integracao via adaptador; se cair, tickets/git/control plane continuam.
+- **PM/Brainstormer** (`pm/`): container proprio com token papel `pm`; conversa
+  com o dono apenas pelo chat do control plane, le o repo read-only via MCP
+  (`list_files`/`read_file`/`search_code`), cria/edita tickets e acompanha
+  status; nao implementa, nao revisa e nao aprova. Contexto limpo por turno:
+  supervisor root guarda o token e chama o model-proxy por um filho novo
+  uid/gid `10001` via `setpriv --clear-groups` com ambiente fechado. Decisao
+  de modelo/effort registrada via `select_model` (`role=pm`, `stage=plan`;
+  `planner_baseline`/`planner_retry`). Estado de cursor/turno persistido em
+  volume root 0700; mutacoes usam `request_id` idempotente para retomar apos
+  crash sem duplicar.
+- **OpenBot** (`openbot/`): container proprio, cliente mobile do dono. Uso:
+  conversar com PM/Brainstormer, ver status/artefatos/prints e
+  aprovar/rejeitar PRs na fila, e promover ticket `backlog -> ready` no modo
+  manual. Integracao via adaptador fino sobre MCP com token `owner` fechado
+  (aprovacoes, gate manual, chat como owner, leitura de status/artefatos); se
+  cair, tickets/git/control plane continuam.
 
 ## Limpeza operacional
 
@@ -268,5 +280,5 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
 - [x] Fase E — validator deterministico + artefatos.
 - [x] Fase F — reviewer completo + fila de aprovacao + merge queue.
-- [ ] Fase G — OpenBot + PM.
+- [x] Fase G — OpenBot + PM.
 - [ ] Fase H — 1 worker ponta a ponta; depois 2 workers.

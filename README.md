@@ -31,6 +31,8 @@ model-proxy/         gateway Node de providers/modelos (chat/responses, admin, c
 worker/              runner duravel Node (Pi Durable + pi-ai via MODEL_PROXY_URL, tools, lease, PR)
 validator/           runner deterministico Node de validacao (build/Lua/server/visual/smoke) + artefatos
 reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
+pm/                  PM/Brainstormer Node (chat do dono via MCP, repo read-only, tickets, filho sanitizado no model-proxy)
+openbot/             cliente container/UI mobile do operador (chat, status, artefatos/prints, aprovacoes, ready manual)
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
 .github/workflows/   CI do proprio repo de infra
@@ -453,20 +455,116 @@ foi adotada.
   `init: true`, sem chaves de provider/GitHub/admin, volume `reviewer-work`
   (`/work`, uid/gid `10001`), `REVIEWER_TOKEN` proprio.
 
-### Superficie MCP (37 tools + 3 read-only do PM)
+### Fase G: PM/Brainstormer e OpenBot
+
+**Control plane** (`orchestrator/src/{schema.sql,db.rs,service.rs,schemas.rs,main.rs}`):
+
+- Novo papel escopado `owner` (emitido com `issue-worker-token --role owner`) para
+  o operador/OpenBot: decide aprovacoes (`decide_approval`), promove ticket
+  `backlog -> ready` (`update_ticket_status`; no modo manual o `owner` e o
+  operador que destrava o gate), conversa no chat como `sender=owner`
+  (`post_chat` forca `owner`; outros papeis nao-admin nao podem forjar `owner`),
+  le status/artefatos (`read_artifact`). A allowlist de tools e fechada no
+  servidor por papel (`role_allows_tool`) e validada antes do schema; owner/PM
+  nao criam/reivindicam tickets como worker, nao abrem PR, nao revisam, nao
+  enfileiram merge e nao administram projeto.
+- `update_ticket` (admin/PM): edita conteudo de tickets ainda nao iniciados
+  (`backlog|ready|blocked`) com validacao de `depends_on` (existencia e sem
+  auto-dependencia); mudancas de status continuam em `update_ticket_status`.
+- `read_artifact` (admin/PM/owner): le artefato registrado dentro de
+  `ORCHESTRATOR_ARTIFACTS_ROOT`, bloqueando path traversal/symlink/escape do
+  root canonico, com limite de 8 MiB; texto UTF-8 <=2 MiB devolve `utf8`, caso
+  contrario `base64` (prints PNG do validator).
+- **Idempotencia de mutacoes**: `create_ticket`, `update_ticket`,
+  `update_ticket_status` e `post_chat` aceitam `request_id` deterministico
+  opcional (tabela `mutation_requests`, PK `project_id + request_id`, resposta
+  original gravada na mesma transacao). Reenvio apos crash/restart devolve a
+  mesma resposta sem duplicar ticket/mensagem.
+- `post_chat` do PM publica como `sender=pm`; inscritos leem via `read_chat`
+  com `since_id`.
+- `orchestrator/tests/phase_g.rs`: superficie fechada de PM/owner, edicao de
+  ticket, aprovacoes/gate manual, leitura de artefato texto/binario e bloqueio
+  de escapes, idempotencia por `request_id`.
+
+**Runner PM** (`pm/`, Node 22 ESM sem dependencias externas, `npm test`):
+
+- Ambiente: `ORCHESTRATOR_MCP_URL`, `PM_TOKEN` (obrigatorio, papel `pm`; sem
+  fallback para `ORCHESTRATOR_TOKEN`), `PM_PROJECT_ID`, `PM_AGENT_ID`,
+  `MODEL_PROXY_URL`, `PM_WORK_DIR` (`/work`), `PM_STATE_DIR` (`/state`),
+  `PM_CHILD_UID`/`PM_CHILD_GID` (`10001`), `PM_ONCE`, `PM_POLL_MS`, timeouts,
+  `PM_MAX_TOKENS`, `PM_MAX_CONTEXT_CHARS`, `PM_MAX_TOOL_RESULT_CHARS`,
+  `PM_MAX_TOOL_ROUNDS`, `PM_MAX_ACTIONS_PER_ROUND`, `PM_MAX_REPLY_CHARS`,
+  `PM_MAX_ATTEMPTS`, `PM_CHAT_HISTORY_LIMIT`, `PM_LOG_LEVEL`.
+- **Superficie fechada**: supervisor root guarda o token MCP e so chama tools do
+  papel `pm` (tickets, repo read-only `list_files`/`read_file`/`search_code`,
+  chat, status, artefatos, `select_model`). Cada rodada de modelo cria um filho
+  novo via `setpriv --clear-groups` uid/gid `10001` com ambiente fechado
+  (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`),
+  sem token/credenciais; o filho so chama `/chat/completions` no model-proxy.
+- **Turnos e contexto limpo**: `read_chat` desde o cursor persistido em
+  `/state/pm-state.json` (root 0600, escrita atomica); mensagem do dono
+  (`sender=owner`) inicia um turno novo com contexto (mensagem + historico
+  limitado + snapshot de tickets/PRs/aprovacoes/validacoes/reviews/merge queue).
+  Decisao de modelo via `select_model` (`role=pm`, `stage=plan`; baseline
+  `planner_baseline` e retry `planner_retry` apos falhas); resposta do modelo e
+  JSON estrito `{"reply":"...","actions":[{"tool":"...","arguments":{...}}]}`
+  com allowlist de tools e injecao de `project_id`. Ate `PM_MAX_TOOL_ROUNDS`
+  rodadas com resultados das actions devolvidos ao modelo; ao final publica
+  `reply` como `pm`. Actions de mutacao usam `request_id` deterministico
+  (`pm:<message_id>:act-<seq>`), replies/falhas usam `pm:<message_id>:reply`/
+  `:failure`; turno pendente e retomado do disco apos crash sem reprocessar a
+  mensagem antiga. Falha de modelo/parse/execucao esgota `PM_MAX_ATTEMPTS` e
+  publica aviso de falha; erro de autenticacao e fatal.
+- **Testes** (`pm/test/`): config/token, ambiente fechado do filho, parse
+  estrito, turno completo com `read_file` e reply, criacao de ticket com
+  `request_id`, erro de tool devolvido ao modelo, esgotamento de tentativas com
+  retry de modelo, retomada de turno pendente, avanco de cursor, vazamento de
+  segredos e token invalido.
+
+**OpenBot** (`openbot/`, Node 22 ESM sem dependencias externas, `npm test`):
+
+- Container proprio, apenas UI/adaptador mobile do operador; se cair,
+  tickets/git/control plane continuam funcionando. Env: `ORCHESTRATOR_MCP_URL`,
+  `OWNER_TOKEN` (obrigatorio, papel `owner`), `OPENBOT_PROJECT_ID`,
+  `OPENBOT_ACCESS_TOKEN` opcional (somente header `Authorization: Bearer` ou
+  `x-openbot-token`; nunca em query string), `OPENBOT_BIND`, `OPENBOT_PORT` (default `8080`), `OPENBOT_LOG_LEVEL`.
+- `src/adapter.js` valida entradas e faz a ponte com a superficie fechada do
+  token owner; `src/server.js` expoe UI mobile (`public/index.html`) e API:
+  `GET /health`, `GET /api/status` (contadores + tickets/PRs),
+  `GET/POST /api/chat` (como `owner`, com `request_id`), `GET /api/approvals`,
+  `POST /api/approvals/decide` (lote approve/reject + nota),
+  `POST /api/tickets/:id/ready`, `GET /api/tickets`, `GET /api/prs`,
+  `GET /api/prs/:id/diff`, `GET /api/artifacts` e
+  `GET /api/artifacts/:id[/content]` (prints PNG servidos com mime e base64
+  decodificado). Erros do control plane viram 401/403/404/409/400/502 sem
+  derrubar o OpenBot; control plane fora no boot nao impede `/health`/UI.
+- **Testes** (`openbot/test/`): config/token, superficie MCP fechada,
+  validacao de decide, auth HTTP, chat incremental como owner, aprovacoes em
+  lote e estados invalidos, promocao manual de ticket, artefatos texto/PNG,
+  control plane indisponivel (502) e token invalido (401 sem vazamento).
+
+### Superficie MCP (39 tools + 3 read-only do PM)
 
 Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
-`get_tickets`, `update_ticket_status`, `read_chat`, `post_chat`, `open_pr`,
-`list_prs`, `get_pr_diff`, `wait_for_ci`, `review_pr`, `log_private_note`,
-`claim_ticket`, `renew_lease`, `release_lease`, `list_agent_runs`,
-`request_approval`, `list_approvals`, `decide_approval`, `request_validation`,
-`claim_validation`, `record_validation`, `list_validations`, `register_artifact`,
-`list_artifacts`, `record_decision`, `list_decisions`, `select_model`,
-`request_review`, `claim_review`, `release_review`, `list_review_tasks`,
-`enqueue_merge`, `list_merge_queue`, `process_merge_queue`.
+`get_tickets`, `update_ticket`, `update_ticket_status`, `read_chat`,
+`post_chat`, `open_pr`, `list_prs`, `get_pr_diff`, `wait_for_ci`, `review_pr`,
+`log_private_note`, `claim_ticket`, `renew_lease`, `release_lease`,
+`list_agent_runs`, `request_approval`, `list_approvals`, `decide_approval`,
+`request_validation`, `claim_validation`, `record_validation`,
+`list_validations`, `register_artifact`, `list_artifacts`, `read_artifact`,
+`record_decision`, `list_decisions`, `select_model`, `request_review`,
+`claim_review`, `release_review`, `list_review_tasks`, `enqueue_merge`,
+`list_merge_queue`, `process_merge_queue`.
 
 Somente papel `pm`: `list_files`, `read_file`, `search_code` (read-only, restritos
 ao `repo_path` do projeto).
+
+Papeis fechados no servidor: `pm` (tickets, repo read-only, chat, status,
+artefatos, `select_model`), `owner` (OpenBot: aprovacoes, gate manual `ready`,
+chat como `owner`, status/artefatos), `worker`, `reviewer`, `validator` e
+`admin`. `update_ticket` e admin/PM; `read_artifact` e admin/PM/owner. Mutacoes
+de PM/operador (`create_ticket`, `update_ticket`, `update_ticket_status`,
+`post_chat`) aceitam `request_id` idempotente.
 
 Os schemas de entrada sao estritos (`additionalProperties: false`). Ferramentas
 administrativas exigem token admin; cada papel so enxerga o proprio `project_id`.
@@ -496,6 +594,8 @@ $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id pm-1 --agent-
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id w-1 --agent-id worker-1 --role worker
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id r-1 --agent-id reviewer-1 --role reviewer
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id val-1 --agent-id validator-1 --role validator
+# Operador/OpenBot (Fase G)
+$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id owner --agent-id owner --role owner
 ```
 
 ### 3. Registrar o projeto Exodus
@@ -563,6 +663,16 @@ precisa existir em `/data/workspace/repos/<project>`
 projeto local-only, `WORKER_SOURCE_REPO` pode apontar um caminho visivel aos
 dois containers. Depois de subir o compose, o worker aguarda tickets `ready`
 em loop (use `WORKER_ONCE=1` para uma unica rodada).
+
+Fase G adiciona `pm` e `openbot` ao compose: o `pm` usa `PM_TOKEN` (papel
+`pm`), estado em `pm-state` (`/state`, root 0700) e volume `pm-work`; o
+`openbot` usa `OWNER_TOKEN` (papel `owner`), escuta em `127.0.0.1:8089:8080`
+(ajuste `OPENBOT_HOST_PORT`), aceita `OPENBOT_ACCESS_TOKEN` opcional e e
+apenas UI/adaptador (nao guarda estado; pode parar sem afetar o control
+plane). O compose monta `validator-artifacts` read-only em `/artifacts` no
+`orchestrator` e define `ORCHESTRATOR_ARTIFACTS_ROOT=/artifacts` para
+`read_artifact`/prints no OpenBot/PM; o PM le o repo exclusivamente via MCP (`list_files`/`read_file`/
+`search_code`), sem montar o workspace.
 
 ### 6. Model-proxy (API admin e providers)
 
@@ -670,7 +780,8 @@ host:
 
 ## Proximas fases
 
-- **G**: OpenBot como container (UI/PM) e integracao com o control plane.
+- **G**: concluida — PM/Brainstormer e OpenBot como container integrados ao
+  control plane via MCP.
 - **H**: rollout de 1 -> 2 workers ponta a ponta.
 
 Detalhes em [`docs/blueprint.md`](docs/blueprint.md).

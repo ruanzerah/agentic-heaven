@@ -1,0 +1,540 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<title>Exodus OpenBot</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel-2: #273449; --text: #e2e8f0;
+    --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --danger: #ef4444;
+    --border: #334155; --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; min-height: 100dvh; }
+  header { padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; }
+  header button { background: transparent; color: var(--accent); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; }
+  nav { display: flex; gap: 4px; padding: 8px; overflow-x: auto; background: var(--panel);
+    border-bottom: 1px solid var(--border); position: sticky; top: 49px; z-index: 4; }
+  nav button { flex: 0 0 auto; background: transparent; color: var(--muted); border: 1px solid transparent;
+    border-radius: 999px; padding: 8px 14px; font-size: 13px; }
+  nav button.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
+  main { flex: 1; padding: 12px; overflow-y: auto; padding-bottom: 90px; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px; margin-bottom: 10px; }
+  .card h3 { margin: 0 0 6px; font-size: 14px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
+  .badge.warn { color: #f59e0b; border-color: rgba(245,158,11,.4); }
+  pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    white-space: pre-wrap; word-break: break-word; }
+  button.primary { background: var(--accent); color: #082f49; border: none; border-radius: 8px;
+    padding: 10px 14px; font-weight: 600; font-size: 13px; }
+  button.ok { background: var(--ok); color: #052e16; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; }
+  button.danger { background: var(--danger); color: #450a0a; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 12px; font-size: 12px; }
+  input, textarea, select { width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 14px; }
+  textarea { resize: vertical; min-height: 64px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+  .chat-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+  .msg { max-width: 88%; padding: 8px 12px; border-radius: 12px; font-size: 14px;
+    white-space: pre-wrap; word-break: break-word; }
+  .msg.owner { align-self: flex-end; background: #0c4a6e; border: 1px solid #0369a1; }
+  .msg.pm { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
+  .msg .meta { font-size: 10px; color: var(--muted); margin-bottom: 4px; }
+  .composer { position: fixed; left: 0; right: 0; bottom: 0; background: var(--panel);
+    border-top: 1px solid var(--border); padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    display: flex; gap: 8px; align-items: flex-end; z-index: 6; }
+  .composer textarea { min-height: 42px; max-height: 120px; }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px; text-align: center; }
+  .stat .value { font-size: 22px; font-weight: 700; }
+  .stat .label { font-size: 11px; color: var(--muted); }
+  .thumb { max-width: 100%; border-radius: 8px; border: 1px solid var(--border); margin-top: 8px; }
+  .art { white-space: normal; overflow-wrap: anywhere; }
+  .error { color: #fca5a5; font-size: 12px; margin-top: 6px; }
+  .empty { color: var(--muted); text-align: center; padding: 24px 0; font-size: 13px; }
+  .login { max-width: 420px; margin: 40px auto; padding: 16px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Exodus OpenBot</h1>
+  <button id="logout" class="hidden">sair</button>
+</header>
+<nav id="tabs">
+  <button data-view="chat" class="active">Chat</button>
+  <button data-view="status">Status</button>
+  <button data-view="approvals">Aprovações</button>
+  <button data-view="tickets">Tickets</button>
+  <button data-view="artifacts">Artefatos</button>
+</nav>
+<main>
+  <section id="view-chat" class="view active">
+    <div id="chat-list" class="chat-list"></div>
+  </section>
+
+  <section id="view-status" class="view">
+    <div id="status-grid" class="grid"></div>
+    <div id="status-tickets" style="margin-top:12px"></div>
+    <div id="status-prs" style="margin-top:12px"></div>
+  </section>
+
+  <section id="view-approvals" class="view">
+    <div id="approvals-list"></div>
+  </section>
+
+  <section id="view-tickets" class="view">
+    <div class="card">
+      <div class="row">
+        <select id="ticket-filter" style="flex:1">
+          <option value="">Todos os status</option>
+          <option>backlog</option><option>ready</option><option>in_progress</option>
+          <option>in_review</option><option>changes_requested</option>
+          <option>blocked</option><option>done</option>
+        </select>
+        <button id="ticket-refresh" class="ghost">Atualizar</button>
+      </div>
+    </div>
+    <div id="tickets-list"></div>
+  </section>
+
+  <section id="view-artifacts" class="view">
+    <div class="card">
+      <div class="row">
+        <select id="artifact-filter" style="flex:1">
+          <option value="">Todos os tipos</option>
+          <option>screenshot</option><option>log</option><option>report</option>
+          <option>diff</option><option>other</option>
+        </select>
+        <button id="artifact-refresh" class="ghost">Atualizar</button>
+      </div>
+    </div>
+    <div id="artifacts-list"></div>
+  </section>
+
+  <section id="view-login" class="view">
+    <div class="login">
+      <div class="card">
+        <h3>Acesso do operador</h3>
+        <p class="muted">Informe o token de acesso do OpenBot (se configurado). Ele fica apenas neste navegador.</p>
+        <label for="access-token">Token</label>
+        <input id="access-token" type="password" autocomplete="off" placeholder="OPENBOT_ACCESS_TOKEN">
+        <div class="row" style="margin-top:12px">
+          <button id="login-btn" class="primary">Entrar</button>
+        </div>
+        <div id="login-error" class="error"></div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="composer" class="composer hidden">
+  <textarea id="chat-input" placeholder="Mensagem para o PM..."></textarea>
+  <button id="chat-send" class="primary">Enviar</button>
+</div>
+<script>
+(() => {
+  const TOKEN_KEY = "openbot_token";
+  let token = localStorage.getItem(TOKEN_KEY) || "";
+  let currentView = "chat";
+  let chatMessages = [];
+  let chatSince = 0;
+  let chatTimer = null;
+  let lastRequestId = null;
+
+  const $ = (id) => document.getElementById(id);
+  const views = ["chat", "status", "approvals", "tickets", "artifacts", "login"];
+
+  function showView(name) {
+    currentView = name;
+    for (const v of views) $(`view-${v}`).classList.toggle("active", v === name);
+    $("tabs").classList.toggle("hidden", name === "login");
+    $("composer").classList.toggle("hidden", name !== "chat");
+    for (const btn of $("tabs").querySelectorAll("button")) {
+      btn.classList.toggle("active", btn.dataset.view === name);
+    }
+  }
+
+  async function api(path, options = {}) {
+    const headers = { accept: "application/json", ...(options.headers || {}) };
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (options.body !== undefined) headers["content-type"] = "application/json";
+    let response;
+    try {
+      response = await fetch(path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+    } catch (error) {
+      throw new Error("Falha de rede: control plane/OpenBot inacessivel");
+    }
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { error: { message: text } }; }
+    if (!response.ok) {
+      if (response.status === 401 && path !== "/api/status") {
+        showView("login");
+      }
+      const message = data?.error?.message || `HTTP ${response.status}`;
+      const error = new Error(message);
+      error.code = data?.error?.code;
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key === "dataset") Object.assign(node.dataset, value);
+      else if (value !== undefined && value !== null) node.setAttribute(key, value);
+    }
+    for (const child of children) {
+      if (child === null || child === undefined) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  function shortTime(value) {
+    if (!value) return "";
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function renderChat() {
+    const list = $("chat-list");
+    list.textContent = "";
+    if (chatMessages.length === 0) {
+      list.append(el("div", { class: "empty", text: "Nenhuma mensagem ainda. Fale com o PM/Brainstormer." }));
+      return;
+    }
+    for (const m of chatMessages) {
+      const cls = m.sender === "owner" ? "owner" : "pm";
+      list.append(el("div", { class: `msg ${cls}` }, [
+        el("div", { class: "meta", text: `${m.sender === "owner" ? "Você" : m.sender} · ${shortTime(m.created_at)}` }),
+        el("div", { text: m.message }),
+      ]));
+    }
+    const main = document.querySelector("main");
+    main.scrollTop = main.scrollHeight;
+  }
+
+  async function refreshChat({ incremental = true } = {}) {
+    if (currentView !== "chat") return;
+    try {
+      const messages = await api(`/api/chat?since_id=${incremental ? chatSince : 0}`);
+      if (!incremental) { chatMessages = []; chatSince = 0; }
+      for (const m of messages) {
+        if (!chatMessages.some((x) => x.message_id === m.message_id)) chatMessages.push(m);
+        if (typeof m.message_id === "number" && m.message_id > chatSince) chatSince = m.message_id;
+      }
+      renderChat();
+    } catch (error) {
+      if (error.status === 401) showView("login");
+    }
+  }
+
+  async function sendChat() {
+    const input = $("chat-input");
+    const message = input.value.trim();
+    if (!message) return;
+    const button = $("chat-send");
+    button.disabled = true;
+    try {
+      const requestId = `openbot:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+      await api("/api/chat", { method: "POST", body: { message, request_id: requestId } });
+      input.value = "";
+      await refreshChat({ incremental: true });
+    } catch (error) {
+      alert(`Falha ao enviar: ${error.message}`);
+    } finally {
+      button.disabled = false;
+      input.focus();
+    }
+  }
+
+  async function loadStatus() {
+    const grid = $("status-grid");
+    const ticketsBox = $("status-tickets");
+    const prsBox = $("status-prs");
+    try {
+      const data = await api("/api/status");
+      grid.textContent = "";
+      const counts = [
+        ["tickets", "Tickets"], ["open_prs", "PRs abertas"],
+        ["pending_approvals", "Aprovações"], ["validations", "Validações"],
+        ["review_tasks", "Revisões"], ["merge_queue", "Merge queue"],
+      ];
+      for (const [key, label] of counts) {
+        grid.append(el("div", { class: "stat" }, [
+          el("div", { class: "value", text: data.counts?.[key] ?? 0 }),
+          el("div", { class: "label", text: label }),
+        ]));
+      }
+      ticketsBox.textContent = "";
+      const active = (data.tickets || []).filter((t) => t.status !== "done").slice(0, 20);
+      ticketsBox.append(el("div", { class: "card" }, [
+        el("h3", { text: `Tickets ativos (${active.length})` }),
+        ...(active.length ? active.map((t) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
+          el("span", { class: "mono", text: t.ticket_id }),
+          el("span", { class: "badge", text: t.status }),
+          el("span", { text: t.title }),
+        ])) : [el("div", { class: "muted", text: "Nenhum ticket ativo." })]),
+      ]));
+      prsBox.textContent = "";
+      const prs = (data.prs || []).slice(0, 20);
+      prsBox.append(el("div", { class: "card" }, [
+        el("h3", { text: `PRs (${prs.length})` }),
+        ...(prs.length ? prs.map((pr) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
+          el("span", { class: "mono", text: `#${pr.pr_number ?? pr.pr_id}` }),
+          el("span", { class: "badge", text: pr.status }),
+          el("span", { text: pr.title || pr.head_branch || "" }),
+        ])) : [el("div", { class: "muted", text: "Nenhuma PR." })]),
+      ]));
+    } catch (error) {
+      grid.textContent = "";
+      grid.append(el("div", { class: "card", style: "grid-column:1/-1" }, [
+        el("div", { class: "error", text: `Erro ao carregar status: ${error.message}` }),
+      ]));
+    }
+  }
+
+  async function loadApprovals() {
+    const box = $("approvals-list");
+    try {
+      const approvals = await api("/api/approvals?status=pending");
+      box.textContent = "";
+      if (!approvals.length) {
+        box.append(el("div", { class: "empty", text: "Nenhuma aprovação pendente." }));
+        return;
+      }
+      const selected = new Set();
+      async function decideSelected(decision) {
+        if (selected.size === 0) return;
+        try {
+          await api("/api/approvals/decide", {
+            method: "POST",
+            body: { approval_ids: [...selected], decision, note: "" },
+          });
+          await loadApprovals();
+        } catch (error) { alert(error.message); }
+      }
+      const batchBar = el("div", { class: "row", style: "margin-bottom:10px" }, [
+        el("button", { class: "ok", text: "Aprovar selecionados", onclick: () => decideSelected("approve") }),
+        el("button", { class: "danger", text: "Rejeitar selecionados", onclick: () => decideSelected("reject") }),
+      ]);
+      box.append(batchBar);
+      for (const a of approvals) {
+        const note = el("input", { type: "text", placeholder: "Nota opcional" });
+        box.append(el("div", { class: "card" }, [
+          el("div", { class: "row" }, [
+            el("input", { type: "checkbox", style: "width:18px;height:18px;flex:0 0 auto", onchange: (event) => {
+              if (event.target.checked) selected.add(a.approval_id); else selected.delete(a.approval_id);
+            } }),
+            el("span", { class: "mono", text: a.approval_id }),
+            el("span", { class: "badge warn", text: a.kind || "approval" }),
+            el("span", { class: "badge", text: `PR #${a.pr_id}` }),
+          ]),
+          el("div", { class: "muted", style: "margin:6px 0", text: `head ${String(a.head_sha || "").slice(0, 12)} · ${shortTime(a.created_at)}` }),
+          a.summary ? el("div", { class: "mono", text: a.summary }) : null,
+          el("label", { text: "Nota para o decision log" }),
+          note,
+          el("div", { class: "row", style: "margin-top:10px" }, [
+            el("button", { class: "ok", text: "Aprovar", onclick: async () => {
+              try {
+                await api("/api/approvals/decide", { method: "POST", body: { approval_ids: [a.approval_id], decision: "approve", note: note.value } });
+                await loadApprovals();
+              } catch (error) { alert(error.message); }
+            } }),
+            el("button", { class: "danger", text: "Rejeitar", onclick: async () => {
+              try {
+                await api("/api/approvals/decide", { method: "POST", body: { approval_ids: [a.approval_id], decision: "reject", note: note.value } });
+                await loadApprovals();
+              } catch (error) { alert(error.message); }
+            } }),
+          ]),
+        ]));
+      }
+    } catch (error) {
+      box.textContent = "";
+      box.append(el("div", { class: "card" }, [el("div", { class: "error", text: error.message })]));
+    }
+  }
+
+  async function loadTickets() {
+    const box = $("tickets-list");
+    const status = $("ticket-filter").value;
+    try {
+      const tickets = await api(`/api/tickets${status ? `?status=${encodeURIComponent(status)}` : ""}`);
+      box.textContent = "";
+      if (!tickets.length) {
+        box.append(el("div", { class: "empty", text: "Nenhum ticket." }));
+        return;
+      }
+      for (const t of tickets) {
+        const actions = [];
+        if (t.status === "backlog") {
+          actions.push(el("button", { class: "primary", text: "Promover para ready", onclick: async () => {
+            try {
+              await api(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`, { method: "POST", body: { reason: "promovido pelo operador via OpenBot" } });
+              await loadTickets();
+            } catch (error) { alert(error.message); }
+          } }));
+        }
+        box.append(el("div", { class: "card" }, [
+          el("div", { class: "row" }, [
+            el("span", { class: "mono", text: t.ticket_id }),
+            el("span", { class: `badge ${t.status === "done" ? "ok" : ""}`, text: t.status }),
+            el("span", { class: "badge", text: t.priority || "medium" }),
+          ]),
+          el("h3", { style: "margin-top:8px", text: t.title }),
+          el("div", { class: "muted art", text: (t.description || "").slice(0, 500) }),
+          el("div", { class: "muted", style: "margin-top:6px", text: `depends_on: ${(t.depends_on || []).join(", ") || "nenhum"} · tentativas: ${t.attempts ?? 0}` }),
+          actions.length ? el("div", { class: "row", style: "margin-top:10px" }, actions) : null,
+        ]));
+      }
+    } catch (error) {
+      box.textContent = "";
+      box.append(el("div", { class: "card" }, [el("div", { class: "error", text: error.message })]));
+    }
+  }
+
+  async function loadArtifacts() {
+    const box = $("artifacts-list");
+    const kind = $("artifact-filter").value;
+    try {
+      const artifacts = await api(`/api/artifacts${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`);
+      box.textContent = "";
+      if (!artifacts.length) {
+        box.append(el("div", { class: "empty", text: "Nenhum artefato registrado." }));
+        return;
+      }
+      for (const a of artifacts) {
+        const children = [
+          el("div", { class: "row" }, [
+            el("span", { class: "mono", text: a.artifact_id }),
+            el("span", { class: "badge", text: a.kind || "other" }),
+            el("span", { class: "badge", text: a.mime || "application/octet-stream" }),
+          ]),
+          el("div", { class: "mono art", style: "margin-top:6px", text: String(a.path || a.name || "") }),
+          el("div", { class: "muted", text: `${a.size_bytes ?? "?"} bytes · ticket ${a.ticket_id || "-"} · PR ${a.pr_id || "-"} · ${shortTime(a.created_at)}` }),
+        ];
+        const isImage = String(a.mime || "").startsWith("image/");
+        if (isImage) {
+          const img = el("img", { class: "thumb", alt: a.kind || "screenshot", loading: "lazy" });
+          children.push(img);
+          // Busca com Authorization (sem token na URL) e exibe via blob local.
+          fetch(`/api/artifacts/${encodeURIComponent(a.artifact_id)}/content`, {
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+          })
+            .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`HTTP ${response.status}`))))
+            .then((blob) => { img.src = URL.createObjectURL(blob); })
+            .catch(() => { img.alt = "falha ao carregar print"; });
+        } else {
+          children.push(el("div", { class: "row", style: "margin-top:8px" }, [
+            el("button", { class: "ghost", text: "Ver conteudo", onclick: async (event) => {
+              const target = event.target;
+              try {
+                if (target.dataset.open === "1") {
+                  target._pre?.remove();
+                  target.dataset.open = "0";
+                  target.textContent = "Ver conteudo";
+                  return;
+                }
+                const detail = await api(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`);
+                const pre = el("pre", { class: "art", style: "margin-top:8px;max-height:260px;overflow:auto", text: String(detail.content ?? "").slice(0, 20000) });
+                target.closest(".card").append(pre);
+                target._pre = pre;
+                target.dataset.open = "1";
+                target.textContent = "Ocultar conteudo";
+              } catch (error) { alert(error.message); }
+            } }),
+          ]));
+        }
+        box.append(el("div", { class: "card" }, children));
+      }
+    } catch (error) {
+      box.textContent = "";
+      box.append(el("div", { class: "card" }, [el("div", { class: "error", text: error.message })]));
+    }
+  }
+
+  function switchView(name) {
+    if (name === "login") { showView("login"); return; }
+    showView(name);
+    if (name === "chat") refreshChat({ incremental: chatMessages.length > 0 });
+    if (name === "status") loadStatus();
+    if (name === "approvals") loadApprovals();
+    if (name === "tickets") loadTickets();
+    if (name === "artifacts") loadArtifacts();
+  }
+
+  for (const btn of $("tabs").querySelectorAll("button")) {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  }
+  $("chat-send").addEventListener("click", sendChat);
+  $("chat-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) sendChat();
+  });
+  $("ticket-refresh").addEventListener("click", loadTickets);
+  $("ticket-filter").addEventListener("change", loadTickets);
+  $("artifact-refresh").addEventListener("click", loadArtifacts);
+  $("artifact-filter").addEventListener("change", loadArtifacts);
+  $("logout").addEventListener("click", () => {
+    localStorage.removeItem(TOKEN_KEY);
+    token = "";
+    $("logout").classList.add("hidden");
+    showView("login");
+  });
+  $("login-btn").addEventListener("click", async () => {
+    token = $("access-token").value.trim();
+    $("login-error").textContent = "";
+    try {
+      await api("/api/status");
+      localStorage.setItem(TOKEN_KEY, token);
+      $("logout").classList.remove("hidden");
+      switchView("chat");
+    } catch (error) {
+      $("login-error").textContent = error.message;
+    }
+  });
+
+  async function boot() {
+    try {
+      await api("/api/status");
+      $("logout").classList.toggle("hidden", !token);
+      switchView("chat");
+    } catch (error) {
+      if (error.status === 401) showView("login");
+      else { $("logout").classList.add("hidden"); switchView("chat"); }
+    }
+    chatTimer = setInterval(() => {
+      if (currentView === "chat" && !document.hidden) refreshChat({ incremental: true });
+    }, 3000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && currentView === "chat") refreshChat({ incremental: true });
+    });
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

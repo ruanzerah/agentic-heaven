@@ -4,12 +4,13 @@ pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
 pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 37] = [
+pub const TOOL_NAMES: [&str; 39] = [
     "register_project",
     "list_projects",
     "update_project",
     "create_ticket",
     "get_tickets",
+    "update_ticket",
     "update_ticket_status",
     "read_chat",
     "post_chat",
@@ -32,6 +33,7 @@ pub const TOOL_NAMES: [&str; 37] = [
     "list_validations",
     "register_artifact",
     "list_artifacts",
+    "read_artifact",
     "record_decision",
     "list_decisions",
     "select_model",
@@ -57,6 +59,7 @@ pub fn tool_description(name: &str) -> &'static str {
         "update_project" => "Atualiza configuracao do projeto (admin): ready mode, aprovacao humana, CI, repo GitHub.",
         "create_ticket" => "Cria ticket estruturado; status ready exige modo auto (PM) ou admin.",
         "get_tickets" => "Lista tickets do projeto com filtro opcional.",
+        "update_ticket" => "Edita conteudo de ticket ainda nao iniciado (backlog/ready/blocked; admin ou PM).",
         "update_ticket_status" => {
             "Aplica transicao de estado validada; backlog->ready exige admin ou PM em modo auto."
         }
@@ -81,6 +84,7 @@ pub fn tool_description(name: &str) -> &'static str {
         "list_validations" => "Lista validacoes do projeto (filtros pr_id/status).",
         "register_artifact" => "Registra artefato (log, print, relatorio) ligado a ticket/PR/validacao.",
         "list_artifacts" => "Lista artefatos do projeto com filtros ticket/pr/validation/kind.",
+        "read_artifact" => "Le o conteudo de um artefato registrado (texto ou base64) dentro do diretorio de artefatos configurado.",
         "record_decision" => "Registra decisao determinista de modelo/effort (admin).",
         "list_decisions" => "Lista decisoes de modelo registradas no projeto.",
         "select_model" => "Executa o rule engine deterministico (alias/effort) e registra a decisao (admin/operador ou papel para o proprio papel).",
@@ -234,6 +238,10 @@ pub fn schema_for(name: &str) -> Option<Value> {
             "additionalProperties": false,
             "properties": {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                },
                 "payload": {
                     "type": "object",
                     "required": ["type", "title", "description", "acceptance_criteria", "depends_on"],
@@ -275,6 +283,39 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 }
             }
         }),
+        "update_ticket" => json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "changes"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                },
+                "changes": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "type": {"enum": ["feature", "refactor", "bugfix", "removal", "hardening"]},
+                        "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                        "description": {"type": "string", "maxLength": 20000},
+                        "target_files": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "contracts": {"type": "object"},
+                        "acceptance_criteria": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                            "maxItems": 100
+                        },
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "difficulty": {"enum": ["easy", "normal", "hard"]},
+                        "priority": {"enum": ["low", "medium", "high", "urgent"]}
+                    }
+                }
+            }
+        }),
         "update_ticket_status" => json!({
             "type": "object",
             "required": ["project_id", "ticket_id", "status"],
@@ -283,7 +324,11 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string"},
                 "status": {"enum": ["backlog", "ready", "in_progress", "in_review", "changes_requested", "blocked", "done"]},
-                "reason": {"type": "string", "maxLength": 4000}
+                "reason": {"type": "string", "maxLength": 4000},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                }
             }
         }),
         "read_chat" => json!({
@@ -302,7 +347,11 @@ pub fn schema_for(name: &str) -> Option<Value> {
             "properties": {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "sender": {"type": "string", "maxLength": 128},
-                "message": {"type": "string", "minLength": 1, "maxLength": 20000}
+                "message": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                }
             }
         }),
         "open_pr" => json!({
@@ -572,6 +621,15 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "pr_id": {"type": "string"},
                 "validation_id": {"type": "string"},
                 "kind": {"type": "string"}
+            }
+        }),
+        "read_artifact" => json!({
+            "type": "object",
+            "required": ["project_id", "artifact_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "artifact_id": {"type": "string", "minLength": 1, "maxLength": 64}
             }
         }),
         "record_decision" => json!({

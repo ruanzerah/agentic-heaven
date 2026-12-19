@@ -1,0 +1,14 @@
+{
+  "name": "@infra-exodus/openbot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cliente mobile/container OpenBot do operador: chat com PM, status, artefatos e aprovacoes via MCP",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js"
+  }
+}

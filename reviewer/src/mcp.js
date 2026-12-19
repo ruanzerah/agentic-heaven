@@ -23,7 +23,9 @@ function extractErrorPayload(result) {
 
 function asStructuredResult(result) {
   if (result && typeof result === "object") {
-    if (result.structuredContent !== undefined) return result.structuredContent;
+    // O servidor MCP embrulha resultados nao-objeto (ex.: listas) em
+    // structuredContent={result:[...]}; o texto de content preserva o valor
+    // original. Prefira content text e caia para structuredContent.
     const first = Array.isArray(result.content) ? result.content[0] : undefined;
     if (first && typeof first.text === "string") {
       try {
@@ -32,6 +34,7 @@ function asStructuredResult(result) {
         return first.text;
       }
     }
+    if (result.structuredContent !== undefined) return result.structuredContent;
   }
   return undefined;
 }
