@@ -478,8 +478,10 @@ foi adotada.
 - **Idempotencia de mutacoes**: `create_ticket`, `update_ticket`,
   `update_ticket_status` e `post_chat` aceitam `request_id` deterministico
   opcional (tabela `mutation_requests`, PK `project_id + request_id`, resposta
-  original gravada na mesma transacao). Reenvio apos crash/restart devolve a
-  mesma resposta sem duplicar ticket/mensagem.
+  original gravada na mesma transacao). Reenvio identico (mesma tool e mesmos
+  argumentos, via hash) apos crash/restart devolve a mesma resposta sem
+  duplicar ticket/mensagem; reusar o mesmo `request_id` com outra tool ou
+  argumentos diferentes devolve `conflict` (409).
 - `post_chat` do PM publica como `sender=pm`; inscritos leem via `read_chat`
   com `since_id`.
 - `orchestrator/tests/phase_g.rs`: superficie fechada de PM/owner, edicao de
@@ -512,14 +514,18 @@ foi adotada.
   rodadas com resultados das actions devolvidos ao modelo; ao final publica
   `reply` como `pm`. Actions de mutacao usam `request_id` deterministico
   (`pm:<message_id>:act-<seq>`), replies/falhas usam `pm:<message_id>:reply`/
-  `:failure`; turno pendente e retomado do disco apos crash sem reprocessar a
-  mensagem antiga. Falha de modelo/parse/execucao esgota `PM_MAX_ATTEMPTS` e
-  publica aviso de falha; erro de autenticacao e fatal.
+  `:failure`. A decisao de modelo e as actions/reply retornadas sao persistidas
+  em `/state/pm-state.json` antes de executar qualquer efeito; apos crash a
+  retomada reexecuta as mesmas actions (argumentos e `request_id` originais)
+  ou publica a mesma reply sem rechamar o modelo, e nao reprocessa a mensagem
+  antiga. Falha de modelo/parse/execucao esgota `PM_MAX_ATTEMPTS` e publica
+  aviso de falha; erro de autenticacao e fatal.
 - **Testes** (`pm/test/`): config/token, ambiente fechado do filho, parse
   estrito, turno completo com `read_file` e reply, criacao de ticket com
   `request_id`, erro de tool devolvido ao modelo, esgotamento de tentativas com
-  retry de modelo, retomada de turno pendente, avanco de cursor, vazamento de
-  segredos e token invalido.
+  retry de modelo, retomada de turno pendente (inclusive actions/reply
+  persistidas sem rechamar o modelo), avanco de cursor, vazamento de segredos
+  e token invalido.
 
 **OpenBot** (`openbot/`, Node 22 ESM sem dependencias externas, `npm test`):
 
@@ -535,9 +541,11 @@ foi adotada.
   `POST /api/approvals/decide` (lote approve/reject + nota),
   `POST /api/tickets/:id/ready`, `GET /api/tickets`, `GET /api/prs`,
   `GET /api/prs/:id/diff`, `GET /api/artifacts` e
-  `GET /api/artifacts/:id[/content]` (prints PNG servidos com mime e base64
-  decodificado). Erros do control plane viram 401/403/404/409/400/502 sem
-  derrubar o OpenBot; control plane fora no boot nao impede `/health`/UI.
+  `GET /api/artifacts/:id[/content]` (prints PNG servidos com mime seguro,
+  base64 decodificado, `X-Content-Type-Options: nosniff` e CSP sandbox; mimes
+  fora de imagens seguras caem para texto/octeto). Erros do control plane viram
+  401/403/404/409/400/502 sem derrubar o OpenBot; control plane fora no boot
+  nao impede `/health`/UI.
 - **Testes** (`openbot/test/`): config/token, superficie MCP fechada,
   validacao de decide, auth HTTP, chat incremental como owner, aprovacoes em
   lote e estados invalidos, promocao manual de ticket, artefatos texto/PNG,

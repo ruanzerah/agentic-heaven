@@ -180,6 +180,8 @@ export async function buildPendingTurn({ owner, chatBatch, config, mcp, logger }
     action_seq: 0,
     attempts: 0,
     model_decision: null,
+    staged_actions: [],
+    staged_reply: null,
   };
 }
 
@@ -264,32 +266,55 @@ export async function runPmTurn({ state, config, mcp, logger, persist }) {
         code: "max_tool_rounds",
       });
     }
-    persist();
-    const parsed = await callPmModel({ pending, config, logger });
-    logger.info("resposta do modelo PM obtida", {
-      message_id: pending.message_id,
-      round: pending.round,
-      actions: parsed.actions.length,
-      reply_chars: parsed.reply.length,
-      model_alias: pending.model_decision?.model_alias,
-      effort: pending.model_decision?.effort,
-    });
-    if (parsed.actions.length === 0) {
+    // Retomada: acoes/resposta ja decididas pelo modelo sao persistidas antes
+    // da execucao e reexecutadas com os mesmos argumentos/request_id, sem
+    // chamar o modelo de novo (que poderia divergir da mutacao ja aplicada).
+    let stagedReply = pending.staged_reply ?? null;
+    let stagedActions = Array.isArray(pending.staged_actions) ? pending.staged_actions : [];
+    const resumed = stagedReply !== null || stagedActions.length > 0;
+    if (!resumed) {
+      persist();
+      const parsed = await callPmModel({ pending, config, logger });
+      logger.info("resposta do modelo PM obtida", {
+        message_id: pending.message_id,
+        round: pending.round,
+        actions: parsed.actions.length,
+        reply_chars: parsed.reply.length,
+        model_alias: pending.model_decision?.model_alias,
+        effort: pending.model_decision?.effort,
+      });
+      if (parsed.actions.length === 0) {
+        pending.staged_reply = parsed.reply;
+        pending.staged_actions = [];
+        persist();
+      } else {
+        pending.staged_reply = null;
+        pending.staged_actions = parsed.actions.map((action) => ({
+          tool: action.tool,
+          arguments: action.arguments,
+        }));
+        persist();
+      }
+      stagedReply = pending.staged_reply ?? null;
+      stagedActions = pending.staged_actions;
+    }
+    if (stagedReply !== null) {
       const posted = await mcp.callTool("post_chat", {
         project_id: config.projectId,
         sender: "pm",
-        message: parsed.reply,
+        message: stagedReply,
         request_id: `pm:${pending.message_id}:reply`,
       });
       return {
         status: "replied",
         message_id: pending.message_id,
-        reply: parsed.reply,
+        reply: stagedReply,
         chat_message_id: posted?.message_id,
         actions_executed: pending.action_seq,
       };
     }
-    for (const action of parsed.actions) {
+    while (stagedActions.length > 0) {
+      const action = stagedActions[0];
       const outcome = await executeAction({ action, pending, config, mcp, logger });
       const text = compactToolResult(
         outcome.ok
@@ -303,8 +328,11 @@ export async function runPmTurn({ state, config, mcp, logger, persist }) {
         config.maxToolResultChars,
       );
       pending.action_seq = Number(pending.action_seq ?? 0) + 1;
+      stagedActions.shift();
+      pending.staged_actions = stagedActions;
       persist();
     }
+    pending.staged_actions = [];
     pending.round = Number(pending.round ?? 0) + 1;
     persist();
   }

@@ -15,7 +15,9 @@ use crate::errors::OrchestratorError;
 use crate::github::{self, GitHubApp};
 use crate::rule_engine::{self, Availability, ManualOverride, RuleDecision, RuleInput};
 use crate::schemas::{validate_tool, ValidationError};
-use crate::util::{dumps, loads, now_minus_secs, now_plus_secs, now_utc, random_hex, token_hash};
+use crate::util::{
+    dumps, loads, now_minus_secs, now_plus_secs, now_utc, random_hex, sha256_hex, token_hash,
+};
 use crate::workspace::{RemoteAuth, WorkspaceManager};
 
 #[derive(Clone, Debug)]
@@ -1603,32 +1605,42 @@ impl OrchestratorService {
     }
 
     // -------------------------------------------------------------- helpers
+    fn mutation_args_hash(tool: &str, args: &Value) -> String {
+        let mut clean = args.clone();
+        if let Some(obj) = clean.as_object_mut() {
+            obj.remove("request_id");
+        }
+        sha256_hex(&format!("{tool}\n{}", dumps(&clean)))
+    }
+
     fn mutation_request(
         &self,
         conn: &Connection,
         project_id: &str,
         request_id: Option<&str>,
         tool: &str,
+        args: &Value,
     ) -> Result<Option<Value>, OrchestratorError> {
         let Some(request_id) = request_id else {
             return Ok(None);
         };
-        let stored: Option<(String, String)> = conn
+        let stored: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT tool, response_json FROM mutation_requests WHERE project_id = ?1 AND request_id = ?2",
+                "SELECT tool, args_hash, response_json FROM mutation_requests WHERE project_id = ?1 AND request_id = ?2",
                 params![project_id, request_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(db_err)?;
-        let Some((stored_tool, raw)) = stored else {
+        let Some((stored_tool, stored_hash, raw)) = stored else {
             return Ok(None);
         };
-        if stored_tool != tool {
+        let hash = Self::mutation_args_hash(tool, args);
+        if stored_tool != tool || stored_hash != hash {
             return Err(OrchestratorError::new(
                 "conflict",
                 format!(
-                    "request_id {request_id} ja usado pela tool {stored_tool}; nao pode ser reutilizado em {tool}"
+                    "request_id {request_id} ja usado por outra chamada ({stored_tool} com argumentos diferentes)"
                 ),
                 409,
             ));
@@ -1642,15 +1654,24 @@ impl OrchestratorService {
         project_id: &str,
         request_id: Option<&str>,
         tool: &str,
+        args: &Value,
         response: &Value,
     ) -> Result<(), OrchestratorError> {
         let Some(request_id) = request_id else {
             return Ok(());
         };
+        let hash = Self::mutation_args_hash(tool, args);
         conn.execute(
-            "INSERT INTO mutation_requests(project_id, request_id, tool, response_json, created_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![project_id, request_id, tool, dumps(response), now_utc()],
+            "INSERT INTO mutation_requests(project_id, request_id, tool, args_hash, response_json, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                project_id,
+                request_id,
+                tool,
+                hash,
+                dumps(response),
+                now_utc()
+            ],
         )
         .map_err(db_err)?;
         Ok(())
@@ -2146,7 +2167,7 @@ impl OrchestratorService {
             .to_string();
         let now = now_utc();
         self.db.with_tx(|conn| {
-            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "create_ticket")? {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "create_ticket", args)? {
                 return Ok(prev);
             }
             let project = self.project(conn, project_id)?;
@@ -2215,7 +2236,7 @@ impl OrchestratorService {
                 }),
             )?;
             let created = self.ticket(conn, project_id, &ticket_id)?;
-            self.store_mutation_request(conn, project_id, request_id, "create_ticket", &created)?;
+            self.store_mutation_request(conn, project_id, request_id, "create_ticket", args, &created)?;
             Ok(created)
         })
     }
@@ -2297,7 +2318,7 @@ impl OrchestratorService {
             ));
         }
         self.db.with_tx(|conn| {
-            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket")? {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket", args)? {
                 return Ok(prev);
             }
             self.project(conn, project_id)?;
@@ -2378,7 +2399,7 @@ impl OrchestratorService {
                 &json!({"fields": changed, "status": status}),
             )?;
             let updated = self.ticket(conn, project_id, ticket_id)?;
-            self.store_mutation_request(conn, project_id, request_id, "update_ticket", &updated)?;
+            self.store_mutation_request(conn, project_id, request_id, "update_ticket", args, &updated)?;
             Ok(updated)
         })
     }
@@ -2396,7 +2417,7 @@ impl OrchestratorService {
         let reason = s(args, "reason").to_string();
         let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
-            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket_status")? {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket_status", args)? {
                 return Ok(prev);
             }
             let ticket = self.ticket(conn, project_id, ticket_id)?;
@@ -2407,6 +2428,7 @@ impl OrchestratorService {
                     project_id,
                     request_id,
                     "update_ticket_status",
+                    args,
                     &ticket,
                 )?;
                 return Ok(ticket);
@@ -2512,6 +2534,7 @@ impl OrchestratorService {
                 project_id,
                 request_id,
                 "update_ticket_status",
+                args,
                 &updated,
             )?;
             Ok(updated)
@@ -2576,7 +2599,7 @@ impl OrchestratorService {
         }
         let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
-            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "post_chat")? {
+            if let Some(prev) = self.mutation_request(conn, project_id, request_id, "post_chat", args)? {
                 return Ok(prev);
             }
             self.project(conn, project_id)?;
@@ -2602,7 +2625,7 @@ impl OrchestratorService {
                 "message": message,
                 "created_at": now,
             });
-            self.store_mutation_request(conn, project_id, request_id, "post_chat", &posted)?;
+            self.store_mutation_request(conn, project_id, request_id, "post_chat", args, &posted)?;
             Ok(posted)
         })
     }

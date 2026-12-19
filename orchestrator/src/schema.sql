@@ -334,6 +334,7 @@ CREATE TABLE IF NOT EXISTS mutation_requests (
   project_id TEXT NOT NULL,
   request_id TEXT NOT NULL,
   tool TEXT NOT NULL,
+  args_hash TEXT NOT NULL,
   response_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_id, request_id),

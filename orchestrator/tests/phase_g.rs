@@ -406,6 +406,39 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         )
         .unwrap_err();
     assert_eq!(reused.code, "conflict");
+    // Mesmo request_id na mesma tool com argumentos diferentes tambem conflita
+    // (o registro idempotente e vinculado aos argumentos da chamada).
+    let req_diff_args = "pm:turn-1:create-diff";
+    f.service
+        .call_tool(
+            &pm,
+            "create_ticket",
+            &json!({
+                "project_id": "proj",
+                "request_id": req_diff_args,
+                "payload": {
+                    "type": "feature", "title": "primeiro", "description": "d",
+                    "acceptance_criteria": ["ok"], "depends_on": []
+                }
+            }),
+        )
+        .unwrap();
+    let diff_args = f
+        .service
+        .call_tool(
+            &pm,
+            "create_ticket",
+            &json!({
+                "project_id": "proj",
+                "request_id": req_diff_args,
+                "payload": {
+                    "type": "feature", "title": "segundo", "description": "d",
+                    "acceptance_criteria": ["ok"], "depends_on": []
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(diff_args.code, "conflict");
     let all = f
         .service
         .call_tool(&pm, "get_tickets", &json!({"project_id": "proj"}))

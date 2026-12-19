@@ -118,7 +118,12 @@ export async function runPm({ config, logger, mcp, isStopped = () => false }) {
         logger.info("executando turno do PM", {
           message_id: state.pending.message_id,
           attempt: Number(state.pending.attempts ?? 0) + 1,
-          resumed: Number(state.pending.round ?? 0) > 0 || Number(state.pending.action_seq ?? 0) > 0,
+          resumed:
+            Number(state.pending.round ?? 0) > 0 ||
+            Number(state.pending.action_seq ?? 0) > 0 ||
+            (Array.isArray(state.pending.staged_actions) &&
+              state.pending.staged_actions.length > 0) ||
+            state.pending.staged_reply != null,
         });
         lastOutcome = await runPmTurn({ state, config, mcp, logger, persist });
         processed += 1;

@@ -111,6 +111,12 @@ impl Database {
             "claim_token",
             "TEXT NOT NULL DEFAULT ''",
         )?;
+        add_column_if_missing(
+            &conn,
+            "mutation_requests",
+            "args_hash",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         Ok(())
     }
 

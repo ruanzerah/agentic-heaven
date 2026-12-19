@@ -412,6 +412,122 @@ test("retoma turno pendente do disco sem reprocessar mensagem antiga", async () 
   }
 });
 
+test("retoma acoes persistidas sem rechamar o modelo e mantem argumentos/request_id", async () => {
+  const ctx = await setup({
+    mcp: { chat: [ownerMessage({ messageId: 7, message: "continuar" })] },
+    proxy: { content: replyContent({ reply: "Acoes retomadas." }) },
+  });
+  try {
+    const pending = {
+      kind: "owner_chat",
+      message_id: 7,
+      owner_message: {
+        message_id: 7,
+        sender: "owner",
+        message: "continuar",
+        created_at: "2026-12-19T00:00:00Z",
+      },
+      messages: [
+        { role: "system", content: "Voce e o PM." },
+        { role: "user", content: "CONTEXTO pendente" },
+      ],
+      round: 0,
+      action_seq: 0,
+      attempts: 0,
+      model_decision: {
+        role: "pm",
+        stage: "plan",
+        model_alias: "planner",
+        effort: "high",
+      },
+      staged_reply: null,
+      staged_actions: [
+        {
+          tool: "update_ticket",
+          arguments: { ticket_id: "T-0001", changes: { title: "Titulo original" } },
+        },
+        {
+          tool: "create_ticket",
+          arguments: {
+            payload: {
+              type: "feature",
+              title: "Ticket original",
+              description: "d",
+              acceptance_criteria: ["ok"],
+              depends_on: [],
+            },
+          },
+        },
+      ],
+    };
+    fs.writeFileSync(
+      path.join(ctx.stateDir, "pm-state.json"),
+      JSON.stringify({ version: 1, last_message_id: 6, pending }),
+    );
+    const run = spawnPm(baseEnv(ctx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    assert.equal(ctx.proxy.state.requests.length, 1, "modelo nao deveria ser chamado antes das acoes");
+    assert.equal(ctx.mcp.state.mutationArgs.length, 2);
+    assert.equal(ctx.mcp.state.mutationArgs[0].request_id, "pm:7:act-0");
+    assert.equal(ctx.mcp.state.mutationArgs[0].changes.title, "Titulo original");
+    assert.equal(ctx.mcp.state.mutationArgs[1].request_id, "pm:7:act-1");
+    assert.equal(ctx.mcp.state.mutationArgs[1].payload.title, "Ticket original");
+    assert.equal(ctx.mcp.state.postArgs[0].request_id, "pm:7:reply");
+    assert.equal(ctx.mcp.state.postArgs[0].message, "Acoes retomadas.");
+    const secondPrompt = ctx.proxy.state.requests[0].messages.map((m) => m.content).join("\n");
+    assert.ok(secondPrompt.includes("T-0001"));
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("retoma reply persistida sem rechamar o modelo", async () => {
+  const ctx = await setup({
+    mcp: { chat: [ownerMessage({ messageId: 7, message: "continuar" })] },
+  });
+  try {
+    const pending = {
+      kind: "owner_chat",
+      message_id: 7,
+      owner_message: {
+        message_id: 7,
+        sender: "owner",
+        message: "continuar",
+        created_at: "2026-12-19T00:00:00Z",
+      },
+      messages: [
+        { role: "system", content: "Voce e o PM." },
+        { role: "user", content: "CONTEXTO pendente" },
+      ],
+      round: 1,
+      action_seq: 1,
+      attempts: 0,
+      model_decision: {
+        role: "pm",
+        stage: "plan",
+        model_alias: "planner",
+        effort: "high",
+      },
+      staged_actions: [],
+      staged_reply: "Resposta persistida antes do crash.",
+    };
+    fs.writeFileSync(
+      path.join(ctx.stateDir, "pm-state.json"),
+      JSON.stringify({ version: 1, last_message_id: 6, pending }),
+    );
+    const run = spawnPm(baseEnv(ctx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    assert.equal(ctx.proxy.state.requests.length, 0);
+    assert.equal(ctx.mcp.state.postArgs.length, 1);
+    assert.equal(ctx.mcp.state.postArgs[0].request_id, "pm:7:reply");
+    assert.equal(ctx.mcp.state.postArgs[0].message, "Resposta persistida antes do crash.");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 test("avanca cursor quando nao ha mensagem do dono", async () => {
   const ctx = await setup({
     mcp: {
