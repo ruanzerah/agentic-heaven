@@ -399,8 +399,10 @@ foi adotada.
   `blocked` (uma entrada bloqueada nao impede as seguintes). Entradas em
   `processing` com lease vencido (300s; ex.: crash no meio do merge) voltam
   para `queued` em `process_merge_queue`/`enqueue_merge` e sao revalidadas
-  antes do merge; enquanto houver entrada valida em `processing`, as seguintes
-  aguardam (fila estritamente sequencial). Conflito exige
+  antes do merge; o lease e renovado em background enquanto o merge roda e a
+  finalizacao exige o `claim_token` dono (sem sobrescrever execucao mais nova).
+  Enquanto houver entrada valida em `processing`, as seguintes aguardam (fila
+  estritamente sequencial). Conflito exige
   rebase e novo push/re-review. `enqueue_merge` manual (admin) exige merge gate
   valido e e idempotente para o mesmo `(pr_id, head_sha)`; com
   `auto_merge=true` o projeto enfileira automaticamente quando o gate passa

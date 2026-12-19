@@ -317,6 +317,7 @@ CREATE TABLE IF NOT EXISTS merge_queue (
   enqueued_by TEXT NOT NULL DEFAULT '',
   queued_at TEXT NOT NULL,
   started_at TEXT,
+  claim_token TEXT NOT NULL DEFAULT '',
   finished_at TEXT,
   PRIMARY KEY (project_id, queue_id),
   FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE,

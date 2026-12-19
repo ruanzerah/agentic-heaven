@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ci::run_ci;
@@ -35,6 +37,65 @@ impl AuthContext {
 /// antes de ser considerada orfa (processo caiu no meio do merge) e voltar
 /// para `queued` na proxima recuperacao.
 const MERGE_PROCESSING_LEASE_SECS: u64 = 300;
+
+/// Renova o lease `started_at` da entrada da merge queue enquanto o merge
+/// esta em andamento. Ao sair do escopo (inclusive panic), para a thread e
+/// espera ela terminar; atualiza somente a entrada com o `claim_token` dono.
+struct MergeLeaseGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MergeLeaseGuard {
+    fn start(db_path: String, project_id: String, queue_id: i64, claim_token: String) -> Self {
+        let interval = Duration::from_secs((MERGE_PROCESSING_LEASE_SECS / 3).max(1));
+        Self::start_with_interval(db_path, project_id, queue_id, claim_token, interval)
+    }
+
+    fn start_with_interval(
+        db_path: String,
+        project_id: String,
+        queue_id: i64,
+        claim_token: String,
+        interval: Duration,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::park_timeout(interval);
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(conn) = Connection::open(&db_path) else {
+                    break;
+                };
+                let _ = conn.busy_timeout(Duration::from_secs(30));
+                let now = now_utc();
+                let _ = conn.execute(
+                    "UPDATE merge_queue SET started_at = ?1 \
+                     WHERE project_id = ?2 AND queue_id = ?3 AND status = 'processing' \
+                     AND claim_token = ?4",
+                    params![now, project_id, queue_id, claim_token],
+                );
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MergeLeaseGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
 
 struct CiCheckoutGuard {
     path: PathBuf,
@@ -5628,7 +5689,7 @@ impl OrchestratorService {
         for queue_id in expired {
             let updated = conn
                 .execute(
-                    "UPDATE merge_queue SET status = 'queued', started_at = NULL, result_json = '{}' \
+                    "UPDATE merge_queue SET status = 'queued', started_at = NULL, claim_token = '', result_json = '{}' \
                      WHERE project_id = ?1 AND queue_id = ?2 AND status = 'processing' \
                      AND (started_at IS NULL OR started_at <= ?3)",
                     params![project_id, queue_id, cutoff],
@@ -5856,6 +5917,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
         project_id: &str,
         queue_id: i64,
+        claim_token: &str,
         pr_id: &str,
         status: &str,
         reason: &str,
@@ -5863,12 +5925,32 @@ impl OrchestratorService {
     ) -> Result<Value, OrchestratorError> {
         self.db.with_tx(|conn| {
             let now = now_utc();
-            conn.execute(
-                "UPDATE merge_queue SET status = ?1, reason = ?2, result_json = ?3, finished_at = ?4 \
-                 WHERE project_id = ?5 AND queue_id = ?6",
-                params![status, reason, dumps(result), now, project_id, queue_id],
-            )
-            .map_err(db_err)?;
+            // So a execucao que ainda e dona do claim pode finalizar; se o
+            // lease expirou e outra execucao recuperou a entrada, nao
+            // sobrescreve o estado dela.
+            let updated = conn
+                .execute(
+                    "UPDATE merge_queue SET status = ?1, reason = ?2, result_json = ?3, finished_at = ?4, \
+                     started_at = NULL, claim_token = '' \
+                     WHERE project_id = ?5 AND queue_id = ?6 AND status = 'processing' AND claim_token = ?7",
+                    params![
+                        status,
+                        reason,
+                        dumps(result),
+                        now,
+                        project_id,
+                        queue_id,
+                        claim_token
+                    ],
+                )
+                .map_err(db_err)?;
+            if updated != 1 {
+                return Err(OrchestratorError::new(
+                    "claim_lost",
+                    "entrada da merge queue perdeu a posse do processamento; finalizacao ignorada",
+                    409,
+                ));
+            }
             self.audit(
                 conn,
                 project_id,
@@ -5898,7 +5980,7 @@ impl OrchestratorService {
         self.require_admin(ctx)?;
         let mut actions: Vec<Value> = Vec::new();
         for _ in 0..limit.max(1) {
-            let next: Option<Value> = self.db.with_tx(|conn| {
+            let next: Option<(Value, String)> = self.db.with_tx(|conn| {
                 self.project(conn, project_id)?;
                 self.recover_expired_merge_processing(conn, project_id, &ctx.agent_id)?;
                 // Fila estritamente sequencial: enquanto houver entrada em
@@ -5927,10 +6009,12 @@ impl OrchestratorService {
                 };
                 let queue_id = entry["queue_id"].as_i64().unwrap_or(0);
                 let now = now_utc();
+                let claim_token = random_hex(16);
                 let updated = conn
                     .execute(
-                        "UPDATE merge_queue SET status = 'processing', started_at = ?1 WHERE project_id = ?2 AND queue_id = ?3 AND status = 'queued'",
-                        params![now, project_id, queue_id],
+                        "UPDATE merge_queue SET status = 'processing', started_at = ?1, claim_token = ?2 \
+                         WHERE project_id = ?3 AND queue_id = ?4 AND status = 'queued'",
+                        params![now, claim_token, project_id, queue_id],
                     )
                     .map_err(db_err)?;
                 if updated != 1 {
@@ -5943,10 +6027,18 @@ impl OrchestratorService {
                         row_to_merge_queue,
                     )
                     .map_err(db_err)?;
-                Ok(Some(claimed))
+                Ok(Some((claimed, claim_token)))
             })?;
-            let Some(entry) = next else { break };
+            let Some((entry, claim_token)) = next else {
+                break;
+            };
             let queue_id = entry["queue_id"].as_i64().unwrap_or(0);
+            let _lease_guard = MergeLeaseGuard::start(
+                self.db.path.clone(),
+                project_id.to_string(),
+                queue_id,
+                claim_token.clone(),
+            );
             let pr_id = entry["pr_id"].as_str().unwrap_or("").to_string();
             let entry_head = entry["head_sha"].as_str().unwrap_or("").to_string();
 
@@ -5993,7 +6085,14 @@ impl OrchestratorService {
                 let message = err.message.clone();
                 let result = json!({"ok": false, "error": {"code": code, "message": message}});
                 let finalized = self.finalize_merge_queue_entry(
-                    ctx, project_id, queue_id, &pr_id, &status, &code, &result,
+                    ctx,
+                    project_id,
+                    queue_id,
+                    &claim_token,
+                    &pr_id,
+                    &status,
+                    &code,
+                    &result,
                 )?;
                 actions.push(json!({
                     "action": "merge_queue",
@@ -6012,6 +6111,7 @@ impl OrchestratorService {
                         ctx,
                         project_id,
                         queue_id,
+                        &claim_token,
                         &pr_id,
                         "merged",
                         "",
@@ -6037,7 +6137,14 @@ impl OrchestratorService {
                         "error": {"code": err.code, "message": err.message},
                     });
                     let finalized = self.finalize_merge_queue_entry(
-                        ctx, project_id, queue_id, &pr_id, status, &reason, &result,
+                        ctx,
+                        project_id,
+                        queue_id,
+                        &claim_token,
+                        &pr_id,
+                        status,
+                        &reason,
+                        &result,
                     )?;
                     actions.push(json!({
                         "action": "merge_queue",
@@ -7442,5 +7549,66 @@ impl OrchestratorService {
                 404,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_lease_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn merge_lease_guard_renews_only_owner_entry() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orch-merge-lease-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("lease.db");
+        let path_str = path.to_string_lossy().to_string();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE merge_queue (project_id TEXT NOT NULL, queue_id INTEGER NOT NULL,                  started_at TEXT, status TEXT NOT NULL, claim_token TEXT NOT NULL DEFAULT '',                  PRIMARY KEY(project_id, queue_id));                 INSERT INTO merge_queue(project_id, queue_id, started_at, status, claim_token)                  VALUES('p', 1, '2000-01-01T00:00:00Z', 'processing', 'owner');                 INSERT INTO merge_queue(project_id, queue_id, started_at, status, claim_token)                  VALUES('p', 2, '2000-01-01T00:00:00Z', 'processing', 'other');",
+            )
+            .unwrap();
+        }
+        {
+            let _guard = MergeLeaseGuard::start_with_interval(
+                path_str.clone(),
+                "p".to_string(),
+                1,
+                "owner".to_string(),
+                Duration::from_millis(20),
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let conn = Connection::open(&path).unwrap();
+                let started: String = conn
+                    .query_row(
+                        "SELECT started_at FROM merge_queue WHERE project_id = 'p' AND queue_id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if started != "2000-01-01T00:00:00Z" {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "lease nao renovado");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let conn = Connection::open(&path).unwrap();
+        let other: String = conn
+            .query_row(
+                "SELECT started_at FROM merge_queue WHERE project_id = 'p' AND queue_id = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other, "2000-01-01T00:00:00Z");
+        drop(conn);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

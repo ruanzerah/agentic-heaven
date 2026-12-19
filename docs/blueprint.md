@@ -222,7 +222,8 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   idempotente por `(pr_id, head_sha)`; `process_merge_queue` processa FIFO,
   revalida gate/head/PR aberta e chama o merge real, marcando `merged`,
   `stale` ou `blocked` sem travar as entradas seguintes; entradas `processing`
-  com lease vencido (300s) voltam para `queued` e sao revalidadas, e a fila
+  com lease vencido (300s) voltam para `queued` e sao revalidadas, o lease e
+  renovado durante o merge e a finalizacao exige o `claim_token` dono; a fila
   aguarda qualquer `processing` valido (sequencial). `auto_merge=true`
   enfileira automaticamente apos o gate passar e `tick` processa a fila
   (default `false`: enfileiramento/processamento explicitos).

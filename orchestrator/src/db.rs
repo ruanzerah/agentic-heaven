@@ -105,6 +105,12 @@ impl Database {
             "TEXT NOT NULL DEFAULT ''",
         )?;
         add_column_if_missing(&conn, "validations", "claimed_at", "TEXT")?;
+        add_column_if_missing(
+            &conn,
+            "merge_queue",
+            "claim_token",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         Ok(())
     }
 

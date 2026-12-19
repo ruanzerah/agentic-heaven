@@ -1085,3 +1085,96 @@ fn merge_queue_recovers_expired_processing_entries() {
     assert_eq!(processed["actions"][0]["status"], "merged");
     assert_eq!(fs::read_to_string(repo.join("c.txt")).unwrap(), "tres\n");
 }
+
+#[test]
+fn merge_queue_finalize_requires_claim_ownership() {
+    let f = Fixture::new();
+    f.register_project(
+        "gitproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t1 = f.ticket("gitproj", "um", json!({}));
+    let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha);
+    let enq = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr_id}),
+        )
+        .unwrap();
+    let qid = enq["entry"]["queue_id"].as_i64().unwrap();
+
+    // Hook segura o merge ate o teste simular perda de posse (outro dono do
+    // claim_token) antes da finalizacao.
+    let sentinel = f.tmp.join("release-merge");
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -f \"{}\" ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i+1)); done\n",
+            sentinel.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let result = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            f.service.call_tool(
+                &f.admin,
+                "process_merge_queue",
+                &json!({"project_id": "gitproj"}),
+            )
+        });
+        // Espera a entry ser reivindicada (processing) e troca o dono.
+        let mut claimed = false;
+        for _ in 0..500 {
+            let conn = f.raw_conn();
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT status, claim_token FROM merge_queue WHERE project_id = 'gitproj' AND queue_id = ?1",
+                    rusqlite::params![qid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((status, token)) = row {
+                if status == "processing" && !token.is_empty() {
+                    conn.execute(
+                        "UPDATE merge_queue SET claim_token = 'hijacked' WHERE project_id = 'gitproj' AND queue_id = ?1",
+                        rusqlite::params![qid],
+                    )
+                    .unwrap();
+                    claimed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(claimed, "entry nao entrou em processing");
+        fs::write(&sentinel, "go").unwrap();
+        let outcome = handle.join().unwrap();
+        outcome
+    });
+    let err = result.expect_err("finalizacao sem posse deveria falhar");
+    assert_eq!(err.code, "claim_lost");
+    let conn = f.raw_conn();
+    let (status, token): (String, String) = conn
+        .query_row(
+            "SELECT status, claim_token FROM merge_queue WHERE project_id = 'gitproj' AND queue_id = ?1",
+            rusqlite::params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "processing");
+    assert_eq!(token, "hijacked");
+}
