@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+FROM node:22-bookworm-slim
+
+# Runner deterministico de validacao (fora do repo do Exodus). O supervisor
+# roda como root (apenas SETUID/SETGID no compose) segurando o token MCP; git,
+# fases e harness visual rodam rebaixados para uid/gid 10001 (infra) via
+# setpriv, com ambiente explicito sem token/credenciais. A imagem inclui o
+# basico para build/C++/Lua/server-side/smoke e o display virtual Xvfb + XFCE
+# leve (xfwm4) + scrot para cenarios visuais.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      bash build-essential ca-certificates cmake curl dbus fonts-dejavu-core git \
+      lua5.1 pkg-config python3 scrot util-linux x11-utils xfwm4 xdotool xvfb \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 infra \
+    && useradd --create-home --uid 10001 --gid infra --shell /bin/bash infra \
+    && mkdir -p /app /work /artifacts /workspace-src \
+    && chown 10001:10001 /app /work /artifacts \
+    && chmod 0755 /work /artifacts \
+    && chown root:root /workspace-src \
+    && chmod 0555 /workspace-src
+
+WORKDIR /app
+COPY package.json ./
+COPY src ./src
+COPY bin ./bin
+RUN chmod 0755 /app/bin/visual-harness.sh /app/bin/validator-screenshot
+
+ENV NODE_ENV=production \
+    VALIDATOR_PROJECT_ID=exodus \
+    VALIDATOR_AGENT_ID=validator-1 \
+    VALIDATOR_SOURCE_ROOT=/workspace-src \
+    VALIDATOR_WORK_DIR=/work \
+    VALIDATOR_ARTIFACTS_DIR=/artifacts \
+    VALIDATOR_PHASE_PATH=/app/bin:/opt/validator/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    VALIDATOR_CHILD_UID=10001 \
+    VALIDATOR_CHILD_GID=10001
+
+ENTRYPOINT ["node", "src/main.js"]

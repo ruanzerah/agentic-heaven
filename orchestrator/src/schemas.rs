@@ -4,7 +4,7 @@ pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
 pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 29] = [
+pub const TOOL_NAMES: [&str; 30] = [
     "register_project",
     "list_projects",
     "update_project",
@@ -27,6 +27,7 @@ pub const TOOL_NAMES: [&str; 29] = [
     "list_approvals",
     "decide_approval",
     "request_validation",
+    "claim_validation",
     "record_validation",
     "list_validations",
     "register_artifact",
@@ -68,6 +69,7 @@ pub fn tool_description(name: &str) -> &'static str {
         "list_approvals" => "Lista a fila de aprovacoes do projeto (filtros status/pr_id).",
         "decide_approval" => "Operador aprova/rejeita em lote pedidos pendentes; validade e por head_sha.",
         "request_validation" => "Cria validacao pendente para o head_sha atual de uma PR (admin).",
+        "claim_validation" => "Reivindica atomicamente a proxima validacao pendente (ou retoma a propria em running) e devolve checkout/config (admin/validator).",
         "record_validation" => "Registra andamento/resultado de validacao e fases (admin/validator).",
         "list_validations" => "Lista validacoes do projeto (filtros pr_id/status).",
         "register_artifact" => "Registra artefato (log, print, relatorio) ligado a ticket/PR/validacao.",
@@ -121,6 +123,54 @@ pub fn model_policy_schema() -> Value {
     })
 }
 
+fn validation_phase_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "kind", "cmd"],
+        "additionalProperties": false,
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 128},
+            "kind": {"enum": ["build", "lua", "server", "visual", "smoke"]},
+            "cmd": {
+                "oneOf": [
+                    {"type": "string", "minLength": 1, "maxLength": 8192},
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {"type": "string", "maxLength": 2048}
+                    }
+                ]
+            },
+            "cwd": {"type": "string", "minLength": 1, "maxLength": 512},
+            "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 7200},
+            "env": {
+                "type": "object",
+                "maxProperties": 32,
+                "additionalProperties": {"type": "string", "maxLength": 4096}
+            },
+            "screenshots": {"type": "boolean"}
+        }
+    })
+}
+
+/// Configuracao deterministica do validator por projeto; as fases sao
+/// executadas na ordem declarada (build/lua/server/visual/smoke).
+pub fn validation_config_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "required": {"type": "boolean"},
+            "phases": {
+                "type": "array",
+                "maxItems": 20,
+                "items": validation_phase_schema()
+            }
+        }
+    })
+}
+
 /// JSON schema estrito (additionalProperties: false) de cada tool MCP.
 pub fn schema_for(name: &str) -> Option<Value> {
     let schema = match name {
@@ -137,7 +187,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "ticket_ready_mode": {"enum": ["auto", "manual"]},
                 "human_approval_required": {"type": "boolean"},
                 "github_repo": {"type": "string", "maxLength": 200},
-                "model_policy": model_policy_schema()
+                "model_policy": model_policy_schema(),
+                "validation_config": validation_config_schema()
             }
         }),
         "list_projects" => json!({
@@ -157,7 +208,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "ticket_ready_mode": {"enum": ["auto", "manual"]},
                 "human_approval_required": {"type": "boolean"},
                 "github_repo": {"type": "string", "maxLength": 200},
-                "model_policy": model_policy_schema()
+                "model_policy": model_policy_schema(),
+                "validation_config": validation_config_schema()
             }
         }),
         "create_ticket" => json!({
@@ -427,6 +479,15 @@ pub fn schema_for(name: &str) -> Option<Value> {
             "properties": {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "pr_id": {"type": "string", "minLength": 1}
+            }
+        }),
+        "claim_validation" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "validation_id": {"type": "string", "minLength": 1, "maxLength": 64}
             }
         }),
         "record_validation" => json!({

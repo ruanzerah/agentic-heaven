@@ -86,6 +86,19 @@ impl Database {
             "model_policy_json",
             "TEXT NOT NULL DEFAULT '{}'",
         )?;
+        add_column_if_missing(
+            &conn,
+            "projects",
+            "validation_config_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "validations",
+            "claimed_by",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(&conn, "validations", "claimed_at", "TEXT")?;
         Ok(())
     }
 

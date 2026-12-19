@@ -163,8 +163,57 @@ services:
     tmpfs:
       - /tmp:size=256m,mode=1777
 
+  # Validator deterministico (Fase E). Token proprio escopado ao projeto
+  # (VALIDATOR_TOKEN, papel validator); sem chaves de provider, token admin
+  # ou token GitHub App. Supervisor root read-only (apenas SETUID/SETGID)
+  # segura o token e fala MCP; checkout/clone git, fases e harness visual
+  # rodam como uid/gid 10001 via setpriv, com ambiente explicito sem token.
+  # O cache confiavel do control plane entra read-only em /workspace-src; o
+  # validator clona para o volume privado validator-work e publica logs,
+  # screenshots e relatorios em validator-artifacts.
+  validator:
+    build:
+      context: ../validator
+    image: exodus-infra/validator:local
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    environment:
+      ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
+      ORCHESTRATOR_TOKEN: ${VALIDATOR_TOKEN:-}
+      VALIDATOR_PROJECT_ID: ${VALIDATOR_PROJECT_ID:-exodus}
+      VALIDATOR_AGENT_ID: ${VALIDATOR_AGENT_ID:-validator-1}
+      VALIDATOR_SOURCE_ROOT: /workspace-src
+      VALIDATOR_WORK_DIR: /work
+      VALIDATOR_ARTIFACTS_DIR: /artifacts
+      VALIDATOR_VISUAL_SCREEN: ${VALIDATOR_VISUAL_SCREEN:-1280x800x24}
+      VALIDATOR_LOG_LEVEL: ${VALIDATOR_LOG_LEVEL:-info}
+      VALIDATOR_CHILD_UID: "10001"
+      VALIDATOR_CHILD_GID: "10001"
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+    volumes:
+      # Cache git confiavel do control plane (repos/<project>): somente
+      # leitura; o validator nunca altera o cache nem usa worktrees do worker.
+      - orchestrator-workspace:/workspace-src:ro
+      - validator-work:/work
+      - validator-artifacts:/artifacts
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+
 volumes:
   orchestrator-data:
   orchestrator-workspace:
   model-proxy-data:
   worker-1-data:
+  validator-work:
+  validator-artifacts:

@@ -807,7 +807,17 @@ fn validations_artifacts_and_model_decisions() {
     assert_eq!(val["head_sha"], "sha1");
     assert_eq!(val["ticket_id"], t1["ticket_id"]);
 
-    // Worker nao registra validacao/artefato; validator sim.
+    // Worker nao registra validacao/artefato; validator sim, apos claim.
+    let claimed_val = f
+        .service
+        .call_tool(
+            &validator,
+            "claim_validation",
+            &json!({"project_id": "proj", "validation_id": val_id}),
+        )
+        .unwrap();
+    assert_eq!(claimed_val["claimed"], true);
+    assert_eq!(claimed_val["validation"]["status"], "running");
     let err = f
         .service
         .call_tool(

@@ -16,3 +16,4 @@ worker/node_modules/
 # Local tooling
 .DS_Store
 *.swp
+validator/node_modules/

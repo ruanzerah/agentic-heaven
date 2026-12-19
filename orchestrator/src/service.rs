@@ -62,6 +62,7 @@ fn i(args: &Value, key: &str) -> i64 {
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
     let ci_config_json: String = row.get("ci_config_json")?;
     let model_policy_json: String = row.get("model_policy_json")?;
+    let validation_config_json: String = row.get("validation_config_json")?;
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
         "repo_path": row.get::<_, String>("repo_path")?,
@@ -72,6 +73,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
         "human_approval_required": row.get::<_, i64>("human_approval_required")? != 0,
         "github_repo": row.get::<_, String>("github_repo")?,
         "model_policy": loads(&model_policy_json, json!({})),
+        "validation_config": loads(&validation_config_json, json!({})),
         "round": row.get::<_, i64>("round")?,
         "status": row.get::<_, String>("status")?,
         "created_at": row.get::<_, String>("created_at")?,
@@ -202,6 +204,8 @@ fn row_to_validation(row: &Row<'_>) -> rusqlite::Result<Value> {
         "requested_at": row.get::<_, String>("requested_at")?,
         "started_at": row.get::<_, Option<String>>("started_at")?,
         "finished_at": row.get::<_, Option<String>>("finished_at")?,
+        "claimed_by": row.get::<_, String>("claimed_by")?,
+        "claimed_at": row.get::<_, Option<String>>("claimed_at")?,
     }))
 }
 
@@ -1587,6 +1591,10 @@ impl OrchestratorService {
             .get("model_policy")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let validation_config = args
+            .get("validation_config")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let now = now_utc();
         self.db.with_tx(|conn| {
             let exists: Option<i64> = conn
@@ -1605,8 +1613,8 @@ impl OrchestratorService {
                 ));
             }
             conn.execute(
-                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, round, status, created_at, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'active', ?10, ?11)",
+                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, validation_config_json, round, status, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 'active', ?11, ?12)",
                 params![
                     project_id,
                     repo_path,
@@ -1617,6 +1625,7 @@ impl OrchestratorService {
                     if human_approval_required { 1i64 } else { 0i64 },
                     github_repo,
                     dumps(&model_policy),
+                    dumps(&validation_config),
                     now,
                     now
                 ],
@@ -1655,6 +1664,7 @@ impl OrchestratorService {
             "human_approval_required",
             "github_repo",
             "model_policy",
+            "validation_config",
         ] {
             if args.get(key).is_some() {
                 changed.push(key);
@@ -1700,10 +1710,14 @@ impl OrchestratorService {
                 .get("model_policy")
                 .cloned()
                 .unwrap_or_else(|| current["model_policy"].clone());
+            let validation_config = args
+                .get("validation_config")
+                .cloned()
+                .unwrap_or_else(|| current["validation_config"].clone());
             conn.execute(
                 "UPDATE projects SET ci_config_json = ?1, smoke_test_cmd = ?2, required_approvals = ?3, \
                  ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, \
-                 model_policy_json = ?7, updated_at = ?8 WHERE project_id = ?9",
+                 model_policy_json = ?7, validation_config_json = ?8, updated_at = ?9 WHERE project_id = ?10",
                 params![
                     dumps(&ci_config),
                     smoke_test_cmd,
@@ -1712,6 +1726,7 @@ impl OrchestratorService {
                     if human_approval_required { 1i64 } else { 0i64 },
                     github_repo,
                     dumps(&model_policy),
+                    dumps(&validation_config),
                     now_utc(),
                     project_id
                 ],
@@ -3426,6 +3441,186 @@ impl OrchestratorService {
         })
     }
 
+    pub fn claim_validation(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("claim_validation", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        if !(ctx.is_admin() || ctx.role == "validator") {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "claim_validation exige admin ou validator",
+                403,
+            ));
+        }
+        let requested_id = args
+            .get("validation_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string());
+        self.db.with_tx(|conn| {
+            let project = self.project(conn, project_id)?;
+            let now = now_utc();
+            let mut resumed = false;
+            let existing: Option<Value> = if let Some(validation_id) = requested_id.as_deref() {
+                let row = conn
+                    .query_row(
+                        "SELECT * FROM validations WHERE project_id = ?1 AND validation_id = ?2",
+                        params![project_id, validation_id],
+                        row_to_validation,
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                    .ok_or_else(|| {
+                        OrchestratorError::new(
+                            "not_found",
+                            format!("validacao nao encontrada: {validation_id}"),
+                            404,
+                        )
+                    })?;
+                match row["status"].as_str().unwrap_or("") {
+                    "pending" => Some(row),
+                    "running" if row["claimed_by"].as_str() == Some(ctx.agent_id.as_str()) => {
+                        resumed = true;
+                        Some(row)
+                    }
+                    _ => {
+                        return Err(OrchestratorError::new(
+                            "invalid_state",
+                            format!("validacao {validation_id} nao esta pendente"),
+                            409,
+                        ));
+                    }
+                }
+            } else {
+                // Um validator que reinicia retoma primeiro a propria validacao
+                // em running antes de pegar uma nova pendente; os demais pegam
+                // a proxima pendente em ordem.
+                let own_running = conn
+                    .query_row(
+                        "SELECT * FROM validations WHERE project_id = ?1 AND status = 'running' \
+                         AND claimed_by = ?2 ORDER BY validation_id LIMIT 1",
+                        params![project_id, ctx.agent_id],
+                        row_to_validation,
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if own_running.is_some() {
+                    resumed = true;
+                    own_running
+                } else {
+                    conn.query_row(
+                        "SELECT * FROM validations WHERE project_id = ?1 AND status = 'pending' \
+                         ORDER BY validation_id LIMIT 1",
+                        params![project_id],
+                        row_to_validation,
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                }
+            };
+            let Some(existing) = existing else {
+                return Ok(json!({
+                    "project_id": project_id,
+                    "claimed": false,
+                    "validation": Value::Null,
+                }));
+            };
+            let validation_id = existing["validation_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if !resumed {
+                let started_at = existing["started_at"]
+                    .as_str()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| now.clone());
+                conn.execute(
+                    "UPDATE validations SET status = 'running', started_at = ?1, claimed_by = ?2, claimed_at = ?3 \
+                     WHERE project_id = ?4 AND validation_id = ?5",
+                    params![started_at, ctx.agent_id, now, project_id, validation_id],
+                )
+                .map_err(db_err)?;
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "claim_validation",
+                    Some(&validation_id),
+                    &json!({
+                        "pr_id": existing["pr_id"],
+                        "head_sha": existing["head_sha"],
+                        "resumed": false,
+                    }),
+                )?;
+            } else {
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "claim_validation",
+                    Some(&validation_id),
+                    &json!({
+                        "pr_id": existing["pr_id"],
+                        "head_sha": existing["head_sha"],
+                        "resumed": true,
+                    }),
+                )?;
+            }
+            let validation = conn
+                .query_row(
+                    "SELECT * FROM validations WHERE project_id = ?1 AND validation_id = ?2",
+                    params![project_id, validation_id],
+                    row_to_validation,
+                )
+                .map_err(db_err)?;
+            let pr = self.pr(conn, project_id, validation["pr_id"].as_str().unwrap_or(""))?;
+            let raw_repo_path = project["repo_path"].as_str().unwrap_or("");
+            // A validacao roda sempre sobre uma copia confiavel do cache do
+            // control plane, nunca no worktree gravavel do worker. Quando o
+            // workspace esta configurado, devolve o caminho relativo a raiz
+            // do workspace (o validator monta o volume em source_root read-only
+            // e clona em seu proprio /work); sem workspace (testes/unidades)
+            // usa o repo_path confiavel.
+            let (repo_path, checkout_source, checkout_source_relative) =
+                if let Some(root) = self.workspace_root() {
+                    let cache = root.join("repos").join(project_id);
+                    if !cache.join(".git").is_dir() {
+                        return Err(OrchestratorError::new(
+                            "workspace_not_configured",
+                            format!("cache git confiavel do projeto {project_id} ausente em /workspace/repos"),
+                            409,
+                        ));
+                    }
+                    (
+                        cache.to_string_lossy().to_string(),
+                        format!("repos/{project_id}"),
+                        true,
+                    )
+                } else {
+                    let path = self.effective_repo_path(project_id, raw_repo_path);
+                    (path.clone(), path, false)
+                };
+            Ok(json!({
+                "project_id": project_id,
+                "claimed": true,
+                "resumed": resumed,
+                "validation": validation,
+                "repo_path": repo_path,
+                "checkout_source": checkout_source,
+                "checkout_source_relative": checkout_source_relative,
+                "branch": pr["branch"],
+                "base_branch": pr["base_branch"],
+                "head_sha": validation["head_sha"],
+                "pr_head_sha": pr["head_sha"],
+                "validation_config": project["validation_config"],
+            }))
+        })
+    }
+
     pub fn record_validation(
         &self,
         args: &Value,
@@ -3456,6 +3651,33 @@ impl OrchestratorService {
                 .ok_or_else(|| {
                     OrchestratorError::new("not_found", format!("validacao nao encontrada: {validation_id}"), 404)
                 })?;
+            let existing_status = existing["status"].as_str().unwrap_or("");
+            if !ctx.is_admin() {
+                // Token validator so atualiza validacao que ele mesmo
+                // reivindicou, e nao reabre/reescreve resultado terminal.
+                let claimed_by = existing["claimed_by"].as_str().unwrap_or("");
+                if claimed_by != ctx.agent_id {
+                    return Err(OrchestratorError::new(
+                        "forbidden",
+                        "validator so pode registrar validacao reivindicada por ele",
+                        403,
+                    ));
+                }
+                if existing_status == "pass" || existing_status == "fail" {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        format!("validacao {validation_id} ja foi finalizada ({existing_status})"),
+                        409,
+                    ));
+                }
+                if existing_status != "running" {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        format!("validacao {validation_id} precisa estar running (claim_validation)"),
+                        409,
+                    ));
+                }
+            }
             let phases = args
                 .get("phases")
                 .cloned()
@@ -3584,15 +3806,15 @@ impl OrchestratorService {
                 }
             }
             if !validation_id.is_empty() {
-                let vticket: Option<String> = conn
+                let vinfo: Option<(String, String)> = conn
                     .query_row(
-                        "SELECT ticket_id FROM validations WHERE project_id = ?1 AND validation_id = ?2",
+                        "SELECT ticket_id, claimed_by FROM validations WHERE project_id = ?1 AND validation_id = ?2",
                         params![project_id, validation_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(db_err)?;
-                match vticket {
+                match vinfo {
                     None => {
                         return Err(OrchestratorError::new(
                             "not_found",
@@ -3600,11 +3822,18 @@ impl OrchestratorService {
                             404,
                         ));
                     }
-                    Some(vt) if vt != ticket_id => {
+                    Some((vt, _)) if vt != ticket_id => {
                         return Err(OrchestratorError::new(
                             "validation_error",
                             "validation_id nao pertence ao ticket informado",
                             400,
+                        ));
+                    }
+                    Some((_, claimed_by)) if !ctx.is_admin() && claimed_by != ctx.agent_id => {
+                        return Err(OrchestratorError::new(
+                            "forbidden",
+                            "validator so registra artefatos de validacao reivindicada por ele",
+                            403,
                         ));
                     }
                     _ => {}
@@ -4196,6 +4425,58 @@ impl OrchestratorService {
                 409,
             ));
         }
+        // Validacoes sao opcionais por padrao, mas quando requisitadas (ou
+        // quando validation_config.required=true) a ultima validacao do
+        // head_sha atual precisa ter passado; pendentes/running bloqueiam.
+        let validation_rows: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT validation_id, status FROM validations \
+                     WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
+                     ORDER BY validation_id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![project_id, pr_id, head_sha], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+        };
+        let project = self.project(conn, project_id)?;
+        let validation_required = project["validation_config"]["required"]
+            .as_bool()
+            .unwrap_or(false);
+        if let Some((validation_id, status)) = validation_rows
+            .iter()
+            .find(|(_, status)| status == "pending" || status == "running")
+        {
+            return Err(OrchestratorError::new(
+                "validation_pending",
+                format!(
+                    "merge exige validacao concluida para o head_sha atual (pendente: {validation_id}, status={status})"
+                ),
+                409,
+            ));
+        }
+        match validation_rows.last() {
+            Some((validation_id, status)) if status == "fail" => {
+                return Err(OrchestratorError::new(
+                    "validation_failed",
+                    format!("ultima validacao falhou para o head_sha atual ({validation_id})"),
+                    409,
+                ));
+            }
+            Some(_) => {}
+            None if validation_required => {
+                return Err(OrchestratorError::new(
+                    "validation_required",
+                    "merge exige validacao pass para o head_sha atual",
+                    409,
+                ));
+            }
+            None => {}
+        }
         let approvals: i64 = conn
             .query_row(
                 "SELECT COUNT(DISTINCT reviewer_id) FROM reviews \
@@ -4212,7 +4493,6 @@ impl OrchestratorService {
                 |r| r.get(0),
             )
             .map_err(db_err)?;
-        let project = self.project(conn, project_id)?;
         let required = project["required_approvals"].as_i64().unwrap_or(0);
         if approvals < required {
             return Err(OrchestratorError::new(
@@ -5574,6 +5854,7 @@ impl OrchestratorService {
             "list_approvals" => self.list_approvals(arguments, ctx),
             "decide_approval" => self.decide_approval(arguments, ctx),
             "request_validation" => self.request_validation(arguments, ctx),
+            "claim_validation" => self.claim_validation(arguments, ctx),
             "record_validation" => self.record_validation(arguments, ctx),
             "list_validations" => self.list_validations(arguments, ctx),
             "register_artifact" => self.register_artifact(arguments, ctx),

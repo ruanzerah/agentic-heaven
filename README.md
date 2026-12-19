@@ -5,14 +5,16 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fases A, B, C e D concluidas** (control plane Rust + SQLite + MCP +
+> Status: **Fases A, B, C, D e E concluidas** (control plane Rust + SQLite + MCP +
 > schema de leases, aprovacoes, validacoes, artefatos e decisoes; adaptador
 > GitHub App com clone/fetch/push via installation token, PR, checks,
 > comentarios/reviews, sync e merge; model-proxy em container separado com
 > aliases/fallback/rate-limit/budget/catalogo e rule engine deterministico de
 > modelo/effort registrado em `decisions`; runner duravel do worker com Pi
 > Durable, checkpoint/retomada apos crash sem repetir efeitos laterais e
-> finalizacao idempotente de PR/lease). Aprovacao humana de PR e o padrao;
+> finalizacao idempotente de PR/lease; validator deterministico separado com
+> fases build/Lua/server-side/visual/smoke, harness Xvfb+XFCE+scrot e
+> artefatos ligados a ticket/PR/validacao). Aprovacao humana de PR e o padrao;
 > `--no-human-approval-required` desliga so para dev/testes. As proximas fases
 > estao em [`docs/blueprint.md`](docs/blueprint.md).
 
@@ -24,6 +26,7 @@ orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
 model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
 worker/              runner duravel Node (Pi Durable + pi-ai via MODEL_PROXY_URL, tools, lease, PR)
+validator/           runner deterministico Node de validacao (build/Lua/server/visual/smoke) + artefatos
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
 .github/workflows/   CI do proprio repo de infra
@@ -65,9 +68,14 @@ deploy/              compose local, seccomp do sandbox e configuracao de contain
   (em lote). Aprovacoes sao vinculadas ao `head_sha` da PR; novo push marca
   pendentes/aprovadas como `stale`. Com `human_approval_required=true` (padrao), o merge
   exige aprovacao valida para o head atual.
-- **Validacoes e artefatos**: `request_validation`, `record_validation`,
-  `list_validations`, `register_artifact`, `list_artifacts` (prints, logs,
-  relatorios ligados a ticket/PR/validacao).
+- **Validacoes e artefatos**: `request_validation`, `claim_validation`,
+  `record_validation`, `list_validations`, `register_artifact`, `list_artifacts`
+  (prints, logs, relatorios ligados a ticket/PR/validacao). `validation_config`
+  no projeto define fases ordenadas (`build|lua|server|visual|smoke`), `cwd`,
+  timeout, env e screenshots; o claim devolve o cache confiavel
+  (`checkout_source`/`checkout_source_relative`), nunca worktree de worker, e
+  o merge gate bloqueia validacao pendente/running/falha ou obrigatoria
+  ausente para o `head_sha` atual.
 - **Decisoes de modelo**: `select_model` executa o rule engine deterministico
   (alias, effort, regra aplicada, politica de contexto, fallback e detalhes) e
   persiste em `decisions`; `record_decision`, `list_decisions` continuam
@@ -299,15 +307,71 @@ foi adotada.
   `claim_key` apos resposta perdida, ausencia de token/segredos no ambiente
   dos comandos do modelo e validacao de config.
 
-### Superficie MCP (29 tools + 3 read-only do PM)
+### Fase E: validator deterministico
+
+**Runner** (`validator/`, Node >= 22.19 sem dependencias externas, `npm test`):
+
+- Ambiente: `ORCHESTRATOR_MCP_URL`, `ORCHESTRATOR_TOKEN` (token papel
+  `validator`), `VALIDATOR_PROJECT_ID`, `VALIDATOR_AGENT_ID`,
+  `VALIDATOR_SOURCE_ROOT` (default `/workspace` no container/`/workspace-src`
+  na imagem), `VALIDATOR_WORK_DIR` (`/work`), `VALIDATOR_ARTIFACTS_DIR`
+  (`/artifacts`), `VALIDATOR_VISUAL_SCREEN` (default `1280x800x24`),
+  `VALIDATOR_PHASE_PATH`, `VALIDATOR_CHILD_UID`/`VALIDATOR_CHILD_GID`
+  (`10001`), `VALIDATOR_ONCE`, `VALIDATOR_POLL_MS`, timeouts, `VALIDATOR_LOG_LEVEL`.
+- Supervisor/isolamento: o processo pai roda como root read-only no container
+  (apenas `SETUID`/`SETGID`) e guarda o token MCP; clone git, fases, helpers
+  de arquivo e harness visual rodam como uid/gid `10001` via
+  `setpriv --reuid/--regid/--clear-groups`, com ambiente explicito sanitizado
+  (nunca herda `ORCHESTRATOR_TOKEN`/credenciais). `bash -c`/argv das fases
+  recebem apenas env declarado + paths de trabalho; timeouts matam o grupo de
+  processos inteiro. Configuracao invalida falha fechado sem executar nada.
+- Claim/resume: `claim_validation` e atomico (`BEGIN IMMEDIATE`): retoma a
+  propria validacao `running` antes de pegar outra pendente, senao pega a
+  proxima `pending`; conflito/estado invalido e rejeitado. Ao finalizar, o
+  validator so registra resultado/artefatos de validacao reivindicada por ele
+  e nao reescreve resultado terminal.
+- Checkout confiavel: clona o cache root-owned do control plane
+  (`repos/<project>`, montado read-only em `/workspace-src`) para
+  `/work/<project>/<validation_id>/checkout` com git isolado
+  (`HOME`/config proprios, `safe.directory=*`, sem remote persistido), faz
+  checkout detached exato do `head_sha` e confere `HEAD == head_sha`; remove o
+  checkout ao final. Nunca executa git em worktree gravavel pelo worker.
+- Fases: executadas na ordem de `validation_config.phases`; cada uma grava
+  `phase.log` (stdout/stderr/exit/sinal/tempo/truncamento) registrado como
+  artefato `log`; falha/timeout para a execucao e marca as seguintes `skip`;
+  progresso e registrado via `record_validation` (`running` -> `pass|fail`).
+  `cwd` relativo e validado contra traversal e symlink para fora do checkout.
+- Visual: `kind=visual` roda o cenario do Exodus dentro do harness da infra
+  (`validator/bin/visual-harness.sh`), que sobe Xvfb, WM XFCE leve (`xfwm4`),
+  exporta `DISPLAY`, captura `00-initial`/`99-final` via scrot e oferece
+  `$VALIDATOR_SCREENSHOT_HELPER <nome>` para Prints extras. Cada PNG regular e
+  validado (assinatura/dimensoes/hash) e registrado como artefato `screenshot`
+  (`mime=image/png`, metadata `phase/filename/width/height/bytes/sha256`).
+  Cenario sem print valido falha a fase.
+- Relatorio/artefatos: ao final grava `validation-report.json` na pasta da
+  validacao em `validator-artifacts` e registra como artefato `report`; todos
+  os artefatos ficam ligados a `project_id`, `ticket_id`, `pr_id` e
+  `validation_id`.
+- Testes (`validator/test/`): unitarios/e2e com MCP HTTP mock e repos git
+  temporarios cobrindo checkout exato, ordem/falha/skip/timeout de fases,
+  isolamento de env/token, config invalida/traversal, artefatos e harness
+  visual (fake Xvfb/scrot + smoke real no container com Xvfb/xfwm4/scrot).
+- Compose `validator`: imagem `exodus-infra/validator:local` (Node 22 +
+  build-essential/cmake/lua5.1/git/util-linux + Xvfb/xfwm4/scrot/xdotool),
+  rootfs read-only, `cap_drop: ALL` + `SETUID`/`SETGID`, sem chaves de
+  provider/GitHub/admin, `orchestrator-workspace` em `/workspace-src:ro`,
+  volumes `validator-work` (`/work`) e `validator-artifacts` (`/artifacts`)
+  pertencentes ao uid/gid `10001`, `VALIDATOR_TOKEN` proprio.
+
+### Superficie MCP (30 tools + 3 read-only do PM)
 
 Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
 `get_tickets`, `update_ticket_status`, `read_chat`, `post_chat`, `open_pr`,
 `list_prs`, `get_pr_diff`, `wait_for_ci`, `review_pr`, `log_private_note`,
 `claim_ticket`, `renew_lease`, `release_lease`, `list_agent_runs`,
 `request_approval`, `list_approvals`, `decide_approval`, `request_validation`,
-`record_validation`, `list_validations`, `register_artifact`, `list_artifacts`,
-`record_decision`, `list_decisions`, `select_model`.
+`claim_validation`, `record_validation`, `list_validations`, `register_artifact`,
+`list_artifacts`, `record_decision`, `list_decisions`, `select_model`.
 
 Somente papel `pm`: `list_files`, `read_file`, `search_code` (read-only, restritos
 ao `repo_path` do projeto).

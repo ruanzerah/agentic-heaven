@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS projects (
   human_approval_required INTEGER NOT NULL DEFAULT 1 CHECK (human_approval_required IN (0,1)),
   github_repo TEXT NOT NULL DEFAULT '',
   model_policy_json TEXT NOT NULL DEFAULT '{}',
+  validation_config_json TEXT NOT NULL DEFAULT '{}',
   round INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL,
@@ -217,6 +218,8 @@ CREATE TABLE IF NOT EXISTS validations (
   requested_at TEXT NOT NULL,
   started_at TEXT,
   finished_at TEXT,
+  claimed_by TEXT NOT NULL DEFAULT '',
+  claimed_at TEXT,
   PRIMARY KEY (project_id, validation_id),
   FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE,
   FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE

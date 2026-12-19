@@ -1,0 +1,14 @@
+{
+  "name": "@infra-exodus/validator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runner deterministico de validacao (build, Lua, server-side, visual, smoke) com artefatos",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js"
+  }
+}

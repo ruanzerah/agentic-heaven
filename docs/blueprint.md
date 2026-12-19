@@ -167,13 +167,34 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   reviews/checks. Projeto com `github_repo` falha fechado sem credenciais;
   projeto sem `github_repo` permanece local-only.
 
-## Validacao (Fase E)
+## Validacao (Fase E — concluida)
 
 - Deterministica, separada dos agentes e fora do repo do Exodus.
 - Etapas: build, testes Lua puros, testes server-side, visual (Xvfb + XFCE leve +
   scrot; cenarios/assercoes no Exodus, harness/runner na infra) e smoke.
-- Evidencias (logs, prints, relatorios) registradas como artefatos ligados a
+- `validation_config` por projeto (JSON estrito): `required` e lista ordenada
+  de fases `{name, kind: build|lua|server|visual|smoke, cmd, cwd?,
+  timeout_secs?, env?, screenshots?}`. `claim_validation` atomico retoma a
+  propria validacao running e devolve o cache confiavel (`checkout_source` +
+  `checkout_source_relative`), nunca worktree de worker; merge gate exige
+  ultima validacao `pass` para o `head_sha` atual quando ha validacao
+  pendente/running/falha ou `required=true` sem validacao.
+- Runner (`validator/`, Node 22 sem deps) com separacao supervisor root
+  (token MCP apenas no pai) e filhos uid/gid `10001` via
+  `setpriv --clear-groups`; clone/checkout exato do `head_sha` em `/work` a
+  partir do cache read-only; fases com timeout kill de grupo, logs truncados
+  e falha interrompe/marca `skip`; `record_validation` so pelo validator dono
+  do claim e sem reescrever resultado terminal.
+- Visual: harness da infra `visual-harness.sh` sobe Xvfb + `xfwm4`, expoe
+  `DISPLAY`, captura `00-initial`/`99-final` e helper de screenshots; PNGs
+  regulares sao validados (assinatura/dimensoes/hash) e registrados como
+  `screenshot` (`image/png`, metadata). Relatorio final
+  `validation-report.json` e logs registrados como artefatos ligados a
   ticket/PR/validacao.
+- Compose `validator`: rootfs read-only, `cap_drop: ALL` + `SETUID`/`SETGID`,
+  sem chaves de provider/GitHub/admin, cache read-only em `/workspace-src`,
+  volumes `validator-work`/`validator-artifacts` (uid/gid `10001`), token
+  `VALIDATOR_TOKEN` proprio.
 
 ## OpenBot (Fase G)
 
@@ -206,7 +227,7 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Fase B — adaptador GitHub App.
 - [x] Fase C — model-proxy + sync de catalogo + rule engine.
 - [x] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
-- [ ] Fase E — validator deterministico + artefatos.
+- [x] Fase E — validator deterministico + artefatos.
 - [ ] Fase F — reviewer completo + fila de aprovacao + merge queue.
 - [ ] Fase G — OpenBot + PM.
 - [ ] Fase H — 1 worker ponta a ponta; depois 2 workers.
