@@ -1,27 +1,18 @@
-import fs from "node:fs";
-import path from "node:path";
+import crypto from "node:crypto";
 import {
-  McpRpcError,
   McpToolError,
   WorkerError,
   errorCode,
   isAuthError,
+  isRetryableTransport,
 } from "./errors.js";
-import {
-  buildBranchName,
-  checkoutIsUsable,
-  currentBranch,
-  prepareCheckout,
-  worktreePath,
-} from "./git.js";
+import { buildBranchName } from "./git.js";
 import { LeaseKeeper } from "./lease.js";
-import { DurableWorkerSession } from "./durable.js";
-import { createWorkerToolsExtension } from "./tools.js";
-import { buildSystemPrompt } from "./prompt.js";
+import { AgentProcess } from "./agent-process.js";
 import {
   buildCompletedNote,
   buildFailedNote,
-  ensurePullRequest,
+  ensurePullRequestOpened,
   releaseLease,
 } from "./pr.js";
 
@@ -87,42 +78,12 @@ export function createJobFromClaim(claim, config) {
   };
 }
 
-function isGitRepository(dir) {
-  if (!dir || !fs.existsSync(dir)) return false;
-  try {
-    if (!fs.statSync(dir).isDirectory()) return false;
-  } catch {
-    return false;
-  }
-  const dotGit = path.join(dir, ".git");
-  if (fs.existsSync(dotGit)) {
-    try {
-      if (fs.statSync(dotGit).isDirectory()) return true;
-    } catch {
-      return false;
-    }
-  }
-  return (
-    fs.existsSync(path.join(dir, "HEAD")) &&
-    fs.existsSync(path.join(dir, "objects")) &&
-    fs.existsSync(path.join(dir, "refs"))
-  );
-}
-
-function isRetryableTransport(error) {
-  if (isAuthError(error)) return false;
-  if (error instanceof McpToolError) return false;
-  if (error instanceof McpRpcError) return true;
-  return error?.name === "McpTransportError";
-}
-
 export class WorkerRunner {
   constructor({ config, mcp, state, logger }) {
     this.config = config;
     this.mcp = mcp;
     this.state = state;
     this.logger = logger;
-    this.home = path.join(config.dataDir, "home");
     this.shuttingDown = false;
     this.activeSession = undefined;
     this.project = undefined;
@@ -133,11 +94,6 @@ export class WorkerRunner {
     if (this.activeSession) {
       this.activeSession.abort().catch(() => {});
     }
-  }
-
-  prepareHome() {
-    fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
-    process.env.HOME = this.home;
   }
 
   async fetchProject() {
@@ -156,36 +112,28 @@ export class WorkerRunner {
     return project;
   }
 
-  resolveSourceRepo(project) {
-    const candidates = [];
-    if (this.config.sourceRepo) candidates.push(this.config.sourceRepo);
-    candidates.push(path.join(this.config.workspaceRoot, "repos", this.config.projectId));
-    const repoPath = project?.repo_path;
-    if (typeof repoPath === "string" && repoPath.trim() !== "") {
-      candidates.push(repoPath);
-      const orchestratorPrefix = "/data/workspace/";
-      if (repoPath.startsWith(orchestratorPrefix)) {
-        candidates.push(
-          path.join(this.config.workspaceRoot, repoPath.slice(orchestratorPrefix.length)),
-        );
-      }
-    }
-    for (const candidate of candidates) {
-      if (isGitRepository(candidate)) return candidate;
-    }
-    throw new WorkerError(
-      `repositorio fonte do projeto ${this.config.projectId} nao esta visivel ao worker ` +
-        `(candidatos: ${candidates.join(", ") || "nenhum"})`,
-      { fatal: true },
-    );
+  newPendingClaim() {
+    const random = crypto.randomBytes(16).toString("hex");
+    const safeWorker = String(this.config.workerId)
+      .replace(/[^A-Za-z0-9._:-]+/g, "-")
+      .slice(0, 64);
+    const key = `claim-${safeWorker}-${random}`;
+    return {
+      key,
+      project_id: this.config.projectId,
+      ticket_id: this.config.ticketId ?? null,
+      created_at: nowIso(),
+    };
   }
 
-  async claimNext() {
+  async claimNext(claimKey, pendingClaim) {
     const args = {
       project_id: this.config.projectId,
       lease_seconds: this.config.leaseSeconds,
+      claim_key: claimKey,
     };
-    if (this.config.ticketId) args.ticket_id = this.config.ticketId;
+    const ticketId = pendingClaim?.ticket_id ?? this.config.ticketId;
+    if (ticketId) args.ticket_id = ticketId;
     return this.mcp.callTool("claim_ticket", args);
   }
 
@@ -289,40 +237,6 @@ export class WorkerRunner {
     }
   }
 
-  async prepareCheckoutForJob(job, { fresh }) {
-    if (!this.project) await this.fetchProject();
-    const sourceRepo = this.resolveSourceRepo(this.project);
-    const dest = worktreePath(
-      this.config.workspaceRoot,
-      this.config.projectId,
-      this.config.agentId,
-    );
-    if (!fresh) {
-      const usable = await checkoutIsUsable(dest, this.home);
-      if (usable) {
-        const branch = await currentBranch({ cwd: dest, home: this.home });
-        if (branch === job.branch) {
-          return { checkoutDir: dest, sourceRepo, reused: true };
-        }
-        this.logger?.warn("checkout retomado esta em branch diferente; recriando", {
-          ticket_id: job.ticket_id,
-          expected_branch: job.branch,
-          current_branch: branch,
-        });
-      }
-    }
-    const checkoutDir = await prepareCheckout({
-      workspaceRoot: this.config.workspaceRoot,
-      home: this.home,
-      projectId: this.config.projectId,
-      agentId: this.config.agentId,
-      sourceRepo,
-      branch: job.branch,
-      baseBranch: this.config.baseBranch,
-    });
-    return { checkoutDir, sourceRepo, reused: false };
-  }
-
   async finalizeFailure(job, note, reason) {
     try {
       await releaseLease({
@@ -394,44 +308,26 @@ export class WorkerRunner {
       }
     }
 
-    const { checkoutDir, reused } = await this.prepareCheckoutForJob(job, { fresh });
-    this.logger?.info("checkout pronto", {
-      ticket_id: job.ticket_id,
-      branch: job.branch,
-      checkout_dir: checkoutDir,
-      reused,
-    });
-
-    const systemPrompt = buildSystemPrompt(job);
-    let abortRequested = false;
+    if (!this.project) await this.fetchProject();
     let leaseLost;
+    const updateDurableState = (patch) => {
+      if (!this.state.getJob()) return undefined;
+      if (!patch || Object.keys(patch).length === 0) return this.state.getJob();
+      return this.state.updateJob(patch);
+    };
 
-    const extension = createWorkerToolsExtension({
-      mcp: this.mcp,
+    const session = new AgentProcess({
+      config: this.config,
       job,
-      checkoutDir,
-      home: this.home,
-      systemPrompt,
+      project: this.project,
+      fresh,
+      mcp: this.mcp,
+      logger: this.logger,
+      onJobPatch: updateDurableState,
       onPrOpened: (pr) => {
         if (!this.state.getJob()) return;
         if (pr?.pr_id) this.state.updateJob({ pr_id: pr.pr_id });
       },
-      logger: this.logger,
-    });
-
-    const session = new DurableWorkerSession({
-      config: this.config,
-      job,
-      checkoutDir,
-      toolsExtension: extension,
-      logger: this.logger,
-      getJob: () => this.state.getJob(),
-      updateJob: (patch) => {
-        if (!this.state.getJob()) return undefined;
-        if (!patch || Object.keys(patch).length === 0) return this.state.getJob();
-        return this.state.updateJob(patch);
-      },
-      shouldAbort: () => abortRequested || this.shuttingDown,
     });
 
     let leaseKeeper;
@@ -455,7 +351,6 @@ export class WorkerRunner {
         onLost: (reason, detail) => {
           if (leaseLost) return;
           leaseLost = { reason, detail };
-          abortRequested = true;
           this.logger?.warn("lease perdido durante o trabalho; abortando execucao", {
             ticket_id: this.state.getJob()?.ticket_id,
             reason,
@@ -487,13 +382,26 @@ export class WorkerRunner {
       job = this.state.getJob();
 
       if (result.status === "done") {
+        if (result.commitError) {
+          const commitError = result.commitError;
+          this.logger?.error("falha definitiva ao commitar checkout do worker", {
+            ticket_id: job.ticket_id,
+            code: errorCode(commitError),
+            error: commitError?.message ?? String(commitError),
+          });
+          return await this.finalizeFailure(
+            job,
+            `ticket=${job.ticket_id}\nbranch=${job.branch}\nresultado=pr_failed\ndetalhe=${
+              commitError?.message ?? String(commitError)
+            }`,
+            "pr_failed",
+          );
+        }
         let prResult;
         try {
-          prResult = await ensurePullRequest({
+          prResult = await ensurePullRequestOpened({
             mcp: this.mcp,
             job,
-            checkoutDir,
-            home: this.home,
             finalAnswer: result.answer,
             logger: this.logger,
           });
@@ -573,7 +481,6 @@ export class WorkerRunner {
   }
 
   async run() {
-    this.prepareHome();
     await this.mcp.initialize();
 
     const existing = this.state.load();
@@ -582,6 +489,13 @@ export class WorkerRunner {
         ticket_id: existing.ticket_id,
         durable_task_id: existing.durable_task_id,
         branch: existing.branch,
+      });
+    }
+    const pendingAtStart = this.state.getPendingClaim();
+    if (pendingAtStart) {
+      this.logger?.info("retomando claim pendente com a mesma claim_key", {
+        claim_key: pendingAtStart.key,
+        ticket_id: pendingAtStart.ticket_id,
       });
     }
 
@@ -650,9 +564,14 @@ export class WorkerRunner {
       }
 
       try {
-        const claim = await this.claimNext();
+        let pendingClaim = this.state.getPendingClaim();
+        if (!pendingClaim) {
+          pendingClaim = this.newPendingClaim();
+          this.state.setPendingClaim(pendingClaim);
+        }
+        const claim = await this.claimNext(pendingClaim.key, pendingClaim);
         const newJob = createJobFromClaim(claim, this.config);
-        this.state.setJob(newJob);
+        this.state.completeClaim(newJob);
         this.logger?.info("ticket reivindicado", {
           ticket_id: newJob.ticket_id,
           branch: newJob.branch,
@@ -683,6 +602,7 @@ export class WorkerRunner {
         }
         const code = errorCode(error);
         if (code === "no_ready_ticket") {
+          this.state.clearPendingClaim();
           if (this.config.once) {
             this.logger?.info("nenhum ticket pronto para claim; saindo em modo once");
             return 0;
@@ -694,6 +614,7 @@ export class WorkerRunner {
           continue;
         }
         if (error instanceof McpToolError) {
+          this.state.clearPendingClaim();
           this.logger?.warn("claim_ticket recusado", {
             code,
             error: error.message,

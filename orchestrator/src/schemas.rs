@@ -2,6 +2,7 @@ use serde_json::{json, Map, Value};
 
 pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
 pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
+pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
 pub const TOOL_NAMES: [&str; 29] = [
     "register_project",
@@ -349,7 +350,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
-                "durable_task_id": {"type": "string", "minLength": 1, "maxLength": 200}
+                "durable_task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "claim_key": {"type": "string", "minLength": 8, "maxLength": 200, "pattern": CLAIM_KEY_PATTERN}
             }
         }),
         "renew_lease" => json!({
@@ -577,6 +579,13 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
             chars[1..]
                 .iter()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        }
+        CLAIM_KEY_PATTERN => {
+            let size = value.len();
+            (8..=200).contains(&size)
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
         }
         BRANCH_PATTERN => {
             let Some(rest) = value.strip_prefix("feat/") else {

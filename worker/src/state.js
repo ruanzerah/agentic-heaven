@@ -4,7 +4,24 @@ import path from "node:path";
 const STATE_VERSION = 1;
 
 function emptyState() {
-  return { version: STATE_VERSION, job: null };
+  return { version: STATE_VERSION, job: null, pending_claim: null };
+}
+
+function isValidPendingClaim(value) {
+  if (value === null || value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return (
+    typeof value.key === "string" &&
+    value.key.length >= 8 &&
+    value.key.length <= 200 &&
+    /^[A-Za-z0-9._:-]+$/.test(value.key) &&
+    typeof value.project_id === "string" &&
+    value.project_id.length > 0 &&
+    (value.ticket_id === null ||
+      value.ticket_id === undefined ||
+      typeof value.ticket_id === "string") &&
+    typeof value.created_at === "string"
+  );
 }
 
 export class WorkerState {
@@ -31,11 +48,16 @@ export class WorkerState {
       !parsed ||
       typeof parsed !== "object" ||
       parsed.version !== STATE_VERSION ||
-      !(parsed.job === null || (parsed.job && typeof parsed.job === "object"))
+      !(parsed.job === null || (parsed.job && typeof parsed.job === "object")) ||
+      !isValidPendingClaim(parsed.pending_claim)
     ) {
       throw new Error("state.json com formato invalido");
     }
-    this.state = parsed;
+    this.state = {
+      version: STATE_VERSION,
+      job: parsed.job,
+      pending_claim: parsed.pending_claim ?? null,
+    };
     return this.getJob();
   }
 
@@ -43,14 +65,47 @@ export class WorkerState {
     return this.state.job;
   }
 
+  getPendingClaim() {
+    return this.state.pending_claim ?? null;
+  }
+
+  setPendingClaim(pendingClaim) {
+    if (!isValidPendingClaim(pendingClaim) || pendingClaim === null) {
+      throw new Error("pending_claim invalido");
+    }
+    this.state = { ...this.state, pending_claim: pendingClaim };
+    this.persist();
+    return pendingClaim;
+  }
+
+  clearPendingClaim() {
+    if ((this.state.pending_claim ?? null) === null) return;
+    this.state = { ...this.state, pending_claim: null };
+    if (this.state.job === null) {
+      try {
+        fs.unlinkSync(this.filePath);
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      return;
+    }
+    this.persist();
+  }
+
+  completeClaim(job) {
+    this.state = { version: STATE_VERSION, job, pending_claim: null };
+    this.persist();
+  }
+
   setJob(job) {
-    this.state = { version: STATE_VERSION, job };
+    this.state = { version: STATE_VERSION, job, pending_claim: null };
     this.persist();
   }
 
   updateJob(patch) {
     if (!this.state.job) throw new Error("updateJob sem job ativo");
     this.state = {
+      ...this.state,
       version: STATE_VERSION,
       job: { ...this.state.job, ...patch },
     };

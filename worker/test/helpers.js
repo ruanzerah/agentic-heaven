@@ -177,6 +177,8 @@ export async function startMcpServer(options = {}) {
     releaseFailWith: null,
     claimFailWith: null,
     renewHook: null,
+    claimRequests: new Map(),
+    dropNextClaimResponse: false,
   };
   for (const ticket of opts.tickets) {
     state.tickets.set(ticket.ticket_id, clone(ticket));
@@ -221,6 +223,9 @@ export async function startMcpServer(options = {}) {
           }
         }
         state.leases.delete(ticketId);
+        for (const [key, request] of [...state.claimRequests.entries()]) {
+          if (request.ticketId === ticketId) state.claimRequests.delete(key);
+        }
       }
     }
   }
@@ -230,6 +235,30 @@ export async function startMcpServer(options = {}) {
       throw new MockToolFailure(state.claimFailWith.code, state.claimFailWith.message);
     }
     cleanupExpiredLeases();
+    const claimKey =
+      typeof args.claim_key === "string" && args.claim_key !== "" ? args.claim_key : undefined;
+    if (claimKey) {
+      const saved = state.claimRequests.get(claimKey);
+      if (saved) {
+        const lease = state.leases.get(saved.ticketId);
+        const run = state.runs.find((item) => item.run_id === saved.runId);
+        if (
+          lease &&
+          lease.worker_id === opts.workerId &&
+          lease.agent_id === opts.agentId &&
+          run &&
+          run.status === "running"
+        ) {
+          return {
+            ticket: clone(state.tickets.get(saved.ticketId)),
+            lease: clone(lease),
+            run: clone(run),
+            model_decision: clone(saved.decision),
+          };
+        }
+        state.claimRequests.delete(claimKey);
+      }
+    }
     const leaseSeconds = Number(args.lease_seconds ?? 300);
     const requested = typeof args.ticket_id === "string" && args.ticket_id !== ""
       ? args.ticket_id
@@ -306,6 +335,15 @@ export async function startMcpServer(options = {}) {
     selected.attempts = attempt;
     selected.updated_at = now;
     const decision = opts.modelDecision({ ticket: clone(selected), attempt });
+    if (claimKey) {
+      state.claimRequests.set(claimKey, {
+        workerId: opts.workerId,
+        agentId: opts.agentId,
+        ticketId,
+        runId: run.run_id,
+        decision: clone(decision),
+      });
+    }
     return {
       ticket: clone(selected),
       lease: clone(lease),
@@ -384,6 +422,9 @@ export async function startMcpServer(options = {}) {
       }
     }
     state.leases.delete(args.ticket_id);
+    for (const [key, request] of [...state.claimRequests.entries()]) {
+      if (request.ticketId === args.ticket_id) state.claimRequests.delete(key);
+    }
     return {
       project_id: state.projectId,
       ticket_id: args.ticket_id,
@@ -567,6 +608,12 @@ export async function startMcpServer(options = {}) {
       state.calls.push(call);
       try {
         const value = callTool(name, args);
+        if (name === "claim_ticket" && state.dropNextClaimResponse) {
+          state.dropNextClaimResponse = false;
+          call.error = { code: "dropped_response", message: "resposta derrubada no teste" };
+          res.destroy();
+          return;
+        }
         call.error = null;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(

@@ -49,6 +49,8 @@ test("config: carrega defaults e normaliza URL do proxy", () => {
   assert.equal(cfg.dataDir, "/data");
   assert.equal(cfg.once, false);
   assert.equal(cfg.leaseSeconds, 300);
+  assert.equal(cfg.childUid, 10001);
+  assert.equal(cfg.childGid, 10001);
   assert.equal(cfg.baseBranch, "main");
 
   assert.equal(normalizeModelProxyUrl("http://proxy:4000"), "http://proxy:4000/v1");
@@ -68,6 +70,7 @@ test("config: rejeita entradas invalidas", () => {
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ONCE: "talvez" }), /booleano/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_LEASE_SECONDS: "10" }), /intervalo/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_MAX_TURNS: "0" }), /intervalo/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_CHILD_UID: "0" }), /intervalo/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_TICKET_ID: "x".repeat(65) }), /excede/);
   assert.equal(validateProjectId("exodus-2").length, 8);
   assert.equal(validateAgentId("agent_1").length, 7);
@@ -159,8 +162,26 @@ test("state: persiste atomicamente e recarrega job", () => {
     assert.deepEqual(reloaded.load(), job);
     const updated = reloaded.updateJob({ conversation_id: 2 });
     assert.equal(updated.conversation_id, 2);
+    const pending = {
+      key: "claim-worker-1-abcdef0123456789",
+      project_id: "exodus",
+      ticket_id: null,
+      created_at: new Date().toISOString(),
+    };
     reloaded.clearJob();
     assert.equal(new WorkerState(dir).load(), null);
+    reloaded.setPendingClaim(pending);
+    const withPending = new WorkerState(dir);
+    assert.equal(withPending.load(), null);
+    assert.deepEqual(withPending.getPendingClaim(), pending);
+    withPending.completeClaim(job);
+    const completed = new WorkerState(dir);
+    assert.deepEqual(completed.load(), job);
+    assert.equal(completed.getPendingClaim(), null);
+    assert.throws(
+      () => completed.setPendingClaim({ ...pending, key: "curta" }),
+      /pending_claim invalido/,
+    );
 
     fs.writeFileSync(file, "{quebrado", "utf8");
     assert.throws(() => new WorkerState(dir).load(), /state.json corrompido/);

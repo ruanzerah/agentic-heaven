@@ -257,7 +257,7 @@ foi adotada.
 - `claim_ticket` cria `state.json` atomico (`0600`: ticket, branch, attempt,
   `durable_task_id`, lease, run, `model_decision`, `request_id` deterministico
   `worker:<durable_task_id>:initial`). Cada ticket/tentativa usa uma conversa
-  Pi Durable propria (`<data>/durable.sqlite`); crash no meio da conversa
+  Pi Durable propria (`<data>/agent/durable.sqlite`); crash no meio da conversa
   reabre a mesma conversa e reenvia a submissao com o mesmo `requestId`
   (dedup), sem criar task nova. `changes_requested`/nova tentativa = nova
   conversa limpa.
@@ -287,7 +287,9 @@ foi adotada.
 - Testes (`worker/test/`): unitarios + e2e com MCP HTTP mock, modelo SSE mock
   e repo git temporario, incluindo `SIGKILL`/retomada sem duplicar `bash`,
   lease expirado/re-claim, lease perdido, estado obsoleto pos-release,
-  `turn_limit`, `SIGTERM`, `open_pr` explicito/automatico e validacao de config.
+  `turn_limit`, `SIGTERM`, `open_pr` explicito/automatico, retry de claim com
+  `claim_key` apos resposta perdida, ausencia de token/segredos no ambiente
+  dos comandos do modelo e validacao de config.
 
 ### Superficie MCP (29 tools + 3 read-only do PM)
 
@@ -387,9 +389,11 @@ Copie `deploy/.env.example` para `deploy/.env` e defina
 as chaves dos providers e `WORKER1_TOKEN` (emitido com
 `orchestrator issue-worker-token` para `--project-id exodus --worker-id
 worker-1 --agent-id worker-1 --role worker`). O `worker-1` roda read-only,
-`cap_drop: ALL`, sem portas e sem credenciais de GitHub/provider; o
-`orchestrator` recebe `group_add: ["10001"]` para ler o checkout do worker. O
-repo cache do projeto precisa existir em `/data/workspace/repos/<project>`
+`cap_drop: ALL` com apenas `SETUID`/`SETGID` para o supervisor root iniciar o
+processo do agente como uid/gid `10001` (`infra`), sem portas e sem
+credenciais de GitHub/provider no processo do agente; o `orchestrator` recebe
+`group_add: ["10001"]` para ler o checkout do worker. O repo cache do projeto
+precisa existir em `/data/workspace/repos/<project>`
 (use `sync-repo --direction pull` ou `github-sync-pr`/primeiro `open_pr`); para
 projeto local-only, `WORKER_SOURCE_REPO` pode apontar um caminho visivel aos
 dois containers. Depois de subir o compose, o worker aguarda tickets `ready`

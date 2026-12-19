@@ -2540,6 +2540,10 @@ impl OrchestratorService {
             .get("durable_task_id")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
+        let claim_key = args
+            .get("claim_key")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
         let (model_availability, model_meta) = self.model_proxy_availability();
 
         self.db.with_tx(|conn| {
@@ -2581,6 +2585,94 @@ impl OrchestratorService {
                     Some(&ticket_id),
                     &json!({"durable_task_id": durable_task_id}),
                 )?;
+            }
+
+            // Replay idempotente de claim: se a resposta original se perdeu,
+            // o retry com a mesma claim_key devolve o mesmo ticket/lease/run
+            // enquanto o lease original ainda estiver ativo. Se o lease ja
+            // saiu (expirado/encerrado), a chave antiga e descartada e o
+            // claim segue como uma operacao nova.
+            if let Some(key) = claim_key {
+                let existing: Option<(String, String, String, String, String)> = conn
+                    .query_row(
+                        "SELECT worker_id, agent_id, ticket_id, run_id, model_decision_json \
+                         FROM claim_requests WHERE project_id = ?1 AND claim_key = ?2",
+                        params![project_id, key],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if let Some((owner_worker, owner_agent, ticket_id, run_id, decision_json)) =
+                    existing
+                {
+                    if owner_worker != worker_id || owner_agent != ctx.agent_id {
+                        return Err(OrchestratorError::new(
+                            "conflict",
+                            "claim_key ja utilizada por outro worker/agente",
+                            409,
+                        ));
+                    }
+                    let lease = conn
+                        .query_row(
+                            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+                            params![project_id, ticket_id],
+                            row_to_lease,
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    let run = conn
+                        .query_row(
+                            "SELECT * FROM agent_runs WHERE project_id = ?1 AND run_id = ?2",
+                            params![project_id, run_id],
+                            row_to_run,
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    let ticket = conn
+                        .query_row(
+                            "SELECT * FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
+                            params![project_id, ticket_id],
+                            row_to_ticket,
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    if let (Some(lease), Some(run), Some(ticket)) = (lease, run, ticket) {
+                        let lease_matches = lease["worker_id"].as_str() == Some(worker_id.as_str())
+                            && lease["agent_id"].as_str() == Some(ctx.agent_id.as_str())
+                            && lease["ticket_id"].as_str() == run["ticket_id"].as_str()
+                            && lease["durable_task_id"].as_str()
+                                == run["durable_task_id"].as_str();
+                        if lease_matches && run["status"].as_str() == Some("running") {
+                            let model_decision = loads(&decision_json, Value::Null);
+                            if !model_decision.is_object() {
+                                return Err(OrchestratorError::new(
+                                    "internal_error",
+                                    "model_decision_json invalido em claim_requests",
+                                    500,
+                                ));
+                            }
+                            return Ok(json!({
+                                "ticket": ticket,
+                                "lease": lease,
+                                "run": run,
+                                "model_decision": model_decision,
+                            }));
+                        }
+                    }
+                    conn.execute(
+                        "DELETE FROM claim_requests WHERE project_id = ?1 AND claim_key = ?2",
+                        params![project_id, key],
+                    )
+                    .map_err(db_err)?;
+                }
             }
 
             let deps_done = |ticket: &Value| -> Result<bool, OrchestratorError> {
@@ -2789,6 +2881,32 @@ impl OrchestratorService {
                     "effort": model_decision["effort"],
                 }),
             )?;
+            if let Some(key) = claim_key {
+                conn.execute(
+                    "DELETE FROM claim_requests WHERE project_id = ?1 AND ticket_id = ?2 AND claim_key <> ?3",
+                    params![project_id, ticket_id, key],
+                )
+                .map_err(db_err)?;
+                conn.execute(
+                    "INSERT INTO claim_requests(project_id, claim_key, worker_id, agent_id, ticket_id, run_id, model_decision_json, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     ON CONFLICT(project_id, claim_key) DO UPDATE SET \
+                       worker_id = excluded.worker_id, agent_id = excluded.agent_id, \
+                       ticket_id = excluded.ticket_id, run_id = excluded.run_id, \
+                       model_decision_json = excluded.model_decision_json, created_at = excluded.created_at",
+                    params![
+                        project_id,
+                        key,
+                        worker_id,
+                        ctx.agent_id,
+                        ticket_id,
+                        run_id,
+                        dumps(&model_decision),
+                        now
+                    ],
+                )
+                .map_err(db_err)?;
+            }
             let ticket = self.ticket(conn, project_id, &ticket_id)?;
             let lease = conn
                 .query_row(
@@ -2963,6 +3081,12 @@ impl OrchestratorService {
                 .map_err(db_err)?;
             conn.execute(
                 "DELETE FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+                params![project_id, ticket_id],
+            )
+            .map_err(db_err)?;
+            // Chaves de claim so servem para replay enquanto o lease existe.
+            conn.execute(
+                "DELETE FROM claim_requests WHERE project_id = ?1 AND ticket_id = ?2",
                 params![project_id, ticket_id],
             )
             .map_err(db_err)?;

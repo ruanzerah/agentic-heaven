@@ -69,7 +69,7 @@ ou credenciais de outros containers.
 - **Decisao**: o runner usa Pi Durable diretamente (fallback do blueprint),
   porque a retomada de sessao do Pi-Bolt nao garante ausencia de efeitos
   duplicados em tool calls. `durable_task_id` e estavel por tentativa;
-  conversa Pi Durable (`data/durable.sqlite`) e por ticket/tentativa, com
+  conversa Pi Durable (`/data/agent/durable.sqlite`) e por ticket/tentativa, com
   `requestId` deterministico e dedup de submissao. Nova tentativa
   (`changes_requested`) abre nova conversa com contexto limpo; crash retoma a
   mesma conversa.
@@ -79,8 +79,23 @@ ou credenciais de outros containers.
   recuperacao de estado `state.json` + SQLite apos crash/SIGTERM, re-claim
   explicito com `ticket_id`/`durable_task_id` quando lease expirou e
   encerramento idempotente se o ticket ja saiu de `in_progress`.
-- **Compose**: `worker-1` sem credenciais de provider/GitHub, token proprio
-  escopado, rootfs read-only, `cap_drop: ALL`; volume compartilhado
+- **Isolamento supervisor/agente**: supervisor root read-only (`SETUID`/`SETGID`)
+  detem o token escopado, MCP, lease e `state.json` (`0600` em `/data` `0750`);
+  processo filho do agente roda como uid/gid `10001` via
+  `setpriv --clear-groups`, ambiente sanitizado sem token/segredos, executando
+  `CodingTools`/git/commit e pedindo `open_pr`/`list_prs`/`post_chat` por pipe
+  com allowlist e campos de job forcados pelo supervisor. `/data/agent`
+  pertence ao uid/gid `10001` (`0700`) e guarda `durable.sqlite`, `home`
+  (git global com `safe.directory=*` e `core.sharedRepository=group`) e o
+  contexto local do job.
+- **Claim idempotente**: worker persiste `pending_claim`/`claim_key` antes de
+  `claim_ticket` e reusa a mesma chave em retry/reinicio; orchestrator mantem
+  `claim_requests` para devolver o mesmo ticket/lease/run/decision enquanto o
+  lease esta ativo (conflito para outro worker/agente; chave removida ao
+  liberar o lease ou trocar a chave daquele ticket).
+- **Compose**: `worker-1` sem credenciais de provider/GitHub no processo do
+  agente, token proprio escopado apenas no supervisor, rootfs read-only,
+  `cap_drop: ALL` + `SETUID`/`SETGID`; volume compartilhado
   `orchestrator-workspace` (`/data/workspace` no orchestrator, `/workspace` no
   worker) com gid `10001` e git `core.sharedRepository=group` para o
   orchestrator importar branch/diff sem DAC_OVERRIDE.

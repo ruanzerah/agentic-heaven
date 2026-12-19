@@ -182,6 +182,20 @@ export function loadConfig(env = process.env) {
     128,
     1_000_000,
   );
+  const childUid = parseIntInRange(
+    "WORKER_CHILD_UID",
+    optional(env, "WORKER_CHILD_UID"),
+    10001,
+    1,
+    2_000_000_000,
+  );
+  const childGid = parseIntInRange(
+    "WORKER_CHILD_GID",
+    optional(env, "WORKER_CHILD_GID"),
+    10001,
+    1,
+    2_000_000_000,
+  );
 
   return {
     projectId,
@@ -202,6 +216,8 @@ export function loadConfig(env = process.env) {
     maxTurns,
     modelContextWindow,
     modelMaxTokens,
+    childUid,
+    childGid,
     baseBranch: "main",
   };
 }

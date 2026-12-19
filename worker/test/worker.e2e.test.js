@@ -12,6 +12,7 @@ import {
   spawnWorker,
   startMcpServer,
   startModelServer,
+  toolResultContents,
   workerEnv,
 } from "./helpers.js";
 
@@ -113,6 +114,14 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
 
     const statePath = path.join(ctx.dataDir, "state.json");
     assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).job, null);
+    assert.equal(fs.existsSync(path.join(ctx.dataDir, "durable.sqlite")), false);
+    assert.ok(fs.existsSync(path.join(ctx.dataDir, "agent", "durable.sqlite")));
+    const gitconfig = fs.readFileSync(
+      path.join(ctx.dataDir, "agent", "home", ".gitconfig"),
+      "utf8",
+    );
+    assert.match(gitconfig, /directory = \*/);
+    assert.match(gitconfig, /sharedRepository = group/);
 
     assert.equal(ctx.model.requests.length, 2);
     const firstBody = ctx.model.requests[0].body;
@@ -382,4 +391,104 @@ test("e2e: configuracao invalida sai com codigo 2", async () => {
   const exit = await worker.exited;
   assert.equal(exit.code, 2);
   assert.match(worker.stderr, /configuracao invalida/);
+});
+
+test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do supervisor", async () => {
+  const ctx = await setup({
+    tickets: [makeTicket({ ticket_id: "T-8" })],
+    handler(body) {
+      if (!messagesHaveToolResult(body)) {
+        return {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: {
+                command:
+                  "env; echo TOKEN_MARKER=${ORCHESTRATOR_TOKEN:-missing}; echo ADMIN_MARKER=${MODEL_PROXY_ADMIN_TOKEN:-missing}; echo GITHUB_MARKER=${GITHUB_APP_PRIVATE_KEY:-missing}; id -u",
+                timeout: 10,
+              },
+            },
+          ],
+        };
+      }
+      return { text: "Ambiente conferido." };
+    },
+  });
+  try {
+    ctx.env.MODEL_PROXY_ADMIN_TOKEN = "admin_secret";
+    ctx.env.GITHUB_APP_PRIVATE_KEY = "gh_secret";
+    const worker = spawnWorker(ctx.env);
+    const exit = await worker.exited;
+    assert.equal(exit.code, 0, worker.stderr);
+    assert.equal(ctx.model.requests.length, 2);
+    const toolOutput = toolResultContents(ctx.model.requests[1].body).join("\n");
+    assert.doesNotMatch(toolOutput, /wrk_test/);
+    assert.doesNotMatch(toolOutput, /admin_secret/);
+    assert.doesNotMatch(toolOutput, /gh_secret/);
+    assert.match(toolOutput, /TOKEN_MARKER=missing/);
+    assert.match(toolOutput, /ADMIN_MARKER=missing/);
+    assert.match(toolOutput, /GITHUB_MARKER=missing/);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplicar ticket", async () => {
+  const ctx = await setup({
+    tickets: [
+      makeTicket({ ticket_id: "T-6" }),
+      makeTicket({ ticket_id: "T-7" }),
+    ],
+    handler(body) {
+      if (!messagesHaveToolResult(body)) {
+        return {
+          toolCalls: [
+            { name: "write", arguments: { path: "claim.txt", content: "ok\n" } },
+          ],
+        };
+      }
+      return { text: "Trabalho concluido apos retry de claim." };
+    },
+  });
+  try {
+    ctx.mcp.state.dropNextClaimResponse = true;
+    const first = spawnWorker(ctx.env);
+    const firstExit = await first.exited;
+    assert.equal(firstExit.code, 1, first.stderr);
+
+    const pendingState = JSON.parse(
+      fs.readFileSync(path.join(ctx.dataDir, "state.json"), "utf8"),
+    );
+    assert.equal(pendingState.job, null);
+    assert.ok(pendingState.pending_claim);
+    const claimKey = pendingState.pending_claim.key;
+    assert.match(claimKey, /^[A-Za-z0-9._:-]{8,200}$/);
+    assert.equal(ctx.mcp.calls("claim_ticket").length, 1);
+    assert.equal(ctx.mcp.calls("claim_ticket")[0].args.claim_key, claimKey);
+    assert.equal(ctx.mcp.state.tickets.get("T-6").status, "in_progress");
+    assert.equal(ctx.mcp.state.tickets.get("T-7").status, "ready");
+
+    const second = spawnWorker(ctx.env);
+    const secondExit = await second.exited;
+    assert.equal(secondExit.code, 0, second.stderr);
+
+    const claims = ctx.mcp.calls("claim_ticket");
+    assert.equal(claims.length, 2);
+    assert.equal(claims[1].args.claim_key, claimKey);
+    assert.equal(claims[1].error, null);
+    assert.equal(ctx.mcp.state.tickets.get("T-6").attempts, 1);
+    assert.equal(ctx.mcp.state.tickets.get("T-6").status, "in_review");
+    assert.equal(ctx.mcp.state.tickets.get("T-7").attempts, 0);
+    assert.equal(ctx.mcp.state.tickets.get("T-7").status, "ready");
+    assert.equal(ctx.mcp.state.prs.length, 1);
+    assert.equal(ctx.mcp.state.prs[0].branch, "feat/T-6-attempt-1");
+    const finalState = JSON.parse(
+      fs.readFileSync(path.join(ctx.dataDir, "state.json"), "utf8"),
+    );
+    assert.equal(finalState.job, null);
+    assert.equal(finalState.pending_claim, null);
+    assert.ok(second.logs().some((entry) => /claim pendente/.test(entry.msg ?? "")));
+  } finally {
+    await ctx.cleanup();
+  }
 });

@@ -53,6 +53,62 @@ async function callOpenPr(mcp, args) {
   }
 }
 
+function buildOpenPrArgs({ job, finalAnswer = "", title, description }) {
+  const payload = buildPrPayload(job.ticket, finalAnswer);
+  return {
+    payload,
+    args: {
+      project_id: job.project_id,
+      ticket_id: job.ticket_id,
+      branch: job.branch,
+      title: truncateText(String(title ?? "").trim() || payload.title, MAX_TITLE, ""),
+      description: truncateText(
+        String(description ?? "").trim() || payload.description,
+        MAX_DESCRIPTION,
+      ),
+    },
+  };
+}
+
+export async function commitForPullRequest({
+  checkoutDir,
+  home,
+  job,
+  finalAnswer = "",
+  logger,
+}) {
+  const { payload } = buildOpenPrArgs({ job, finalAnswer });
+  const commitMessage = `Implement ${job.ticket_id}: ${payload.title}`;
+  const head = await commitAll({ cwd: checkoutDir, home, message: commitMessage });
+  logger?.info("commit criado no checkout do worker", {
+    ticket_id: job.ticket_id,
+    head_sha: head,
+  });
+  return head;
+}
+
+export async function ensurePullRequestOpened({
+  mcp,
+  job,
+  finalAnswer = "",
+  title,
+  description,
+  logger,
+}) {
+  const existing = await findOpenPr(mcp, job.project_id, job.branch);
+  if (existing) {
+    logger?.info("PR aberta ja existia para a branch", {
+      ticket_id: job.ticket_id,
+      pr_id: existing.pr_id,
+    });
+    return { status: "existing", pr: existing };
+  }
+  const { args } = buildOpenPrArgs({ job, finalAnswer, title, description });
+  const pr = await callOpenPr(mcp, args);
+  logger?.info("PR aberta", { ticket_id: job.ticket_id, pr_id: pr?.pr_id });
+  return { status: "opened", pr };
+}
+
 export async function ensurePullRequest({
   mcp,
   job,
@@ -72,24 +128,9 @@ export async function ensurePullRequest({
     return { status: "existing", pr: existing };
   }
 
-  const payload = buildPrPayload(job.ticket, finalAnswer);
-  const commitMessage = `Implement ${job.ticket_id}: ${payload.title}`;
-  const head = await commitAll({ cwd: checkoutDir, home, message: commitMessage });
-  logger?.info("commit criado no checkout do worker", {
-    ticket_id: job.ticket_id,
-    head_sha: head,
-  });
-
-  const pr = await callOpenPr(mcp, {
-    project_id: job.project_id,
-    ticket_id: job.ticket_id,
-    branch: job.branch,
-    title: truncateText(String(title ?? "").trim() || payload.title, MAX_TITLE, ""),
-    description: truncateText(
-      String(description ?? "").trim() || payload.description,
-      MAX_DESCRIPTION,
-    ),
-  });
+  await commitForPullRequest({ checkoutDir, home, job, finalAnswer, logger });
+  const { args } = buildOpenPrArgs({ job, finalAnswer, title, description });
+  const pr = await callOpenPr(mcp, args);
   logger?.info("PR aberta", { ticket_id: job.ticket_id, pr_id: pr?.pr_id });
   return { status: "opened", pr };
 }

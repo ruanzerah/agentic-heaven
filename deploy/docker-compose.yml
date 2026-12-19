@@ -112,20 +112,30 @@ services:
 
   # Worker 1 (Fase D). Token proprio escopado ao projeto (WORKER1_TOKEN,
   # emitido por `orchestrator issue-worker-token`); sem chaves de provider,
-  # token admin, token GitHub App ou socket. O checkout vive no volume
-  # compartilhado orchestrator-workspace; o estado duravel (SQLite Pi Durable
-  # + state.json) fica no volume privado worker-1-data.
+  # token admin, token GitHub App ou socket. O supervisor do worker roda
+  # root read-only com apenas SETUID/SETGID: guarda o token e fala MCP, mas
+  # nao executa comandos do modelo; o processo do agente (Pi Durable/tools)
+  # roda como uid/gid 10001 (infra) via setpriv --clear-groups, sem o token
+  # no ambiente, e so pode pedir open_pr/list_prs/post_chat pelo pipe do
+  # supervisor. O checkout vive no volume compartilhado orchestrator-workspace;
+  # o estado duravel fica em worker-1-data (/data 0750 root:infra com
+  # state.json root 0600; /data/agent pertence ao uid/gid 10001, 0700, com
+  # durable.sqlite/home do agente).
   worker-1:
     build:
       context: ../worker
     image: exodus-infra/worker:local
     restart: unless-stopped
     init: true
+    user: "0:0"
     read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      - SETUID
+      - SETGID
     environment:
       PROJECT_ID: ${WORKER1_PROJECT_ID:-exodus}
       WORKER_ID: ${WORKER1_ID:-worker-1}
@@ -138,6 +148,8 @@ services:
       # Opcional: caminho do repo fonte quando o cache do workspace nao existe.
       WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-}
       WORKER_LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
+      WORKER_CHILD_UID: "10001"
+      WORKER_CHILD_GID: "10001"
     depends_on:
       orchestrator:
         condition: service_healthy

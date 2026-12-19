@@ -6,13 +6,16 @@ FROM node:22-bookworm-slim
 # validar o checkout do Exodus (git, bash, toolchain C/C++, cmake, lua5.1).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      bash build-essential ca-certificates cmake git lua5.1 pkg-config \
+      bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 infra \
     && useradd --create-home --uid 10001 --gid infra --shell /bin/bash infra \
-    && mkdir -p /workspace /data /app \
+    && mkdir -p /workspace /data /data/agent /app \
     && chown root:infra /workspace /data \
-    && chmod 0770 /workspace /data
+    && chmod 0770 /workspace \
+    && chmod 0750 /data \
+    && chown 10001:10001 /data/agent \
+    && chmod 0700 /data/agent
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -23,5 +26,10 @@ ENV NODE_ENV=production \
     WORKER_WORKSPACE_ROOT=/workspace \
     WORKER_DATA_DIR=/data
 
-USER infra
+# O supervisor roda como root com apenas SETUID/SETGID (compose) para
+# iniciar o processo do agente como uid/gid 10001 (infra), sem o token do
+# worker no ambiente/memoria do processo que executa comandos/modelo.
+# /data fica 0750 root:infra (state.json root 0600) e /data/agent pertence
+# ao uid/gid 10001 (0700), onde vivem durable.sqlite e HOME do agente.
+USER root
 ENTRYPOINT ["node", "src/main.js"]

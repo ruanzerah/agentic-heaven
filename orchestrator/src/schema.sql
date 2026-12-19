@@ -262,3 +262,18 @@ CREATE INDEX IF NOT EXISTS idx_validations_pr ON validations(project_id, pr_id, 
 CREATE INDEX IF NOT EXISTS idx_artifacts_ticket ON artifacts(project_id, ticket_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_decisions_ticket ON decisions(project_id, ticket_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(project_id, status);
+-- Idempotencia de claim_ticket: resposta original fica vinculada a claim_key
+-- para que um retry apos perda de resposta devolva o mesmo claim sem
+-- reivindicar outro ticket.
+CREATE TABLE IF NOT EXISTS claim_requests (
+  project_id TEXT NOT NULL,
+  claim_key TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  model_decision_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, claim_key),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);

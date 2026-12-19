@@ -66,3 +66,48 @@ export function isTransientError(error) {
   if (error instanceof McpRpcError) return false;
   return true;
 }
+
+export function isRetryableTransport(error) {
+  if (isAuthError(error)) return false;
+  if (error instanceof McpToolError) return false;
+  if (error instanceof McpRpcError) return true;
+  return error?.name === "McpTransportError";
+}
+
+export function serializeError(error) {
+  if (!error) return { name: "Error", message: "erro desconhecido" };
+  return {
+    name: error.name ?? "Error",
+    message: error.message ?? String(error),
+    code: error.code,
+    status: error.status,
+    rpcCode: error.rpcCode,
+    data: error.data,
+    fatal: error.fatal,
+  };
+}
+
+export function deserializeError(payload) {
+  if (!payload || typeof payload !== "object") {
+    return new Error("erro remoto sem detalhes");
+  }
+  const message = typeof payload.message === "string" ? payload.message : "erro remoto";
+  if (payload.name === "McpToolError") {
+    return new McpToolError(payload.code ?? "tool_error", message, { data: payload.data });
+  }
+  if (payload.name === "McpRpcError") {
+    return new McpRpcError(Number(payload.rpcCode ?? -32603), message, {
+      data: payload.data,
+    });
+  }
+  if (payload.name === "McpTransportError") {
+    return new McpTransportError(message, { status: payload.status });
+  }
+  if (payload.name === "WorkerError") {
+    return new WorkerError(message, { code: payload.code, fatal: payload.fatal });
+  }
+  const error = new Error(message);
+  error.name = payload.name ?? "Error";
+  if (payload.code !== undefined) error.code = payload.code;
+  return error;
+}

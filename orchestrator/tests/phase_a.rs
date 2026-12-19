@@ -1218,3 +1218,95 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
     assert_eq!(git_in(&fail_repo, &["rev-parse", "HEAD"]), fail_head_before);
     let _ = main_before;
 }
+
+#[test]
+fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (w1, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let (w2, _) = f.token("proj", "w-2", "agent-w2", "worker");
+
+    let t1 = f.ticket(&f.admin, "proj", "t1", "ready", json!({}));
+    let t2 = f.ticket(&f.admin, "proj", "t2", "ready", json!({}));
+    let key = "claim-key-1234";
+
+    let first = f
+        .service
+        .call_tool(
+            &w1,
+            "claim_ticket",
+            &json!({"project_id": "proj", "lease_seconds": 60, "claim_key": key}),
+        )
+        .unwrap();
+    assert_eq!(first["ticket"]["ticket_id"], t1["ticket_id"]);
+    assert_eq!(first["run"]["status"], "running");
+
+    // Retry identico (ex.: resposta perdida na rede) devolve o mesmo claim,
+    // sem consumir o segundo ticket nem incrementar attempts.
+    let replay = f
+        .service
+        .call_tool(
+            &w1,
+            "claim_ticket",
+            &json!({"project_id": "proj", "lease_seconds": 60, "claim_key": key}),
+        )
+        .unwrap();
+    assert_eq!(replay["ticket"]["ticket_id"], t1["ticket_id"]);
+    assert_eq!(replay["ticket"]["attempts"], 1);
+    assert_eq!(replay["run"]["run_id"], first["run"]["run_id"]);
+    assert_eq!(
+        replay["lease"]["durable_task_id"],
+        first["lease"]["durable_task_id"]
+    );
+    assert_eq!(replay["model_decision"], first["model_decision"]);
+
+    let tickets = f
+        .service
+        .call_tool(
+            &f.admin,
+            "get_tickets",
+            &json!({"project_id": "proj", "filter": {"id": t2["ticket_id"]}}),
+        )
+        .unwrap();
+    assert_eq!(tickets[0]["status"], "ready");
+    assert_eq!(tickets[0]["attempts"], 0);
+
+    // Outro worker nao pode reutilizar a mesma chave.
+    let err = f
+        .service
+        .call_tool(
+            &w2,
+            "claim_ticket",
+            &json!({"project_id": "proj", "claim_key": key}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "conflict");
+
+    // Depois de liberar o lease, a chave antiga e descartada e um novo
+    // claim com a mesma chave segue como operacao nova.
+    let released = f
+        .service
+        .call_tool(
+            &w1,
+            "release_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": t1["ticket_id"],
+                "final_status": "failed",
+                "note": "teste"
+            }),
+        )
+        .unwrap();
+    assert_eq!(released["ticket_status"], "ready");
+    let fresh = f
+        .service
+        .call_tool(
+            &w1,
+            "claim_ticket",
+            &json!({"project_id": "proj", "claim_key": key}),
+        )
+        .unwrap();
+    assert_eq!(fresh["ticket"]["ticket_id"], t1["ticket_id"]);
+    assert_eq!(fresh["ticket"]["attempts"], 2);
+    assert_ne!(fresh["run"]["run_id"], first["run"]["run_id"]);
+}
