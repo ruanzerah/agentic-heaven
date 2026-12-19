@@ -1039,8 +1039,8 @@ fn merge_queue_recovers_expired_processing_entries() {
     assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
     assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "dois\n");
 
-    // enqueue_merge tambem recupera entry processing orfa e devolve a mesma
-    // entry (agora queued) em vez de ficar preso em existing/processing.
+    // enqueue_merge apenas observa a entry processing existente (nao recupera
+    // fora do lock); process_merge_queue recupera e conclui o merge.
     let sha3 = make_branch(&repo, "feat/t3", "c.txt", "tres\n");
     let t3 = f.ticket("gitproj", "tres", json!({}));
     let pr3_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t3, "feat/t3", &sha3);
@@ -1062,7 +1062,7 @@ fn merge_queue_recovers_expired_processing_entries() {
         )
         .unwrap();
     }
-    let requeued = f
+    let existing = f
         .service
         .call_tool(
             &f.admin,
@@ -1070,10 +1070,10 @@ fn merge_queue_recovers_expired_processing_entries() {
             &json!({"project_id": "gitproj", "pr_id": pr3_id}),
         )
         .unwrap();
-    assert_eq!(requeued["created"], false);
-    assert_eq!(requeued["existing"], true);
-    assert_eq!(requeued["entry"]["queue_id"], q3);
-    assert_eq!(requeued["entry"]["status"], "queued");
+    assert_eq!(existing["created"], false);
+    assert_eq!(existing["existing"], true);
+    assert_eq!(existing["entry"]["queue_id"], q3);
+    assert_eq!(existing["entry"]["status"], "processing");
     let processed = f
         .service
         .call_tool(

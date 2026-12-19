@@ -398,13 +398,14 @@ foi adotada.
   chama o merge real (`merge_pr_git`), registrando `merged`, `stale` ou
   `blocked` (uma entrada bloqueada nao impede as seguintes). Entradas em
   `processing` com lease vencido (300s; ex.: crash no meio do merge) voltam
-  para `queued` em `process_merge_queue`/`enqueue_merge` e sao revalidadas
-  antes do merge; o lease e renovado em background enquanto o merge roda, um
-  flock exclusivo por projeto impede outra execucao de recuperar/reivindicar
-  durante o processamento ativo, a posse e reconferida antes do merge e a
-  finalizacao exige o `claim_token` dono (sem sobrescrever execucao mais nova).
-  Enquanto houver entrada valida em `processing`, as seguintes aguardam (fila
-  estritamente sequencial). Conflito exige
+  para `queued` somente em `process_merge_queue`/`tick` sob o lock do projeto
+  e sao revalidadas antes do merge; o lease e renovado em background enquanto o
+  merge roda, um flock exclusivo por projeto cerca todo o processamento e as
+  mutacoes que invalidam/enfileiram entradas (`push_observed`, `enqueue_merge`,
+  `request_changes`) bloqueiam nesse lock; a posse e reconferida antes do
+  merge e a finalizacao exige o `claim_token` dono (sem sobrescrever execucao
+  mais nova). Enquanto houver entrada valida em `processing`, as seguintes
+  aguardam (fila estritamente sequencial). Conflito exige
   rebase e novo push/re-review. `enqueue_merge` manual (admin) exige merge gate
   valido e e idempotente para o mesmo `(pr_id, head_sha)`; com
   `auto_merge=true` o projeto enfileira automaticamente quando o gate passa

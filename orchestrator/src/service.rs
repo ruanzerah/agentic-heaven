@@ -107,7 +107,7 @@ struct MergeQueueFileLock {
 }
 
 impl MergeQueueFileLock {
-    fn try_acquire(path: &Path) -> Result<Option<Self>, OrchestratorError> {
+    fn open_file(path: &Path) -> Result<fs::File, OrchestratorError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|err| {
@@ -119,7 +119,7 @@ impl MergeQueueFileLock {
                 })?;
             }
         }
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
@@ -131,7 +131,35 @@ impl MergeQueueFileLock {
                     format!("nao consegui abrir lock da merge queue: {err}"),
                     500,
                 )
-            })?;
+            })
+    }
+
+    /// Adquire o lock bloqueando ate o processamento ativo terminar. Usado
+    /// por mutacoes que precisam serializar com um merge em andamento
+    /// (push_observed/enqueue_merge/request_changes), para nunca alterar uma
+    /// entrada `processing` de outra execucao viva.
+    fn acquire(path: &Path) -> Result<Self, OrchestratorError> {
+        let file = Self::open_file(path)?;
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(OrchestratorError::new(
+                "internal_error",
+                format!("falha ao travar lock da merge queue: {err}"),
+                500,
+            ));
+        }
+    }
+
+    fn try_acquire(path: &Path) -> Result<Option<Self>, OrchestratorError> {
+        let file = Self::open_file(path)?;
         use std::os::unix::io::AsRawFd;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
@@ -2580,6 +2608,15 @@ impl OrchestratorService {
         let decision_db = decision.clone();
         let comments_db = comments.clone();
         let review_task_db = review_task_id.clone();
+        // request_changes cancela entradas da merge queue; serializa com um
+        // merge ativo para nao alterar a posse de uma entry processing viva.
+        let _queue_lock = if decision_db == "request_changes" {
+            Some(MergeQueueFileLock::acquire(
+                &self.merge_queue_lock_path(project_id),
+            )?)
+        } else {
+            None
+        };
         let (review, auto_merge_entry) = self.db.with_tx(move |conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -5358,6 +5395,9 @@ impl OrchestratorService {
                 400,
             ));
         }
+        // Serializa com a merge queue: invalidacao por head novo nao pode
+        // mudar a posse de uma entry processing viva.
+        let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.db.with_tx(|conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -5723,10 +5763,29 @@ impl OrchestratorService {
         Ok((pr, approvals))
     }
 
+    fn merge_queue_lock_path(&self, project_id: &str) -> PathBuf {
+        let safe_project: String = project_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        PathBuf::from(format!(
+            "{}.merge-queue-{}.lock",
+            self.db.path, safe_project
+        ))
+    }
+
     /// Recupera entradas `processing` cujo lease de processamento expirou
     /// (ex.: crash do processo depois de marcar `processing` e antes de
-    /// finalizar o merge). Volta para `queued` preservando a ordem FIFO para
-    /// que a proxima execucao revalide PR/head/gate antes de tentar o merge.
+    /// finalizar o merge). So pode ser chamada com o lock por projeto da merge
+    /// queue adquirido (process_merge_queue_actions); volta para `queued`
+    /// preservando a ordem FIFO para que a proxima execucao revalide
+    /// PR/head/gate antes de tentar o merge.
     fn recover_expired_merge_processing(
         &self,
         conn: &Connection,
@@ -5794,7 +5853,6 @@ impl OrchestratorService {
         if head_sha.is_empty() || !is_hex_sha(&head_sha) {
             return Ok(None);
         }
-        self.recover_expired_merge_processing(conn, project_id, actor)?;
         let existing: Option<Value> = conn
             .query_row(
                 "SELECT * FROM merge_queue WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND status IN ('queued','processing') ORDER BY queue_id LIMIT 1",
@@ -5852,6 +5910,10 @@ impl OrchestratorService {
         self.require_admin(ctx)?;
         let project_id = s(args, "project_id");
         let pr_id = s(args, "pr_id");
+        // Serializa com processamento ativo: enqueue_merge pode marcar
+        // entradas antigas como stale e nunca deve alterar uma entry
+        // processing dona de outra execucao.
+        let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.db.with_tx(|conn| {
             self.project(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
@@ -5870,7 +5932,6 @@ impl OrchestratorService {
                     400,
                 ));
             }
-            self.recover_expired_merge_processing(conn, project_id, &ctx.agent_id)?;
             let existing: Option<Value> = conn
                 .query_row(
                     "SELECT * FROM merge_queue WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND status IN ('queued','processing') ORDER BY queue_id LIMIT 1",
@@ -6040,20 +6101,7 @@ impl OrchestratorService {
         limit: usize,
     ) -> Result<Vec<Value>, OrchestratorError> {
         self.require_admin(ctx)?;
-        let safe_project: String = project_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let lock_path = PathBuf::from(format!(
-            "{}.merge-queue-{}.lock",
-            self.db.path, safe_project
-        ));
+        let lock_path = self.merge_queue_lock_path(project_id);
         let Some(_queue_lock) = MergeQueueFileLock::try_acquire(&lock_path)? else {
             return Ok(Vec::new());
         };
