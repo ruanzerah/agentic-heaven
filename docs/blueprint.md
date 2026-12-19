@@ -225,7 +225,8 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   com lease vencido (300s) voltam para `queued` somente em `process_merge_queue`
   sob o lock do projeto e sao revalidadas, o lease e renovado durante o merge,
   um flock por projeto cerca o processamento ativo e as mutacoes que
-  invalidam/enfileiram entradas, a posse e reconferida antes do merge e a
+  invalidam/enfileiram entradas e o merge manual (`merge_pr`/`merge_pr_git`)
+  tambem serializam no mesmo lock, a posse e reconferida antes do merge e a
   finalizacao exige o `claim_token` dono; a fila aguarda qualquer `processing`
   valido (sequencial). `auto_merge=true`
   enfileira automaticamente apos o gate passar e `tick` processa a fila

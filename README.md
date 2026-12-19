@@ -402,7 +402,8 @@ foi adotada.
   e sao revalidadas antes do merge; o lease e renovado em background enquanto o
   merge roda, um flock exclusivo por projeto cerca todo o processamento e as
   mutacoes que invalidam/enfileiram entradas (`push_observed`, `enqueue_merge`,
-  `request_changes`) bloqueiam nesse lock; a posse e reconferida antes do
+  `request_changes`) e o merge manual (`merge_pr`/`merge_pr_git`) tambem
+  serializam nesse lock; a posse e reconferida antes do
   merge e a finalizacao exige o `claim_token` dono (sem sobrescrever execucao
   mais nova). Enquanto houver entrada valida em `processing`, as seguintes
   aguardam (fila estritamente sequencial). Conflito exige

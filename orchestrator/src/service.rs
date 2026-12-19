@@ -6257,7 +6257,7 @@ impl OrchestratorService {
                 continue;
             }
 
-            match self.merge_pr_git(ctx, project_id, &pr_id) {
+            match self.merge_pr_git_locked(ctx, project_id, &pr_id) {
                 Ok(merged) => {
                     let finalized = self.finalize_merge_queue_entry(
                         ctx,
@@ -6333,6 +6333,19 @@ impl OrchestratorService {
     }
 
     pub fn merge_pr(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        pr_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        self.require_admin(ctx)?;
+        self.db
+            .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
+        let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
+        self.merge_pr_locked(ctx, project_id, pr_id)
+    }
+
+    fn merge_pr_locked(
         &self,
         ctx: &AuthContext,
         project_id: &str,
@@ -7150,6 +7163,21 @@ impl OrchestratorService {
         pr_id: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.db
+            .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
+        // Todo caminho que executa merge real (inclusive o comando manual
+        // merge-pr) serializa no mesmo lock por projeto da merge queue.
+        let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
+        self.merge_pr_git_locked(ctx, project_id, pr_id)
+    }
+
+    fn merge_pr_git_locked(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        pr_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        self.require_admin(ctx)?;
         let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
@@ -7246,7 +7274,7 @@ impl OrchestratorService {
                 app.merge_pr(&repo, number as u64, &sha, Some(&commit_title))
                     .map_err(github_api_err)?
             };
-            let mut result = self.merge_pr(ctx, project_id, pr_id)?;
+            let mut result = self.merge_pr_locked(ctx, project_id, pr_id)?;
             let base_sync = match self.pull_base_from_github(&app, &repo, project_id, &base) {
                 Ok(value) => value,
                 Err(err) => {
@@ -7322,7 +7350,7 @@ impl OrchestratorService {
             ));
         }
         let merge_sha = git_output(&repo_path, &["rev-parse", "HEAD"]);
-        let mut result = match self.merge_pr(ctx, project_id, pr_id) {
+        let mut result = match self.merge_pr_locked(ctx, project_id, pr_id) {
             Ok(result) => result,
             Err(err) => {
                 // Estado do banco nao foi marcado como merged; desfaz o merge

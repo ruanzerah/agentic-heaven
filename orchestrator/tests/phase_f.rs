@@ -1305,3 +1305,105 @@ fn merge_queue_file_lock_fences_active_processing_after_lease_expiry() {
     assert_eq!(queue[0]["status"], "merged");
     assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
 }
+
+#[test]
+fn manual_merge_pr_git_serializes_with_merge_queue_lock() {
+    let f = Fixture::new();
+    f.register_project(
+        "gitproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t1 = f.ticket("gitproj", "um", json!({}));
+    let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha);
+    f.service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr_id}),
+        )
+        .unwrap();
+
+    let sentinel = f.tmp.join("release-merge");
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -f \"{}\" ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i+1)); done\n",
+            sentinel.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let service = &f.service;
+    let admin = &f.admin;
+    std::thread::scope(|scope| {
+        let queue_handle = scope.spawn(move || {
+            service.call_tool(
+                admin,
+                "process_merge_queue",
+                &json!({"project_id": "gitproj"}),
+            )
+        });
+        let mut processing = false;
+        for _ in 0..500 {
+            let conn = f.raw_conn();
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM merge_queue WHERE project_id = 'gitproj' AND pr_id = ?1",
+                    rusqlite::params![pr_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if status.as_deref() == Some("processing") {
+                processing = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(processing, "entry nao entrou em processing");
+        // Da tempo do merge chegar ao hook e entao tenta o merge manual.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let manual_handle = scope.spawn(move || {
+            let res = service.merge_pr_git(admin, "gitproj", &pr_id);
+            let _ = tx.send(res.is_err());
+            res
+        });
+        // Enquanto o merge da fila esta ativo, o merge manual fica no lock.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "merge manual nao deveria concluir durante o processamento da fila"
+        );
+        fs::write(&sentinel, "go").unwrap();
+        let queue_out = queue_handle.join().unwrap().unwrap();
+        assert_eq!(queue_out["actions"][0]["status"], "merged");
+        let manual_err = manual_handle
+            .join()
+            .unwrap()
+            .expect_err("merge manual tardio deveria falhar com PR ja mesclada");
+        assert_eq!(manual_err.code, "invalid_state");
+    });
+    let queue = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(queue[0]["status"], "merged");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+    let log = git_in(&repo, &["log", "--oneline", "--merges"]);
+    assert!(log.contains("feat/t1"), "merge commit ausente: {log}");
+}
