@@ -160,6 +160,14 @@ export function runChild({
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      // O comando principal pode ter saido deixando descendentes no grupo
+      // (ex.: `sleep 999 >/dev/null 2>&1 & exit 0`). O grupo e sempre limpo
+      // ao final da fase para nao vazar processos entre validacoes.
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // grupo ja vazio
+      }
       resolve({
         code: typeof code === "number" ? code : null,
         signal: signal ?? null,

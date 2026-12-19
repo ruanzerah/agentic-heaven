@@ -323,8 +323,9 @@ foi adotada.
   de arquivo e harness visual rodam como uid/gid `10001` via
   `setpriv --reuid/--regid/--clear-groups`, com ambiente explicito sanitizado
   (nunca herda `ORCHESTRATOR_TOKEN`/credenciais). `bash -c`/argv das fases
-  recebem apenas env declarado + paths de trabalho; timeouts matam o grupo de
-  processos inteiro. Configuracao invalida falha fechado sem executar nada.
+  recebem apenas env declarado + paths de trabalho; timeouts e o fim de cada
+  fase matam o grupo de processos inteiro (inclusive descendentes deixados em
+  background). Configuracao invalida falha fechado sem executar nada.
 - Claim/resume: `claim_validation` e atomico (`BEGIN IMMEDIATE`): retoma a
   propria validacao `running` antes de pegar outra pendente, senao pega a
   proxima `pending`; conflito/estado invalido e rejeitado. Ao finalizar, o

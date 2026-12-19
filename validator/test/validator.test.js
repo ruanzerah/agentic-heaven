@@ -355,3 +355,45 @@ test("checkout_source relativo que escapa do sourceRoot falha fechado", async ()
     await ctx.cleanup();
   }
 });
+
+test("processos em background da fase sao encerrados ao final", async () => {
+  const pidFile = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), "validator-bgpid-")),
+    "bg.pid",
+  );
+  const ctx = await setup({
+    validationConfig: {
+      phases: [
+        {
+          name: "bg",
+          kind: "smoke",
+          cmd: 'sleep 30 >/dev/null 2>&1 & echo $! > "$BG_PID_FILE"; exit 0',
+          env: { BG_PID_FILE: pidFile },
+        },
+      ],
+    },
+  });
+  try {
+    const run = spawnValidator(ctx.env);
+    const exit = await run.exited;
+    assert.equal(exit.code, 0, run.stderr);
+    const final = ctx.mcp.state.records.at(-1);
+    assert.equal(final.status, "pass", JSON.stringify(final));
+    const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+    assert.ok(Number.isInteger(pid) && pid > 0, `pid invalido: ${pid}`);
+    let alive = true;
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(alive, false, `processo background ${pid} sobreviveu a fase`);
+  } finally {
+    fs.rmSync(path.dirname(pidFile), { recursive: true, force: true });
+    await ctx.cleanup();
+  }
+});
