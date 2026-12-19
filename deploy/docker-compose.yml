@@ -335,7 +335,8 @@ services:
   pm:
     group_add: ["10001"]
     build:
-      context: ../pm
+      context: ../native
+      target: pm
     image: exodus-infra/pm:local
     restart: unless-stopped
     init: true

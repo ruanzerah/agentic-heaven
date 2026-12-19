@@ -298,7 +298,7 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
   direto a modelos; testar chamadas compostas e retomada sem repetir efeitos.
 - [x] J — Base Rust compartilhada e reviewer: MCP, autenticacao, filho isolado,
   decisao estrita, retry, PR obsoleta e gate do E2E.
-- [ ] K — PM em Rust: preservar cursor, acoes e resposta pendentes, escopo
+- [x] K — PM em Rust: preservar cursor, acoes e resposta pendentes, escopo
   fechado, replay com request_id e mensagens de falha.
 - [ ] L — OpenBot em Rust: manter UI, API, autenticacao, limites e entrega
   segura de artefatos. Testar com PM e papel owner.

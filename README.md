@@ -31,7 +31,7 @@ model-proxy/         gateway Node de providers/modelos (chat/responses, admin, c
 worker/              runner duravel Node (Pi Durable + pi-ai via MODEL_PROXY_URL, tools, lease, PR)
 validator/           runner deterministico Node de validacao (build/Lua/server/visual/smoke) + artefatos
 reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
-pm/                  PM/Brainstormer Node (chat do dono via MCP, repo read-only, tickets, filho sanitizado no model-proxy)
+pm/                  testes de compatibilidade Node do PM/Brainstormer (producao em native/src/bin/pm.rs)
 openbot/             cliente container/UI mobile do operador (chat, status, artefatos/prints, aprovacoes, ready manual)
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
@@ -489,7 +489,7 @@ foi adotada.
   ticket, aprovacoes/gate manual, leitura de artefato texto/binario e bloqueio
   de escapes, idempotencia por `request_id`.
 
-**Runner PM** (`pm/`, Node 22 ESM sem dependencias externas, `npm test`):
+**Runner PM** (producao em `native/src/bin/pm.rs`, Rust; suite de compatibilidade Node em `pm/`, referencia fora da imagem):
 
 - Ambiente: `ORCHESTRATOR_MCP_URL`, `PM_TOKEN` (obrigatorio, papel `pm`; sem
   fallback para `ORCHESTRATOR_TOKEN`), `PM_PROJECT_ID`, `PM_AGENT_ID`,

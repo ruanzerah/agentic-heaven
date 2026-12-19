@@ -42,6 +42,7 @@ function baseEnv(ctx, extra = {}) {
 async function setup(options = {}) {
   const workDir = makeWorkDir();
   const stateDir = makeWorkDir();
+  if (process.getuid?.() === 0) fs.chownSync(workDir, 10001, 10001);
   const mcp = await startMockMcp({ token: TOKEN, ...(options.mcp ?? {}) });
   const proxy = await startMockModelProxy(options.proxy ?? {});
   return {
@@ -623,18 +624,22 @@ test("filho roda com ambiente sanitizado e sem segredos do supervisor", async ()
     const fixture = path.join(ctx.workDir, "fixture-child.mjs");
     fs.writeFileSync(
       fixture,
-      `import fs from "node:fs";
+      `#!${process.execPath}
+import fs from "node:fs";
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 fs.writeFileSync(${JSON.stringify(reportPath)}, JSON.stringify({
   keys: Object.keys(process.env).sort(),
   env: process.env,
+  uid: process.getuid(),
+  gid: process.getgid(),
   request,
 }));
 process.stdout.write(JSON.stringify({ ok: true, content: ${JSON.stringify(replyContent({ reply: "ok" }))} }) + "\\n");
 `,
     );
+    fs.chmodSync(fixture, 0o755);
     const otherSecrets = {
       ORCHESTRATOR_TOKEN: "orch_secret_token_999",
       MODEL_PROXY_ADMIN_TOKEN: "admin_secret_888",
@@ -660,6 +665,9 @@ process.stdout.write(JSON.stringify({ ok: true, content: ${JSON.stringify(replyC
       "PATH",
       "TMPDIR",
     ]);
+    const root = process.getuid?.() === 0;
+    assert.equal(report.uid, root ? 10001 : process.getuid(), "uid do filho");
+    assert.equal(report.gid, root ? 10001 : process.getgid(), "gid do filho");
     assert.equal(report.env.MODEL_PROXY_URL, ctx.proxyUrl);
     assert.equal(report.env.HOME, ctx.workDir);
     for (const secret of [TOKEN, ...Object.values(otherSecrets)]) {

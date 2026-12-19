@@ -16,3 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 FROM base AS reviewer
 COPY --from=builder /out/reviewer /usr/local/bin/
 ENTRYPOINT ["reviewer"]
+
+FROM base AS pm
+RUN install -d -m 0700 /state
+COPY --from=builder /out/pm /usr/local/bin/
+ENTRYPOINT ["pm"]

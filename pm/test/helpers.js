@@ -323,7 +323,8 @@ export function replyContent(overrides = {}) {
 }
 
 export function spawnPm(env, { timeoutMs = 45_000 } = {}) {
-  const child = spawn(process.execPath, ["src/main.js"], {
+  const native = process.env.PM_BIN;
+  const child = spawn(native ? process.env.PM_BIN : process.execPath, native ? [] : ["src/main.js"], {
     cwd: PM_ROOT,
     env: { PATH: process.env.PATH, ...env },
     stdio: ["ignore", "pipe", "pipe"],
