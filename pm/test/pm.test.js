@@ -252,12 +252,12 @@ test("criar ticket usa request_id deterministico e injeta project_id", async () 
   }
 });
 
-test("forbidden de regra de negocio em action e devolvido ao modelo sem derrubar o turno", async () => {
+test("invalid_state de regra de negocio em action e devolvido ao modelo sem derrubar o turno", async () => {
   const ctx = await setup({
     mcp: {
       chat: [ownerMessage()],
       actionErrors: {
-        create_ticket: { code: "forbidden", message: "gate manual exige operador" },
+        create_ticket: { code: "invalid_state", message: "gate manual exige operador" },
       },
     },
     proxy: {
@@ -290,8 +290,50 @@ test("forbidden de regra de negocio em action e devolvido ao modelo sem derrubar
     assert.equal(ctx.mcp.state.postArgs.length, 1);
     assert.match(ctx.mcp.state.postArgs[0].message, /modo manual exige aprovacao/);
     const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");
-    assert.ok(secondPrompt.includes("forbidden"));
+    assert.ok(secondPrompt.includes("invalid_state"));
     assert.ok(secondPrompt.includes("gate manual exige operador"));
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("forbidden de escopo em action e fatal (nao vira loop de retry)", async () => {
+  const ctx = await setup({
+    mcp: {
+      chat: [ownerMessage()],
+      actionErrors: {
+        create_ticket: { code: "forbidden", message: "tool nao permitida para o papel pm" },
+      },
+    },
+    proxy: {
+      responses: [
+        replyContent({
+          reply: "",
+          actions: [
+            {
+              tool: "create_ticket",
+              arguments: {
+                payload: {
+                  type: "feature",
+                  title: "x",
+                  description: "x",
+                  acceptance_criteria: ["x"],
+                  depends_on: [],
+                },
+              },
+            },
+          ],
+        }),
+      ],
+    },
+  });
+  try {
+    const run = spawnPm(baseEnv(ctx));
+    const { code } = await run.exited;
+    assert.notEqual(code, 0);
+    assert.equal(ctx.mcp.state.postArgs.length, 0);
+    assert.ok(run.stderr.includes("pm falhou"));
+    assert.ok(!run.stderr.includes(TOKEN));
   } finally {
     await ctx.cleanup();
   }
@@ -304,7 +346,9 @@ test("isAuthError reconhece RPC -32001 e nao trata forbidden de tool como auth",
   );
   assert.equal(isAuthError(new McpRpcError(-32603, "erro interno")), false);
   assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
-  assert.equal(isAuthError(new McpToolError("forbidden", "gate manual")), false);
+  assert.equal(isAuthError(new McpToolError("forbidden", "papel/escopo")), true);
+  assert.equal(isAuthError(new McpToolError("cross_project", "outro projeto")), true);
+  assert.equal(isAuthError(new McpToolError("invalid_state", "gate manual")), false);
   assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });
 

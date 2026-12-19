@@ -281,7 +281,7 @@ fn strict_validation_and_human_gate() {
     let ticket = create_ticket(&h, &h.a_ctx, "project-a", "gate");
     let ticket_id = ticket["ticket_id"].as_str().unwrap();
     let err = set_status(&h, &h.a_ctx, "project-a", ticket_id, "ready").unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
     set_status(&h, &h.admin, "project-a", ticket_id, "ready").unwrap();
     let ready = h
         .service
@@ -415,7 +415,7 @@ fn full_cycle_with_stale_review_dismissal() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
     // Novo push invalida approval antiga e reabre CI.
     let push2 = h
         .service
@@ -568,7 +568,7 @@ fn dependency_gate_and_next_ready() {
         .unwrap();
     let err = set_status(&h, &h.admin, "project-a", &t1_id, "done").unwrap_err();
     // done so pelo merge gate: admin tambem nao muda direto (regra atual: so via merge)
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
     // standup registra mensagem no chat
     let standup = h.service.standup(&h.admin, "project-a").unwrap();
     assert!(standup["summary"].as_str().unwrap().contains("STANDUP"));

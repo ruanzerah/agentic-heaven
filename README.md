@@ -519,9 +519,10 @@ foi adotada.
   retomada reexecuta as mesmas actions (argumentos e `request_id` originais)
   ou publica a mesma reply sem rechamar o modelo, e nao reprocessa a mensagem
   antiga. Falha de modelo/parse/execucao esgota `PM_MAX_ATTEMPTS` e publica
-  aviso de falha; erro de autenticacao (HTTP 401 ou JSON-RPC
-  `-32001`/`unauthorized`) e fatal, mas `forbidden` de regra de negocio
-  devolvido por uma tool volta ao modelo como resultado da action.
+  aviso de falha; erro de autenticacao/autorizacao (HTTP 401, JSON-RPC
+  `-32001`/`unauthorized` ou tool `forbidden`/`cross_project`) e fatal, mas
+  rejeicoes de regra de negocio (`invalid_state`/`validation_error`) voltam ao
+  modelo como resultado da action.
 - **Testes** (`pm/test/`): config/token, ambiente fechado do filho, parse
   estrito, turno completo com `read_file` e reply, criacao de ticket com
   `request_id`, erro de tool devolvido ao modelo, esgotamento de tentativas com

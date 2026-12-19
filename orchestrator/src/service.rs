@@ -2176,9 +2176,9 @@ impl OrchestratorService {
                 let pm_auto = ctx.role == "pm" && auto_mode;
                 if !ctx.is_admin() && !pm_auto {
                     return Err(OrchestratorError::new(
-                        "forbidden",
+                        "invalid_state",
                         "ticket ready exige admin ou PM em projeto com ticket_ready_mode=auto",
-                        403,
+                        409,
                     ));
                 }
             }
@@ -2454,12 +2454,12 @@ impl OrchestratorService {
                 && !(current == "backlog" && target == "ready")
             {
                 return Err(OrchestratorError::new(
-                    "forbidden",
+                    "invalid_state",
                     format!(
                         "papel {} so pode promover ticket backlog -> ready",
                         ctx.role
                     ),
-                    403,
+                    409,
                 ));
             }
             if current == "backlog" && target == "ready" && !ctx.is_admin() {
@@ -2469,9 +2469,9 @@ impl OrchestratorService {
                 let owner_operator = ctx.role == "owner";
                 if !pm_auto && !owner_operator {
                     return Err(OrchestratorError::new(
-                        "forbidden",
+                        "invalid_state",
                         "gate backlog -> ready exige operador/admin (ou PM em ticket_ready_mode=auto)",
-                        403,
+                        409,
                     ));
                 }
             }
@@ -2505,9 +2505,9 @@ impl OrchestratorService {
             }
             if target == "done" {
                 return Err(OrchestratorError::new(
-                    "forbidden",
+                    "invalid_state",
                     "conclusao (done) ocorre apenas pelo merge gate",
-                    403,
+                    409,
                 ));
             }
             let mut assignee: Option<String> =
@@ -2953,9 +2953,9 @@ impl OrchestratorService {
             }
             if reviewer_db == pr["author_agent_id"].as_str().unwrap_or("") {
                 return Err(OrchestratorError::new(
-                    "forbidden",
+                    "invalid_state",
                     "autor nao pode revisar o proprio PR",
-                    403,
+                    409,
                 ));
             }
             if !ctx.is_admin() && reviewer_db != ctx.agent_id {
@@ -3603,9 +3603,9 @@ impl OrchestratorService {
                 let pr_check = self.pr(conn, project_id, pr_id_check)?;
                 if pr_check["author_agent_id"].as_str() == Some(ctx.agent_id.as_str()) {
                     return Err(OrchestratorError::new(
-                        "forbidden",
+                        "invalid_state",
                         "autor nao pode reivindicar revisao do proprio PR",
-                        403,
+                        409,
                     ));
                 }
                 if pr_check["status"].as_str() != Some("open")
@@ -5486,9 +5486,9 @@ impl OrchestratorService {
         })?;
         if meta.file_type().is_symlink() {
             return Err(OrchestratorError::new(
-                "forbidden",
+                "validation_error",
                 "artefato nao pode ser symlink",
-                403,
+                400,
             ));
         }
         if !meta.is_file() {
@@ -5507,9 +5507,9 @@ impl OrchestratorService {
         })?;
         if !resolved.starts_with(&root) {
             return Err(OrchestratorError::new(
-                "forbidden",
+                "validation_error",
                 "artefato fora do diretorio de artefatos configurado",
-                403,
+                400,
             ));
         }
         let byte_len = meta.len();
@@ -7141,9 +7141,9 @@ impl OrchestratorService {
         })?;
         if !resolved.starts_with(root) {
             return Err(OrchestratorError::new(
-                "forbidden",
+                "validation_error",
                 "path fora do repositorio do projeto",
-                403,
+                400,
             ));
         }
         Ok(resolved)

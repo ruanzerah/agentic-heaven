@@ -39,7 +39,10 @@ export function isAuthError(error) {
     // data.code=unauthorized. Outros erros RPC sao transitorios/de protocolo.
     return error.code === -32001 || error.data?.code === "unauthorized";
   }
-  // `forbidden` de tool e regra de negocio/escopo (ex.: gate manual de ready)
-  // e deve voltar ao chamador como erro de tool, nao encerrar o runner.
-  return error instanceof McpToolError && error.code === "unauthorized";
+  // `forbidden`/`cross_project` sao autorizacao de papel/escopo do token
+  // (fatal); rejeicoes de regra de negocio usam invalid_state/validation_error.
+  return (
+    error instanceof McpToolError &&
+    ["unauthorized", "forbidden", "cross_project"].includes(error.code)
+  );
 }

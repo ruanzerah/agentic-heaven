@@ -195,7 +195,7 @@ fn auto_vs_manual_ready_mode() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
 
     // Modo manual: PM so cria backlog e nao promove; admin promove.
     let err = f
@@ -212,7 +212,7 @@ fn auto_vs_manual_ready_mode() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
     let manual_backlog = f.ticket(&pm_manual, "manual-proj", "manual", "backlog", json!({}));
     let err = f
         .service
@@ -222,7 +222,7 @@ fn auto_vs_manual_ready_mode() {
             &json!({"project_id": "manual-proj", "ticket_id": manual_backlog["ticket_id"], "status": "ready"}),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
     let promoted = f
         .service
         .call_tool(

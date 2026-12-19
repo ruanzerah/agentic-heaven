@@ -351,7 +351,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             &json!({"project_id": "proj", "ticket_id": dep_id, "status": "blocked"}),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
 
     assert!(TOOL_NAMES.contains(&"update_ticket"));
     assert!(TOOL_NAMES.contains(&"read_artifact"));
@@ -525,7 +525,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
             &json!({"project_id": "proj", "ticket_id": backlog_id, "status": "in_progress"}),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
 
     // Cria PR aprovada tecnicamente e pede aprovacao humana.
     let ticket = f.ticket(&f.admin, "proj", "pr", json!({"status": "ready"}));
@@ -808,7 +808,7 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
             &json!({"project_id": "proj", "artifact_id": escape_artifact["artifact_id"]}),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "validation_error");
     let link_path = validation_dir.join("link.txt");
     std::os::unix::fs::symlink(&outside, &link_path).unwrap();
     let link_artifact = f
@@ -830,7 +830,7 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
             &json!({"project_id": "proj", "artifact_id": link_artifact["artifact_id"]}),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "validation_error");
 
     // Sem raiz configurada, falha fechado.
     let _unset = EnvGuard::set("ORCHESTRATOR_ARTIFACTS_ROOT", None);

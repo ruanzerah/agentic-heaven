@@ -352,7 +352,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
             &json!({"project_id": "proj", "review_task_id": task_self_id}),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
     let err = f
         .service
         .call_tool(
@@ -364,7 +364,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err.code, "forbidden");
+    assert_eq!(err.code, "invalid_state");
 
     // Reviewer2 reivindica a task do PR self; reviewer original nao pode
     // concluir a task alheia.

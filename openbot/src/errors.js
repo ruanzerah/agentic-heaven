@@ -40,7 +40,7 @@ export function isAuthError(error) {
     // data.code=unauthorized. Outros erros RPC sao transitorios/de protocolo.
     return error.code === -32001 || error.data?.code === "unauthorized";
   }
-  // `forbidden` de tool e regra de negocio/escopo (ex.: gate manual de ready)
-  // e deve voltar ao chamador como erro de tool, nao encerrar o runner.
+  // Token invalido/sem permissao: 401. `forbidden`/`cross_project` de tool
+  // (papel/escopo) e tratado como erro de tool -> 403 no servidor HTTP.
   return error instanceof McpToolError && error.code === "unauthorized";
 }
