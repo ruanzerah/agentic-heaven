@@ -27,7 +27,7 @@ O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do pr
 orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo)
   src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
-model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
+model-proxy/         configuracao inicial de providers/modelos e testes HTTP
 worker/              filho Node (Pi Durable + Code Mode, ferramentas e checkout), imagem e testes
 validator/           imagem, harness visual e testes de validacao
 reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
@@ -168,7 +168,7 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
 
 ### Fase C: model-proxy e rule engine
 
-**Model-proxy** (`model-proxy/`, container Node separado):
+**Model-proxy** (`native/src/bin/model-proxy.rs`, container Rust separado):
 
 - Os agentes conhecem apenas `MODEL_PROXY_URL` (ex.: `http://model-proxy:4000/v1`);
   chaves de provider e token admin ficam somente no container do proxy.

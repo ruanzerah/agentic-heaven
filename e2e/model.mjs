@@ -1,10 +1,5 @@
 import http from "node:http";
 
-const aliases = Object.fromEntries(
-  ["worker-fast", "worker-standard", "worker-deep", "reviewer", "reviewer-deep"]
-    .map(name => [name, { available: true }]),
-);
-
 // Executado pelo CodingTools dentro de cada worker, inclusive na rodada dupla.
 const command = `set -eu
 test "$(id -u)" = 10001
@@ -33,7 +28,7 @@ echo CHECK_OK`;
 
 http.createServer(async (req, res) => {
   if (req.url === "/health") return res.end("ok");
-  if (req.url === "/admin/status") return res.end(JSON.stringify({ aliases }));
+  if (req.headers.authorization !== "Bearer provider-test") return res.writeHead(401).end();
   if (req.url !== "/v1/chat/completions") return res.writeHead(404).end();
   let raw = "";
   for await (const chunk of req) raw += chunk;

@@ -10,13 +10,27 @@ services:
     healthcheck:
       interval: 1s
   model-proxy:
-    build: !reset null
-    image: node:22-bookworm-slim
     ports: !reset []
     volumes: !override
+      - model-proxy-data:/data
+      - ../e2e/providers.json:/config/config.json:ro
+    environment: !override
+      MODEL_PROXY_CONFIG_FILE: /config/config.json
+      MODEL_PROXY_ALLOW_INSECURE_HTTP: "1"
+      MODEL_PROXY_ADMIN_TOKEN: fixture
+      MODEL_PROXY_CATALOG_SYNC_SECS: "0"
+    depends_on:
+      provider:
+        condition: service_healthy
+    healthcheck:
+      interval: 1s
+  provider:
+    image: node:22-bookworm-slim
+    volumes:
       - ../e2e:/e2e:ro
     environment: !override
       NODE_ENV: test
     command: ["node", "/e2e/model.mjs"]
     healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1))"]
       interval: 1s

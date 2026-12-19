@@ -308,7 +308,7 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
   limites, logs, relatorios, screenshots e limpeza.
 - [x] O — Model proxy em Rust: configuracao, providers, aliases, catalogo,
   persistencia, segredos e administracao. Manter o proxy atual ate P.
-- [ ] P — Trafego do proxy: chat/responses, SSE, fallback, cancelamento,
+- [x] P — Trafego do proxy: chat/responses, SSE, fallback, cancelamento,
   limites, reservas e cobranca; trocar a imagem apos testes de paridade.
 - [ ] Q — Consolidacao: retirar implementacoes substituidas, medir recursos,
   executar suites e fluxo de um e dois workers nas imagens finais.

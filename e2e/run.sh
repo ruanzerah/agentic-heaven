@@ -16,14 +16,14 @@ cleanup() {
   dc --profile second down -t 1 -v --remove-orphans
   cg rmdir "/ci/$project"
 }
-dc build orchestrator worker-1 reviewer validator
+dc build orchestrator worker-1 reviewer validator pm openbot model-proxy
 cg mkdir "/ci/$project"
 trap cleanup EXIT
 cg sh -ec 'echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"' sh "/ci/$project"
 dc up -d --wait orchestrator worker-1-db
 orch() { dc exec -T orchestrator orchestrator "$@"; }
 token() {
-  orch "$@" | dc exec -T model-proxy node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).token)'
+  orch "$@" | dc run --rm -T --no-deps provider node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).token)'
 }
 role() {
   token issue-worker-token --project-id exodus --role "$1" --worker-id "$2" --agent-id "$2"
@@ -31,7 +31,7 @@ role() {
 admin=$(token issue-admin-token)
 owner=
 check() {
-  printf '%s\n%s\n' "$admin" "$owner" | dc run --rm -T --no-deps model-proxy node /e2e/check.mjs "$1"
+  printf '%s\n%s\n' "$admin" "$owner" | dc run --rm -T --no-deps provider node /e2e/check.mjs "$1"
 }
 dc exec -T orchestrator bash -ec '
   git init -b main /data/workspace/repos/exodus

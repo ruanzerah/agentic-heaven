@@ -1,0 +1,11 @@
+{
+  "providers": [{"id":"fixture","base_url":"http://provider:4000/v1","api_key":"provider-test"}],
+  "aliases": {
+    "worker-fast":["fixture/worker-fast"],
+    "worker-standard":["fixture/worker-standard"],
+    "worker-deep":["fixture/worker-deep"],
+    "reviewer":["fixture/reviewer"],
+    "reviewer-deep":["fixture/reviewer-deep"],
+    "planner":["fixture/planner"]
+  }
+}

@@ -78,8 +78,12 @@ services:
 
   model-proxy:
     build:
-      context: ../model-proxy
+      context: ../native
+      target: proxy
     image: exodus-infra/model-proxy:local
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     restart: unless-stopped
     # Gateway unico de providers/modelos. Escuta na rede interna do compose
     # (porta 4000) e apenas em 127.0.0.1 no host para administracao local.
@@ -112,7 +116,7 @@ services:
       # se quiser subir com um seed proprio.
       - ${MODEL_PROXY_CONFIG_FILE:-../model-proxy/config.example.json}:/config/config.json:ro
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "model-proxy", "health"]
       interval: 10s
       timeout: 3s
       retries: 5
