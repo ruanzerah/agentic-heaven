@@ -304,7 +304,8 @@ export function approvalContent(overrides = {}) {
 }
 
 export function spawnReviewer(env, { timeoutMs = 45_000 } = {}) {
-  const child = spawn(process.execPath, ["src/main.js"], {
+  const native = process.env.REVIEWER_BIN;
+  const child = spawn(native ? process.env.REVIEWER_BIN : process.execPath, native ? [] : ["src/main.js"], {
     cwd: REVIEWER_ROOT,
     env: { PATH: process.env.PATH, ...env },
     stdio: ["ignore", "pipe", "pipe"],

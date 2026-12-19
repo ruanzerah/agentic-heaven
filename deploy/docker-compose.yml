@@ -291,7 +291,8 @@ services:
     # spawn faz chdir em /work (infra:infra 0750) antes do setpriv.
     group_add: ["10001"]
     build:
-      context: ../reviewer
+      context: ../native
+      target: reviewer
     image: exodus-infra/reviewer:local
     restart: unless-stopped
     init: true

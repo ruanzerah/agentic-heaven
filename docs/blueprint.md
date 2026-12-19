@@ -296,7 +296,7 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
 
 - [x] I — Code Mode no Pi Durable: QuickJS, ferramentas da conversa, sem acesso
   direto a modelos; testar chamadas compostas e retomada sem repetir efeitos.
-- [ ] J — Base Rust compartilhada e reviewer: MCP, autenticacao, filho isolado,
+- [x] J — Base Rust compartilhada e reviewer: MCP, autenticacao, filho isolado,
   decisao estrita, retry, PR obsoleta e gate do E2E.
 - [ ] K — PM em Rust: preservar cursor, acoes e resposta pendentes, escopo
   fechado, replay com request_id e mensagens de falha.
