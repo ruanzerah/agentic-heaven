@@ -246,6 +246,8 @@ services:
   validator:
     build:
       context: ../validator
+      additional_contexts:
+        native: ../native
     image: exodus-infra/validator:local
     restart: unless-stopped
     init: true

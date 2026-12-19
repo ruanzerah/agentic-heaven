@@ -202,6 +202,56 @@ test("timeout encerra o processo e falha a fase", async () => {
   }
 });
 
+test("timeout visual encerra o WM junto com o harness", async () => {
+  const ctx = await setup({ validationConfig: { phases: [
+    { name: "visual", kind: "visual", screenshots: false, timeout_secs: 2, cmd: "sleep 30" },
+  ] } });
+  const marker = path.join(ctx.tmp, "wm.pid");
+  try {
+    fs.writeFileSync(path.join(ctx.tmp, "Xvfb"), "#!/bin/sh\necho 77 >&3\nexec sleep 30\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(ctx.tmp, "xdpyinfo"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const run = spawnValidator({
+      ...ctx.env,
+      VALIDATOR_PHASE_PATH: `${ctx.tmp}:${process.env.PATH}`,
+      VALIDATOR_WM_CMD: `echo $$ > '${marker}'; exec sleep 30`,
+      VALIDATOR_WM_SETTLE_SECS: "0",
+    });
+    assert.equal((await run.exited).code, 0, run.stderr);
+    assert.match(ctx.mcp.state.records.at(-1).phases[0].summary, /timeout/);
+    const pid = Number(fs.readFileSync(marker, "utf8"));
+    assert.ok(pid > 1);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("retomada apos SIGKILL limpa o checkout abandonado da validacao", async () => {
+  const ctx = await setup({ validationConfig: { phases: [
+    { name: "build", kind: "build", cmd: 'pwd > "$MARKER"; sleep 0.3' },
+  ] } });
+  const marker = path.join(ctx.tmp, "checkout");
+  ctx.mcp.state.validations.get(ctx.validationId).validation_config.phases[0].env = { MARKER: marker };
+  try {
+    const first = spawnValidator(ctx.env);
+    for (let i = 0; i < 200 && !fs.existsSync(marker); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    first.child.kill("SIGKILL");
+    assert.equal((await first.exited).signal, "SIGKILL");
+    const checkout = fs.readFileSync(marker, "utf8").trim();
+    assert.ok(checkout.startsWith(`${ctx.workDir}/`));
+    assert.ok(fs.existsSync(checkout));
+    const second = spawnValidator(ctx.env);
+    assert.equal((await second.exited).code, 0, second.stderr);
+    assert.equal(ctx.mcp.state.claims.at(-1).resumed, true);
+    assert.equal(ctx.mcp.state.records.at(-1).status, "pass");
+    assert.equal(fs.existsSync(checkout), false);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 test("configuracao invalida falha fechado sem executar nada", async () => {
   const validationConfig = {
     phases: [

@@ -29,7 +29,7 @@ orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
 model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
 worker/              filho Node (Pi Durable + Code Mode, ferramentas e checkout), imagem e testes
-validator/           runner deterministico Node de validacao (build/Lua/server/visual/smoke) + artefatos
+validator/           imagem, harness visual e testes de validacao
 reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
 pm/                  testes de compatibilidade Node do PM/Brainstormer (producao em native/src/bin/pm.rs)
 openbot/             cliente container/UI mobile do operador (chat, status, artefatos/prints, aprovacoes, ready manual)
@@ -316,7 +316,7 @@ foi adotada.
 
 ### Fase E: validator deterministico
 
-**Runner** (`validator/`, Node >= 22.19 sem dependencias externas, `npm test`):
+**Runner** (`native/src/bin/validator.rs`, harness em `validator/bin/`):
 
 - Ambiente: `ORCHESTRATOR_MCP_URL`, `ORCHESTRATOR_TOKEN` (token papel
   `validator`), `VALIDATOR_PROJECT_ID`, `VALIDATOR_AGENT_ID`,
@@ -364,7 +364,7 @@ foi adotada.
   temporarios cobrindo checkout exato, ordem/falha/skip/timeout de fases,
   isolamento de env/token, config invalida/traversal, artefatos e harness
   visual (fake Xvfb/scrot + smoke real no container com Xvfb/xfwm4/scrot).
-- Compose `validator`: imagem `exodus-infra/validator:local` (Node 22 +
+- Compose `validator`: imagem `exodus-infra/validator:local` (Rust +
   build-essential/cmake/lua5.1/git/util-linux + Xvfb/xfwm4/scrot/xdotool),
   rootfs read-only, `cap_drop: ALL` + `SETUID`/`SETGID`, sem chaves de
   provider/GitHub/admin, `orchestrator-workspace` em `/workspace-src:ro`,

@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1
-FROM node:22-bookworm-slim
+FROM rust:1.100-bookworm AS supervisor
+WORKDIR /build
+COPY --from=native Cargo.toml Cargo.lock ./
+COPY --from=native src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --locked --release --bin validator && cp target/release/validator /validator
+
+FROM debian:bookworm-slim
 
 # Runner deterministico de validacao (fora do repo do Exodus). O supervisor
 # roda como root (apenas SETUID/SETGID no compose) segurando o token MCP; git,
@@ -21,13 +29,12 @@ RUN apt-get update \
     && chmod 0555 /workspace-src
 
 WORKDIR /app
-COPY package.json ./
-COPY src ./src
+COPY --from=supervisor /validator /usr/local/bin/validator
 COPY bin ./bin
 RUN chmod 0755 /app/bin/visual-harness.sh /app/bin/validator-screenshot
+RUN git config --file /etc/validator.gitconfig safe.directory '*'
 
-ENV NODE_ENV=production \
-    VALIDATOR_PROJECT_ID=exodus \
+ENV VALIDATOR_PROJECT_ID=exodus \
     VALIDATOR_AGENT_ID=validator-1 \
     VALIDATOR_SOURCE_ROOT=/workspace-src \
     VALIDATOR_WORK_DIR=/work \
@@ -36,4 +43,4 @@ ENV NODE_ENV=production \
     VALIDATOR_CHILD_UID=10001 \
     VALIDATOR_CHILD_GID=10001
 
-ENTRYPOINT ["node", "src/main.js"]
+ENTRYPOINT ["validator"]

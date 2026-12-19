@@ -97,7 +97,8 @@ if [ -z "$wm_cmd" ]; then
   fi
 fi
 if [ -n "$wm_cmd" ]; then
-  if command -v setsid >/dev/null 2>&1; then
+  # O helper Rust encerra o grupo inteiro, inclusive se a limpeza travar.
+  if [ "${VALIDATOR_GROUP_MANAGED:-0}" != 1 ] && command -v setsid >/dev/null 2>&1; then
     setsid bash -c "$wm_cmd" >"$tmp/wm.log" 2>&1 &
     wm_grouped=1
   else

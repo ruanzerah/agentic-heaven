@@ -304,7 +304,7 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
   segura de artefatos. Testar com PM e papel owner.
 - [x] M — Supervisor do worker em Rust: IPC limitado com Pi Durable,
   claims, leases, renovacao, recuperacao e finalizacao idempotente.
-- [ ] N — Validator em Rust: checkout por SHA, fases, isolamento de processos,
+- [x] N — Validator em Rust: checkout por SHA, fases, isolamento de processos,
   limites, logs, relatorios, screenshots e limpeza.
 - [ ] O — Model proxy em Rust: configuracao, providers, aliases, catalogo,
   persistencia, segredos e administracao. Manter o proxy atual ate P.

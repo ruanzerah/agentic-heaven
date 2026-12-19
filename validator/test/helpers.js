@@ -289,7 +289,8 @@ export function makeValidation({
 }
 
 export function spawnValidator(env, { timeoutMs = 45_000 } = {}) {
-  const child = spawn(process.execPath, ["src/main.js"], {
+  const native = process.env.VALIDATOR_BIN;
+  const child = spawn(native || process.execPath, native ? [] : ["src/main.js"], {
     cwd: VALIDATOR_ROOT,
     env: { PATH: process.env.PATH, ...env },
     stdio: ["ignore", "pipe", "pipe"],
