@@ -64,7 +64,9 @@ function mapError(error) {
     return { status: error.status ?? 400, code: error.code, message: error.message };
   }
   if (isAuthError(error)) {
-    return { status: 401, code: error.code ?? "unauthorized", message: "nao autorizado no control plane" };
+    const code =
+      typeof error.code === "string" ? error.code : error.data?.code ?? "unauthorized";
+    return { status: 401, code, message: "nao autorizado no control plane" };
   }
   if (error?.name === "McpToolError") {
     const status =

@@ -14,6 +14,12 @@ import { loadConfig, normalizeModelProxyUrl } from "../src/config.js";
 import { parsePmContent } from "../src/decision.js";
 import { buildChildEnv } from "../src/pm.js";
 import { McpClient } from "../src/mcp.js";
+import {
+  isAuthError,
+  McpRpcError,
+  McpToolError,
+  McpTransportError,
+} from "../src/errors.js";
 
 const TOKEN = "pm_secret_token_123";
 
@@ -246,7 +252,7 @@ test("criar ticket usa request_id deterministico e injeta project_id", async () 
   }
 });
 
-test("erro de tool em action e devolvido ao modelo sem derrubar o turno", async () => {
+test("forbidden de regra de negocio em action e devolvido ao modelo sem derrubar o turno", async () => {
   const ctx = await setup({
     mcp: {
       chat: [ownerMessage()],
@@ -280,13 +286,26 @@ test("erro de tool em action e devolvido ao modelo sem derrubar o turno", async 
   try {
     const run = spawnPm(baseEnv(ctx));
     const { code } = await run.exited;
-    // `forbidden` tambem e tratado como erro de auth fatal pelo cliente MCP do
-    // PM (nao por acao): o orquestrador reserva forbidden para token/papel.
-    // Para erro de tool nao-auth usamos invalid_state/validation_error.
-    assert.notEqual(code, 0);
+    assert.equal(code, 0, run.stderr);
+    assert.equal(ctx.mcp.state.postArgs.length, 1);
+    assert.match(ctx.mcp.state.postArgs[0].message, /modo manual exige aprovacao/);
+    const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");
+    assert.ok(secondPrompt.includes("forbidden"));
+    assert.ok(secondPrompt.includes("gate manual exige operador"));
   } finally {
     await ctx.cleanup();
   }
+});
+
+test("isAuthError reconhece RPC -32001 e nao trata forbidden de tool como auth", () => {
+  assert.equal(
+    isAuthError(new McpRpcError(-32001, "token invalido", { data: { code: "unauthorized" } })),
+    true,
+  );
+  assert.equal(isAuthError(new McpRpcError(-32603, "erro interno")), false);
+  assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
+  assert.equal(isAuthError(new McpToolError("forbidden", "gate manual")), false);
+  assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });
 
 test("erro de validacao em action e devolvido ao modelo sem derrubar o turno", async () => {
@@ -622,6 +641,20 @@ test("token invalido (401) falha rapido com exit != 0", async () => {
     assert.equal(ctx.mcp.state.unauthorized, true);
     assert.ok(run.stderr.includes("pm falhou"));
     assert.ok(!run.stderr.includes("token_errado"));
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("token invalido via JSON-RPC -32001 (formato real do orchestrator) falha rapido", async () => {
+  const ctx = await setup({ mcp: { chat: [], rpcAuthError: true } });
+  try {
+    const run = spawnPm(baseEnv(ctx, { PM_TOKEN: "token_errado_rpc" }));
+    const { code } = await run.exited;
+    assert.notEqual(code, 0);
+    assert.equal(ctx.mcp.state.unauthorized, true);
+    assert.ok(run.stderr.includes("pm falhou"));
+    assert.ok(!run.stderr.includes("token_errado_rpc"));
   } finally {
     await ctx.cleanup();
   }

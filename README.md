@@ -519,7 +519,9 @@ foi adotada.
   retomada reexecuta as mesmas actions (argumentos e `request_id` originais)
   ou publica a mesma reply sem rechamar o modelo, e nao reprocessa a mensagem
   antiga. Falha de modelo/parse/execucao esgota `PM_MAX_ATTEMPTS` e publica
-  aviso de falha; erro de autenticacao e fatal.
+  aviso de falha; erro de autenticacao (HTTP 401 ou JSON-RPC
+  `-32001`/`unauthorized`) e fatal, mas `forbidden` de regra de negocio
+  devolvido por uma tool volta ao modelo como resultado da action.
 - **Testes** (`pm/test/`): config/token, ambiente fechado do filho, parse
   estrito, turno completo com `read_file` e reply, criacao de ticket com
   `request_id`, erro de tool devolvido ao modelo, esgotamento de tentativas com
@@ -544,8 +546,9 @@ foi adotada.
   `GET /api/artifacts/:id[/content]` (prints PNG servidos com mime seguro,
   base64 decodificado, `X-Content-Type-Options: nosniff` e CSP sandbox; mimes
   fora de imagens seguras caem para texto/octeto). Erros do control plane viram
-  401/403/404/409/400/502 sem derrubar o OpenBot; control plane fora no boot
-  nao impede `/health`/UI.
+  401/403/404/409/400/502 (JSON-RPC `-32001` do orchestrator vira 401; tool
+  `forbidden` vira 403) sem derrubar o OpenBot; control plane fora no boot nao
+  impede `/health`/UI.
 - **Testes** (`openbot/test/`): config/token, superficie MCP fechada,
   validacao de decide, auth HTTP, chat incremental como owner, aprovacoes em
   lote e estados invalidos, promocao manual de ticket, artefatos texto/PNG,

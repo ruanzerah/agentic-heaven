@@ -79,6 +79,7 @@ export async function startMockMcp(options = {}) {
     ],
     promoted: [],
     toolError: options.toolError ?? null,
+    rpcAuthError: options.rpcAuthError === true,
   };
   const server = http.createServer(async (req, res) => {
     if (req.method !== "POST") {
@@ -86,6 +87,21 @@ export async function startMockMcp(options = {}) {
       return;
     }
     if (state.expectedToken && req.headers.authorization !== `Bearer ${state.expectedToken}`) {
+      if (state.rpcAuthError) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32001,
+              message: "token invalido",
+              data: { code: "unauthorized", message: "token invalido" },
+            },
+          }),
+        );
+        return;
+      }
       res.writeHead(401, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { code: -32001, message: "unauthorized" } }));
       return;

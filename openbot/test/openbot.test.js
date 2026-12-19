@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { loadConfig } from "../src/config.js";
 import { validateDecideArgs, createOpenBotAdapter } from "../src/adapter.js";
 import { McpClient, OwnerMcpClient, OWNER_MCP_TOOLS } from "../src/mcp.js";
+import { isAuthError, McpRpcError, McpToolError, McpTransportError } from "../src/errors.js";
 import { OpenBotError } from "../src/errors.js";
 import { startMockMcp, startOpenBot, getJson } from "./helpers.js";
 
@@ -342,6 +343,22 @@ test("token owner invalido no control plane vira 401 e nao vaza credencial", asy
   }
 });
 
+test("token owner invalido via JSON-RPC -32001 vira 401", async () => {
+  const mcp = await startMockMcp({ token: null, rpcAuthError: true });
+  const openbot = await startOpenBot({ mcpUrl: mcp.url, token: "token_errado_rpc" });
+  try {
+    mcp.state.expectedToken = "token_certo_xyz";
+    mcp.state.rpcAuthError = true;
+    const status = await getJson(openbot.baseUrl, "/api/status");
+    assert.equal(status.status, 401);
+    assert.equal(status.data.error.code, "unauthorized");
+    assert.ok(!JSON.stringify(status.data).includes("token_certo_xyz"));
+  } finally {
+    await openbot.close();
+    await mcp.close();
+  }
+});
+
 test("McpClient prefere content text para listas embrulhadas em structuredContent", async () => {
   const client = new McpClient({
     url: "http://mock/mcp",
@@ -365,4 +382,15 @@ test("McpClient prefere content text para listas embrulhadas em structuredConten
   const tickets = await client.callTool("get_tickets", {});
   assert.ok(Array.isArray(tickets));
   assert.equal(tickets[0].ticket_id, "T-1");
+});
+
+test("isAuthError reconhece RPC -32001 e nao trata forbidden de tool como auth", () => {
+  assert.equal(
+    isAuthError(new McpRpcError(-32001, "token invalido", { data: { code: "unauthorized" } })),
+    true,
+  );
+  assert.equal(isAuthError(new McpRpcError(-32603, "erro interno")), false);
+  assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
+  assert.equal(isAuthError(new McpToolError("forbidden", "gate manual")), false);
+  assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });

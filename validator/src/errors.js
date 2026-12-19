@@ -39,9 +39,13 @@ export function errorCode(error) {
 }
 
 export function isAuthError(error) {
-  return (
-    (error instanceof McpTransportError && error.status === 401) ||
-    (error instanceof McpToolError && error.code === "unauthorized") ||
-    (error instanceof McpToolError && error.code === "forbidden")
-  );
+  if (error instanceof McpTransportError && error.status === 401) return true;
+  if (error instanceof McpRpcError) {
+    // Falha de autenticacao do orchestrator via JSON-RPC: -32001 com
+    // data.code=unauthorized. Outros erros RPC sao transitorios/de protocolo.
+    return error.code === -32001 || error.data?.code === "unauthorized";
+  }
+  // `forbidden` de tool e regra de negocio/escopo (ex.: gate manual de ready)
+  // e deve voltar ao chamador como erro de tool, nao encerrar o runner.
+  return error instanceof McpToolError && error.code === "unauthorized";
 }
