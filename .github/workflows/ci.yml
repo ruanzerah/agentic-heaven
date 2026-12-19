@@ -22,6 +22,8 @@ jobs:
       - run: REVIEWER_BIN="$PWD/native/target/debug/reviewer" npm --prefix reviewer test
       - run: PM_BIN="$PWD/native/target/debug/pm" npm --prefix pm test
       - run: OPENBOT_BIN="$PWD/native/target/debug/openbot" npm --prefix openbot test
+      - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
+      - run: WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" npm --prefix worker test
 
   phase-h:
     runs-on: ubuntu-latest
@@ -36,6 +38,14 @@ jobs:
           sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh
       - name: One worker through merge, then two isolated workers
         run: bash e2e/run.sh
+      - name: Verify worker image built by Compose
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh exodus-infra/worker:local -ec '
+            test -x /usr/local/bin/worker
+            test -f /app/src/agent-child.js
+            test ! -e /app/src/main.js
+            node --check /app/src/agent-child.js
+          '
 
   orchestrator:
     runs-on: ubuntu-latest

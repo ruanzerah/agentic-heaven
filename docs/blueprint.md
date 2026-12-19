@@ -302,7 +302,7 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
   fechado, replay com request_id e mensagens de falha.
 - [x] L — OpenBot em Rust: manter UI, API, autenticacao, limites e entrega
   segura de artefatos. Testar com PM e papel owner.
-- [ ] M — Supervisor do worker em Rust: IPC limitado com Pi Durable,
+- [x] M — Supervisor do worker em Rust: IPC limitado com Pi Durable,
   claims, leases, renovacao, recuperacao e finalizacao idempotente.
 - [ ] N — Validator em Rust: checkout por SHA, fases, isolamento de processos,
   limites, logs, relatorios, screenshots e limpeza.

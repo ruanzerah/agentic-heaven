@@ -13,6 +13,7 @@ export function makeTempDir(prefix = "worker-test-") {
 }
 
 export function git(args, { cwd, env } = {}) {
+  if (cwd && process.getuid() === 0) args = ["-c", `safe.directory=${cwd}`, ...args];
   return execFileSync("git", args, {
     cwd,
     env: {
@@ -832,7 +833,8 @@ export async function startModelServer({ handler }) {
 }
 
 export function spawnWorker(env, { cwd = WORKER_ROOT } = {}) {
-  const child = spawn(process.execPath, ["src/main.js"], {
+  const native = process.env.WORKER_BIN;
+  const child = spawn(native || process.execPath, native ? [] : ["src/main.js"], {
     cwd,
     env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "pipe"],
@@ -874,6 +876,15 @@ export function workerEnv({
   dataDir,
   overrides = {},
 }) {
+  if (process.getuid() === 0) {
+    fs.chmodSync(path.dirname(dataDir), 0o711);
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o750 });
+    fs.chownSync(dataDir, 0, 10001);
+    for (const dir of new Set([workspaceRoot, sharedRoot || workspaceRoot, path.join(dataDir, "agent")])) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chownSync(dir, 10001, 10001);
+    }
+  }
   return {
     PROJECT_ID: "exodus",
     WORKER_ID: "worker-1",

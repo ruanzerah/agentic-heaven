@@ -470,6 +470,7 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
     assert.match(toolOutput, /DISPLAY_MARKER=:97/);
     assert.match(toolOutput, /DB_MARKER=worker-1-db\/exodus/);
     assert.match(toolOutput, /WORKER_DB_PASSWORD=dev-db-only/);
+    if (process.getuid() === 0) assert.match(toolOutput, /^10001$/m);
     assert.doesNotMatch(toolOutput, /wrk_test|admin_secret|gh_secret/);
   } finally {
     await ctx.cleanup();

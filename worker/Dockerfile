@@ -1,4 +1,12 @@
 # syntax=docker/dockerfile:1
+FROM rust:1.100-bookworm AS supervisor
+WORKDIR /build
+COPY --from=native Cargo.toml Cargo.lock ./
+COPY --from=native src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --locked --release --bin worker && cp target/release/worker /worker
+
 FROM node:22-bookworm-slim
 
 # Runner do worker (Pi Durable) sem credenciais: recebe somente token escopado
@@ -26,7 +34,12 @@ RUN apt-get update \
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY src ./src
+# Apenas o filho Pi e os modulos que ele importa. O supervisor legado
+# continua como referencia para testes de compatibilidade fora da imagem.
+COPY src/agent-child.js src/checkout.js src/codemode.js src/config.js \
+    src/durable.js src/errors.js src/git.js src/log.js src/models.js \
+    src/pr.js src/prompt.js src/tools.js ./src/
+COPY --from=supervisor /worker /usr/local/bin/worker
 COPY --chmod=755 entrypoint.sh /usr/local/bin/worker-start
 
 ENV NODE_ENV=production \

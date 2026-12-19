@@ -158,6 +158,8 @@ services:
     networks: [default, db1]
     build:
       context: ../worker
+      additional_contexts:
+        native: ../native
     image: exodus-infra/worker:local
     restart: unless-stopped
     init: true

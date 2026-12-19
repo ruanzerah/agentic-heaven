@@ -269,6 +269,66 @@ test("recovery: lease expirado durante crash faz re-claim explicito preservando 
   }
 });
 
+test("recovery: lease transferido fica intacto e o worker atende outro ticket", async () => {
+  const ctx = await setup({
+    tickets: [
+      makeTicket({ ticket_id: "T-18", status: "in_progress", assignee: "agent-2" }),
+      makeTicket({ ticket_id: "T-19", status: "ready" }),
+    ],
+    handler() { return { text: "feito" }; },
+  });
+  try {
+    const job = staleJob("T-18");
+    writeStaleState(ctx.dataDir, job);
+    const other = { ...job.lease, worker_id: "worker-2", agent_id: "agent-2",
+      expires_at: new Date(Date.now() + 120000).toISOString() };
+    ctx.mcp.state.leases.set("T-18", { ...other });
+    const first = spawnWorker(ctx.env);
+    await first.exited;
+    assert.equal(ctx.mcp.calls("renew_lease")[0].error.code, "forbidden");
+    assert.equal(readState(ctx.dataDir).job, null);
+    assert.equal(ctx.mcp.calls("release_lease").length, 0);
+    const second = spawnWorker(ctx.env);
+    assert.equal((await second.exited).code, 0, second.stderr);
+    assert.equal(ctx.mcp.state.runs.at(-1).ticket_id, "T-19");
+    assert.deepEqual(ctx.mcp.state.leases.get("T-18"), other);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+// O supervisor Rust persiste delivery para repetir apenas a finalizacao.
+if (process.env.WORKER_BIN) test("recovery: release sem lease preserva a conversa enquanto o ticket esta in_progress", async () => {
+  const ctx = await setup({
+    tickets: [makeTicket({ ticket_id: "T-17" })],
+    handler() {
+      return { toolCalls: [{ name: "write", arguments: { path: "loop.txt", content: "x" } }] };
+    },
+  });
+  try {
+    ctx.env.WORKER_MAX_TURNS = "1";
+    ctx.mcp.state.releaseFailWith = { code: "not_found", message: "lease removido" };
+    const first = spawnWorker(ctx.env);
+    await first.exited;
+    assert.equal(ctx.mcp.calls("release_lease")[0].error.code, "not_found");
+    assert.equal(ctx.mcp.state.tickets.get("T-17").status, "in_progress");
+    const job = readState(ctx.dataDir).job;
+    assert.ok(job?.conversation_id);
+    assert.ok(job.durable_task_id);
+    assert.equal(job.delivery.status, "failed");
+    ctx.mcp.state.releaseFailWith = null;
+    ctx.mcp.state.leases.clear();
+    const second = spawnWorker(ctx.env);
+    assert.equal((await second.exited).code, 0, second.stderr);
+    assert.equal(ctx.mcp.calls("claim_ticket").at(-1).args.durable_task_id, job.durable_task_id);
+    assert.equal(ctx.mcp.state.tickets.get("T-17").status, "ready");
+    assert.equal(ctx.model.requests.length, 1);
+    assert.equal(readState(ctx.dataDir).job, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 test("recovery: estado obsoleto pos-release e encerrado de forma idempotente", async () => {
   const ctx = await setup({
     tickets: [

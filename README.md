@@ -28,7 +28,7 @@ orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo
   src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
 model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
-worker/              runner duravel Node (Pi Durable + pi-ai via MODEL_PROXY_URL, tools, lease, PR)
+worker/              filho Node (Pi Durable + Code Mode, ferramentas e checkout), imagem e testes
 validator/           runner deterministico Node de validacao (build/Lua/server/visual/smoke) + artefatos
 reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
 pm/                  testes de compatibilidade Node do PM/Brainstormer (producao em native/src/bin/pm.rs)
@@ -260,7 +260,7 @@ retomada de sessao do Pi-Bolt nao garante ausencia de efeitos duplicados em
 tool calls; a alternativa prevista no blueprint (`pi-agent-core`/`pi-durable`)
 foi adotada.
 
-**Runner** (`worker/`, Node >= 22.19, `npm test`):
+**Runner** (`native/src/bin/worker.rs`, filho Node >= 22.19 em `worker/`):
 
 - Ambiente: `PROJECT_ID`, `WORKER_ID`, `AGENT_ID`, `ORCHESTRATOR_TOKEN`
   (token de worker escopado ao projeto), `ORCHESTRATOR_MCP_URL` (default

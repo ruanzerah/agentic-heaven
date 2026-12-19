@@ -12,4 +12,4 @@ if [[ -n ${DISPLAY:-} ]]; then
   "${child[@]}" xdpyinfo >/dev/null
   "${child[@]}" dbus-run-session -- xfwm4 --compositor=off &
 fi
-exec node src/main.js
+exec /usr/local/bin/worker
