@@ -7,6 +7,12 @@ FROM node:22-bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux \
+      curl dbus fonts-dejavu-core python3 scrot x11-utils xfwm4 xdotool xvfb mariadb-client \
+      libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-regex-dev \
+      libboost-iostreams-dev libmariadb-dev-compat libluajit-5.1-dev libpugixml-dev \
+      libfmt-dev libssl-dev libcrypto++-dev libgmp-dev libglew-dev libopenal-dev \
+      libvorbis-dev libphysfs-dev libzip-dev libprotobuf-dev protobuf-compiler \
+      libglu1-mesa-dev libgl1-mesa-dri libxrandr-dev libxtst-dev libpng-dev \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 infra \
     && useradd --create-home --uid 10001 --gid infra --shell /bin/bash infra \
@@ -21,6 +27,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY src ./src
+COPY --chmod=755 entrypoint.sh /usr/local/bin/worker-start
 
 ENV NODE_ENV=production \
     WORKER_WORKSPACE_ROOT=/workspace \
@@ -32,4 +39,4 @@ ENV NODE_ENV=production \
 # /data fica 0750 root:infra (state.json root 0600) e /data/agent pertence
 # ao uid/gid 10001 (0700), onde vivem durable.sqlite e HOME do agente.
 USER root
-ENTRYPOINT ["node", "src/main.js"]
+ENTRYPOINT ["worker-start"]

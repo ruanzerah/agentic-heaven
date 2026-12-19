@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project="phase-h-$$-$RANDOM"
+parent=${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}
+export CI_CGROUP_ROOT="$parent/$project"
+cg() {
+  docker run --rm --network none --cgroupns host --read-only --cap-drop ALL --cap-add DAC_OVERRIDE \
+    --mount "type=bind,src=$parent,dst=/ci" node:22-bookworm-slim "$@"
+}
+dc() {
+  docker compose --env-file /dev/null -p "$project" -f deploy/docker-compose.yml -f e2e/compose.yml "$@"
+}
+cleanup() {
+  if (( $? != 0 )); then dc logs model-proxy orchestrator >&2 || true; fi
+  dc --profile second down -t 1 -v --remove-orphans
+  cg rmdir "/ci/$project"
+}
+dc build orchestrator worker-1 reviewer validator
+cg mkdir "/ci/$project"
+trap cleanup EXIT
+cg sh -ec 'echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"' sh "/ci/$project"
+dc up -d --wait orchestrator worker-1-db
+orch() { dc exec -T orchestrator orchestrator "$@"; }
+token() {
+  orch "$@" | dc exec -T model-proxy node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).token)'
+}
+role() {
+  token issue-worker-token --project-id exodus --role "$1" --worker-id "$2" --agent-id "$2"
+}
+admin=$(token issue-admin-token)
+owner=
+check() {
+  printf '%s\n%s\n' "$admin" "$owner" | dc run --rm -T --no-deps model-proxy node /e2e/check.mjs "$1"
+}
+dc exec -T orchestrator bash -ec '
+  git init -b main /data/workspace/repos/exodus
+  cd /data/workspace/repos/exodus
+  git -c user.name=Fixture -c user.email=test@localhost commit --allow-empty -m init
+'
+check start
+owner=$(role owner owner)
+WORKER1_TOKEN=$(role worker worker-1)
+REVIEWER_TOKEN=$(role reviewer reviewer-1)
+VALIDATOR_TOKEN=$(role validator validator-1)
+export WORKER1_TOKEN REVIEWER_TOKEN VALIDATOR_TOKEN
+worker() { dc run --rm -T --no-deps -e WORKER_ONCE=1 "worker-$1"; }
+worker 1
+ORCHESTRATOR_TOKEN="$admin" dc exec -T -e ORCHESTRATOR_TOKEN orchestrator orchestrator tick --project-id exodus
+check validate
+dc run --rm -T --no-deps -e VALIDATOR_ONCE=1 validator
+dc run --rm -T --no-deps -e REVIEWER_ONCE=1 reviewer
+check merge
+dc --profile second up -d --wait worker-2-db
+WORKER2_TOKEN=$(role worker worker-2)
+export WORKER2_TOKEN
+worker 1 &
+first=$!
+worker 2 &
+second=$!
+wait "$first"
+wait "$second"
+check pair

@@ -6,6 +6,20 @@ on:
   pull_request:
 
 jobs:
+  phase-h:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare delegated cgroup and user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns >/dev/null
+          fi
+          sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh
+      - name: One worker through merge, then two isolated workers
+        run: bash e2e/run.sh
+
   orchestrator:
     runs-on: ubuntu-latest
     defaults:

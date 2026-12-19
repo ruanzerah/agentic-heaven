@@ -74,6 +74,7 @@ export async function commitForPullRequest({
   checkoutDir,
   home,
   workspaceRoot,
+  sharedRoot = workspaceRoot,
   projectId,
   job,
   finalAnswer = "",
@@ -83,7 +84,7 @@ export async function commitForPullRequest({
   const commitMessage = `Implement ${job.ticket_id}: ${payload.title}`;
   const head = await commitAll({ cwd: checkoutDir, home, message: commitMessage });
   const bundlePath = await exportBranchBundle({
-    workspaceRoot,
+    sharedRoot,
     projectId: projectId ?? job.project_id,
     branch: job.branch,
     cwd: checkoutDir,
@@ -125,6 +126,7 @@ export async function ensurePullRequest({
   checkoutDir,
   home,
   workspaceRoot,
+  sharedRoot = workspaceRoot,
   projectId,
   finalAnswer = "",
   title,
@@ -143,7 +145,7 @@ export async function ensurePullRequest({
   await commitForPullRequest({
     checkoutDir,
     home,
-    workspaceRoot,
+    sharedRoot,
     projectId,
     job,
     finalAnswer,

@@ -97,11 +97,12 @@ ou credenciais de outros containers.
   `claim_requests` para devolver o mesmo ticket/lease/run/decision enquanto o
   lease esta ativo (conflito para outro worker/agente; chave removida ao
   liberar o lease ou trocar a chave daquele ticket).
-- **Compose**: `worker-1` sem credenciais de provider/GitHub no processo do
+- **Compose**: workers sem credenciais de provider/GitHub no processo do
   agente, token proprio escopado apenas no supervisor, rootfs read-only,
   `cap_drop: ALL` + `SETUID`/`SETGID`; volume compartilhado
-  `orchestrator-workspace` (`/data/workspace` no orchestrator, `/workspace` no
-  worker) com gid `10001` e git `core.sharedRepository=group`.
+  `orchestrator-workspace` (`/data/workspace` no orchestrator, `/workspace-src:ro`
+  nos workers). Cada autor entrega bundles em volume proprio `/workspace-shared`,
+  montado em `/inboxes/<agent_id>` no orchestrator.
 - **Fronteira git do control plane**: o worker exporta a branch como bundle
   atomico em `incoming/<project>/<branch>.bundle` (mode `660`); o orchestrator
   valida o arquivo (regular, sem symlink, <= 512 MiB), copia para o cache
@@ -269,8 +270,9 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - Local primeiro (`deploy/docker-compose.yml`), com volumes e servicos isolados.
 - Desenho dos containers permite subir o mesmo compose em VPS depois, trocando
   apenas bindings/segredos/dominio.
-- Worker 1 primeiro; worker 2 habilitado apos validacao ponta a ponta, com
-  `/workspace`, banco e display isolados por worker.
+- Worker 1 primeiro; `bash e2e/run.sh` valida ate o merge local com modelo
+  simulado e depois executa dois workers concorrentes. Perfil `second` ativa
+  worker 2 e seu MariaDB; `/workspace`, `/data`, banco e Xvfb sao privados.
 
 ## Ordem de implementacao
 
@@ -281,4 +283,4 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Fase E — validator deterministico + artefatos.
 - [x] Fase F — reviewer completo + fila de aprovacao + merge queue.
 - [x] Fase G — OpenBot + PM.
-- [ ] Fase H — 1 worker ponta a ponta; depois 2 workers.
+- [x] Fase H — 1 worker ponta a ponta; depois 2 workers.

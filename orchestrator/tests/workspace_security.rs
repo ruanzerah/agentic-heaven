@@ -402,6 +402,11 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .unwrap();
     let reviewer_b = f.reviewer("agent-rev-b");
     f.approve(&reviewer_b, "agent-rev-b", pr_b_id);
+    // Migracao: o autor antigo ja nao tem inbox, mas o head aprovado existe.
+    let (ticket_c, _) = f.ready_ticket();
+    let inboxes = f.tmp.join("inboxes");
+    fs::create_dir(&inboxes).unwrap();
+    std::env::set_var("ORCHESTRATOR_INBOXES", &inboxes);
     let merged = f.service.merge_pr_git(&f.admin, "exodus", pr_b_id).unwrap();
     assert_eq!(merged["status"], "merged");
     assert_eq!(merged["git_merged"], true);
@@ -415,5 +420,20 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         sha_b
     );
     assert_eq!(fs::read_to_string(cache.join("app.txt")).unwrap(), "v2\n");
+    git(&cache, &["branch", "feat/admin", &sha_b]);
+    let admin_pr = f
+        .service
+        .call_tool(
+            &f.admin,
+            "open_pr",
+            &json!({
+                "project_id": "exodus", "ticket_id": ticket_c,
+                "branch": "feat/admin", "title": "PR C", "description": "cache"
+            }),
+        )
+        .unwrap();
+    assert_eq!(admin_pr["head_sha"], sha_b);
+    assert!(!inboxes.join("admin").exists());
+    std::env::remove_var("ORCHESTRATOR_INBOXES");
     f.assert_no_markers("final");
 }

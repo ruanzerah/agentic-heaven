@@ -5,7 +5,7 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fases A, B, C, D, E e F concluidas** (control plane Rust + SQLite +
+> Status: **Fases A a H** (control plane Rust + SQLite +
 > MCP + schema de leases, aprovacoes, validacoes, artefatos e decisoes;
 > adaptador GitHub App com clone/fetch/push via installation token, PR, checks,
 > comentarios/reviews, sync e merge; model-proxy em container separado com
@@ -18,7 +18,7 @@ O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do pr
 > independente, contexto limpo, decisao de modelo registrada, invalidacao por
 > push e merge queue sequencial aplicando somente o `head_sha` aprovado).
 > Aprovacao humana de PR e o padrao; `--no-human-approval-required` desliga so
-> para dev/testes. As proximas fases estao em
+> para dev/testes. PM, OpenBot e os dois workers estao descritos em
 > [`docs/blueprint.md`](docs/blueprint.md).
 
 ## Estrutura
@@ -266,7 +266,8 @@ foi adotada.
   (token de worker escopado ao projeto), `ORCHESTRATOR_MCP_URL` (default
   `http://orchestrator:8765/mcp`), `MODEL_PROXY_URL` (default
   `http://model-proxy:4000/v1`), `WORKER_WORKSPACE_ROOT` (default
-  `/workspace`), `WORKER_DATA_DIR` (default `/data`), opcionais
+  `/workspace`), `WORKER_SHARED_ROOT` (default `WORKER_WORKSPACE_ROOT`),
+  `WORKER_DATA_DIR` (default `/data`), opcionais
   `WORKER_SOURCE_REPO`, `WORKER_ONCE=1`, `WORKER_TICKET_ID`,
   `WORKER_LEASE_SECONDS`, `WORKER_RENEW_INTERVAL_MS`, `WORKER_IDLE_POLL_MS`,
   `WORKER_MCP_TIMEOUT_MS`, `WORKER_MAX_TURNS`,
@@ -297,12 +298,12 @@ foi adotada.
   `in_review`/`done`/`changes_requested`/`blocked`, o estado local e encerrado
   de forma idempotente sem claim. `SIGTERM` aborta, preserva estado e sai 0.
 - Checkout: `<workspace>/worktrees/<project>/agent-<agent_id>` clonado de
-  repo visivel (`WORKER_SOURCE_REPO`, cache `<workspace>/repos/<project>` ou
-  `repo_path` registrado com remap `/data/workspace/` -> `<workspace>/`);
+  repo visivel (`WORKER_SOURCE_REPO`, cache `<shared>/repos/<project>` ou
+  `repo_path` registrado com remap `/data/workspace/` -> `<shared>/`);
   branch `feat/<slug>-attempt-<n>`. Worker grava com
   `core.sharedRepository=group` e umask `007` (gid `10001`) e, ao abrir a PR,
   exporta a branch como bundle atomico em
-  `<workspace>/incoming/<project>/<branch>.bundle` (mode `660`). O
+  `<shared>/incoming/<project>/<branch>.bundle` (mode `660`). O
   orchestrator importa esse arquivo inerte para o cache root-owned; ele nunca
   executa git no checkout gravavel pelo agente (sem `diff.external`, filters,
   `textconv` ou hooks do worktree).
@@ -637,26 +638,65 @@ curl -s http://127.0.0.1:8765/health
 
 Clientes MCP usam `POST http://127.0.0.1:8765/mcp` com `Authorization: Bearer <token>`.
 
+### Fase H: validar e ativar o segundo worker
+
+Em Linux com Docker Compose >= 2.24.4, namespaces de usuario e cgroup v2
+delegado (secao 5), rode `bash e2e/run.sh` na raiz. O teste usa um projeto
+Compose temporario sem portas publicadas, ignora `deploy/.env` e remove seus
+volumes e sub-cgroup ao sair. As imagens fornecem Git, Node, compilador, Lua,
+MariaDB, Xvfb, XFCE e scrot. O teste usa um repo Git sintetico e respostas
+de modelo locais. Nao acessa GitHub nem compila o produto Exodus.
+
+`PHASE_H_ONE_OK` confirma claim, commit, PR, CI com bubblewrap, cinco fases
+do validator, leitura de PNG, reviewer, aprovacao pelo papel owner e merge
+local. Depois `PHASE_H_TWO_OK` confirma dois autores com tickets, branches
+e commits distintos. Os comandos do agente testam o banco e display e gravam
+marcadores no mesmo caminho em cada volume privado.
+
+No deploy, comece sem perfil. Para atualizar um ambiente anterior, finalize
+os tickets ativos antes da troca de volumes: os checkouts e bundles antigos
+permanecem no volume original. Preserve os IDs dos autores de PRs abertas.
+Depois de validar o worker 1, emita outro token:
+
+```bash
+docker compose -f deploy/docker-compose.yml exec orchestrator \
+  orchestrator issue-worker-token --project-id exodus \
+  --worker-id worker-2 --agent-id worker-2 --role worker
+# Salve o token em WORKER2_TOKEN no deploy/.env.
+docker compose -f deploy/docker-compose.yml --profile second up -d
+```
+
+Cada worker tem `/workspace`, `/data`, Xvfb (`:91` ou `:92`, sem TCP)
+e MariaDB em rede interna e volume exclusivos, sem porta publicada.
+O agente recebe `DISPLAY` e `WORKER_DB_HOST`, `WORKER_DB_PORT`,
+`WORKER_DB_NAME`, `WORKER_DB_USER`, `WORKER_DB_PASSWORD`. As senhas de
+desenvolvimento `WORKER1_DB_PASSWORD` e `WORKER2_DB_PASSWORD` sao aplicadas
+ao inicializar volumes novos. O banco `exodus` inicia vazio; importe o schema
+do produto no checkout antes de rodar o servidor de desenvolvimento.
+O volume `/workspace-shared` de cada autor e montado no orchestrator em
+`/inboxes/<agent_id>`; o claim usa o agente autenticado e a PR guarda o
+autor para as importacoes seguintes. Fora do Compose, sem
+`ORCHESTRATOR_INBOXES`, vale o layout anterior.
+
 ### 5. Docker Compose (baseline local)
 
 O sandbox de CI exige um cgroup v2 delegado no host. Crie-o uma vez (e de novo
 apos reboot, ou via systemd unit) antes de subir o compose:
 
 ```bash
-sudo deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-infra-ci
+sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-infra-ci
 docker compose -f deploy/docker-compose.yml up --build -d
 docker compose -f deploy/docker-compose.yml logs -f orchestrator
 ```
 
 O script habilita `cpu`, `memory` e `pids` em `cgroup.subtree_control` e entrega
-o diretorio ao usuario do host; o compose o monta em `/ci-cgroup` (ajuste
+o diretorio ao root do container; o compose o monta em `/ci-cgroup` (ajuste
 `CI_CGROUP_ROOT` se usar outro caminho) e o orchestrator cria um sub-cgroup por
 execucao de CI. Sem cgroup delegado, a CI falha fechada (o servidor MCP sobe,
 mas `run-ci`/`wait_for_ci` retornam erro explicando como configurar).
 
-O compose guarda o SQLite em `orchestrator-data`, o workspace compartilhado
-(cache de repos, worktrees e bundles `incoming/`) em `orchestrator-workspace`
-(montado em `/data/workspace` no orchestrator e `/workspace` no worker-1), o estado do
+O compose guarda o SQLite em `orchestrator-data`, o cache Git em `orchestrator-workspace`
+(montado em `/data/workspace` no orchestrator e `/workspace-src:ro` nos workers), o estado do
 model-proxy em `model-proxy-data` e o estado duravel do worker-1 em
 `worker-1-data`. O `orchestrator` escuta apenas em `127.0.0.1:8765` e o
 `model-proxy` em `127.0.0.1:4000` (rede interna do compose na porta 4000).
@@ -668,8 +708,7 @@ worker-1 --agent-id worker-1 --role worker`). O `worker-1` roda read-only,
 `cap_drop: ALL` com apenas `SETUID`/`SETGID` para o supervisor root iniciar o
 processo do agente como uid/gid `10001` (`infra`), sem portas e sem
 credenciais de GitHub/provider no processo do agente; o `orchestrator` recebe
-`group_add: ["10001"]` para ler/importar o bundle exportado pelo worker (e os
-worktrees compartilhados) sem DAC_OVERRIDE. O repo cache do projeto
+`group_add: ["10001"]` para ler/importar o bundle sem DAC_OVERRIDE. O repo cache do projeto
 precisa existir em `/data/workspace/repos/<project>`
 (use `sync-repo --direction pull` ou `github-sync-pr`/primeiro `open_pr`); para
 projeto local-only, `WORKER_SOURCE_REPO` pode apontar um caminho visivel aos

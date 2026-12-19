@@ -120,6 +120,11 @@ export function loadConfig(env = process.env) {
   const workspaceRoot = path.resolve(
     optional(env, "WORKER_WORKSPACE_ROOT") ?? "/workspace",
   );
+  // Volume de entrega compartilhado somente com o control plane.
+  // Fora do Compose, a raiz unica continua sendo o padrao.
+  const sharedRoot = path.resolve(
+    optional(env, "WORKER_SHARED_ROOT") ?? workspaceRoot,
+  );
   const sourceRepo = optional(env, "WORKER_SOURCE_REPO");
   const dataDir = path.resolve(optional(env, "WORKER_DATA_DIR") ?? "/data");
 
@@ -205,6 +210,7 @@ export function loadConfig(env = process.env) {
     mcpUrl,
     modelProxyUrl,
     workspaceRoot,
+    sharedRoot,
     sourceRepo,
     dataDir,
     once,

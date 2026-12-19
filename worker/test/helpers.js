@@ -148,6 +148,7 @@ export async function startMcpServer(options = {}) {
     agentId: "agent-1",
     repoPath: "",
     workspaceRoot: "",
+    sharedRoot: options.sharedRoot ?? options.workspaceRoot,
     tickets: [],
     modelDecision: () => ({
       decision_id: "DEC-1",
@@ -193,7 +194,8 @@ export async function startMcpServer(options = {}) {
   // pelo worker em incoming/<project>/<encoded>.bundle; nunca le git de dentro
   // do worktree gravavel pelo agente.
   function resolveHead(branch) {
-    if (!opts.workspaceRoot) return "unknown";
+    const bundleRoot = opts.sharedRoot || opts.workspaceRoot;
+    if (!bundleRoot) return "unknown";
     let bundle;
     try {
       let component = "";
@@ -203,7 +205,7 @@ export async function startMcpServer(options = {}) {
         else component += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
       }
       bundle = path.join(
-        opts.workspaceRoot,
+        bundleRoot,
         "incoming",
         state.projectId,
         `${component}.bundle`,
@@ -220,7 +222,7 @@ export async function startMcpServer(options = {}) {
     if (stat.isSymbolicLink() || !stat.isFile()) return "unknown";
     if (stat.size <= 0 || stat.size > 512 * 1024 * 1024) return "unknown";
     try {
-      const out = git(["bundle", "list-heads", bundle], { cwd: opts.workspaceRoot });
+      const out = git(["bundle", "list-heads", bundle], { cwd: bundleRoot });
       for (const line of out.split("\n")) {
         const [sha, ref] = line.trim().split(/\s+/);
         if (ref === `refs/heads/${branch}` && /^[0-9a-f]{40}$/.test(sha)) return sha;
@@ -864,7 +866,14 @@ export function spawnWorker(env, { cwd = WORKER_ROOT } = {}) {
   };
 }
 
-export function workerEnv({ mcpUrl, modelUrl, workspaceRoot, dataDir, overrides = {} }) {
+export function workerEnv({
+  mcpUrl,
+  modelUrl,
+  workspaceRoot,
+  sharedRoot,
+  dataDir,
+  overrides = {},
+}) {
   return {
     PROJECT_ID: "exodus",
     WORKER_ID: "worker-1",
@@ -873,6 +882,7 @@ export function workerEnv({ mcpUrl, modelUrl, workspaceRoot, dataDir, overrides 
     ORCHESTRATOR_MCP_URL: mcpUrl,
     MODEL_PROXY_URL: modelUrl,
     WORKER_WORKSPACE_ROOT: workspaceRoot,
+    ...(sharedRoot ? { WORKER_SHARED_ROOT: sharedRoot } : {}),
     WORKER_DATA_DIR: dataDir,
     WORKER_ONCE: "1",
     WORKER_IDLE_POLL_MS: "20",

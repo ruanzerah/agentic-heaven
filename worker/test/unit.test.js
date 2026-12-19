@@ -49,6 +49,7 @@ test("config: carrega defaults e normaliza URL do proxy", () => {
   assert.equal(cfg.mcpUrl, "http://orchestrator:8765/mcp");
   assert.equal(cfg.modelProxyUrl, "http://model-proxy:4000/v1");
   assert.equal(cfg.workspaceRoot, "/workspace");
+  assert.equal(cfg.sharedRoot, "/workspace");
   assert.equal(cfg.dataDir, "/data");
   assert.equal(cfg.once, false);
   assert.equal(cfg.leaseSeconds, 300);
@@ -90,6 +91,7 @@ test("config: rejeita entradas invalidas", () => {
     WORKER_MCP_TIMEOUT_MS: "1500",
     WORKER_MAX_TURNS: "7",
     WORKER_WORKSPACE_ROOT: "/tmp/ws",
+    WORKER_SHARED_ROOT: "/tmp/shared",
     WORKER_DATA_DIR: "/tmp/data",
     MODEL_PROXY_URL: "http://proxy:4000",
   });
@@ -101,6 +103,8 @@ test("config: rejeita entradas invalidas", () => {
   assert.equal(custom.mcpTimeoutMs, 1500);
   assert.equal(custom.maxTurns, 7);
   assert.equal(custom.modelProxyUrl, "http://proxy:4000/v1");
+  assert.equal(custom.workspaceRoot, "/tmp/ws");
+  assert.equal(custom.sharedRoot, "/tmp/shared");
 });
 
 test("git: valida branches, prepara checkout e commita", async () => {

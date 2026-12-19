@@ -204,7 +204,7 @@ async function handleOpen(message) {
       job: currentJob,
       checkoutDir,
       home,
-      workspaceRoot: config.workspaceRoot,
+      sharedRoot: config.sharedRoot,
       projectId: config.projectId,
       systemPrompt,
       onPrOpened: (pr) => {
@@ -253,7 +253,7 @@ async function handleRun() {
         commitHead = await commitForPullRequest({
           checkoutDir,
           home,
-          workspaceRoot: config.workspaceRoot,
+          sharedRoot: config.sharedRoot,
           projectId: config.projectId,
           job: currentJob,
           finalAnswer: result.answer,

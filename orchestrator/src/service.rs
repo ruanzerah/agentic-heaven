@@ -1062,6 +1062,17 @@ impl OrchestratorService {
         }
     }
 
+    fn agent_workspace(&self, agent: &str) -> Result<Option<WorkspaceManager>, OrchestratorError> {
+        let wm = self.workspace_manager()?;
+        match (wm, std::env::var_os("ORCHESTRATOR_INBOXES")) {
+            (Some(wm), Some(base)) => wm
+                .with_inbox(Path::new(&base), agent)
+                .map(Some)
+                .map_err(workspace_err),
+            (wm, _) => Ok(wm),
+        }
+    }
+
     /// Monta URL HTTPS + header temporario de installation token. O token so
     /// vive na memoria do processo e no ambiente do git filho (via
     /// `http.<scope>.extraheader`), nunca em URL/remote/config persistido.
@@ -1085,6 +1096,7 @@ impl OrchestratorService {
     /// (se necessario) e publica no GitHub App via RemoteAuth.
     fn push_branch_to_github(
         &self,
+        author: &str,
         app: &GitHubApp,
         repo: &str,
         project_id: &str,
@@ -1105,7 +1117,7 @@ impl OrchestratorService {
             wm.sync_remote_pull(project_id, &url, base_branch, Some(&auth))
                 .map_err(workspace_err)?;
         }
-        match self.resolve_branch(raw_repo_path, project_id, branch)? {
+        match self.resolve_agent_branch(raw_repo_path, project_id, branch, author)? {
             Some((path, _sha)) => {
                 if Path::new(&path) != cache.as_path() {
                     return Err(OrchestratorError::new(
@@ -1445,6 +1457,16 @@ impl OrchestratorService {
         project_id: &str,
         branch: &str,
     ) -> Result<Option<(String, String)>, OrchestratorError> {
+        self.resolve_agent_branch(repo_path, project_id, branch, "")
+    }
+
+    fn resolve_agent_branch(
+        &self,
+        repo_path: &str,
+        project_id: &str,
+        branch: &str,
+        author: &str,
+    ) -> Result<Option<(String, String)>, OrchestratorError> {
         if branch.is_empty() || branch.contains("..") {
             return Ok(None);
         }
@@ -1453,7 +1475,31 @@ impl OrchestratorService {
             if !cache.join(".git").is_dir() {
                 return Ok(None);
             }
-            if let Some(wm) = self.workspace_manager()? {
+            // Administracao e PRs de autores removidos podem usar refs locais.
+            // Se houver inbox, sempre atualize antes de conferir o SHA aprovado.
+            let cache_only = match std::env::var_os("ORCHESTRATOR_INBOXES") {
+                Some(base) => {
+                    author.is_empty()
+                        || !WorkspaceManager::has_inbox(Path::new(&base), author)
+                            .map_err(workspace_err)?
+                }
+                None => false,
+            };
+            if cache_only {
+                let sha = git_output(
+                    &cache.to_string_lossy(),
+                    &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                );
+                if sha.is_empty() {
+                    return Err(OrchestratorError::new(
+                        "branch_not_found",
+                        "branch ausente no cache e autor sem volume de entrega",
+                        404,
+                    ));
+                }
+                return Ok(Some((cache.to_string_lossy().into_owned(), sha)));
+            }
+            if let Some(wm) = self.agent_workspace(author)? {
                 wm.import_worker_bundle(project_id, branch)
                     .map_err(workspace_err)?;
             }
@@ -2679,7 +2725,7 @@ impl OrchestratorService {
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
         let (head_sha, diff, conflict) =
-            match self.resolve_branch(&repo_path, project_id, &branch)? {
+            match self.resolve_agent_branch(&repo_path, project_id, &branch, &ctx.agent_id)? {
                 Some((path, sha)) => {
                     let diff = git_diff(&path, &base, &sha);
                     let conflict = detect_merge_conflict(&path, &base, &sha);
@@ -2701,8 +2747,15 @@ impl OrchestratorService {
                     404,
                 ));
             }
-            let pushed =
-                self.push_branch_to_github(app, repo, project_id, &branch, &base, &raw_repo_path)?;
+            let pushed = self.push_branch_to_github(
+                &ctx.agent_id,
+                app,
+                repo,
+                project_id,
+                &branch,
+                &base,
+                &raw_repo_path,
+            )?;
             let pushed_sha = pushed["head_sha"].as_str().unwrap_or("").to_string();
             let body = github_pr_body(&description, &ticket_id, &pushed_sha);
             let pr = app
@@ -3991,7 +4044,7 @@ impl OrchestratorService {
         // Garante os unicos diretorios gravaveis pelo worker para o projeto
         // (worktrees/<project> e incoming/<project>, root:infra 2770) antes de
         // conceder o lease que levara o agente a preparar checkout/exportar.
-        if let Some(wm) = self.workspace_manager()? {
+        if let Some(wm) = self.agent_workspace(&ctx.agent_id)? {
             wm.ensure_worker_dirs(project_id).map_err(workspace_err)?;
         }
         let (model_availability, model_meta) = self.model_proxy_availability();
@@ -7496,7 +7549,9 @@ impl OrchestratorService {
             let branch = pr["branch"].as_str().unwrap_or("").to_string();
             let base = pr["base_branch"].as_str().unwrap_or("main").to_string();
             let current_head = pr["head_sha"].as_str().unwrap_or("").to_string();
-            let resolved = match self.resolve_branch(&repo_path, project_id, &branch) {
+            let author = s(&pr, "author_agent_id");
+            let resolved = match self.resolve_agent_branch(&repo_path, project_id, &branch, author)
+            {
                 Ok(value) => value,
                 Err(err) => {
                     // Bundle invalido/symlink/oversize nao pode derrubar o tick
@@ -7519,6 +7574,7 @@ impl OrchestratorService {
                     if pr["github_pr_number"].as_i64().unwrap_or(0) > 0 {
                         if let Some((repo, app)) = github_context.as_ref() {
                             match self.push_branch_to_github(
+                                author,
                                 app,
                                 repo,
                                 project_id,
@@ -7697,7 +7753,7 @@ impl OrchestratorService {
             .with_conn(|conn| self.check_merge_gate(conn, project_id, pr_id).map(|_| ()))?;
 
         let (source, sha) = self
-            .resolve_branch(&repo_path, project_id, &branch)?
+            .resolve_agent_branch(&repo_path, project_id, &branch, s(&pr, "author_agent_id"))?
             .ok_or_else(|| {
                 OrchestratorError::new(
                     "branch_not_found",
@@ -7745,7 +7801,15 @@ impl OrchestratorService {
                 })?;
             // Publica a branch atual antes do merge (idempotente) e confere
             // que o head remoto e exatamente o head revisado.
-            self.push_branch_to_github(&app, &repo, project_id, &branch, &base, &raw_repo_path)?;
+            self.push_branch_to_github(
+                s(&pr, "author_agent_id"),
+                &app,
+                &repo,
+                project_id,
+                &branch,
+                &base,
+                &raw_repo_path,
+            )?;
             let remote = app.get_pr(&repo, number as u64).map_err(github_api_err)?;
             let remote_head = remote
                 .get("head")
@@ -7932,8 +7996,15 @@ impl OrchestratorService {
         let description = pr["description"].as_str().unwrap_or("").to_string();
         let previous_head = pr["head_sha"].as_str().unwrap_or("").to_string();
 
-        let pushed =
-            self.push_branch_to_github(app, repo, project_id, &branch, &base, &raw_repo_path)?;
+        let pushed = self.push_branch_to_github(
+            s(&pr, "author_agent_id"),
+            app,
+            repo,
+            project_id,
+            &branch,
+            &base,
+            &raw_repo_path,
+        )?;
         let head_sha = pushed["head_sha"].as_str().unwrap_or("").to_string();
         let (diff, conflict) = self.cache_diff_state(project_id, &base, &head_sha);
         let mut state_sync = Value::Null;

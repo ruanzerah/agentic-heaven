@@ -1,0 +1,22 @@
+services:
+  orchestrator:
+    ports: !reset []
+    environment:
+      GITHUB_APP_ID: ""
+      GITHUB_APP_INSTALLATION_ID: ""
+      GITHUB_APP_PRIVATE_KEY: ""
+      GITHUB_APP_PRIVATE_KEY_B64: ""
+      MODEL_PROXY_ADMIN_TOKEN: fixture
+    healthcheck:
+      interval: 1s
+  model-proxy:
+    build: !reset null
+    image: node:22-bookworm-slim
+    ports: !reset []
+    volumes: !override
+      - ../e2e:/e2e:ro
+    environment: !override
+      NODE_ENV: test
+    command: ["node", "/e2e/model.mjs"]
+    healthcheck:
+      interval: 1s

@@ -248,17 +248,18 @@ export async function currentBranch({ cwd, home }) {
  */
 export async function exportBranchBundle({
   workspaceRoot,
+  sharedRoot = workspaceRoot,
   projectId,
   branch,
   cwd,
   home,
   timeoutMs = 120_000,
 }) {
-  if (!workspaceRoot) throw new Error("workspaceRoot ausente para exportar bundle");
+  if (!sharedRoot) throw new Error("sharedRoot ausente para exportar bundle");
   if (!SAFE_PROJECT_ID.test(projectId)) {
     throw new Error(`project_id invalido: ${projectId}`);
   }
-  const target = branchBundlePath(workspaceRoot, projectId, branch);
+  const target = branchBundlePath(sharedRoot, projectId, branch);
   const dir = path.dirname(target);
   const component = path.basename(target, ".bundle");
   fs.mkdirSync(dir, { recursive: true });

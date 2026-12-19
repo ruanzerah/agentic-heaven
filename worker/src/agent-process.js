@@ -11,6 +11,17 @@ import {
 
 const CHILD_ENTRY = fileURLToPath(new URL("./agent-child.js", import.meta.url));
 const ALLOWED_CHILD_TOOLS = new Set(["open_pr", "list_prs", "post_chat"]);
+// Variaveis explicitamente uteis ao agente (display privado do worker e banco
+// de desenvolvimento dedicado do worker). Nunca inclui tokens/credenciais da
+// infra; o ambiente do filho continua fechado (sem herdar process.env).
+const AGENT_ENV_PASSTHROUGH = [
+  "DISPLAY",
+  "WORKER_DB_HOST",
+  "WORKER_DB_PORT",
+  "WORKER_DB_NAME",
+  "WORKER_DB_USER",
+  "WORKER_DB_PASSWORD",
+];
 const ALLOWED_JOB_PATCH = new Set([
   "conversation_id",
   "active_kind",
@@ -26,6 +37,7 @@ function buildChildConfig(config) {
     workerId: config.workerId,
     agentId: config.agentId,
     workspaceRoot: config.workspaceRoot,
+    sharedRoot: config.sharedRoot,
     sourceRepo: config.sourceRepo,
     dataDir: config.dataDir,
     modelProxyUrl: config.modelProxyUrl,
@@ -49,6 +61,12 @@ function buildChildEnv(config) {
   };
   if (process.env.WORKER_LOG_LEVEL) {
     env.WORKER_LOG_LEVEL = process.env.WORKER_LOG_LEVEL;
+  }
+  for (const key of AGENT_ENV_PASSTHROUGH) {
+    const value = process.env[key];
+    if (typeof value === "string" && value.trim() !== "") {
+      env[key] = value;
+    }
   }
   return env;
 }

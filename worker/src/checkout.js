@@ -32,15 +32,16 @@ export function isGitRepository(dir) {
 
 export function resolveSourceRepo(project, config) {
   const candidates = [];
+  const sharedRoot = config.sharedRoot ?? config.workspaceRoot;
   if (config.sourceRepo) candidates.push(config.sourceRepo);
-  candidates.push(path.join(config.workspaceRoot, "repos", config.projectId));
+  candidates.push(path.join(sharedRoot, "repos", config.projectId));
   const repoPath = project?.repo_path;
   if (typeof repoPath === "string" && repoPath.trim() !== "") {
     candidates.push(repoPath);
     const orchestratorPrefix = "/data/workspace/";
     if (repoPath.startsWith(orchestratorPrefix)) {
       candidates.push(
-        path.join(config.workspaceRoot, repoPath.slice(orchestratorPrefix.length)),
+        path.join(sharedRoot, repoPath.slice(orchestratorPrefix.length)),
       );
     }
   }

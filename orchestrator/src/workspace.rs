@@ -100,6 +100,26 @@ fn set_group_infra(path: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
+// Somente o ultimo diretorio (projeto) aceita escrita do grupo. Os pais
+// pertencem ao supervisor e impedem rename/unlink pelo uid do worker.
+fn inbox_dir(path: &Path, project: bool) -> Result<bool, WorkspaceError> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.is_dir()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && (project || meta.mode() & 0o022 == 0) =>
+        {
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(WorkspaceError(format!(
+            "diretorio de entrega inseguro: {}",
+            path.display()
+        ))),
+    }
+}
+
 fn ensure_secure_dir(path: &Path, mode: u32, group_infra: bool) -> Result<(), WorkspaceError> {
     fs::create_dir_all(path)
         .map_err(|e| WorkspaceError(format!("nao consegui criar {}: {e}", path.display())))?;
@@ -227,6 +247,7 @@ fn git_output(
 pub struct WorkspaceManager {
     pub root: PathBuf,
     pub workers_root: PathBuf,
+    incoming: PathBuf,
 }
 
 impl WorkspaceManager {
@@ -267,7 +288,34 @@ impl WorkspaceManager {
                 workers_base.display()
             ))
         })?;
-        Ok(Self { root, workers_root })
+        let incoming = root.join("incoming");
+        Ok(Self {
+            root,
+            workers_root,
+            incoming,
+        })
+    }
+
+    pub fn has_inbox(base: &Path, agent: &str) -> Result<bool, WorkspaceError> {
+        if !safe_agent(agent) || !inbox_dir(base, false)? {
+            return Err(WorkspaceError("agente ou raiz de entregas invalida".into()));
+        }
+        inbox_dir(&base.join(agent), false)
+    }
+
+    pub fn with_inbox(mut self, base: &Path, agent: &str) -> Result<Self, WorkspaceError> {
+        if !Self::has_inbox(base, agent)? {
+            return Err(WorkspaceError("volume de entrega ausente".into()));
+        }
+        self.incoming = base.join(agent).join("incoming");
+        // Volume novo: Ok(false) indica ausencia. Erros (inclusive symlinks)
+        // interrompem a preparacao antes de qualquer chmod/chown.
+        if !inbox_dir(&self.incoming, false)? {
+            fs::create_dir_all(&self.incoming)
+                .map_err(|e| WorkspaceError(format!("falha ao inicializar incoming: {e}")))?;
+        }
+        ensure_secure_dir(&self.incoming, 0o750, true)?;
+        Ok(self)
     }
 
     pub fn worktree_path(
@@ -298,7 +346,9 @@ impl WorkspaceManager {
         }
         let worktrees = self.workers_root.join("worktrees").join(project_id);
         ensure_secure_dir(&worktrees, 0o2770, true)?;
-        let incoming = self.root.join("incoming").join(project_id);
+        let incoming = self.incoming.join(project_id);
+        inbox_dir(&self.incoming, false)?;
+        inbox_dir(&incoming, true)?;
         ensure_secure_dir(&incoming, 0o2770, true)?;
         Ok(())
     }
@@ -315,8 +365,7 @@ impl WorkspaceManager {
         }
         let component = branch_file_component(branch)?;
         Ok(self
-            .root
-            .join("incoming")
+            .incoming
             .join(project_id)
             .join(format!("{component}.bundle")))
     }
@@ -333,6 +382,10 @@ impl WorkspaceManager {
         branch: &str,
     ) -> Result<bool, WorkspaceError> {
         let bundle = self.incoming_bundle_path(project_id, branch)?;
+        if !inbox_dir(&self.incoming, false)? || !inbox_dir(&self.incoming.join(project_id), true)?
+        {
+            return Ok(false);
+        }
         let meta = match fs::symlink_metadata(&bundle) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),

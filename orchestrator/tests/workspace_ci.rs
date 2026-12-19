@@ -8,6 +8,43 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[test]
+fn separate_inboxes_cannot_replace_another_agents_bundle() {
+    let f = fixture();
+    let root = f.base.join("cache");
+    let inboxes = f.base.join("inboxes");
+    let make = |agent: &str| {
+        WorkspaceManager::new(root.to_str().unwrap())
+            .unwrap()
+            .with_inbox(&inboxes, agent)
+    };
+    assert!(make("../other").is_err());
+    for agent in ["one", "two"] {
+        fs::create_dir_all(inboxes.join(agent)).unwrap();
+        let incoming = inboxes.join(agent).join("incoming");
+        assert!(!incoming.exists());
+        let wm = make(agent).unwrap();
+        assert!(incoming.is_dir());
+        wm.ensure_worker_dirs("exodus").unwrap();
+    }
+    let first = make("one").unwrap();
+    let project = inboxes.join("one/incoming/exodus");
+    let other = inboxes.join("two/incoming/exodus");
+    fs::remove_dir(&project).unwrap();
+    std::os::unix::fs::symlink(&other, &project).unwrap();
+    assert!(first.ensure_worker_dirs("exodus").is_err());
+    assert!(first.import_worker_bundle("exodus", "feat/test").is_err());
+    fs::remove_file(&project).unwrap();
+    first.ensure_worker_dirs("exodus").unwrap();
+    let bundle = first.incoming_bundle_path("exodus", "feat/test").unwrap();
+    fs::write(bundle, "invalid").unwrap();
+    assert!(first.import_worker_bundle("exodus", "feat/test").is_err());
+    assert!(!make("two")
+        .unwrap()
+        .import_worker_bundle("exodus", "feat/test")
+        .unwrap());
+}
+
 struct GitFixture {
     base: PathBuf,
     repo: PathBuf,

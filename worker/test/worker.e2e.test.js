@@ -16,14 +16,16 @@ import {
   workerEnv,
 } from "./helpers.js";
 
-async function setup({ tickets, handler, modelDecision } = {}) {
+async function setup({ tickets, handler, modelDecision, splitRoot = true } = {}) {
   const tmp = makeTempDir("worker-e2e-");
   const sourceRepo = createSourceRepo(path.join(tmp, "source"));
   const workspaceRoot = path.join(tmp, "workspace");
+  const sharedRoot = splitRoot ? path.join(tmp, "shared") : workspaceRoot;
   const dataDir = path.join(tmp, "data");
   const mcp = await startMcpServer({
     repoPath: sourceRepo,
     workspaceRoot,
+    sharedRoot,
     tickets: tickets ?? [makeTicket()],
     ...(modelDecision ? { modelDecision } : {}),
   });
@@ -32,12 +34,14 @@ async function setup({ tickets, handler, modelDecision } = {}) {
     mcpUrl: mcp.url,
     modelUrl: model.url,
     workspaceRoot,
+    sharedRoot,
     dataDir,
   });
   return {
     tmp,
     sourceRepo,
     workspaceRoot,
+    sharedRoot,
     dataDir,
     mcp,
     model,
@@ -96,6 +100,17 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
       fs.readFileSync(path.join(checkout, "hello.txt"), "utf8"),
       "Ola do worker\n",
     );
+    // Fase H: worktree fica no volume privado do worker; bundle e cache
+    // compartilhado vivem em sharedRoot, nunca na workspaceRoot privada.
+    assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "incoming")), false);
+    const sharedBundle = path.join(
+      ctx.sharedRoot,
+      "incoming",
+      "exodus",
+      "feat%2FT-1-attempt-1.bundle",
+    );
+    assert.equal(fs.lstatSync(sharedBundle).isFile(), true);
+    assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "repos")), false);
     assert.equal(git(["rev-parse", "HEAD"], { cwd: checkout }), pr.head_sha);
     assert.equal(
       git(["log", "-1", "--pretty=%s"], { cwd: checkout }),
@@ -404,7 +419,7 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
               name: "bash",
               arguments: {
                 command:
-                  "env; echo TOKEN_MARKER=${ORCHESTRATOR_TOKEN:-missing}; echo ADMIN_MARKER=${MODEL_PROXY_ADMIN_TOKEN:-missing}; echo GITHUB_MARKER=${GITHUB_APP_PRIVATE_KEY:-missing}; id -u",
+                  "env; echo TOKEN_MARKER=${ORCHESTRATOR_TOKEN:-missing}; echo ADMIN_MARKER=${MODEL_PROXY_ADMIN_TOKEN:-missing}; echo GITHUB_MARKER=${GITHUB_APP_PRIVATE_KEY:-missing}; echo DISPLAY_MARKER=${DISPLAY:-missing}; echo DB_MARKER=${WORKER_DB_HOST:-missing}/${WORKER_DB_NAME:-missing}; id -u",
                 timeout: 10,
               },
             },
@@ -417,6 +432,12 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
   try {
     ctx.env.MODEL_PROXY_ADMIN_TOKEN = "admin_secret";
     ctx.env.GITHUB_APP_PRIVATE_KEY = "gh_secret";
+    ctx.env.DISPLAY = ":97";
+    ctx.env.WORKER_DB_HOST = "worker-1-db";
+    ctx.env.WORKER_DB_PORT = "3306";
+    ctx.env.WORKER_DB_NAME = "exodus";
+    ctx.env.WORKER_DB_USER = "exodus";
+    ctx.env.WORKER_DB_PASSWORD = "dev-db-only";
     const worker = spawnWorker(ctx.env);
     const exit = await worker.exited;
     assert.equal(exit.code, 0, worker.stderr);
@@ -428,6 +449,10 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
     assert.match(toolOutput, /TOKEN_MARKER=missing/);
     assert.match(toolOutput, /ADMIN_MARKER=missing/);
     assert.match(toolOutput, /GITHUB_MARKER=missing/);
+    assert.match(toolOutput, /DISPLAY_MARKER=:97/);
+    assert.match(toolOutput, /DB_MARKER=worker-1-db\/exodus/);
+    assert.match(toolOutput, /WORKER_DB_PASSWORD=dev-db-only/);
+    assert.doesNotMatch(toolOutput, /wrk_test|admin_secret|gh_secret/);
   } finally {
     await ctx.cleanup();
   }
