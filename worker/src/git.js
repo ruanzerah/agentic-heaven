@@ -1,0 +1,216 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const SAFE_PROJECT_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+const SAFE_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const VALID_BRANCH = /^feat\/[A-Za-z0-9._/-]+$/;
+
+export function validateBranch(branch) {
+  if (
+    typeof branch !== "string" ||
+    !VALID_BRANCH.test(branch) ||
+    branch.includes("..") ||
+    branch.endsWith("/")
+  ) {
+    throw new Error(`branch invalida: ${branch}`);
+  }
+  return branch;
+}
+
+export function buildBranchName(ticketId, attempt) {
+  let slug = String(ticketId ?? "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  if (!slug) slug = "ticket";
+  slug = slug.slice(0, 48).replace(/[.-]+$/g, "") || "ticket";
+  const branch = `feat/${slug}-attempt-${attempt}`;
+  validateBranch(branch);
+  return branch;
+}
+
+export function worktreePath(workspaceRoot, projectId, agentId) {
+  if (!SAFE_PROJECT_ID.test(projectId)) {
+    throw new Error(`project_id invalido: ${projectId}`);
+  }
+  if (!SAFE_AGENT_ID.test(agentId)) {
+    throw new Error(`agent_id invalido: ${agentId}`);
+  }
+  return path.join(workspaceRoot, "worktrees", projectId, `agent-${agentId}`);
+}
+
+export function gitEnv(home) {
+  return {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: home,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "safe.directory",
+    GIT_CONFIG_VALUE_0: "*",
+    // Compartilhado por grupo (gid infra): o orchestrator (grupo suplementar
+    // 10001) le/importa objetos e refs criados pelo worker sem DAC_OVERRIDE.
+    GIT_CONFIG_KEY_1: "core.sharedRepository",
+    GIT_CONFIG_VALUE_1: "group",
+    LC_ALL: "C",
+  };
+}
+
+function runGit(args, { cwd, home, timeoutMs = 120_000 }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd,
+      env: gitEnv(home),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      child.kill("SIGKILL");
+      settled = true;
+      reject(new Error(`git timeout: git ${args.join(" ")}`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`falha ao executar git: ${error.message}`));
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: code === 0,
+        code,
+        stdout: stdout.trim(),
+        stderr: stderr.trim(),
+      });
+    });
+  });
+}
+
+export async function checkoutIsUsable(dest, home) {
+  if (!dest || !fs.existsSync(dest)) return false;
+  if (!fs.existsSync(path.join(dest, ".git"))) return false;
+  try {
+    if (!fs.statSync(path.join(dest, ".git")).isDirectory()) return false;
+    const result = await runGit(["rev-parse", "--is-inside-work-tree"], {
+      cwd: dest,
+      home,
+      timeoutMs: 15_000,
+    });
+    return result.ok && result.stdout === "true";
+  } catch {
+    return false;
+  }
+}
+
+export async function prepareCheckout({
+  workspaceRoot,
+  home,
+  projectId,
+  agentId,
+  sourceRepo,
+  branch,
+  baseBranch = "main",
+}) {
+  validateBranch(branch);
+  if (!sourceRepo) throw new Error("sourceRepo ausente para prepareCheckout");
+  if (!fs.existsSync(sourceRepo) || !fs.statSync(sourceRepo).isDirectory()) {
+    throw new Error(`sourceRepo nao existe: ${sourceRepo}`);
+  }
+  const dest = worktreePath(workspaceRoot, projectId, agentId);
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const clone = await runGit(
+    [
+      "clone",
+      "--no-hardlinks",
+      "--branch",
+      baseBranch,
+      sourceRepo,
+      dest,
+    ],
+    { cwd: workspaceRoot, home },
+  );
+  if (!clone.ok) {
+    fs.rmSync(dest, { recursive: true, force: true });
+    throw new Error(
+      `falha ao clonar checkout ${projectId}/${agentId}: ${clone.stderr.slice(0, 1000)}`,
+    );
+  }
+  if (!fs.existsSync(path.join(dest, ".git")) || !fs.statSync(path.join(dest, ".git")).isDirectory()) {
+    fs.rmSync(dest, { recursive: true, force: true });
+    throw new Error("checkout nao ficou autocontido (gitdir externo detectado)");
+  }
+  const checkout = await runGit(["checkout", "-B", branch], {
+    cwd: dest,
+    home,
+  });
+  if (!checkout.ok) {
+    fs.rmSync(dest, { recursive: true, force: true });
+    throw new Error(
+      `falha ao criar branch ${branch}: ${checkout.stderr.slice(0, 1000)}`,
+    );
+  }
+  return dest;
+}
+
+export async function commitAll({ cwd, home, message }) {
+  const maxLen = 200;
+  const safeMessage =
+    String(message ?? "").trim().slice(0, maxLen) || "Worker changes";
+  const add = await runGit(["add", "-A"], { cwd, home });
+  if (!add.ok) {
+    throw new Error(`git add falhou: ${add.stderr.slice(0, 1000)}`);
+  }
+  const commit = await runGit(
+    [
+      "-c",
+      "user.name=OpenCode Orchestrator",
+      "-c",
+      "user.email=orchestrator@localhost",
+      "commit",
+      "--allow-empty",
+      "-m",
+      safeMessage,
+    ],
+    { cwd, home },
+  );
+  if (!commit.ok) {
+    throw new Error(`git commit falhou: ${commit.stderr.slice(0, 1000)}`);
+  }
+  const head = await runGit(["rev-parse", "HEAD"], { cwd, home, timeoutMs: 15_000 });
+  if (!head.ok) {
+    throw new Error(`nao consegui obter HEAD: ${head.stderr.slice(0, 1000)}`);
+  }
+  return head.stdout;
+}
+
+export async function headSha({ cwd, home }) {
+  const result = await runGit(["rev-parse", "HEAD"], {
+    cwd,
+    home,
+    timeoutMs: 15_000,
+  });
+  return result.ok ? result.stdout : "";
+}
+
+export async function currentBranch({ cwd, home }) {
+  const result = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], {
+    cwd,
+    home,
+    timeoutMs: 15_000,
+  });
+  return result.ok ? result.stdout : "";
+}

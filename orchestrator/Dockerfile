@@ -9,10 +9,11 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash bubblewrap ca-certificates curl git util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 infra \
-    && mkdir -p /data \
-    && chown root:infra /data \
-    && chmod 0770 /data
+    && groupadd --gid 10001 infra \
+    && useradd --create-home --uid 10001 --gid infra infra \
+    && mkdir -p /data /data/workspace \
+    && chown root:infra /data /data/workspace \
+    && chmod 0770 /data /data/workspace
 COPY --from=builder /build/target/release/orchestrator /usr/local/bin/orchestrator
 USER infra
 ENV ORCHESTRATOR_DB=/data/orchestrator.db \

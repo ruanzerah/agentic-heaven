@@ -1,6 +1,7 @@
-# Rust build output
+# Build output e dependencias locais
 orchestrator/target/
 target/
+worker/node_modules/
 
 # Runtime state (never commit databases, logs, artifacts, secrets)
 .runtime/

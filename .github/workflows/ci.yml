@@ -44,3 +44,17 @@ jobs:
           node-version: "22"
       - run: node --check server.js && node --check translate.js
       - run: npm test
+
+  worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --no-audit --no-fund
+      - run: node --check src/main.js
+      - run: npm test

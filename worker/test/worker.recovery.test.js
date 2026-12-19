@@ -1,0 +1,433 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+import {
+  createSourceRepo,
+  git,
+  makeTempDir,
+  makeTicket,
+  messagesHaveToolResult,
+  spawnWorker,
+  startMcpServer,
+  startModelServer,
+  toolResultContents,
+  waitFor,
+  workerEnv,
+} from "./helpers.js";
+
+async function setup({ tickets, handler }) {
+  const tmp = makeTempDir("worker-recovery-");
+  const sourceRepo = createSourceRepo(path.join(tmp, "source"));
+  const workspaceRoot = path.join(tmp, "workspace");
+  const dataDir = path.join(tmp, "data");
+  const mcp = await startMcpServer({
+    repoPath: sourceRepo,
+    workspaceRoot,
+    tickets,
+  });
+  const model = await startModelServer({ handler });
+  const env = workerEnv({
+    mcpUrl: mcp.url,
+    modelUrl: model.url,
+    workspaceRoot,
+    dataDir,
+  });
+  return {
+    tmp,
+    sourceRepo,
+    workspaceRoot,
+    dataDir,
+    mcp,
+    model,
+    env,
+    checkoutDir: path.join(
+      workspaceRoot,
+      "worktrees",
+      "exodus",
+      "agent-agent-1",
+    ),
+    async cleanup() {
+      await mcp.close();
+      await model.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    },
+  };
+}
+
+function readState(dataDir) {
+  return JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+}
+
+function counterLines(counterPath) {
+  if (!fs.existsSync(counterPath)) return 0;
+  return fs
+    .readFileSync(counterPath, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean).length;
+}
+
+function staleJob(ticketId, overrides = {}) {
+  const now = new Date().toISOString();
+  const durableTaskId = `exodus/${ticketId}/attempt-1`;
+  return {
+    project_id: "exodus",
+    worker_id: "worker-1",
+    agent_id: "agent-1",
+    ticket_id: ticketId,
+    ticket: makeTicket({ ticket_id: ticketId, status: "in_review", attempts: 1 }),
+    branch: `feat/${ticketId}-attempt-1`,
+    attempt: 1,
+    durable_task_id: durableTaskId,
+    run_id: "RUN-0001",
+    lease: {
+      project_id: "exodus",
+      ticket_id: ticketId,
+      worker_id: "worker-1",
+      agent_id: "agent-1",
+      attempt: 1,
+      durable_task_id: durableTaskId,
+      acquired_at: now,
+      renewed_at: now,
+      expires_at: now,
+    },
+    lease_expires_at: now,
+    model_alias: "worker-fast",
+    effort: "high",
+    request_id: `worker:${durableTaskId}:initial`,
+    conversation_id: 2,
+    active_kind: "input",
+    active_request_id: `worker:${durableTaskId}:initial`,
+    continues: 0,
+    pr_id: "PR-0001",
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
+
+function writeStaleState(dataDir, job) {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(dataDir, "state.json"),
+    `${JSON.stringify({ version: 1, job }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+}
+
+test("recovery: SIGKILL no meio de bash retoma conversa sem repetir efeito", async () => {
+  const ctx = await setup({
+    tickets: [makeTicket({ ticket_id: "T-10" })],
+    handler(body) {
+      if (!messagesHaveToolResult(body)) {
+        return {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: {
+                command: "echo tick >> counter.log; sleep 10",
+                timeout: 30,
+              },
+            },
+          ],
+        };
+      }
+      return { text: "Retomei apos crash sem duplicar comando." };
+    },
+  });
+  try {
+    const counterPath = path.join(ctx.checkoutDir, "counter.log");
+    const env = { ...ctx.env, WORKER_ONCE: "0" };
+    const first = spawnWorker(env);
+    await waitFor(
+      async () => {
+        if (counterLines(counterPath) < 1) return false;
+        const statePath = path.join(ctx.dataDir, "state.json");
+        if (!fs.existsSync(statePath)) return false;
+        const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        return state.job?.conversation_id !== null && state.job?.conversation_id !== undefined;
+      },
+      { label: "efeito do bash + estado duravel" },
+    );
+    assert.equal(counterLines(counterPath), 1);
+    const jobBeforeKill = readState(ctx.dataDir).job;
+    first.kill("SIGKILL");
+    const firstExit = await first.exited;
+    assert.equal(firstExit.signal, "SIGKILL");
+
+    const second = spawnWorker({ ...ctx.env, WORKER_ONCE: "1" });
+    const secondExit = await second.exited;
+    assert.equal(secondExit.code, 0, second.stderr);
+
+    assert.equal(counterLines(counterPath), 1, "bash interrompido nao deve rodar de novo");
+    assert.equal(ctx.model.requests.length, 2);
+    assert.equal(messagesHaveToolResult(ctx.model.requests[0].body), false);
+    assert.equal(messagesHaveToolResult(ctx.model.requests[1].body), true);
+    assert.ok(toolResultContents(ctx.model.requests[1].body).length >= 1);
+
+    const ticket = ctx.mcp.state.tickets.get("T-10");
+    assert.equal(ticket.status, "in_review");
+    assert.equal(ticket.attempts, 1);
+    assert.equal(ctx.mcp.state.leases.size, 0);
+    assert.equal(ctx.mcp.state.prs.length, 1);
+    assert.equal(ctx.mcp.state.prs[0].branch, "feat/T-10-attempt-1");
+    assert.equal(ctx.mcp.state.runs.length, 1);
+    assert.equal(ctx.mcp.state.runs[0].status, "completed");
+
+    const secondLogs = second.logs();
+    assert.ok(secondLogs.some((entry) => /conversa duravel reaberta/.test(entry.msg ?? "")));
+    const reopened = secondLogs.find((entry) => /conversa duravel reaberta/.test(entry.msg ?? ""));
+    assert.equal(reopened.conversation_id, jobBeforeKill.conversation_id);
+    assert.equal(readState(ctx.dataDir).job, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("recovery: lease expirado durante crash faz re-claim explicito preservando task/branch", async () => {
+  const ctx = await setup({
+    tickets: [makeTicket({ ticket_id: "T-11" })],
+    handler(body) {
+      if (!messagesHaveToolResult(body)) {
+        return {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: {
+                command: "echo tick >> counter.log; sleep 10",
+                timeout: 30,
+              },
+            },
+          ],
+        };
+      }
+      return { text: "Retomei apos lease expirado." };
+    },
+  });
+  try {
+    const counterPath = path.join(ctx.checkoutDir, "counter.log");
+    const env = { ...ctx.env, WORKER_ONCE: "0" };
+    const first = spawnWorker(env);
+    await waitFor(
+      async () => {
+        if (counterLines(counterPath) < 1) return false;
+        const statePath = path.join(ctx.dataDir, "state.json");
+        if (!fs.existsSync(statePath)) return false;
+        const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        return state.job?.conversation_id !== null && state.job?.conversation_id !== undefined;
+      },
+      { label: "efeito do bash + estado duravel" },
+    );
+    first.kill("SIGKILL");
+    await first.exited;
+
+    const lease = ctx.mcp.state.leases.get("T-11");
+    assert.ok(lease);
+    lease.expires_at = new Date(Date.now() - 5000).toISOString();
+
+    const second = spawnWorker({ ...ctx.env, WORKER_ONCE: "1" });
+    const secondExit = await second.exited;
+    assert.equal(secondExit.code, 0, second.stderr);
+
+    const claims = ctx.mcp.calls("claim_ticket");
+    assert.equal(claims.length, 2);
+    assert.equal(claims[1].args.ticket_id, "T-11");
+    assert.equal(claims[1].args.durable_task_id, "exodus/T-11/attempt-1");
+    assert.equal(claims[1].error, null);
+
+    const renews = ctx.mcp.calls("renew_lease");
+    assert.ok(renews.length >= 1);
+    assert.equal(renews[0].error.code, "lease_expired");
+
+    const ticket = ctx.mcp.state.tickets.get("T-11");
+    assert.equal(ticket.status, "in_review");
+    assert.equal(ticket.attempts, 2);
+    assert.equal(ctx.mcp.state.prs.length, 1);
+    assert.equal(ctx.mcp.state.prs[0].branch, "feat/T-11-attempt-1");
+    assert.equal(counterLines(counterPath), 1);
+    assert.equal(ctx.mcp.state.leases.size, 0);
+
+    const runs = ctx.mcp.state.runs;
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0].status, "abandoned");
+    assert.equal(runs[1].status, "completed");
+    assert.equal(runs[1].durable_task_id, "exodus/T-11/attempt-1");
+
+    const logs = second.logs();
+    assert.ok(logs.some((entry) => /lease re-adquirido/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /conversa duravel reaberta/.test(entry.msg ?? "")));
+    assert.equal(readState(ctx.dataDir).job, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("recovery: estado obsoleto pos-release e encerrado de forma idempotente", async () => {
+  const ctx = await setup({
+    tickets: [
+      makeTicket({
+        ticket_id: "T-12",
+        status: "in_review",
+        attempts: 1,
+        assignee: "agent-1",
+      }),
+    ],
+    handler() {
+      return { text: "modelo nao deveria ser chamado" };
+    },
+  });
+  try {
+    writeStaleState(ctx.dataDir, staleJob("T-12"));
+    const worker = spawnWorker(ctx.env);
+    const exit = await worker.exited;
+    assert.equal(exit.code, 0, worker.stderr);
+
+    assert.equal(ctx.mcp.calls("claim_ticket").length, 0);
+    assert.equal(ctx.mcp.calls("open_pr").length, 0);
+    assert.equal(ctx.model.requests.length, 0);
+    const releases = ctx.mcp.calls("release_lease");
+    assert.equal(releases.length, 1);
+    assert.equal(releases[0].args.final_status, "completed");
+    assert.equal(releases[0].error.code, "not_found");
+    assert.equal(ctx.mcp.state.tickets.get("T-12").status, "in_review");
+    assert.equal(readState(ctx.dataDir).job, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("recovery: lease expirado com PR ja aberta finaliza run completed e limpa estado", async () => {
+  const ctx = await setup({
+    tickets: [
+      makeTicket({
+        ticket_id: "T-13",
+        status: "in_review",
+        attempts: 1,
+        assignee: "agent-1",
+      }),
+    ],
+    handler() {
+      return { text: "modelo nao deveria ser chamado" };
+    },
+  });
+  try {
+    const expired = new Date(Date.now() - 5000).toISOString();
+    const lease = {
+      project_id: "exodus",
+      ticket_id: "T-13",
+      worker_id: "worker-1",
+      agent_id: "agent-1",
+      attempt: 1,
+      durable_task_id: "exodus/T-13/attempt-1",
+      acquired_at: expired,
+      renewed_at: expired,
+      expires_at: expired,
+    };
+    ctx.mcp.state.leases.set("T-13", lease);
+    ctx.mcp.state.runs.push({
+      project_id: "exodus",
+      run_id: "RUN-0001",
+      ticket_id: "T-13",
+      role: "worker",
+      agent_id: "agent-1",
+      worker_id: "worker-1",
+      attempt: 1,
+      durable_task_id: "exodus/T-13/attempt-1",
+      status: "running",
+      started_at: expired,
+      updated_at: expired,
+      finished_at: null,
+    });
+    writeStaleState(
+      ctx.dataDir,
+      staleJob("T-13", { lease, lease_expires_at: expired }),
+    );
+    const worker = spawnWorker(ctx.env);
+    const exit = await worker.exited;
+    assert.equal(exit.code, 0, worker.stderr);
+
+    assert.equal(ctx.mcp.calls("claim_ticket").length, 0);
+    assert.equal(ctx.mcp.calls("open_pr").length, 0);
+    assert.equal(ctx.model.requests.length, 0);
+    const releases = ctx.mcp.calls("release_lease");
+    assert.equal(releases.length, 1);
+    assert.equal(releases[0].error, null);
+    assert.equal(ctx.mcp.state.leases.size, 0);
+    assert.equal(ctx.mcp.state.runs[0].status, "completed");
+    assert.equal(ctx.mcp.state.tickets.get("T-13").status, "in_review");
+    assert.equal(readState(ctx.dataDir).job, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("recovery: ticket changes_requested com estado antigo nao faz re-claim indevido", async () => {
+  const ctx = await setup({
+    tickets: [
+      makeTicket({
+        ticket_id: "T-14",
+        status: "changes_requested",
+        attempts: 1,
+        assignee: "agent-1",
+      }),
+    ],
+    handler() {
+      return { text: "modelo nao deveria ser chamado" };
+    },
+  });
+  try {
+    writeStaleState(ctx.dataDir, staleJob("T-14"));
+    const worker = spawnWorker(ctx.env);
+    const exit = await worker.exited;
+    assert.equal(exit.code, 0, worker.stderr);
+    assert.equal(ctx.mcp.calls("claim_ticket").length, 0);
+    assert.equal(ctx.mcp.calls("open_pr").length, 0);
+    assert.equal(ctx.model.requests.length, 0);
+    assert.equal(ctx.mcp.state.tickets.get("T-14").status, "changes_requested");
+    assert.equal(readState(ctx.dataDir).job, null);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("recovery: SIGTERM encerra com estado preservado para retomar depois", async () => {
+  const ctx = await setup({
+    tickets: [makeTicket({ ticket_id: "T-15" })],
+    handler(body) {
+      if (!messagesHaveToolResult(body)) {
+        return {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: {
+                command: "echo tick >> counter.log; sleep 5",
+                timeout: 20,
+              },
+            },
+          ],
+        };
+      }
+      return { text: "nao deveria completar aqui" };
+    },
+  });
+  try {
+    const counterPath = path.join(ctx.checkoutDir, "counter.log");
+    const worker = spawnWorker({ ...ctx.env, WORKER_ONCE: "0" });
+    await waitFor(() => counterLines(counterPath) >= 1, {
+      label: "efeito do bash antes do SIGTERM",
+    });
+    worker.kill("SIGTERM");
+    const exit = await worker.exited;
+    assert.equal(exit.code, 0, worker.stderr);
+    assert.equal(ctx.mcp.calls("open_pr").length, 0);
+    assert.equal(ctx.mcp.calls("release_lease").length, 0);
+    const state = readState(ctx.dataDir);
+    assert.equal(state.job.ticket_id, "T-15");
+    assert.ok(state.job.conversation_id !== null);
+    assert.equal(ctx.mcp.state.tickets.get("T-15").status, "in_progress");
+  } finally {
+    await ctx.cleanup();
+  }
+});

@@ -22,6 +22,11 @@ services:
     cap_add:
       - SETUID
       - SETGID
+    # Grupo infra (gid 10001): o worker grava o checkout compartilhado com
+    # core.sharedRepository=group/umask 007; sem DAC_OVERRIDE, o orchestrator
+    # precisa pertencer ao grupo para importar a branch e rodar git diff.
+    group_add:
+      - "10001"
     environment:
       ORCHESTRATOR_DB: /data/orchestrator.db
       ORCHESTRATOR_WORKSPACE_ROOT: /data/workspace
@@ -48,6 +53,9 @@ services:
       - "127.0.0.1:8765:8765"
     volumes:
       - orchestrator-data:/data
+      # Workspace compartilhado com os workers: repos cache do control plane e
+      # worktrees dos workers (montado em /workspace nos containers worker).
+      - orchestrator-workspace:/data/workspace
       # Criado por deploy/setup-ci-cgroup.sh no host (root, cgroup v2 com
       # cpu/memory/pids habilitados em subtree_control).
       - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}:/ci-cgroup:rw
@@ -102,6 +110,47 @@ services:
       retries: 5
       start_period: 5s
 
+  # Worker 1 (Fase D). Token proprio escopado ao projeto (WORKER1_TOKEN,
+  # emitido por `orchestrator issue-worker-token`); sem chaves de provider,
+  # token admin, token GitHub App ou socket. O checkout vive no volume
+  # compartilhado orchestrator-workspace; o estado duravel (SQLite Pi Durable
+  # + state.json) fica no volume privado worker-1-data.
+  worker-1:
+    build:
+      context: ../worker
+    image: exodus-infra/worker:local
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PROJECT_ID: ${WORKER1_PROJECT_ID:-exodus}
+      WORKER_ID: ${WORKER1_ID:-worker-1}
+      AGENT_ID: ${WORKER1_AGENT_ID:-worker-1}
+      ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
+      ORCHESTRATOR_TOKEN: ${WORKER1_TOKEN:-}
+      MODEL_PROXY_URL: http://model-proxy:4000/v1
+      WORKER_WORKSPACE_ROOT: /workspace
+      WORKER_DATA_DIR: /data
+      # Opcional: caminho do repo fonte quando o cache do workspace nao existe.
+      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-}
+      WORKER_LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+      model-proxy:
+        condition: service_healthy
+    volumes:
+      - orchestrator-workspace:/workspace
+      - worker-1-data:/data
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+
 volumes:
   orchestrator-data:
+  orchestrator-workspace:
   model-proxy-data:
+  worker-1-data:

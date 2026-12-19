@@ -58,20 +58,35 @@ ou credenciais de outros containers.
   no host/CI; `deploy/seccomp-bubblewrap.json` adiciona ao perfil default do
   Docker somente os syscalls de namespace/mount usados pelo sandbox.
 
-## Pi-Bolt + Pi Durable (Fase D)
+## Pi-Bolt + Pi Durable (Fase D — concluida)
 
-- Pi-Bolt e o harness do agente dentro do worker.
-- Pi Durable e runtime de durabilidade da sessao do agente (turnos, tool calls,
-  checkpoints, retomada apos crash), com `durable_task_id` estavel por tentativa.
+- **Spike (concluido)**: Pi-Bolt foi avaliado em modo headless (CLI JSON/RPC);
+  o `pi-durable` foi validado com storage SQLite, provider custom apontando
+  para o model-proxy, `CodingTools`, tools proprias e `SIGKILL` no meio de um
+  `bash` longo. `harness.resume()` retomou a mesma conversa/task, o tool
+  interrompido nao foi reexecutado (contador de efeito = 1) e o modelo recebeu
+  o resultado `interrupted`, concluindo em seguida.
+- **Decisao**: o runner usa Pi Durable diretamente (fallback do blueprint),
+  porque a retomada de sessao do Pi-Bolt nao garante ausencia de efeitos
+  duplicados em tool calls. `durable_task_id` e estavel por tentativa;
+  conversa Pi Durable (`data/durable.sqlite`) e por ticket/tentativa, com
+  `requestId` deterministico e dedup de submissao. Nova tentativa
+  (`changes_requested`) abre nova conversa com contexto limpo; crash retoma a
+  mesma conversa.
+- **Runner** (`worker/`): tools `CodingTools` + `open_pr`/`post_chat`, lease
+  keeper com renovacao/abort em perda, finalizer idempotente (garante PR e
+  libera lease `completed`; falha libera `failed` devolvendo a `ready`),
+  recuperacao de estado `state.json` + SQLite apos crash/SIGTERM, re-claim
+  explicito com `ticket_id`/`durable_task_id` quando lease expirou e
+  encerramento idempotente se o ticket ja saiu de `in_progress`.
+- **Compose**: `worker-1` sem credenciais de provider/GitHub, token proprio
+  escopado, rootfs read-only, `cap_drop: ALL`; volume compartilhado
+  `orchestrator-workspace` (`/data/workspace` no orchestrator, `/workspace` no
+  worker) com gid `10001` e git `core.sharedRepository=group` para o
+  orchestrator importar branch/diff sem DAC_OVERRIDE.
 - Orquestrador guarda o estado do trabalho (ticket, lease, PR, aprovacoes);
   Pi Durable guarda o estado da execucao longa; git e a rede de seguranca do
   codigo (commits incrementais).
-- Nova tentativa (ex.: changes_requested) abre nova task duravel com contexto
-  limpo; crash retoma a mesma task.
-- Primeiro passo da Fase D e um spike obrigatorio: subir Pi-Bolt controlavel,
-  integrar journaling por turno/tool call, matar o container no meio de um ticket
-  e confirmar retomada sem duplicar efeitos. Fallback: usar
-  `pi-agent-core`/`pi-durable` pelo runner ou wrapper de sessao.
 
 ## Model proxy e rule engine (Fase C)
 
@@ -166,7 +181,7 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Fase A — repo, orquestrador Rust adaptado, schema e MCP + testes.
 - [x] Fase B — adaptador GitHub App.
 - [x] Fase C — model-proxy + sync de catalogo + rule engine.
-- [ ] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
+- [x] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
 - [ ] Fase E — validator deterministico + artefatos.
 - [ ] Fase F — reviewer completo + fila de aprovacao + merge queue.
 - [ ] Fase G — OpenBot + PM.

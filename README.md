@@ -5,12 +5,14 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fases A, B e C concluidas** (control plane Rust + SQLite + MCP +
+> Status: **Fases A, B, C e D concluidas** (control plane Rust + SQLite + MCP +
 > schema de leases, aprovacoes, validacoes, artefatos e decisoes; adaptador
 > GitHub App com clone/fetch/push via installation token, PR, checks,
 > comentarios/reviews, sync e merge; model-proxy em container separado com
 > aliases/fallback/rate-limit/budget/catalogo e rule engine deterministico de
-> modelo/effort registrado em `decisions`). Aprovacao humana de PR e o padrao;
+> modelo/effort registrado em `decisions`; runner duravel do worker com Pi
+> Durable, checkpoint/retomada apos crash sem repetir efeitos laterais e
+> finalizacao idempotente de PR/lease). Aprovacao humana de PR e o padrao;
 > `--no-human-approval-required` desliga so para dev/testes. As proximas fases
 > estao em [`docs/blueprint.md`](docs/blueprint.md).
 
@@ -21,6 +23,7 @@ orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo
   src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
 model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
+worker/              runner duravel Node (Pi Durable + pi-ai via MODEL_PROXY_URL, tools, lease, PR)
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
 .github/workflows/   CI do proprio repo de infra
@@ -226,6 +229,66 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   fallback e metadados do proxy; `select_model` so aceita papel igual ao token
   (ou admin) e `manual_override` exige token admin.
 
+### Fase D: worker duravel (Pi Durable)
+
+**Spike obrigatorio (concluido)**: Pi-Bolt foi avaliado em modo headless
+(JSON/RPC/CLI) e o `pi-durable` foi exercitado com storage SQLite, provider
+custom apontando para o model-proxy, `CodingTools`, tools proprias e retomada
+apos `SIGKILL` no meio de um `bash` longo. O `harness.resume()` retomou a mesma
+conversa/task e o tool interrompido nao foi reexecutado (contador de efeito
+ficou em 1); o modelo recebeu o resultado `interrupted` e concluiu. **Decisao**:
+o runner do worker usa Pi Durable diretamente (nao Pi-Bolt) porque a
+retomada de sessao do Pi-Bolt nao garante ausencia de efeitos duplicados em
+tool calls; a alternativa prevista no blueprint (`pi-agent-core`/`pi-durable`)
+foi adotada.
+
+**Runner** (`worker/`, Node >= 22.19, `npm test`):
+
+- Ambiente: `PROJECT_ID`, `WORKER_ID`, `AGENT_ID`, `ORCHESTRATOR_TOKEN`
+  (token de worker escopado ao projeto), `ORCHESTRATOR_MCP_URL` (default
+  `http://orchestrator:8765/mcp`), `MODEL_PROXY_URL` (default
+  `http://model-proxy:4000/v1`), `WORKER_WORKSPACE_ROOT` (default
+  `/workspace`), `WORKER_DATA_DIR` (default `/data`), opcionais
+  `WORKER_SOURCE_REPO`, `WORKER_ONCE=1`, `WORKER_TICKET_ID`,
+  `WORKER_LEASE_SECONDS`, `WORKER_RENEW_INTERVAL_MS`, `WORKER_IDLE_POLL_MS`,
+  `WORKER_MCP_TIMEOUT_MS`, `WORKER_MAX_TURNS`,
+  `WORKER_MODEL_CONTEXT_WINDOW`, `WORKER_MODEL_MAX_TOKENS`,
+  `WORKER_LOG_LEVEL`.
+- `claim_ticket` cria `state.json` atomico (`0600`: ticket, branch, attempt,
+  `durable_task_id`, lease, run, `model_decision`, `request_id` deterministico
+  `worker:<durable_task_id>:initial`). Cada ticket/tentativa usa uma conversa
+  Pi Durable propria (`<data>/durable.sqlite`); crash no meio da conversa
+  reabre a mesma conversa e reenvia a submissao com o mesmo `requestId`
+  (dedup), sem criar task nova. `changes_requested`/nova tentativa = nova
+  conversa limpa.
+- Modelo/effort vem do rule engine no claim: alias vira modelo custom do
+  provider `model-proxy` (pi-ai `openai-completions`, `reasoning:true`) e
+  `effort` (`low|medium|high`) vira `thinkingLevel`, enviando
+  `reasoning_effort` ao proxy; o worker nunca recebe chaves de provider.
+- Tools: `CodingTools` (read/write/edit/bash) + `open_pr` (commit `git add -A`
+  + `commit --allow-empty` e `open_pr` idempotente por branch/PR aberta) e
+  `post_chat` (sender = agente do worker). Ao finalizar `done`, o finalizer
+  garante a PR aberta (se o modelo nao chamou `open_pr`), libera lease
+  `completed` e limpa o estado; falha definitiva libera `failed` (ticket volta
+  a `ready`) e limpa o estado.
+- Lease: `LeaseKeeper` renova periodicamente e aborta a conversa em perda de
+  posse (`forbidden`/`lease_expired`/`not_found`/timeout local). Na retomada,
+  lease ainda valido e renovado; lease expirado/ausente faz re-claim explicito
+  com `ticket_id` + `durable_task_id` preservando branch/conversa quando o
+  ticket esta `ready`/`in_progress`; se o ticket ja saiu para
+  `in_review`/`done`/`changes_requested`/`blocked`, o estado local e encerrado
+  de forma idempotente sem claim. `SIGTERM` aborta, preserva estado e sai 0.
+- Checkout: `<workspace>/worktrees/<project>/agent-<agent_id>` clonado de
+  repo visivel (`WORKER_SOURCE_REPO`, cache `<workspace>/repos/<project>` ou
+  `repo_path` registrado com remap `/data/workspace/` -> `<workspace>/`);
+  branch `feat/<slug>-attempt-<n>`. Worker grava com
+  `core.sharedRepository=group` e umask `007` (gid `10001`), permitindo ao
+  orchestrator importar branch/diff sem DAC_OVERRIDE.
+- Testes (`worker/test/`): unitarios + e2e com MCP HTTP mock, modelo SSE mock
+  e repo git temporario, incluindo `SIGKILL`/retomada sem duplicar `bash`,
+  lease expirado/re-claim, lease perdido, estado obsoleto pos-release,
+  `turn_limit`, `SIGTERM`, `open_pr` explicito/automatico e validacao de config.
+
 ### Superficie MCP (29 tools + 3 read-only do PM)
 
 Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
@@ -313,12 +376,24 @@ o diretorio ao usuario do host; o compose o monta em `/ci-cgroup` (ajuste
 execucao de CI. Sem cgroup delegado, a CI falha fechada (o servidor MCP sobe,
 mas `run-ci`/`wait_for_ci` retornam erro explicando como configurar).
 
-O compose guarda o SQLite e o workspace no volume `orchestrator-data` e o
-estado do model-proxy em `model-proxy-data`. O `orchestrator` escuta apenas em
-`127.0.0.1:8765` e o `model-proxy` em `127.0.0.1:4000` (rede interna do compose
-na porta 4000). Copie `deploy/.env.example` para `deploy/.env` e defina
-`MODEL_PROXY_ADMIN_TOKEN` (compartilhado entre os servicos), budget opcional e
-as chaves dos providers.
+O compose guarda o SQLite em `orchestrator-data`, o workspace compartilhado
+(cache de repos + worktrees) em `orchestrator-workspace` (montado em
+`/data/workspace` no orchestrator e `/workspace` no worker-1), o estado do
+model-proxy em `model-proxy-data` e o estado duravel do worker-1 em
+`worker-1-data`. O `orchestrator` escuta apenas em `127.0.0.1:8765` e o
+`model-proxy` em `127.0.0.1:4000` (rede interna do compose na porta 4000).
+Copie `deploy/.env.example` para `deploy/.env` e defina
+`MODEL_PROXY_ADMIN_TOKEN` (compartilhado entre os servicos), budget opcional,
+as chaves dos providers e `WORKER1_TOKEN` (emitido com
+`orchestrator issue-worker-token` para `--project-id exodus --worker-id
+worker-1 --agent-id worker-1 --role worker`). O `worker-1` roda read-only,
+`cap_drop: ALL`, sem portas e sem credenciais de GitHub/provider; o
+`orchestrator` recebe `group_add: ["10001"]` para ler o checkout do worker. O
+repo cache do projeto precisa existir em `/data/workspace/repos/<project>`
+(use `sync-repo --direction pull` ou `github-sync-pr`/primeiro `open_pr`); para
+projeto local-only, `WORKER_SOURCE_REPO` pode apontar um caminho visivel aos
+dois containers. Depois de subir o compose, o worker aguarda tickets `ready`
+em loop (use `WORKER_ONCE=1` para uma unica rodada).
 
 ### 6. Model-proxy (API admin e providers)
 

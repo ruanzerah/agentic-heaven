@@ -1,0 +1,286 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+import {
+  loadConfig,
+  normalizeModelProxyUrl,
+  normalizeThinkingLevel,
+  validateAgentId,
+  validateProjectId,
+} from "../src/config.js";
+import { McpClient } from "../src/mcp.js";
+import { WorkerState } from "../src/state.js";
+import {
+  buildBranchName,
+  checkoutIsUsable,
+  commitAll,
+  currentBranch,
+  prepareCheckout,
+  validateBranch,
+  worktreePath,
+} from "../src/git.js";
+import { extractAnswerText, truncateText } from "../src/prompt.js";
+import { buildPrPayload, releaseLease } from "../src/pr.js";
+import { McpToolError } from "../src/errors.js";
+import {
+  createSourceRepo,
+  git,
+  makeTempDir,
+  makeTicket,
+  startMcpServer,
+} from "./helpers.js";
+
+const BASE_ENV = {
+  PROJECT_ID: "exodus",
+  WORKER_ID: "worker-1",
+  AGENT_ID: "agent-1",
+  ORCHESTRATOR_TOKEN: "wrk_test",
+};
+
+test("config: carrega defaults e normaliza URL do proxy", () => {
+  const cfg = loadConfig({ ...BASE_ENV });
+  assert.equal(cfg.projectId, "exodus");
+  assert.equal(cfg.agentId, "agent-1");
+  assert.equal(cfg.mcpUrl, "http://orchestrator:8765/mcp");
+  assert.equal(cfg.modelProxyUrl, "http://model-proxy:4000/v1");
+  assert.equal(cfg.workspaceRoot, "/workspace");
+  assert.equal(cfg.dataDir, "/data");
+  assert.equal(cfg.once, false);
+  assert.equal(cfg.leaseSeconds, 300);
+  assert.equal(cfg.baseBranch, "main");
+
+  assert.equal(normalizeModelProxyUrl("http://proxy:4000"), "http://proxy:4000/v1");
+  assert.equal(normalizeModelProxyUrl("http://proxy:4000/v1/"), "http://proxy:4000/v1");
+  assert.equal(normalizeModelProxyUrl("http://proxy:4000/api/v1"), "http://proxy:4000/api/v1");
+  assert.equal(normalizeModelProxyUrl("http://proxy:4000/api"), "http://proxy:4000/api/v1");
+  assert.throws(() => normalizeModelProxyUrl("ftp://proxy:4000"), /http\/https/);
+  assert.throws(() => normalizeModelProxyUrl("http://u:p@proxy:4000"), /credenciais/);
+  assert.throws(() => normalizeModelProxyUrl("http://proxy:4000/v1?x=1"), /query/);
+});
+
+test("config: rejeita entradas invalidas", () => {
+  assert.throws(() => loadConfig({}), /PROJECT_ID/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, PROJECT_ID: "Exodus" }), /PROJECT_ID/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, AGENT_ID: "a/b" }), /AGENT_ID/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ID: "" }), /WORKER_ID/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ONCE: "talvez" }), /booleano/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_LEASE_SECONDS: "10" }), /intervalo/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_MAX_TURNS: "0" }), /intervalo/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_TICKET_ID: "x".repeat(65) }), /excede/);
+  assert.equal(validateProjectId("exodus-2").length, 8);
+  assert.equal(validateAgentId("agent_1").length, 7);
+  assert.equal(normalizeThinkingLevel("HIGH"), "high");
+  assert.equal(normalizeThinkingLevel("desconhecido"), "off");
+
+  const custom = loadConfig({
+    ...BASE_ENV,
+    WORKER_ONCE: "yes",
+    WORKER_TICKET_ID: "T-42",
+    WORKER_LEASE_SECONDS: "60",
+    WORKER_RENEW_INTERVAL_MS: "1000",
+    WORKER_IDLE_POLL_MS: "25",
+    WORKER_MCP_TIMEOUT_MS: "1500",
+    WORKER_MAX_TURNS: "7",
+    WORKER_WORKSPACE_ROOT: "/tmp/ws",
+    WORKER_DATA_DIR: "/tmp/data",
+    MODEL_PROXY_URL: "http://proxy:4000",
+  });
+  assert.equal(custom.once, true);
+  assert.equal(custom.ticketId, "T-42");
+  assert.equal(custom.leaseSeconds, 60);
+  assert.equal(custom.renewIntervalMs, 1000);
+  assert.equal(custom.idlePollMs, 25);
+  assert.equal(custom.mcpTimeoutMs, 1500);
+  assert.equal(custom.maxTurns, 7);
+  assert.equal(custom.modelProxyUrl, "http://proxy:4000/v1");
+});
+
+test("git: valida branches, prepara checkout e commita", async () => {
+  assert.equal(buildBranchName("T-42/abc", 2), "feat/T-42-abc-attempt-2");
+  assert.equal(buildBranchName("???", 1), "feat/ticket-attempt-1");
+  assert.throws(() => validateBranch("main"));
+  assert.throws(() => validateBranch("feat/a..b"));
+  assert.throws(() => validateBranch("feat/a/"));
+  assert.equal(validateBranch("feat/x-attempt-1"), "feat/x-attempt-1");
+  assert.throws(() => worktreePath("/ws", "Exodus", "agent-1"), /project_id/);
+  assert.throws(() => worktreePath("/ws", "exodus", "../agent"), /agent_id/);
+
+  const tmp = makeTempDir("git-unit-");
+  try {
+    const source = createSourceRepo(path.join(tmp, "source"));
+    const workspace = path.join(tmp, "workspace");
+    const home = path.join(tmp, "home");
+    fs.mkdirSync(home, { recursive: true });
+
+    const dest = await prepareCheckout({
+      workspaceRoot: workspace,
+      home,
+      projectId: "exodus",
+      agentId: "agent-1",
+      sourceRepo: source,
+      branch: "feat/T-1-attempt-1",
+    });
+    assert.equal(dest, worktreePath(workspace, "exodus", "agent-1"));
+    assert.equal(await checkoutIsUsable(dest, home), true);
+    assert.equal(await currentBranch({ cwd: dest, home }), "feat/T-1-attempt-1");
+
+    fs.writeFileSync(path.join(dest, "hello.txt"), "conteudo\n", "utf8");
+    const head = await commitAll({
+      cwd: dest,
+      home,
+      message: "Implement T-1: teste",
+    });
+    assert.match(head, /^[0-9a-f]{40}$/);
+    assert.equal(git(["rev-parse", "HEAD"], { cwd: dest }), head);
+    assert.equal(git(["log", "-1", "--pretty=%s"], { cwd: dest }), "Implement T-1: teste");
+    assert.equal(
+      git(["status", "--porcelain"], { cwd: dest }),
+      "",
+      "checkout deve ficar limpo apos commit",
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("state: persiste atomicamente e recarrega job", () => {
+  const dir = makeTempDir("state-unit-");
+  try {
+    const state = new WorkerState(dir);
+    assert.equal(state.load(), null);
+    const job = { project_id: "exodus", ticket_id: "T-1", branch: "feat/T-1-attempt-1" };
+    state.setJob(job);
+    const file = path.join(dir, "state.json");
+    const mode = fs.statSync(file).mode & 0o777;
+    assert.equal(mode, 0o600);
+    const reloaded = new WorkerState(dir);
+    assert.deepEqual(reloaded.load(), job);
+    const updated = reloaded.updateJob({ conversation_id: 2 });
+    assert.equal(updated.conversation_id, 2);
+    reloaded.clearJob();
+    assert.equal(new WorkerState(dir).load(), null);
+
+    fs.writeFileSync(file, "{quebrado", "utf8");
+    assert.throws(() => new WorkerState(dir).load(), /state.json corrompido/);
+    fs.writeFileSync(file, JSON.stringify({ version: 99, job: null }), "utf8");
+    assert.throws(() => new WorkerState(dir).load(), /formato invalido/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("prompt: extrai resposta do assistente e trunca texto", () => {
+  const page = {
+    items: [
+      {
+        id: 9,
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Resposta final do worker" }],
+          },
+        ],
+      },
+      {
+        id: 8,
+        kind: "pi.assistant",
+        model: [{ role: "assistant", content: "Outra resposta" }],
+      },
+    ],
+  };
+  assert.equal(extractAnswerText(page, 8), "Outra resposta");
+  assert.equal(extractAnswerText(page, 9), "Resposta final do worker");
+  assert.equal(extractAnswerText(page, 99), "Resposta final do worker");
+  assert.equal(extractAnswerText({ items: [] }, 1), "");
+  assert.equal(truncateText("a".repeat(20), 10, "..."), "aaaaaaa...");
+  assert.equal(truncateText("curto", 10), "curto");
+});
+
+test("pr: payload, truncamento e release idempotente por status", async () => {
+  const payload = buildPrPayload(
+    makeTicket({ title: "Titulo", description: "Descricao do ticket" }),
+    "Resumo do worker",
+  );
+  assert.equal(payload.title, "Titulo");
+  assert.match(payload.description, /Descricao do ticket/);
+  assert.match(payload.description, /Resumo do worker/);
+  const fallback = buildPrPayload({ title: "", description: "" });
+  assert.equal(fallback.title, "Implementacao de ticket");
+  assert.equal(fallback.description, "Sem descricao");
+
+  const tmp = makeTempDir("pr-unit-");
+  const mcp = await startMcpServer({
+    tickets: [makeTicket({ ticket_id: "T-9", status: "in_review" })],
+    workspaceRoot: tmp,
+  });
+  try {
+    const job = {
+      project_id: "exodus",
+      ticket_id: "T-9",
+      branch: "feat/T-9-attempt-1",
+      pr_id: "PR-0001",
+    };
+    const result = await releaseLease({
+      mcp: new McpClient({ url: mcp.url, token: "wrk_test" }),
+      job,
+      finalStatus: "completed",
+      note: "ok",
+    });
+    assert.equal(result.released, true);
+    assert.equal(result.already, true);
+    assert.equal(result.ticket_status, "in_review");
+
+    // Ticket em estado incompativel nao pode ser mascarado como liberado.
+    mcp.state.tickets.set("T-9", makeTicket({ ticket_id: "T-9", status: "ready" }));
+    await assert.rejects(
+      () =>
+        releaseLease({
+          mcp: new McpClient({ url: mcp.url, token: "wrk_test" }),
+          job,
+          finalStatus: "completed",
+          note: "ok",
+        }),
+      (error) => error instanceof McpToolError && error.code === "not_found",
+    );
+  } finally {
+    await mcp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("mcp: initialize, chamada de ferramenta, erro de tool e auth", async () => {
+  const mcp = await startMcpServer({ tickets: [makeTicket()] });
+  try {
+    const client = new McpClient({ url: mcp.url, token: "wrk_test" });
+    await client.initialize();
+    const projects = await client.callTool("list_projects", {});
+    assert.equal(projects[0].project_id, "exodus");
+
+    const claim = await client.callTool("claim_ticket", {
+      project_id: "exodus",
+      lease_seconds: 30,
+    });
+    assert.equal(claim.ticket.ticket_id, "T-1");
+    assert.equal(claim.ticket.status, "in_progress");
+    assert.equal(claim.model_decision.model_alias, "worker-fast");
+
+    await assert.rejects(
+      () => client.callTool("claim_ticket", { project_id: "exodus" }),
+      (error) =>
+        error instanceof McpToolError &&
+        error.code === "no_ready_ticket" &&
+        /nenhum ticket/.test(error.message),
+    );
+
+    const bad = new McpClient({ url: mcp.url, token: "errado" });
+    await assert.rejects(
+      () => bad.initialize(),
+      (error) => error.code === "unauthorized" && error.rpcCode === -32001,
+    );
+  } finally {
+    await mcp.close();
+  }
+});

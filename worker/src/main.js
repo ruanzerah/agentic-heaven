@@ -1,0 +1,86 @@
+import { loadConfig } from "./config.js";
+import { createLogger } from "./log.js";
+import { McpClient } from "./mcp.js";
+import { WorkerState } from "./state.js";
+import { WorkerRunner } from "./runner.js";
+import { WorkerError, isAuthError } from "./errors.js";
+
+async function main() {
+  // Arquivos do checkout ficam legiveis pelo grupo infra (orchestrator); dados
+  // privados (state.json, home) usam modos explicitos mais restritos.
+  process.umask(0o007);
+  let config;
+  try {
+    config = loadConfig(process.env);
+  } catch (error) {
+    process.stderr.write(
+      `${JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        msg: "configuracao invalida",
+        error: error?.message ?? String(error),
+      })}\n`,
+    );
+    return 2;
+  }
+  const logger = createLogger({
+    base: {
+      project_id: config.projectId,
+      worker_id: config.workerId,
+      agent_id: config.agentId,
+    },
+  });
+  const mcp = new McpClient({
+    url: config.mcpUrl,
+    token: config.orchestratorToken,
+    timeoutMs: config.mcpTimeoutMs,
+  });
+  const state = new WorkerState(config.dataDir);
+  const runner = new WorkerRunner({ config, mcp, state, logger });
+
+  let shuttingDown = false;
+  const requestShutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    runner.signalShutdown();
+    logger.info("sinal de encerramento recebido; finalizando com estado preservado", {
+      signal,
+    });
+  };
+  process.on("SIGTERM", () => requestShutdown("SIGTERM"));
+  process.on("SIGINT", () => requestShutdown("SIGINT"));
+
+  try {
+    const code = await runner.run();
+    return code;
+  } catch (error) {
+    if (isAuthError(error)) {
+      logger.error("autenticacao rejeitada no orquestrador", {
+        error: error.message,
+      });
+    } else if (error instanceof WorkerError) {
+      logger.error("worker falhou", { error: error.message, fatal: error.fatal });
+    } else {
+      logger.error("worker falhou", {
+        error: error?.stack ?? error?.message ?? String(error),
+      });
+    }
+    return 1;
+  }
+}
+
+main()
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((error) => {
+    process.stderr.write(
+      `${JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        msg: "erro nao tratado no worker",
+        error: error?.stack ?? error?.message ?? String(error),
+      })}\n`,
+    );
+    process.exitCode = 1;
+  });
