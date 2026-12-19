@@ -396,7 +396,11 @@ foi adotada.
 - **Merge queue** (`enqueue_merge`, `list_merge_queue`, `process_merge_queue`):
   sequencial FIFO, revalida PR aberta/`head_sha`/gate antes de cada merge e
   chama o merge real (`merge_pr_git`), registrando `merged`, `stale` ou
-  `blocked` (uma entrada bloqueada nao impede as seguintes). Conflito exige
+  `blocked` (uma entrada bloqueada nao impede as seguintes). Entradas em
+  `processing` com lease vencido (300s; ex.: crash no meio do merge) voltam
+  para `queued` em `process_merge_queue`/`enqueue_merge` e sao revalidadas
+  antes do merge; enquanto houver entrada valida em `processing`, as seguintes
+  aguardam (fila estritamente sequencial). Conflito exige
   rebase e novo push/re-review. `enqueue_merge` manual (admin) exige merge gate
   valido e e idempotente para o mesmo `(pr_id, head_sha)`; com
   `auto_merge=true` o projeto enfileira automaticamente quando o gate passa

@@ -221,7 +221,9 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   `stale` em novo push. `enqueue_merge` (admin) exige gate valido e e
   idempotente por `(pr_id, head_sha)`; `process_merge_queue` processa FIFO,
   revalida gate/head/PR aberta e chama o merge real, marcando `merged`,
-  `stale` ou `blocked` sem travar as entradas seguintes. `auto_merge=true`
+  `stale` ou `blocked` sem travar as entradas seguintes; entradas `processing`
+  com lease vencido (300s) voltam para `queued` e sao revalidadas, e a fila
+  aguarda qualquer `processing` valido (sequencial). `auto_merge=true`
   enfileira automaticamente apos o gate passar e `tick` processa a fila
   (default `false`: enfileiramento/processamento explicitos).
 - **Compose/CI**: servico `reviewer` isolado (rootfs read-only, sem chaves de

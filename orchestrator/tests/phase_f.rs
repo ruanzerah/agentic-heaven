@@ -946,3 +946,142 @@ fn auto_merge_enqueues_after_human_approval_and_validation() {
         .unwrap();
     assert_eq!(processed["actions"][0]["status"], "merged");
 }
+
+#[test]
+fn merge_queue_recovers_expired_processing_entries() {
+    let f = Fixture::new();
+    f.register_project(
+        "gitproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "dois\n");
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t1 = f.ticket("gitproj", "um", json!({}));
+    let t2 = f.ticket("gitproj", "dois", json!({}));
+    let pr1_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha1);
+    let pr2_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t2, "feat/t2", &sha2);
+    let e1 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr1_id}),
+        )
+        .unwrap();
+    let q1 = e1["entry"]["queue_id"].as_i64().unwrap();
+    let e2 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr2_id}),
+        )
+        .unwrap();
+    let q2 = e2["entry"]["queue_id"].as_i64().unwrap();
+
+    // Simula crash apos marcar processing: lease recente ainda nao expira.
+    {
+        let conn = f.raw_conn();
+        conn.execute(
+            "UPDATE merge_queue SET status = 'processing', started_at = ?1 \
+             WHERE project_id = 'gitproj' AND queue_id = ?2",
+            rusqlite::params![orchestrator::util::now_utc(), q1],
+        )
+        .unwrap();
+    }
+    let processed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(processed["processed"], 0);
+    let queue = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(queue[0]["status"], "processing");
+
+    // Lease expirado: process_merge_queue recupera a entry e conclui o merge.
+    {
+        let conn = f.raw_conn();
+        conn.execute(
+            "UPDATE merge_queue SET started_at = '2000-01-01T00:00:00Z' \
+             WHERE project_id = 'gitproj' AND queue_id = ?1",
+            rusqlite::params![q1],
+        )
+        .unwrap();
+    }
+    let processed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    let actions = processed["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["queue_id"], q1);
+    assert_eq!(actions[0]["status"], "merged");
+    assert_eq!(actions[1]["queue_id"], q2);
+    assert_eq!(actions[1]["status"], "merged");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "dois\n");
+
+    // enqueue_merge tambem recupera entry processing orfa e devolve a mesma
+    // entry (agora queued) em vez de ficar preso em existing/processing.
+    let sha3 = make_branch(&repo, "feat/t3", "c.txt", "tres\n");
+    let t3 = f.ticket("gitproj", "tres", json!({}));
+    let pr3_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t3, "feat/t3", &sha3);
+    let e3 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr3_id}),
+        )
+        .unwrap();
+    let q3 = e3["entry"]["queue_id"].as_i64().unwrap();
+    {
+        let conn = f.raw_conn();
+        conn.execute(
+            "UPDATE merge_queue SET status = 'processing', started_at = '2000-01-01T00:00:00Z' \
+             WHERE project_id = 'gitproj' AND queue_id = ?1",
+            rusqlite::params![q3],
+        )
+        .unwrap();
+    }
+    let requeued = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr3_id}),
+        )
+        .unwrap();
+    assert_eq!(requeued["created"], false);
+    assert_eq!(requeued["existing"], true);
+    assert_eq!(requeued["entry"]["queue_id"], q3);
+    assert_eq!(requeued["entry"]["status"], "queued");
+    let processed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(processed["actions"][0]["status"], "merged");
+    assert_eq!(fs::read_to_string(repo.join("c.txt")).unwrap(), "tres\n");
+}

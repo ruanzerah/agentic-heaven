@@ -12,7 +12,7 @@ use crate::errors::OrchestratorError;
 use crate::github::{self, GitHubApp};
 use crate::rule_engine::{self, Availability, ManualOverride, RuleDecision, RuleInput};
 use crate::schemas::{validate_tool, ValidationError};
-use crate::util::{dumps, loads, now_plus_secs, now_utc, random_hex, token_hash};
+use crate::util::{dumps, loads, now_minus_secs, now_plus_secs, now_utc, random_hex, token_hash};
 use crate::workspace::{RemoteAuth, WorkspaceManager};
 
 #[derive(Clone, Debug)]
@@ -31,6 +31,11 @@ impl AuthContext {
 
 /// Remove o checkout temporario root-owned usado pela CI mesmo em erro/panic
 /// do loop; nunca e um diretorio gravavel pelo worker.
+/// Tempo maximo que uma entrada da merge queue pode ficar em `processing`
+/// antes de ser considerada orfa (processo caiu no meio do merge) e voltar
+/// para `queued` na proxima recuperacao.
+const MERGE_PROCESSING_LEASE_SECS: u64 = 300;
+
 struct CiCheckoutGuard {
     path: PathBuf,
 }
@@ -5595,6 +5600,55 @@ impl OrchestratorService {
         Ok((pr, approvals))
     }
 
+    /// Recupera entradas `processing` cujo lease de processamento expirou
+    /// (ex.: crash do processo depois de marcar `processing` e antes de
+    /// finalizar o merge). Volta para `queued` preservando a ordem FIFO para
+    /// que a proxima execucao revalide PR/head/gate antes de tentar o merge.
+    fn recover_expired_merge_processing(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        actor: &str,
+    ) -> Result<usize, OrchestratorError> {
+        let cutoff = now_minus_secs(MERGE_PROCESSING_LEASE_SECS);
+        let expired: Vec<i64> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT queue_id FROM merge_queue \
+                     WHERE project_id = ?1 AND status = 'processing' \
+                     AND (started_at IS NULL OR started_at <= ?2) ORDER BY queue_id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![project_id, cutoff], |r| r.get::<_, i64>(0))
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+        };
+        let mut recovered = 0usize;
+        for queue_id in expired {
+            let updated = conn
+                .execute(
+                    "UPDATE merge_queue SET status = 'queued', started_at = NULL, result_json = '{}' \
+                     WHERE project_id = ?1 AND queue_id = ?2 AND status = 'processing' \
+                     AND (started_at IS NULL OR started_at <= ?3)",
+                    params![project_id, queue_id, cutoff],
+                )
+                .map_err(db_err)?;
+            if updated == 1 {
+                recovered += 1;
+                self.audit(
+                    conn,
+                    project_id,
+                    actor,
+                    "merge_queue_recovered",
+                    Some(&queue_id.to_string()),
+                    &json!({"reason": "processing_lease_expired", "lease_seconds": MERGE_PROCESSING_LEASE_SECS}),
+                )?;
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Enfileira automaticamente a PR na merge queue quando o projeto tem
     /// `auto_merge` habilitado e o merge gate atual passa. Idempotente para o
     /// mesmo (pr_id, head_sha) enquanto houver entrada ativa.
@@ -5617,6 +5671,7 @@ impl OrchestratorService {
         if head_sha.is_empty() || !is_hex_sha(&head_sha) {
             return Ok(None);
         }
+        self.recover_expired_merge_processing(conn, project_id, actor)?;
         let existing: Option<Value> = conn
             .query_row(
                 "SELECT * FROM merge_queue WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND status IN ('queued','processing') ORDER BY queue_id LIMIT 1",
@@ -5692,6 +5747,7 @@ impl OrchestratorService {
                     400,
                 ));
             }
+            self.recover_expired_merge_processing(conn, project_id, &ctx.agent_id)?;
             let existing: Option<Value> = conn
                 .query_row(
                     "SELECT * FROM merge_queue WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND status IN ('queued','processing') ORDER BY queue_id LIMIT 1",
@@ -5844,6 +5900,20 @@ impl OrchestratorService {
         for _ in 0..limit.max(1) {
             let next: Option<Value> = self.db.with_tx(|conn| {
                 self.project(conn, project_id)?;
+                self.recover_expired_merge_processing(conn, project_id, &ctx.agent_id)?;
+                // Fila estritamente sequencial: enquanto houver entrada em
+                // processing (lease valido), as seguintes aguardam.
+                let busy: Option<i64> = conn
+                    .query_row(
+                        "SELECT queue_id FROM merge_queue WHERE project_id = ?1 AND status = 'processing' ORDER BY queue_id LIMIT 1",
+                        params![project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if busy.is_some() {
+                    return Ok(None);
+                }
                 let entry = conn
                     .query_row(
                         "SELECT * FROM merge_queue WHERE project_id = ?1 AND status = 'queued' ORDER BY queue_id LIMIT 1",
@@ -6897,13 +6967,26 @@ impl OrchestratorService {
                     409,
                 ));
             }
-            let commit_title = format!(
-                "Merge PR #{number}: {}",
-                pr["title"].as_str().unwrap_or(&branch)
-            );
-            let merge_res = app
-                .merge_pr(&repo, number as u64, &sha, Some(&commit_title))
-                .map_err(github_api_err)?;
+            // Recuperacao pos-crash: se o merge remoto ja foi aplicado no
+            // mesmo head, nao chama a API de merge de novo; apenas sincroniza
+            // o estado local.
+            let already_merged = remote.get("merged").and_then(Value::as_bool) == Some(true);
+            let merge_res = if already_merged {
+                json!({
+                    "sha": remote
+                        .get("merge_commit_sha")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    "already_merged": true,
+                })
+            } else {
+                let commit_title = format!(
+                    "Merge PR #{number}: {}",
+                    pr["title"].as_str().unwrap_or(&branch)
+                );
+                app.merge_pr(&repo, number as u64, &sha, Some(&commit_title))
+                    .map_err(github_api_err)?
+            };
             let mut result = self.merge_pr(ctx, project_id, pr_id)?;
             let base_sync = match self.pull_base_from_github(&app, &repo, project_id, &base) {
                 Ok(value) => value,
