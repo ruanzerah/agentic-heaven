@@ -399,7 +399,9 @@ foi adotada.
   `blocked` (uma entrada bloqueada nao impede as seguintes). Entradas em
   `processing` com lease vencido (300s; ex.: crash no meio do merge) voltam
   para `queued` em `process_merge_queue`/`enqueue_merge` e sao revalidadas
-  antes do merge; o lease e renovado em background enquanto o merge roda e a
+  antes do merge; o lease e renovado em background enquanto o merge roda, um
+  flock exclusivo por projeto impede outra execucao de recuperar/reivindicar
+  durante o processamento ativo, a posse e reconferida antes do merge e a
   finalizacao exige o `claim_token` dono (sem sobrescrever execucao mais nova).
   Enquanto houver entrada valida em `processing`, as seguintes aguardam (fila
   estritamente sequencial). Conflito exige

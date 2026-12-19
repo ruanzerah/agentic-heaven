@@ -1113,12 +1113,14 @@ fn merge_queue_finalize_requires_claim_ownership() {
     // Hook segura o merge ate o teste simular perda de posse (outro dono do
     // claim_token) antes da finalizacao.
     let sentinel = f.tmp.join("release-merge");
+    let started = f.tmp.join("merge-started");
     let hook = repo.join(".git/hooks/post-merge");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(
         &hook,
         format!(
-            "#!/bin/sh\ni=0\nwhile [ ! -f \"{}\" ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i+1)); done\n",
+            "#!/bin/sh\ntouch \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i+1)); done\n",
+            started.to_string_lossy(),
             sentinel.to_string_lossy()
         ),
     )
@@ -1136,31 +1138,44 @@ fn merge_queue_finalize_requires_claim_ownership() {
                 &json!({"project_id": "gitproj"}),
             )
         });
-        // Espera a entry ser reivindicada (processing) e troca o dono.
+        // Espera a entry ser reivindicada (processing) e o merge chegar ao
+        // hook post-merge; so entao troca o dono do claim_token, simulando
+        // perda de posse depois que o efeito git ja comecou.
         let mut claimed = false;
         for _ in 0..500 {
             let conn = f.raw_conn();
-            let row: Option<(String, String)> = conn
+            let status: Option<String> = conn
                 .query_row(
-                    "SELECT status, claim_token FROM merge_queue WHERE project_id = 'gitproj' AND queue_id = ?1",
+                    "SELECT status FROM merge_queue WHERE project_id = 'gitproj' AND queue_id = ?1",
                     rusqlite::params![qid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )
                 .ok();
-            if let Some((status, token)) = row {
-                if status == "processing" && !token.is_empty() {
-                    conn.execute(
-                        "UPDATE merge_queue SET claim_token = 'hijacked' WHERE project_id = 'gitproj' AND queue_id = ?1",
-                        rusqlite::params![qid],
-                    )
-                    .unwrap();
-                    claimed = true;
-                    break;
-                }
+            if status.as_deref() == Some("processing") {
+                claimed = true;
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(claimed, "entry nao entrou em processing");
+        for _ in 0..500 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            started.exists(),
+            "merge nao chegou ao hook post-merge antes da troca de posse"
+        );
+        {
+            let conn = f.raw_conn();
+            conn.execute(
+                "UPDATE merge_queue SET claim_token = 'hijacked' WHERE project_id = 'gitproj' AND queue_id = ?1",
+                rusqlite::params![qid],
+            )
+            .unwrap();
+        }
         fs::write(&sentinel, "go").unwrap();
         let outcome = handle.join().unwrap();
         outcome
@@ -1177,4 +1192,116 @@ fn merge_queue_finalize_requires_claim_ownership() {
         .unwrap();
     assert_eq!(status, "processing");
     assert_eq!(token, "hijacked");
+}
+
+#[test]
+fn merge_queue_file_lock_fences_active_processing_after_lease_expiry() {
+    let f = Fixture::new();
+    f.register_project(
+        "gitproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t1 = f.ticket("gitproj", "um", json!({}));
+    let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha);
+    let enq = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr_id}),
+        )
+        .unwrap();
+    let qid = enq["entry"]["queue_id"].as_i64().unwrap();
+
+    let sentinel = f.tmp.join("release-merge");
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ ! -f \"{}\" ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i+1)); done\n",
+            sentinel.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            f.service.call_tool(
+                &f.admin,
+                "process_merge_queue",
+                &json!({"project_id": "gitproj"}),
+            )
+        });
+        let mut processing = false;
+        for _ in 0..500 {
+            let conn = f.raw_conn();
+            let row: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM merge_queue WHERE project_id = 'gitproj' AND queue_id = ?1",
+                    rusqlite::params![qid],
+                    |r| r.get(0),
+                )
+                .ok();
+            if row.as_deref() == Some("processing") {
+                processing = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(processing, "entry nao entrou em processing");
+        // Simula lease vencido enquanto o merge ainda esta ativo e tenta
+        // processar de novo; o flock exclusivo deve impedir recuperacao/claim.
+        {
+            let conn = f.raw_conn();
+            conn.execute(
+                "UPDATE merge_queue SET started_at = '2000-01-01T00:00:00Z' \
+                 WHERE project_id = 'gitproj' AND queue_id = ?1",
+                rusqlite::params![qid],
+            )
+            .unwrap();
+        }
+        let concurrent = f
+            .service
+            .call_tool(
+                &f.admin,
+                "process_merge_queue",
+                &json!({"project_id": "gitproj"}),
+            )
+            .unwrap();
+        assert_eq!(concurrent["processed"], 0);
+        {
+            let conn = f.raw_conn();
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM merge_queue WHERE project_id = 'gitproj' AND queue_id = ?1",
+                    rusqlite::params![qid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "processing");
+        }
+        fs::write(&sentinel, "go").unwrap();
+        let outcome = handle.join().unwrap().unwrap();
+        assert_eq!(outcome["actions"][0]["status"], "merged");
+    });
+    let queue = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(queue[0]["status"], "merged");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
 }

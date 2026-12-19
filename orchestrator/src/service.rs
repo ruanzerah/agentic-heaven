@@ -97,6 +97,68 @@ impl Drop for MergeLeaseGuard {
     }
 }
 
+/// Lock de arquivo exclusivo (flock) por projeto ao redor de todo o
+/// processamento da merge queue. Garante exclusao mesmo se o lease SQLite
+/// vencer com o processo antigo ainda vivo/pausado: enquanto o lock estiver
+/// preso, outra execucao nao recupera nem reivindica entradas; se o processo
+/// morrer, o kernel libera o lock e a proxima execucao recupera o `processing`.
+struct MergeQueueFileLock {
+    file: fs::File,
+}
+
+impl MergeQueueFileLock {
+    fn try_acquire(path: &Path) -> Result<Option<Self>, OrchestratorError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    OrchestratorError::new(
+                        "internal_error",
+                        format!("nao consegui criar diretorio do lock da merge queue: {err}"),
+                        500,
+                    )
+                })?;
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|err| {
+                OrchestratorError::new(
+                    "internal_error",
+                    format!("nao consegui abrir lock da merge queue: {err}"),
+                    500,
+                )
+            })?;
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(OrchestratorError::new(
+                "internal_error",
+                format!("falha ao travar lock da merge queue: {err}"),
+                500,
+            ))
+        }
+    }
+}
+
+impl Drop for MergeQueueFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 struct CiCheckoutGuard {
     path: PathBuf,
 }
@@ -5978,6 +6040,23 @@ impl OrchestratorService {
         limit: usize,
     ) -> Result<Vec<Value>, OrchestratorError> {
         self.require_admin(ctx)?;
+        let safe_project: String = project_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let lock_path = PathBuf::from(format!(
+            "{}.merge-queue-{}.lock",
+            self.db.path, safe_project
+        ));
+        let Some(_queue_lock) = MergeQueueFileLock::try_acquire(&lock_path)? else {
+            return Ok(Vec::new());
+        };
         let mut actions: Vec<Value> = Vec::new();
         for _ in 0..limit.max(1) {
             let next: Option<(Value, String)> = self.db.with_tx(|conn| {
@@ -6101,6 +6180,31 @@ impl OrchestratorService {
                     "status": status,
                     "reason": code,
                     "entry": finalized,
+                }));
+                continue;
+            }
+
+            // Fencing: antes do efeito externo (merge), confirma que ainda
+            // somos donos do claim; se nao, nao toca no git/API.
+            let still_owner = self.db.with_conn(|conn| {
+                let found: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM merge_queue WHERE project_id = ?1 AND queue_id = ?2 \
+                         AND status = 'processing' AND claim_token = ?3",
+                        params![project_id, queue_id, claim_token],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                Ok(found.is_some())
+            })?;
+            if !still_owner {
+                actions.push(json!({
+                    "action": "merge_queue",
+                    "pr_id": pr_id,
+                    "queue_id": queue_id,
+                    "status": "claim_lost",
+                    "skipped": true,
                 }));
                 continue;
             }
