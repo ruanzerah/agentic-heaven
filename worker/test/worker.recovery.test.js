@@ -117,7 +117,8 @@ function writeStaleState(dataDir, job) {
   );
 }
 
-test("recovery: SIGKILL no meio de bash retoma conversa sem repetir efeito", async () => {
+for (const tool of ["bash", "codemode"]) {
+test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-10" })],
     handler(body) {
@@ -125,8 +126,10 @@ test("recovery: SIGKILL no meio de bash retoma conversa sem repetir efeito", asy
         return {
           toolCalls: [
             {
-              name: "bash",
-              arguments: {
+              name: tool,
+              arguments: tool === "codemode" ? {
+                code: `await tools.bash({command:"echo tick >> counter.log"}); await tools.bash({command:"sleep 10",timeout:30})`,
+              } : {
                 command: "echo tick >> counter.log; sleep 10",
                 timeout: 30,
               },
@@ -185,6 +188,8 @@ test("recovery: SIGKILL no meio de bash retoma conversa sem repetir efeito", asy
     await ctx.cleanup();
   }
 });
+
+}
 
 test("recovery: lease expirado durante crash faz re-claim explicito preservando task/branch", async () => {
   const ctx = await setup({

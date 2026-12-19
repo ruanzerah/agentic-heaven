@@ -54,6 +54,24 @@ async function setup({ tickets, handler, modelDecision, splitRoot = true } = {})
   };
 }
 
+test("Code Mode combina ferramentas dentro da conversa duravel", async () => {
+  const ctx = await setup({
+    handler(body) {
+      if (messagesHaveToolResult(body)) return { text: "feito" };
+      return { toolCalls: [{name: "codemode", arguments: {
+        code: `await tools.write({path:"mode.txt",content:"durable-ok"}); return await tools.read({path:"mode.txt"})`,
+      }}] };
+    },
+  });
+  try {
+    const worker = spawnWorker(ctx.env);
+    assert.equal((await worker.exited).code, 0, worker.stderr);
+    assert.ok(ctx.model.requests[0].body.tools.some(t => t.function.name === "codemode"));
+    assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /durable-ok/);
+    assert.equal(ctx.mcp.state.prs.length, 1);
+  } finally { await ctx.cleanup(); }
+});
+
 test("e2e: implementa com write, abre PR automaticamente e libera completed", async () => {
   const ctx = await setup({
     handler(body) {

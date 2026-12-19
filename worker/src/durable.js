@@ -3,6 +3,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { BoundedSandbox } from "./codemode.js";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createProxyModels } from "./models.js";
 import { buildInitialPrompt, extractAnswerText } from "./prompt.js";
@@ -63,6 +65,8 @@ export class DurableWorkerSession {
     const registry = createRegistry();
     registry.install(CodingTools);
     registry.install(this.toolsExtension);
+    this.sandbox = new BoundedSandbox({ memoryLimitBytes: 64 * 1024 * 1024 });
+    registry.install(createCodemodeExtension({ sandbox: this.sandbox, models: false }));
     this.harness = await Harness.open(
       this.storage,
       {
@@ -224,6 +228,8 @@ export class DurableWorkerSession {
       this.logger?.warn("falha ao fechar harness duravel", {
         error: error?.message ?? String(error),
       });
+    } finally {
+      await this.sandbox?.close();
     }
   }
 }

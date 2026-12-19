@@ -284,3 +284,36 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Fase F — reviewer completo + fila de aprovacao + merge queue.
 - [x] Fase G — OpenBot + PM.
 - [x] Fase H — 1 worker ponta a ponta; depois 2 workers.
+
+## Migracao hibrida (I–Q)
+
+Objetivo: servicos e supervisores em Rust, Node apenas no filho Pi Durable.
+JavaScript do browser e testes de compatibilidade ficam fora dos processos
+privilegiados. Cada fase requer testes, revisao independente e commit proprio.
+Preservar formatos persistidos e contratos MCP/HTTP; manter a imagem anterior
+ate passar os testes de equivalencia. Para rollback, parar o novo supervisor
+antes de restaurar a imagem anterior, preservando os volumes e identidades.
+
+- [x] I — Code Mode no Pi Durable: QuickJS, ferramentas da conversa, sem acesso
+  direto a modelos; testar chamadas compostas e retomada sem repetir efeitos.
+- [ ] J — Base Rust compartilhada e reviewer: MCP, autenticacao, filho isolado,
+  decisao estrita, retry, PR obsoleta e gate do E2E.
+- [ ] K — PM em Rust: preservar cursor, acoes e resposta pendentes, escopo
+  fechado, replay com request_id e mensagens de falha.
+- [ ] L — OpenBot em Rust: manter UI, API, autenticacao, limites e entrega
+  segura de artefatos. Testar com PM e papel owner.
+- [ ] M — Supervisor do worker em Rust: IPC limitado com Pi Durable,
+  claims, leases, renovacao, recuperacao e finalizacao idempotente.
+- [ ] N — Validator em Rust: checkout por SHA, fases, isolamento de processos,
+  limites, logs, relatorios, screenshots e limpeza.
+- [ ] O — Model proxy em Rust: configuracao, providers, aliases, catalogo,
+  persistencia, segredos e administracao. Manter o proxy atual ate P.
+- [ ] P — Trafego do proxy: chat/responses, SSE, fallback, cancelamento,
+  limites, reservas e cobranca; trocar a imagem apos testes de paridade.
+- [ ] Q — Consolidacao: retirar implementacoes substituidas, medir recursos,
+  executar suites e fluxo de um e dois workers nas imagens finais.
+
+O Code Mode usa a extensao oficial `@earendil-works/pi-durable/codemode`
+e seu diario de execucao. O executavel Pi-Bolt continua fora do caminho de
+retomada; duas sessoes concorrentes sobre o mesmo ticket poderiam duplicar
+efeitos. Aceleracao e consumo devem ser medidos separadamente do tempo do modelo.

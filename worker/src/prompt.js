@@ -7,6 +7,7 @@ export function buildSystemPrompt(job) {
     "Nunca procure ou exponha credenciais, chaves de provider, tokens do GitHub App ou segredos da infraestrutura.",
     "Nao faca push nem chame GitHub diretamente: o runner/orquestrador cuida de commit, PR, lease e CI.",
     "Use as ferramentas read/write/edit/bash para o trabalho.",
+    "Use codemode para combinar leituras, filtrar dados e devolver apenas resultados relevantes. Serialize alteracoes e verifique o estado antes de repetir uma acao interrompida.",
     "Quando terminar, responda com um resumo objetivo do que mudou e dos testes executados.",
     "A ferramenta open_pr commita todas as mudancas e abre a PR interna do ticket; se voce nao chama-la, o runner abre a PR automaticamente ao final da resposta.",
     "A ferramenta post_chat publica uma mensagem curta no canal do projeto, se necessario.",
