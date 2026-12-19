@@ -22,6 +22,7 @@ jobs:
       - run: REVIEWER_BIN="$PWD/native/target/debug/reviewer" npm --prefix reviewer test
       - run: PM_BIN="$PWD/native/target/debug/pm" npm --prefix pm test
       - run: OPENBOT_BIN="$PWD/native/target/debug/openbot" npm --prefix openbot test
+      - run: PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix model-proxy test
       - run: VALIDATOR_BIN="$PWD/native/target/debug/validator" npm --prefix validator test
       - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
       - run: WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" npm --prefix worker test

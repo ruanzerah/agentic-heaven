@@ -306,7 +306,7 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
   claims, leases, renovacao, recuperacao e finalizacao idempotente.
 - [x] N — Validator em Rust: checkout por SHA, fases, isolamento de processos,
   limites, logs, relatorios, screenshots e limpeza.
-- [ ] O — Model proxy em Rust: configuracao, providers, aliases, catalogo,
+- [x] O — Model proxy em Rust: configuracao, providers, aliases, catalogo,
   persistencia, segredos e administracao. Manter o proxy atual ate P.
 - [ ] P — Trafego do proxy: chat/responses, SSE, fallback, cancelamento,
   limites, reservas e cobranca; trocar a imagem apos testes de paridade.

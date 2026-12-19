@@ -50,6 +50,27 @@ function startServer(handler) {
 async function startProxy(options = {}) {
   const dataDir = options.dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-test-'));
   const ownsDir = !options.dataDir;
+  if (process.env.PROXY_BIN && !options.reference) {
+    const { spawn } = require('node:child_process');
+    const { once } = require('node:events');
+    const seed = path.join(dataDir, 'seed.json');
+    if (options.config) fs.writeFileSync(seed, JSON.stringify(options.config), {mode: 0o600});
+    const child = spawn(process.env.PROXY_BIN, [], {env: {
+      ...options.env, MODEL_PROXY_CONFIG_FILE: options.config ? seed : '',
+      MODEL_PROXY_DATA_DIR: dataDir, MODEL_PROXY_BIND: '127.0.0.1', MODEL_PROXY_PORT: '0',
+      MODEL_PROXY_ADMIN_TOKEN: options.adminToken, MODEL_PROXY_BUDGET_USD: options.budgetUsd,
+      MODEL_PROXY_BUDGET_ALIAS: options.budgetAlias, MODEL_PROXY_MAX_QUEUE: options.maxQueue,
+      MODEL_PROXY_MAX_ATTEMPTS: options.maxAttempts, MODEL_PROXY_RETRY_BASE_MS: '2',
+      MODEL_PROXY_ALLOW_INSECURE_HTTP: '1', MODEL_PROXY_CATALOG_SYNC_SECS: '0',
+    }, stdio: ['ignore','pipe','inherit']});
+    const exit = once(child, 'exit');
+    const base = await Promise.race([once(child.stdout,'data').then(([s])=>s.toString().trim()),
+      exit.then(()=>{throw Error('proxy terminou antes de escutar')})]);
+    return {base, dataDir, close: async () => {
+      child.kill(); await exit;
+      if (ownsDir) fs.rmSync(dataDir,{recursive:true, force:true});
+    }};
+  }
   const proxy = createModelProxy({
     allowInsecure: true,
     syncSecs: 0,
@@ -110,7 +131,7 @@ function sendChatOk(res, content = 'ok', usage = { prompt_tokens: 10, completion
   res.end(JSON.stringify(payload));
 }
 
-function responsesSse(res) {
+function responsesSse(res, toolsOnly = false) {
   const events = [
     { type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } },
     { type: 'response.output_text.delta', delta: 'hello ' },
@@ -136,6 +157,7 @@ function responsesSse(res) {
   ];
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   for (const event of events) {
+    if (toolsOnly && event.type === 'response.output_text.delta') continue;
     res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   }
   res.end('data: [DONE]\n\n');
@@ -355,8 +377,13 @@ test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em fal
     assert.equal(models.status, 200);
     const alias = models.json.data.find((m) => m.id === 'worker-fast');
     assert.equal(alias.type, 'alias');
+    assert.equal(alias.created, 0);
+    assert.equal(alias.owned_by, 'alias');
     const cheap = models.json.data.find((m) => m.id === 'cat/m-cheap');
     assert.ok(cheap);
+    assert.equal(cheap.created, 0);
+    assert.equal(cheap.owned_by, 'cat');
+    assert.equal(cheap.model, 'm-cheap');
     assert.equal(cheap.context_window, 128000);
     assert.deepEqual(cheap.reasoning_efforts, ['low', 'high']);
     assert.deepEqual(cheap.pricing, { input_per_million: 0.1, output_per_million: 0.2 });
@@ -364,6 +391,10 @@ test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em fal
     assert.equal(big.context_window, 200000);
 
     fail = true;
+    const updated = await jsonRequest(`${proxy.base}/admin/providers/cat`, {
+      method: 'PUT', token: 'adm', body: { rate_limit_rpm: 60 },
+    });
+    assert.equal(updated.status, 200);
     const failedSync = await jsonRequest(`${proxy.base}/admin/sync-catalog`, {
       method: 'POST',
       token: 'adm',
@@ -374,6 +405,19 @@ test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em fal
     assert.equal(catalog.json.providers.cat.ok, false);
     assert.ok(catalog.json.providers.cat.error);
     assert.ok(catalog.json.models.some((m) => m.id === 'm-cheap'));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-rollback-'));
+    try {
+      for (const file of ['catalog.json', 'providers.json', 'aliases.json']) {
+        fs.copyFileSync(path.join(proxy.dataDir, file), path.join(dataDir, file));
+      }
+      const previous = await startProxy({ reference: true, dataDir, adminToken: 'adm', env: { CAT_KEY: 'cat-secret' } });
+      try {
+        const sync = await jsonRequest(`${previous.base}/admin/sync-catalog`, { method: 'POST', token: 'adm' });
+        assert.equal(sync.json.providers.cat.ok, false);
+        const restored = await jsonRequest(`${previous.base}/admin/catalog`, { token: 'adm' });
+        assert.deepEqual(restored.json.models.find(m => m.id === 'm-cheap')?.pricing, cheap.pricing);
+      } finally { await previous.close(); }
+    } finally { fs.rmSync(dataDir, { recursive: true, force: true }); }
   } finally {
     await proxy.close();
     await upstream.close();
@@ -388,6 +432,7 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
   });
   let retryHits = 0;
   const retry = await startServer((req, res) => {
+    if (req.url === '/v1/models') return res.end('{"data":[]}');
     retryHits += 1;
     if (retryHits === 1) {
       res.writeHead(503, { 'content-type': 'application/json' });
@@ -402,12 +447,12 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
     env: { CHEAP_KEY: 'cheap-key', BAD_KEY: 'bad-key', RETRY_KEY: 'retry-key' },
     config: {
       providers: [
-        { id: 'cheap', base_url: `${cheap.url}/v1`, wire: 'chat', api_key_env: 'CHEAP_KEY' },
+        { id: ' cheap ', base_url: `${cheap.url}/v1`, wire: 'chat', api_key_env: 'CHEAP_KEY' },
         { id: 'bad', base_url: `${bad.url}/v1`, wire: 'chat', api_key_env: 'BAD_KEY' },
         { id: 'retry', base_url: `${retry.url}/v1`, wire: 'chat', api_key_env: 'RETRY_KEY' },
       ],
       aliases: {
-        'worker-fast': [{ provider: 'cheap', model: 'cheap-model', effort: 'low' }],
+        ' worker-fast ': [{ provider: 'cheap', model: ' cheap-model ', effort: ' low ' }],
         'worker-standard': [
           'bad/denied',
           { provider: 'cheap', model: 'improved-model', effort: 'medium' },
@@ -431,7 +476,7 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
     assert.equal(first.status, 200);
     assert.equal(first.json.choices[0].message.content, 'from cheap');
     assert.equal(JSON.stringify(first.json).includes('cheap-key'), false);
-    const cheapCall = cheap.calls.at(-1);
+    const cheapCall = cheap.calls.find(c => c.url === '/v1/chat/completions');
     assert.equal(cheapCall.url, '/v1/chat/completions');
     assert.equal(cheapCall.headers.authorization, 'Bearer cheap-key');
     assert.equal(cheapCall.json.model, 'cheap-model');
@@ -447,8 +492,9 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
     const badChatCalls = bad.calls.filter((c) => c.url === '/v1/chat/completions');
     assert.equal(badChatCalls.length, 1);
     assert.equal(badChatCalls[0].json.model, 'denied');
-    assert.equal(cheap.calls.at(-1).json.model, 'improved-model');
-    assert.equal(cheap.calls.at(-1).json.reasoning_effort, 'medium');
+    const improved = cheap.calls.findLast(c => c.url === '/v1/chat/completions');
+    assert.equal(improved.json.model, 'improved-model');
+    assert.equal(improved.json.reasoning_effort, 'medium');
 
     const retried = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
@@ -457,7 +503,7 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
     assert.equal(retried.status, 200);
     assert.equal(retried.json.choices[0].message.content, 'after retry');
     assert.equal(retryHits, 2);
-    assert.equal(retry.calls.at(-1).json.model, 'flaky');
+    assert.equal(retry.calls.findLast(c => c.url === '/v1/chat/completions').json.model, 'flaky');
 
     const missing = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
@@ -475,14 +521,61 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
     assert.equal(usage.json.by_provider.cheap.requests, 2);
     assert.equal(usage.json.by_provider.retry.requests, 1);
     assert.equal(usage.json.by_provider.bad, undefined);
+    const direct = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST', body: { model: 'cheap/cheap-model', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(direct.status, 200);
+    const totals = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(totals.json.by_alias.direct.requests, 1);
   } finally {
     await proxy.close();
     await Promise.all([cheap.close(), bad.close(), retry.close()]);
   }
 });
 
+test('sync inicial sem agendamento registra chave ausente e responses incompleta preserva texto', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') return res.end('{"data":[{"id":"m"}]}');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"type":"response.output_text.delta","delta":"partial"}\n\n');
+    res.end('data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":3,"output_tokens":2}}}\n\n');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm', env: { KEY: 'k' }, config: {
+      providers: [
+        { id: 'p', base_url: `${upstream.url}/v1`, wire: 'responses', api_key_env: 'KEY' },
+        { id: 'missing', base_url: `${upstream.url}/v1`, api_key_env: 'MISSING_KEY' },
+      ],
+      aliases: { a: ['p/m'] },
+    },
+  });
+  try {
+    const response = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST', body: { model: 'a', messages: [{ role: 'user', content: 'x' }] },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.choices[0].message.content, 'partial');
+    assert.equal(response.json.usage.completion_tokens, 2);
+    if (process.env.PROXY_BIN) assert.equal(response.json.choices[0].finish_reason, 'length');
+    let catalog;
+    for (let i = 0; i < 100; i++) {
+      catalog = (await jsonRequest(`${proxy.base}/admin/catalog`, { token: 'adm' })).json;
+      if (catalog.providers.p && catalog.providers.missing) break;
+      await new Promise(r => setTimeout(r, 10));
+    }
+    assert.equal(catalog.providers.p.ok, true);
+    assert.equal(catalog.providers.missing.ok, false);
+    assert.ok(catalog.providers.missing.error);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
 test('provider responses-only: chat vira responses (non-stream e stream) com tools', async () => {
+  let toolsOnly = false;
   const upstream = await startServer((req, res, call) => {
+    if (req.url === '/v1/models') return res.end('{"data":[]}');
     assert.equal(req.url, '/v1/responses');
     assert.equal(call.headers.authorization, 'Bearer resp-key');
     assert.equal(call.json.model, 'resp-model');
@@ -492,7 +585,8 @@ test('provider responses-only: chat vira responses (non-stream e stream) com too
     assert.equal(call.json.tools[0].type, 'function');
     assert.equal(call.json.tools[0].name, 'run');
     assert.equal(call.json.tool_choice.name, 'run');
-    responsesSse(res);
+    assert.equal(call.json.input.at(-1).output, '{"ok":true}');
+    responsesSse(res, toolsOnly);
   });
   const proxy = await startProxy({
     adminToken: 'adm',
@@ -512,6 +606,7 @@ test('provider responses-only: chat vira responses (non-stream e stream) com too
       messages: [
         { role: 'system', content: 'Be terse' },
         { role: 'user', content: 'use tool' },
+        { role: 'tool', tool_call_id: 'previous', content: { ok: true } },
       ],
       tools: [
         {
@@ -527,6 +622,7 @@ test('provider responses-only: chat vira responses (non-stream e stream) com too
     });
     assert.equal(collected.status, 200);
     assert.equal(collected.json.choices[0].message.content, 'hello world');
+    assert.ok(Number.isInteger(collected.json.created) && collected.json.created > 0);
     assert.equal(collected.json.choices[0].message.tool_calls[0].function.name, 'run');
     assert.equal(collected.json.choices[0].message.tool_calls[0].function.arguments, '{"x":1}');
     assert.equal(collected.json.choices[0].finish_reason, 'tool_calls');
@@ -539,6 +635,7 @@ test('provider responses-only: chat vira responses (non-stream e stream) com too
     });
     assert.equal(streamed.status, 200);
     const events = parseSse(streamed.text).filter((e) => !e.done);
+    assert.ok(events.every(e => Number.isInteger(e.created) && e.created > 0));
     const text = events
       .map((e) => e.choices?.[0]?.delta?.content || '')
       .join('');
@@ -559,6 +656,66 @@ test('provider responses-only: chat vira responses (non-stream e stream) com too
     assert.equal(usage.json.requests, 2);
     assert.equal(usage.json.input_tokens, 24);
     assert.equal(usage.json.output_tokens, 14);
+    toolsOnly = true;
+    const result = await jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    assert.equal(result.json.choices[0].message.content, null);
+    assert.equal(result.json.choices[0].message.tool_calls[0].function.name, 'run');
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('sem budget e sem usage nao inventa custo; modelo direto vazio nao chega ao provider', async () => {
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/v1/models') return res.end('{"data":[]}');
+    res.end('{"choices":[{"message":{"content":"ok","role":"assistant"}}]}');
+  });
+  const proxy = await startProxy({adminToken: 'adm', env: { KEY: 'k' }, config: {
+    providers: [{ id: 'p', base_url: `${upstream.url}/v1`, api_key_env: 'KEY',
+      pricing: { input_per_million: 1, output_per_million: 1 } }],
+    aliases: { a: ['p/m'] },
+  }});
+  try {
+    for (const [model, status] of [['p/', 404], ['p/m', 200]]) {
+      const response = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+        method: 'POST', body: { model, messages: [{role: 'user', content: 'x'}] },
+      });
+      assert.equal(response.status, status);
+    }
+    assert.equal(upstream.calls.filter(c => c.url === '/v1/chat/completions').length, 1);
+    const { json } = await jsonRequest(`${proxy.base}/admin/usage`, {token: 'adm'});
+    assert.equal(json.cost_usd, 0);
+    assert.equal(json.input_tokens + json.output_tokens, 0);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
+test('ultimo target preserva erros HTTP e provider sem chave indica indisponibilidade', async () => {
+  const upstream = await startServer((req, res, call) => {
+    if (req.url === '/v1/models') return res.end('{"data":[]}');
+    res.writeHead(Number(call.json.model), { 'content-type': 'application/json' });
+    res.end('{"error":{"message":"upstream refused"}}');
+  });
+  const proxy = await startProxy({
+    adminToken: 'adm', env: { KEY: 'k' }, config: {
+      providers: [
+        { id: 'p', base_url: `${upstream.url}/v1`, api_key_env: 'KEY' },
+        { id: 'missing', base_url: `${upstream.url}/v1`, api_key_env: 'MISSING_KEY' },
+      ],
+      aliases: { a: ['p/401'], b: ['p/403', 'p/429'], c: ['missing/m'] },
+    },
+  });
+  try {
+    for (const [model, status] of [['a', 401], ['b', 429], ['c', 503]]) {
+      const response = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+        method: 'POST', body: { model, messages: [{ role: 'user', content: 'x' }] },
+      });
+      assert.equal(response.status, status);
+      if (status !== 503) assert.equal(response.json.error.message, 'upstream refused');
+    }
   } finally {
     await proxy.close();
     await upstream.close();
@@ -573,6 +730,7 @@ test('provider chat-only: cliente /v1/responses recebe resposta convertida', asy
     assert.equal(call.json.messages[0].role, 'system');
     assert.equal(call.json.messages[0].content, 'sys');
     assert.equal(call.json.messages[1].content, 'hello');
+    assert.equal(call.json.messages.at(-1).content, '{"ok":true}');
     assert.equal(call.json.tools[0].function.name, 'do');
     sendChatOk(
       res,
@@ -599,7 +757,8 @@ test('provider chat-only: cliente /v1/responses recebe resposta convertida', asy
     const request = {
       model: 'planner',
       instructions: 'sys',
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        { type: 'function_call_output', call_id: 'previous', output: { ok: true } }],
       tools: [{ type: 'function', name: 'do', description: '', parameters: { type: 'object' } }],
       reasoning: { effort: 'medium' },
     };
@@ -609,6 +768,7 @@ test('provider chat-only: cliente /v1/responses recebe resposta convertida', asy
     });
     assert.equal(response.status, 200);
     assert.equal(response.json.object, 'response');
+    assert.ok(Number.isInteger(response.json.created_at) && response.json.created_at > 0);
     assert.equal(response.json.status, 'completed');
     const message = response.json.output.find((item) => item.type === 'message');
     assert.equal(message.content[0].text, 'answer');
@@ -626,11 +786,18 @@ test('provider chat-only: cliente /v1/responses recebe resposta convertida', asy
     assert.equal(streamed.status, 200);
     assert.ok(streamed.text.includes('event: response.created'));
     assert.ok(streamed.text.includes('response.output_text.delta'));
+    const args = parseSse(streamed.text).filter(e => e.type.startsWith('response.function_call_arguments.'));
+    assert.deepEqual(args.map(e => e.type), ['response.function_call_arguments.delta', 'response.function_call_arguments.done']);
+    assert.equal(args[0].delta, '{"a":2}');
+    assert.equal(args[1].arguments, args[0].delta);
+    assert.equal(args[0].item_id, args[1].item_id);
     assert.ok(streamed.text.includes('event: response.completed'));
     const completed = parseSse(streamed.text)
       .filter((e) => e.type === 'response.completed')
       .at(-1);
     assert.equal(completed.response.status, 'completed');
+    assert.ok(completed.response.created_at > 0);
+    assert.equal(parseSse(streamed.text)[0].response.created_at, completed.response.created_at);
     assert.equal(completed.response.usage.input_tokens, 9);
   } finally {
     await proxy.close();
@@ -729,10 +896,13 @@ test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar 
   const proxy = await startProxy({
     adminToken: 'adm',
     env: { BAD_KEY: 'bad-key', GOOD_KEY: 'good-key' },
+    budgetUsd: 1,
     config: {
       providers: [
-        { id: 'badjson', base_url: `${badjson.url}/v1`, wire: 'chat', api_key_env: 'BAD_KEY' },
-        { id: 'good', base_url: `${good.url}/v1`, wire: 'chat', api_key_env: 'GOOD_KEY' },
+        { id: 'badjson', base_url: `${badjson.url}/v1`, wire: 'chat', api_key_env: 'BAD_KEY',
+          pricing: { input_per_million: 1, output_per_million: 1 } },
+        { id: 'good', base_url: `${good.url}/v1`, wire: 'chat', api_key_env: 'GOOD_KEY',
+          pricing: { input_per_million: 1, output_per_million: 1 } },
       ],
       aliases: { 'worker-standard': ['badjson/broken', 'good/ok'] },
     },
@@ -746,6 +916,9 @@ test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar 
     assert.equal(response.json.choices[0].message.content, 'from fallback');
     const brokenCalls = badjson.calls.filter((c) => c.url === '/v1/chat/completions');
     assert.equal(brokenCalls.length, 1);
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.ok(usage.json.by_provider.badjson.cost_usd > 0);
+    assert.equal(usage.json.budget_reserved_usd, 0);
   } finally {
     await proxy.close();
     await Promise.all([badjson.close(), good.close()]);
@@ -839,13 +1012,15 @@ test('budget ativo exige pricing (provider, target ou catalogo) e bloqueia model
 });
 
 test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', async () => {
+  let releaseGate;
+  const gate = new Promise(resolve => { releaseGate = resolve; });
   const upstream = await startServer(async (req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [] }));
       return;
     }
-    await new Promise((r) => setTimeout(r, 30));
+    await gate;
     // Custo real muito acima da estimativa (max_tokens=1 no request):
     // 1.000.000 tokens de saida * 1 USD/milhao = 1 USD > budget 0.5 USD.
     sendChatOk(res, 'ok', {
@@ -886,7 +1061,14 @@ test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', a
     const first = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
     await new Promise((r) => setTimeout(r, 10));
     const second = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
+    let reserved = 0;
+    for (let i = 0; i < 40 && reserved < 0.000002; i++) {
+      await new Promise(r => setTimeout(r, 10));
+      reserved = (await jsonRequest(`${proxy.base}/admin/status`, { token: 'adm' })).json.budget.reserved_usd;
+    }
+    releaseGate();
     const [firstRes, secondRes] = await Promise.all([first, second]);
+    assert.equal(reserved, 0.000002);
     assert.equal(firstRes.status, 200);
     assert.equal(secondRes.status, 402);
     assert.equal(secondRes.json.error.type, 'budget_exhausted');
@@ -905,6 +1087,7 @@ test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', a
     });
     assert.equal(downgraded.status, 200);
   } finally {
+    releaseGate();
     await proxy.close();
     await upstream.close();
   }
@@ -1137,8 +1320,9 @@ test('fila do rate limiter e limitada e rejeita excesso com 429 queue_full', asy
           rate_limit_rpm: 600,
           max_concurrent: 1,
         },
+        { id: 'spare', base_url: `${upstream.url}/v1`, wire: 'chat', api_key_env: 'KEY' },
       ],
-      aliases: { a: ['p/m'] },
+      aliases: { a: ['p/m'], b: ['p/m', 'spare/backup'] },
     },
   });
   try {
@@ -1157,10 +1341,16 @@ test('fila do rate limiter e limitada e rejeita excesso com 429 queue_full', asy
     const third = await request();
     assert.equal(third.status, 429);
     assert.equal(third.json.error.type, 'queue_full');
+    const fallback = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST', body: { model: 'b', messages: [{ role: 'user', content: 'x' }] },
+    });
     const [firstRes, secondRes] = await Promise.all([first, second]);
+    assert.equal(fallback.status, 200);
     assert.equal(firstRes.status, 200);
     assert.equal(secondRes.status, 200);
-    assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 2);
+    const chats = upstream.calls.filter(c => c.url === '/v1/chat/completions');
+    assert.equal(chats.filter(c => c.json.model === 'm').length, 2);
+    assert.equal(chats.filter(c => c.json.model === 'backup').length, 1);
   } finally {
     await proxy.close();
     await upstream.close();
@@ -1207,7 +1397,7 @@ test('cliente desconectado e removido da fila e libera espaco', async () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       signal: controller.signal,
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, messages: [{ role: 'user', content: 'cancelled' }] }),
     }).catch(() => null);
     await new Promise((r) => setTimeout(r, 20));
     controller.abort();
@@ -1217,6 +1407,7 @@ test('cliente desconectado e removido da fila e libera espaco', async () => {
     assert.equal(third.status, 200);
     const firstRes = await first;
     assert.equal(firstRes.status, 200);
+    assert.ok(!upstream.calls.some(c => c.raw.includes('cancelled')));
     assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 2);
   } finally {
     await proxy.close();
@@ -1304,6 +1495,38 @@ test('limiter aplica max_concurrent sem RPM e mantem slot durante streaming', as
     await upstream.close();
   }
 });
+
+for (const stream of [false, true]) {
+  test(`uso parcial preserva estimativa do contador ausente (stream=${stream})`, async () => {
+    const upstream = await startServer((req, res) => {
+      if (req.url === '/v1/models') return res.end('{"data":[]}');
+      if (!stream) return sendChatOk(res, 'hi', { prompt_tokens: 10 });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"choices":[],"usage":{"completion_tokens":7}}\n\ndata: [DONE]\n\n');
+    });
+    const proxy = await startProxy({
+      adminToken: 'adm', budgetUsd: 1, env: { KEY: 'k' },
+      config: {
+        providers: [{ id: 'p', base_url: `${upstream.url}/v1`, wire: 'chat', api_key_env: 'KEY',
+          pricing: { input_per_million: stream ? 1 : 0, output_per_million: stream ? 0 : 1 } }],
+        aliases: { a: ['p/m'] },
+      },
+    });
+    try {
+      const res = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+        method: 'POST', body: { model: 'a', stream, max_tokens: 32, messages: [{ role: 'user', content: 'hello' }] },
+      });
+      assert.equal(res.status, 200);
+      const { json } = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+      assert.equal(stream ? json.output_tokens : json.input_tokens, stream ? 7 : 10);
+      assert.ok(json.cost_usd > 0);
+      assert.equal(json.budget_reserved_usd, 0);
+    } finally {
+      await proxy.close();
+      await upstream.close();
+    }
+  });
+}
 
 test('streaming chat com budget pede include_usage e estima custo se provider omitir usage', async () => {
   const upstream = await startServer((req, res) => {
