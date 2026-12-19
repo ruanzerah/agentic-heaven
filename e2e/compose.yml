@@ -24,6 +24,12 @@ services:
         condition: service_healthy
     healthcheck:
       interval: 1s
+  openbot:
+    ports: !reset []
+    environment:
+      OPENBOT_ACCESS_TOKEN: ui-test
+    healthcheck:
+      interval: 1s
   provider:
     image: node:22-bookworm-slim
     volumes:

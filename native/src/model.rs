@@ -92,9 +92,9 @@ pub async fn infer() -> Result<()> {
 fn child_entry(role: &str) -> Option<String> {
     #[cfg(debug_assertions)]
     {
-        return env::var(format!("{role}_CHILD_ENTRY"))
+        env::var(format!("{role}_CHILD_ENTRY"))
             .ok()
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
     }
     #[cfg(not(debug_assertions))]
     {

@@ -119,7 +119,7 @@ ou credenciais de outros containers.
 ## Model proxy e rule engine (Fase C)
 
 - Gateway unico em container separado; agentes so recebem `MODEL_PROXY_URL`.
-- Implementado em `model-proxy/` (Node sem dependencias externas): rotas
+- Implementado em `native/src/bin/model-proxy.rs` e `native/src/bin/proxy/`: rotas
   `/v1/chat/completions` e `/v1/responses`, aliases com fallback/effort,
   adaptadores chat<->responses (streaming SSE + tools), headers/UA por provider,
   rate-limit e concorrencia por provider, retry/fallback, API admin com token,
@@ -183,7 +183,7 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   `checkout_source_relative`), nunca worktree de worker; merge gate exige
   ultima validacao `pass` para o `head_sha` atual quando ha validacao
   pendente/running/falha ou `required=true` sem validacao.
-- Runner (`validator/`, Node 22 sem deps) com separacao supervisor root
+- Runner (`native/src/bin/validator.rs`) com separacao supervisor root
   (token MCP apenas no pai) e filhos uid/gid `10001` via
   `setpriv --clear-groups`; clone/checkout exato do `head_sha` em `/work` a
   partir do cache read-only; fases com timeout kill de grupo, logs truncados
@@ -202,7 +202,7 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 
 ## Reviewer independente e merge queue (Fase F — concluida)
 
-- **Reviewer** (`reviewer/`, Node 22 sem deps): supervisor root read-only
+- **Reviewer** (`native/src/bin/reviewer.rs`): supervisor root read-only
   guarda `REVIEWER_TOKEN` (papel `reviewer`, sem fallback para token master);
   cada tentativa cria filho novo como uid/gid `10001` via
   `setpriv --clear-groups` com ambiente fechado (`MODEL_PROXY_URL` etc, sem
@@ -310,10 +310,45 @@ antes de restaurar a imagem anterior, preservando os volumes e identidades.
   persistencia, segredos e administracao. Manter o proxy atual ate P.
 - [x] P — Trafego do proxy: chat/responses, SSE, fallback, cancelamento,
   limites, reservas e cobranca; trocar a imagem apos testes de paridade.
-- [ ] Q — Consolidacao: retirar implementacoes substituidas, medir recursos,
+- [x] Q — Consolidacao: retirar implementacoes substituidas das imagens, medir recursos,
   executar suites e fluxo de um e dois workers nas imagens finais.
 
 O Code Mode usa a extensao oficial `@earendil-works/pi-durable/codemode`
 e seu diario de execucao. O executavel Pi-Bolt continua fora do caminho de
 retomada; duas sessoes concorrentes sobre o mesmo ticket poderiam duplicar
 efeitos. Aceleracao e consumo devem ser medidos separadamente do tempo do modelo.
+
+### Registro de execucao — 2026-12-19
+
+As caixas acima representam fases publicadas. A implementacao local pode
+estar adiantada em relacao a revisao. Antes de cada publicacao: conferir o
+diff da fase, executar testes, obter revisao independente, tratar achados,
+revalidar e publicar somente a arvore aprovada.
+
+| Fase | Evidencia local | Publicacao |
+|---|---|---|
+| I | 25 testes do worker, incluindo SIGKILL e loop infinito; `start()` limita o tempo restante desde o inicio persistido | Aprovada e publicada em `b21d795` |
+| J | Base MCP e reviewer; 12 testes de compatibilidade e E2E de revisao/merge | `7192fcd` |
+| K | PM com estado persistente e acoes idempotentes; 18 testes | `3b32ceb` |
+| L | OpenBot com API autenticada, entrega de PNG e inicializacao sem MCP; 14 testes | `b18eee9` |
+| M | Supervisor Rust e filho Pi; 27 testes, incluindo retomada, transferencia de lease e credenciais | `0489241` |
+| N | Validator; 10 testes, incluindo timeout visual e limpeza de checkout apos SIGKILL | `8bdd728` |
+| O | Proxy Rust com administracao, catalogo, trafego, SSE, limites e cobranca; 26 testes de compatibilidade e rollback | `e90f001` |
+| P | Compose troca para o proxy Rust; E2E de um e dois workers com provedor simulado | `0c0b53f` |
+| Q | E2E: `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK`; medicao de `/admin/status` no README | Commit de consolidacao `phase-q` |
+
+Validacao conjunta: 15 testes do crate `native` e 107 testes de compatibilidade
+em seis suites, com os binarios selecionados por variaveis de ambiente. Parte
+dos testes unitarios e fixtures de ambiente ainda exercitam a referencia JS.
+As imagens de producao dispensam essa referencia; manter os testes ate portar
+as assercoes restantes. O E2E usa Git sintetico, MariaDB e displays privados.
+Nao valida compilacao do produto Exodus, provedores reais nem GitHub remoto.
+
+Verificacao das seis imagens: binarios instalados, sem os supervisores JS.
+Apenas o worker contem Node (22.24.0) e o filho Pi. O E2E passou novamente
+apos limitar os arquivos JS copiados para a imagem do worker. Os healthchecks
+do proxy e OpenBot passaram no Compose.
+
+Para localizar a consolidacao: `git log -1 --fixed-strings --grep='(phase-q)'`.
+Em caso de rollback, reconstruir a imagem do commit anterior a troca do
+servico e parar a imagem atual antes de reutilizar os volumes.

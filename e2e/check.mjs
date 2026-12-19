@@ -39,6 +39,18 @@ if (step === "start") {
     validation_config: { required: true, phases },
   });
   await ticket("Primeiro");
+} else if (step === "chat" || step === "reply") {
+  const url = "http://openbot:8080/api/chat";
+  const headers = { authorization: "Bearer ui-test", "content-type": "application/json" };
+  if (step === "chat") {
+    assert.equal((await fetch(url)).status, 401);
+    const r = await fetch(url, {method:"POST", headers, body:JSON.stringify({message:"Status?"})});
+    assert.equal(r.status, 200, await r.text());
+  } else {
+    const chat = await (await fetch(url, {headers})).json();
+    assert.ok(chat.some(m => m.sender === "pm" && m.message === "PM_OK"), JSON.stringify(chat));
+    console.log("PHASE_Q_CHAT_OK");
+  }
 } else if (step === "validate") {
   const prs = await call("list_prs");
   assert.equal(prs.length, 1);

@@ -34,7 +34,9 @@ http.createServer(async (req, res) => {
   for await (const chunk of req) raw += chunk;
   const { messages, stream, model } = JSON.parse(raw);
   if (!stream) {
-    const content = JSON.stringify({ decision: "approve", summary: "ok", comments: [] });
+    const content = JSON.stringify(model === "planner"
+      ? {reply: "PM_OK", actions: []}
+      : { decision: "approve", summary: "ok", comments: [] });
     return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   }
   const result = messages.find(m => m.role === "tool");

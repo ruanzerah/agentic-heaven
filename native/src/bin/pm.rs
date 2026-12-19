@@ -166,10 +166,10 @@ fn fit_messages(messages: &Value, max: usize) -> Vec<Value> {
     if size(&out) <= max {
         return out;
     }
-    for i in 2..out.len() {
-        let content = text(&out[i], "content");
+    for message in out.iter_mut().skip(2) {
+        let content = text(message, "content");
         if content.chars().count() > 1500 {
-            out[i]["content"] = json!(clip(content, 1500));
+            message["content"] = json!(clip(content, 1500));
         }
     }
     while size(&out) > max && out.len() > 2 {

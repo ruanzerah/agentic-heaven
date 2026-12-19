@@ -5,7 +5,7 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fases A a H** (control plane Rust + SQLite +
+> Arquitetura hibrida (fases I a Q): control plane Rust + SQLite +
 > MCP + schema de leases, aprovacoes, validacoes, artefatos e decisoes;
 > adaptador GitHub App com clone/fetch/push via installation token, PR, checks,
 > comentarios/reviews, sync e merge; model-proxy em container separado com
@@ -16,22 +16,51 @@ O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do pr
 > fases build/Lua/server-side/visual/smoke, harness Xvfb+XFCE+scrot e
 > artefatos ligados a ticket/PR/validacao; fila de revisao com reviewer
 > independente, contexto limpo, decisao de modelo registrada, invalidacao por
-> push e merge queue sequencial aplicando somente o `head_sha` aprovado).
+> push e merge queue sequencial aplicando somente o `head_sha` aprovado.
 > Aprovacao humana de PR e o padrao; `--no-human-approval-required` desliga so
 > para dev/testes. PM, OpenBot e os dois workers estao descritos em
 > [`docs/blueprint.md`](docs/blueprint.md).
 
 ## Estrutura
 
+Use `docker compose -f deploy/docker-compose.yml build` na raiz do repo.
+O build usa contextos adicionais para a UI do OpenBot e os supervisores.
+Em producao apenas a imagem do worker precisa de Node. O JavaScript do
+navegador continua em `openbot/public/`. Os testes de compatibilidade usam
+Node 22 e mantem as implementacoes anteriores como referencia fora das
+imagens. `npm test` sozinho exercita essa referencia. Para testar os binarios
+Rust, use as variaveis `REVIEWER_BIN`, `PM_BIN`, `OPENBOT_BIN`, `WORKER_BIN`,
+`VALIDATOR_BIN` e `PROXY_BIN` conforme o job `native` do CI.
+
+O teste `bash e2e/run.sh` usa as imagens de producao e um provedor HTTP
+simulado em container separado. `PHASE_Q_CHAT_OK` confirma a resposta do PM
+via OpenBot. O teste para o OpenBot antes de seguir com CI, validacao,
+revisao, aprovacao humana e merge local. Os testes de um e dois workers
+continuam usando um repositorio sintetico.
+
+Medicao local do proxy (`e2e/proxy-benchmark.mjs`): tres rodadas de 300
+GETs sequenciais a `/admin/status` depois de 30 chamadas de aquecimento,
+um provider e seis aliases, em container sem rede externa. Medianas:
+
+| Processo | RSS final (KiB) | Tempo para 300 chamadas (ms) | CPU (ticks) |
+|---|---:|---:|---:|
+| Referencia Node 22 | 88.948 | 157 | 9 |
+| Rust release | 5.844 | 104 | 1 |
+
+O tempo inclui o cliente HTTP local. Os ticks de CPU tem baixa resolucao
+neste teste curto. A medicao cobre apenas a consulta de status, sem inferencia,
+streaming ou trabalho de agentes.
+
 ```text
 orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo)
   src/               lib, servidor MCP, servico, schema SQL, workspace git, CI sanitizada
   tests/             testes de dominio, MCP, CLI, workspace/CI e Fases A/B/C
+native/              binarios Rust: model-proxy, worker, validator, reviewer, pm e openbot
 model-proxy/         configuracao inicial de providers/modelos e testes HTTP
 worker/              filho Node (Pi Durable + Code Mode, ferramentas e checkout), imagem e testes
 validator/           imagem, harness visual e testes de validacao
-reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
-pm/                  testes de compatibilidade Node do PM/Brainstormer (producao em native/src/bin/pm.rs)
+reviewer/            testes de compatibilidade do reviewer
+pm/                  testes de compatibilidade do PM/Brainstormer
 openbot/             cliente container/UI mobile do operador (chat, status, artefatos/prints, aprovacoes, ready manual)
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
@@ -262,6 +291,15 @@ foi adotada.
 
 **Runner** (`native/src/bin/worker.rs`, filho Node >= 22.19 em `worker/`):
 
+- O supervisor Rust guarda o token MCP e o estado do claim. Inicia o filho
+  via `setpriv`, com ambiente fechado e IPC JSON por linha (4 MiB por mensagem
+  recebida). O supervisor vincula os argumentos de `open_pr` ao ticket e branch
+  do claim e fixa a identidade de `post_chat`.
+- Code Mode combina ferramentas da conversa em QuickJS/WASM. O worker fixa
+  `pi-durable` e `pi-codemode` em 1.10.0. Limite de 64 MiB na VM e prazo de
+  60 s contado desde `startedAt`, inclusive em retomadas. `models` desativado.
+  O diario ajuda na retomada; confira o estado externo apos interrupcoes.
+
 - Ambiente: `PROJECT_ID`, `WORKER_ID`, `AGENT_ID`, `ORCHESTRATOR_TOKEN`
   (token de worker escopado ao projeto), `ORCHESTRATOR_MCP_URL` (default
   `http://orchestrator:8765/mcp`), `MODEL_PROXY_URL` (default
@@ -290,7 +328,7 @@ foi adotada.
   garante a PR aberta (se o modelo nao chamou `open_pr`), libera lease
   `completed` e limpa o estado; falha definitiva libera `failed` (ticket volta
   a `ready`) e limpa o estado.
-- Lease: `LeaseKeeper` renova periodicamente e aborta a conversa em perda de
+- Lease: o supervisor renova periodicamente e aborta a conversa em perda de
   posse (`forbidden`/`lease_expired`/`not_found`/timeout local). Na retomada,
   lease ainda valido e renovado; lease expirado/ausente faz re-claim explicito
   com `ticket_id` + `durable_task_id` preservando branch/conversa quando o
@@ -417,7 +455,7 @@ foi adotada.
   pass ou CI pass) e `tick` processa a fila. Com `auto_merge=false` (default)
   a fila so roda por `enqueue_merge`/`process_merge_queue` explicitos.
 
-**Runner** (`reviewer/`, Node 22 ESM sem dependencias externas, `npm test`):
+**Runner** (`native/src/bin/reviewer.rs`):
 
 - Ambiente: `ORCHESTRATOR_MCP_URL`, `REVIEWER_TOKEN` (obrigatorio, token papel
   `reviewer`; nao aceita fallback para `ORCHESTRATOR_TOKEN`),
@@ -429,7 +467,7 @@ foi adotada.
   `REVIEWER_MAX_ATTEMPTS`, `REVIEWER_LOG_LEVEL`.
 - **Contexto limpo e isolamento**: o processo supervisor guarda o token MCP e
   fala apenas `claim_review`/`review_pr`/`release_review`; para cada tentativa
-  cria um filho novo (sem historico) via `node src/child.js` rebaixado para
+  cria um filho novo (sem historico) via `reviewer infer` rebaixado para
   uid/gid `10001` com `setpriv --clear-groups` e ambiente explicito fechado
   (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`),
   sem herdar token/credenciais. O filho recebe contexto/diff por stdin (com
@@ -451,7 +489,7 @@ foi adotada.
   validacoes/artefatos), JSON invalido -> release pending, max attempts ->
   failed, erro HTTP do proxy, ambiente sanitizado do filho (lista fechada sem
   tokens/segredos), `review_pr` stale, sem tarefa pendente e token invalido.
-- **Compose** `reviewer`: imagem `exodus-infra/reviewer:local` (Node 22 +
+- **Compose** `reviewer`: imagem `exodus-infra/reviewer:local` (Rust +
   util-linux), rootfs read-only, `cap_drop: ALL` + `SETUID`/`SETGID`,
   `init: true`, sem chaves de provider/GitHub/admin, volume `reviewer-work`
   (`/work`, uid/gid `10001`), `REVIEWER_TOKEN` proprio.
@@ -489,7 +527,7 @@ foi adotada.
   ticket, aprovacoes/gate manual, leitura de artefato texto/binario e bloqueio
   de escapes, idempotencia por `request_id`.
 
-**Runner PM** (producao em `native/src/bin/pm.rs`, Rust; suite de compatibilidade Node em `pm/`, referencia fora da imagem):
+**Runner PM** (`native/src/bin/pm.rs`):
 
 - Ambiente: `ORCHESTRATOR_MCP_URL`, `PM_TOKEN` (obrigatorio, papel `pm`; sem
   fallback para `ORCHESTRATOR_TOKEN`), `PM_PROJECT_ID`, `PM_AGENT_ID`,
@@ -531,15 +569,15 @@ foi adotada.
   persistidas sem rechamar o modelo), avanco de cursor, vazamento de segredos
   e token invalido.
 
-**OpenBot** (producao em `native/src/bin/openbot.rs`, Rust; frontend em `openbot/public/` e suite de compatibilidade Node em `openbot/`):
+**OpenBot** (`native/src/bin/openbot.rs`, frontend em `openbot/public/`):
 
 - Container proprio, apenas UI/adaptador mobile do operador; se cair,
   tickets/git/control plane continuam funcionando. Env: `ORCHESTRATOR_MCP_URL`,
   `OWNER_TOKEN` (obrigatorio, papel `owner`), `OPENBOT_PROJECT_ID`,
   `OPENBOT_ACCESS_TOKEN` opcional (somente header `Authorization: Bearer` ou
   `x-openbot-token`; nunca em query string), `OPENBOT_BIND`, `OPENBOT_PORT` (default `8080`), `OPENBOT_LOG_LEVEL`.
-- `src/adapter.js` valida entradas e faz a ponte com a superficie fechada do
-  token owner; `src/server.js` expoe UI mobile (`public/index.html`) e API:
+- O backend Rust valida entradas, restringe as ferramentas do token owner
+  e expoe UI mobile (`public/index.html`) e API:
   `GET /health`, `GET /api/status` (contadores + tickets/PRs),
   `GET/POST /api/chat` (como `owner`, com `request_id`), `GET /api/approvals`,
   `POST /api/approvals/decide` (lote approve/reject + nota),

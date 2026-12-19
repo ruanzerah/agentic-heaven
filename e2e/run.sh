@@ -40,6 +40,13 @@ dc exec -T orchestrator bash -ec '
 '
 check start
 owner=$(role owner owner)
+PM_TOKEN=$(role pm pm-exodus)
+export PM_TOKEN
+OWNER_TOKEN="$owner" dc up -d --wait --no-deps openbot
+check chat
+dc run --rm -T --no-deps -e PM_ONCE=1 pm
+check reply
+dc stop -t 1 openbot
 WORKER1_TOKEN=$(role worker worker-1)
 REVIEWER_TOKEN=$(role reviewer reviewer-1)
 VALIDATOR_TOKEN=$(role validator validator-1)
