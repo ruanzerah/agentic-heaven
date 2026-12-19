@@ -328,6 +328,36 @@ test("control plane indisponivel vira 502 sem derrubar o OpenBot", async () => {
   }
 });
 
+test("OpenBot sobe sem control plane no boot e conecta quando disponivel", async () => {
+  const net = await import("node:net");
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  const openbot = await startOpenBot({
+    mcpUrl: `http://127.0.0.1:${port}/mcp`,
+    token: OWNER_TOKEN,
+  });
+  let mcp;
+  try {
+    const health = await getJson(openbot.baseUrl, "/health");
+    assert.equal(health.status, 200);
+    const ui = await fetch(`${openbot.baseUrl}/`);
+    assert.equal(ui.status, 200);
+    assert.match(await ui.text(), /<html/i);
+    const down = await getJson(openbot.baseUrl, "/api/status");
+    assert.equal(down.status, 502);
+    assert.equal(down.data.error.code, "control_plane_unavailable");
+    mcp = await startMockMcp({ token: OWNER_TOKEN, port });
+    const status = await getJson(openbot.baseUrl, "/api/status");
+    assert.equal(status.status, 200);
+    assert.equal(status.data.counts.tickets, 2);
+  } finally {
+    await openbot.close();
+    if (mcp) await mcp.close();
+  }
+});
+
 test("token owner invalido no control plane vira 401 e nao vaza credencial", async () => {
   const mcp = await startMockMcp({ token: null });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: "token_errado_123" });

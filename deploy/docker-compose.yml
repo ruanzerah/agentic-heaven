@@ -378,7 +378,10 @@ services:
   # dominio; se cair, tickets/git/control plane continuam funcionando.
   openbot:
     build:
-      context: ../openbot
+      context: ../native
+      target: openbot
+      additional_contexts:
+        ui: ../openbot/public
     image: exodus-infra/openbot:local
     restart: unless-stopped
     init: true
@@ -395,7 +398,7 @@ services:
       OPENBOT_BIND: 0.0.0.0
       OPENBOT_PORT: "8080"
       # Opcional: token de acesso da UI/API (o navegador envia Bearer ou
-      # ?token= nas imagens). Vazio desabilita (use apenas em rede confiavel).
+      # X-OpenBot-Token). Vazio desabilita (use apenas em rede confiavel).
       OPENBOT_ACCESS_TOKEN: ${OPENBOT_ACCESS_TOKEN:-}
       OPENBOT_LOG_LEVEL: ${OPENBOT_LOG_LEVEL:-info}
     depends_on:
@@ -406,7 +409,7 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "openbot", "health"]
       interval: 10s
       timeout: 3s
       retries: 5

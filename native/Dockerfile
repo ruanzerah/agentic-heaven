@@ -21,3 +21,9 @@ FROM base AS pm
 RUN install -d -m 0700 /state
 COPY --from=builder /out/pm /usr/local/bin/
 ENTRYPOINT ["pm"]
+
+FROM base AS openbot
+COPY --from=builder /out/openbot /usr/local/bin/
+COPY --from=ui / /app/public/
+USER 10001:10001
+ENTRYPOINT ["openbot"]

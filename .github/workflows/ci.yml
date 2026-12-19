@@ -21,6 +21,7 @@ jobs:
       - run: cargo build --locked --manifest-path native/Cargo.toml
       - run: REVIEWER_BIN="$PWD/native/target/debug/reviewer" npm --prefix reviewer test
       - run: PM_BIN="$PWD/native/target/debug/pm" npm --prefix pm test
+      - run: OPENBOT_BIN="$PWD/native/target/debug/openbot" npm --prefix openbot test
 
   phase-h:
     runs-on: ubuntu-latest

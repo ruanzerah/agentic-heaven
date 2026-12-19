@@ -531,7 +531,7 @@ foi adotada.
   persistidas sem rechamar o modelo), avanco de cursor, vazamento de segredos
   e token invalido.
 
-**OpenBot** (`openbot/`, Node 22 ESM sem dependencias externas, `npm test`):
+**OpenBot** (producao em `native/src/bin/openbot.rs`, Rust; frontend em `openbot/public/` e suite de compatibilidade Node em `openbot/`):
 
 - Container proprio, apenas UI/adaptador mobile do operador; se cair,
   tickets/git/control plane continuam funcionando. Env: `ORCHESTRATOR_MCP_URL`,

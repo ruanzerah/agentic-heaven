@@ -280,7 +280,7 @@ export async function startMockMcp(options = {}) {
     }
     send(toolError("unknown_tool", `ferramenta desconhecida: ${name}`));
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => server.listen(options.port ?? 0, "127.0.0.1", resolve));
   const { port } = server.address();
   return {
     state,
@@ -295,6 +295,22 @@ export async function startMockMcp(options = {}) {
 }
 
 export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessToken, projectId = "exodus" } = {}) {
+  if (process.env.OPENBOT_BIN) {
+    const { spawn } = await import("node:child_process");
+    const { once } = await import("node:events");
+    const child = spawn(process.env.OPENBOT_BIN, [], {
+      env: { ORCHESTRATOR_MCP_URL: mcpUrl, OWNER_TOKEN: token,
+        OPENBOT_BIND: "127.0.0.1", OPENBOT_PORT: "0", OPENBOT_PROJECT_ID: projectId,
+        OPENBOT_ACCESS_TOKEN: accessToken, OPENBOT_INDEX: `${process.cwd()}/public/index.html` },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const exit = once(child, "exit");
+    const baseUrl = await Promise.race([
+      once(child.stdout, "data").then(([data]) => data.toString().trim()),
+      exit.then(() => { throw Error("OpenBot saiu antes de escutar"); }),
+    ]);
+    return { baseUrl, async close() { child.kill(); await exit; } };
+  }
   const { loadConfig } = await import("../src/config.js");
   const { createLogger } = await import("../src/log.js");
   const { McpClient, OwnerMcpClient } = await import("../src/mcp.js");
@@ -313,7 +329,12 @@ export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessT
     timeoutMs: config.mcpTimeoutMs,
   });
   const ownerClient = new OwnerMcpClient({ client: rawClient });
-  await ownerClient.initialize();
+  try {
+    await ownerClient.initialize();
+  } catch {
+    // Control plane indisponivel no boot: o OpenBot segue servindo UI/health
+    // e tenta inicializar de novo na proxima chamada.
+  }
   const adapter = createOpenBotAdapter({
     mcpClient: ownerClient,
     projectId: config.projectId,

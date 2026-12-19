@@ -210,6 +210,14 @@ pub struct Mcp {
 }
 impl Mcp {
     pub async fn new(role: &str, token_key: &str) -> Result<Self> {
+        let m = Self::configured(role, token_key)?;
+        m.handshake().await?;
+        Ok(m)
+    }
+    /// Valida configuracao (projeto, URL e token) sem tocar no control plane.
+    /// Para supervisores que precisam expor UI/health mesmo com o servidor
+    /// temporariamente indisponivel; o handshake fica para `handshake`.
+    pub fn configured(role: &str, token_key: &str) -> Result<Self> {
         let key = if role == "WORKER" {
             "PROJECT_ID".into()
         } else {
@@ -226,16 +234,18 @@ impl Mcp {
                 600000,
             )))
             .build()?;
-        let m = Self {
+        Ok(Self {
             project,
             role: role.into(),
             endpoint: url(&required("ORCHESTRATOR_MCP_URL")?)?,
             token: required(token_key)?,
             client,
-        };
-        m.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":role,"version":"1"},"capabilities":{}})).await?;
-        m.rpc("notifications/initialized", json!({})).await?;
-        Ok(m)
+        })
+    }
+    pub async fn handshake(&self) -> Result<(), Failure> {
+        self.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":self.role,"version":"1"},"capabilities":{}})).await?;
+        self.rpc("notifications/initialized", json!({})).await?;
+        Ok(())
     }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, Failure> {
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
