@@ -1,0 +1,948 @@
+use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::util::random_hex;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Fixture {
+    service: OrchestratorService,
+    tmp: PathBuf,
+    db_path: String,
+    admin: AuthContext,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.tmp);
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = std::env::temp_dir().join(format!(
+            "orch-phase-f-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("orchestrator.db").to_string_lossy().to_string();
+        let service = OrchestratorService::new(&db_path).unwrap();
+        let admin_token = service.issue_admin_token().unwrap();
+        let admin = service.authenticate(Some(&admin_token)).unwrap();
+        Self {
+            service,
+            tmp,
+            db_path,
+            admin,
+        }
+    }
+
+    fn register_project(&self, project_id: &str, extra: Value) -> Value {
+        let repo = self.tmp.join(project_id);
+        fs::create_dir_all(&repo).unwrap();
+        let mut args = json!({
+            "project_id": project_id,
+            "repo_path": repo.to_string_lossy(),
+            "ci_config": {"cmd": "true"},
+            "smoke_test_cmd": "true",
+            "required_approvals": 1
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        self.service
+            .call_tool(&self.admin, "register_project", &args)
+            .expect("register_project")
+    }
+
+    fn token(&self, project_id: &str, worker_id: &str, agent_id: &str, role: &str) -> AuthContext {
+        let token = self
+            .service
+            .issue_worker_token(project_id, worker_id, agent_id, role, "")
+            .expect("issue token");
+        self.service.authenticate(Some(&token)).expect("auth")
+    }
+
+    fn ticket(&self, project_id: &str, title: &str, extra: Value) -> Value {
+        let mut payload = json!({
+            "type": "feature",
+            "title": title,
+            "description": "desc",
+            "acceptance_criteria": ["funciona"],
+            "depends_on": [],
+            "status": "ready"
+        });
+        if let Some(extra) = extra.as_object() {
+            for (k, v) in extra {
+                payload[k] = v.clone();
+            }
+        }
+        self.service
+            .call_tool(
+                &self.admin,
+                "create_ticket",
+                &json!({"project_id": project_id, "payload": payload}),
+            )
+            .expect("create_ticket")
+    }
+
+    fn raw_conn(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.db_path).unwrap()
+    }
+}
+
+fn open_pr(
+    f: &Fixture,
+    ctx: &AuthContext,
+    project_id: &str,
+    ticket_id: &str,
+    branch: &str,
+) -> Value {
+    f.service
+        .call_tool(
+            ctx,
+            "open_pr",
+            &json!({
+                "project_id": project_id,
+                "ticket_id": ticket_id,
+                "branch": branch,
+                "title": format!("PR {ticket_id}"),
+                "description": "desc"
+            }),
+        )
+        .expect("open_pr")
+}
+
+fn git_in(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {:?} falhou: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_project(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    git_in(repo, &["init", "-b", "main"]);
+    git_in(repo, &["config", "user.name", "Test"]);
+    git_in(repo, &["config", "user.email", "test@localhost"]);
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "init"]);
+}
+
+fn make_branch(repo: &Path, branch: &str, file: &str, content: &str) -> String {
+    git_in(repo, &["checkout", "main"]);
+    git_in(repo, &["checkout", "-b", branch]);
+    fs::write(repo.join(file), content).unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", branch]);
+    let sha = git_in(repo, &["rev-parse", "HEAD"]);
+    git_in(repo, &["checkout", "main"]);
+    sha
+}
+
+fn prepare_pr_with_review(
+    f: &Fixture,
+    worker: &AuthContext,
+    reviewer: &AuthContext,
+    project_id: &str,
+    ticket: &Value,
+    branch: &str,
+    sha: &str,
+) -> String {
+    f.service
+        .call_tool(
+            worker,
+            "claim_ticket",
+            &json!({"project_id": project_id, "ticket_id": ticket["ticket_id"]}),
+        )
+        .expect("claim");
+    let pr = open_pr(
+        f,
+        worker,
+        project_id,
+        ticket["ticket_id"].as_str().unwrap(),
+        branch,
+    );
+    let pr_id = pr["pr_id"].as_str().unwrap().to_string();
+    let push = f
+        .service
+        .push_observed(&f.admin, project_id, &pr_id, sha, "diff", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            project_id,
+            push["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    let reviewer_id = reviewer.agent_id.clone();
+    f.service
+        .call_tool(
+            reviewer,
+            "review_pr",
+            &json!({
+                "project_id": project_id,
+                "pr_id": pr_id,
+                "reviewer_id": reviewer_id,
+                "decision": "approve",
+                "comments": []
+            }),
+        )
+        .expect("review approve");
+    pr_id
+}
+
+#[test]
+fn review_queue_claim_complete_resume_model_decision_and_staleness() {
+    let f = Fixture::new();
+    f.register_project(
+        "proj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("proj", "r-1", "agent-rev", "reviewer");
+    let reviewer2 = f.token("proj", "r-2", "agent-rev2", "reviewer");
+    let worker_self = f.token("proj", "w-2", "agent-self", "worker");
+    let reviewer_self = f.token("proj", "r-3", "agent-self", "reviewer");
+
+    let t1 = f.ticket("proj", "primeiro", json!({}));
+    f.service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": t1["ticket_id"]}),
+        )
+        .unwrap();
+    let pr1 = open_pr(
+        &f,
+        &worker,
+        "proj",
+        t1["ticket_id"].as_str().unwrap(),
+        "feat/t1",
+    );
+    let pr1_id = pr1["pr_id"].as_str().unwrap().to_string();
+    // Branch inexistente: head_sha pending -> sem tarefa de revisao ainda.
+    let none = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_review_tasks",
+            &json!({"project_id": "proj", "status": "pending"}),
+        )
+        .unwrap();
+    assert_eq!(none.as_array().unwrap().len(), 0);
+
+    let push1 = f
+        .service
+        .push_observed(&f.admin, "proj", &pr1_id, "sha1", "diff1", false)
+        .unwrap();
+    assert_eq!(push1["review_task"]["status"], "pending");
+    assert_eq!(push1["review_task"]["head_sha"], "sha1");
+    let task1_id = push1["review_task"]["review_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(task1_id, "RT-0001");
+
+    // Worker nao pode reivindicar revisao.
+    let err = f
+        .service
+        .call_tool(&worker, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+
+    let claim = f
+        .service
+        .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(claim["claimed"], true);
+    assert_eq!(claim["resumed"], false);
+    assert_eq!(claim["task"]["review_task_id"], task1_id);
+    assert_eq!(claim["task"]["status"], "claimed");
+    assert_eq!(claim["task"]["attempt"], 1);
+    assert_eq!(claim["task"]["claimed_by"], "agent-rev");
+    assert_eq!(claim["head_sha"], "sha1");
+    assert_eq!(claim["diff"], "diff1");
+    assert_eq!(claim["ticket"]["ticket_id"], t1["ticket_id"]);
+    assert!(claim["pr"]["pr_id"].as_str().is_some());
+    assert!(claim["model_decision"]["decision_id"].as_i64().is_some());
+    assert_eq!(claim["model_decision"]["role"], "reviewer");
+    assert_eq!(claim["model_decision"]["model_alias"], "reviewer");
+    assert_eq!(claim["model_decision"]["effort"], "high");
+    assert!(claim["validations"].is_array());
+    assert!(claim["artifacts"].is_array());
+    assert!(claim["task"]["run_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("RUN-"));
+
+    // Retomada idempotente pelo mesmo reviewer; outro reviewer nao rouba.
+    let resumed = f
+        .service
+        .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(resumed["claimed"], true);
+    assert_eq!(resumed["resumed"], true);
+    assert_eq!(resumed["task"]["review_task_id"], task1_id);
+    let other = f
+        .service
+        .call_tool(&reviewer2, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(other["claimed"], false);
+
+    // PR cujo autor e o proprio reviewer nao e elegivel para ele.
+    let t_self = f.ticket("proj", "self", json!({}));
+    f.service
+        .call_tool(
+            &worker_self,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": t_self["ticket_id"]}),
+        )
+        .unwrap();
+    let pr_self = open_pr(
+        &f,
+        &worker_self,
+        "proj",
+        t_self["ticket_id"].as_str().unwrap(),
+        "feat/self",
+    );
+    let pr_self_id = pr_self["pr_id"].as_str().unwrap().to_string();
+    let push_self = f
+        .service
+        .push_observed(
+            &f.admin,
+            "proj",
+            &pr_self_id,
+            "sha-self",
+            "diff-self",
+            false,
+        )
+        .unwrap();
+    let task_self_id = push_self["review_task"]["review_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let self_claim = f
+        .service
+        .call_tool(
+            &reviewer_self,
+            "claim_review",
+            &json!({"project_id": "proj"}),
+        )
+        .unwrap();
+    assert_eq!(self_claim["claimed"], false);
+    let err = f
+        .service
+        .call_tool(
+            &reviewer_self,
+            "claim_review",
+            &json!({"project_id": "proj", "review_task_id": task_self_id}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+    let err = f
+        .service
+        .call_tool(
+            &reviewer_self,
+            "review_pr",
+            &json!({
+                "project_id": "proj", "pr_id": pr_self_id,
+                "reviewer_id": "agent-self", "decision": "approve", "comments": []
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+
+    // Reviewer2 reivindica a task do PR self; reviewer original nao pode
+    // concluir a task alheia.
+    let claim2 = f
+        .service
+        .call_tool(&reviewer2, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(claim2["claimed"], true);
+    assert_eq!(claim2["task"]["review_task_id"], task_self_id);
+    let err = f
+        .service
+        .call_tool(
+            &reviewer,
+            "review_pr",
+            &json!({
+                "project_id": "proj", "pr_id": pr_self_id,
+                "reviewer_id": "agent-rev", "decision": "approve", "comments": [],
+                "review_task_id": task_self_id
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+
+    // Completa a task1 via review_pr com review_task_id.
+    let review = f
+        .service
+        .call_tool(
+            &reviewer,
+            "review_pr",
+            &json!({
+                "project_id": "proj", "pr_id": pr1_id,
+                "reviewer_id": "agent-rev", "decision": "approve", "comments": [],
+                "review_task_id": task1_id
+            }),
+        )
+        .unwrap();
+    assert_eq!(review["decision"], "approve");
+    let tasks = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_review_tasks",
+            &json!({"project_id": "proj", "pr_id": pr1_id, "status": "completed"}),
+        )
+        .unwrap();
+    let tasks = tasks.as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["review_task_id"], task1_id);
+    assert_eq!(
+        tasks[0]["completed_review_id"].as_i64(),
+        review["review_id"].as_i64()
+    );
+    let runs = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_agent_runs",
+            &json!({"project_id": "proj", "ticket_id": t1["ticket_id"]}),
+        )
+        .unwrap();
+    assert!(runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["role"] == "reviewer" && r["status"] == "completed"));
+
+    // Novo push invalida tarefas pendentes/reivindicadas e cria nova tarefa.
+    let push2 = f
+        .service
+        .push_observed(&f.admin, "proj", &pr1_id, "sha2", "diff2", false)
+        .unwrap();
+    let task2_id = push2["review_task"]["review_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(task2_id, "RT-0003");
+    let claim3 = f
+        .service
+        .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(claim3["task"]["review_task_id"], task2_id);
+    assert_eq!(claim3["resumed"], false);
+
+    let push3 = f
+        .service
+        .push_observed(&f.admin, "proj", &pr1_id, "sha3", "diff3", false)
+        .unwrap();
+    let tasks_stale = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_review_tasks",
+            &json!({"project_id": "proj", "pr_id": pr1_id, "status": "stale"}),
+        )
+        .unwrap();
+    assert_eq!(tasks_stale.as_array().unwrap().len(), 1);
+    assert_eq!(tasks_stale[0]["review_task_id"], task2_id);
+    let err = f
+        .service
+        .call_tool(
+            &reviewer,
+            "claim_review",
+            &json!({"project_id": "proj", "review_task_id": task2_id}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "stale");
+    let err = f
+        .service
+        .call_tool(
+            &reviewer,
+            "review_pr",
+            &json!({
+                "project_id": "proj", "pr_id": pr1_id,
+                "reviewer_id": "agent-rev", "decision": "approve", "comments": [],
+                "review_task_id": task2_id
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "stale");
+    let task3_id = push3["review_task"]["review_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // release pending -> reivindicavel de novo, com novo attempt/decisao.
+    let claim4 = f
+        .service
+        .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(claim4["task"]["review_task_id"], task3_id);
+    assert_eq!(claim4["task"]["attempt"], 1);
+    let released = f
+        .service
+        .call_tool(
+            &reviewer,
+            "release_review",
+            &json!({
+                "project_id": "proj", "review_task_id": task3_id,
+                "status": "pending", "reason": "retry"
+            }),
+        )
+        .unwrap();
+    assert_eq!(released["status"], "pending");
+    assert_eq!(released["claimed_by"], "");
+    let claim5 = f
+        .service
+        .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(claim5["task"]["review_task_id"], task3_id);
+    assert_eq!(claim5["task"]["attempt"], 2);
+    assert_eq!(claim5["model_decision"]["model_alias"], "reviewer-deep");
+    assert_eq!(claim5["model_decision"]["effort"], "high");
+
+    // Decisoes de modelo do reviewer registradas.
+    let decisions = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_decisions",
+            &json!({"project_id": "proj", "role": "reviewer"}),
+        )
+        .unwrap();
+    let decisions = decisions.as_array().unwrap();
+    assert!(decisions.len() >= 3);
+    assert!(decisions
+        .iter()
+        .all(|d| d["role"] == "reviewer" && d["effort"] == "high"));
+    // Falha explicita encerra a task como failed.
+    let failed = f
+        .service
+        .call_tool(
+            &reviewer,
+            "release_review",
+            &json!({
+                "project_id": "proj", "review_task_id": task3_id,
+                "status": "failed", "reason": "model-error"
+            }),
+        )
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+}
+
+#[test]
+fn merge_queue_default_off_manual_sequential_merge() {
+    let f = Fixture::new();
+    let project = f.register_project(
+        "gitproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    assert_eq!(project["auto_merge"], false);
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "dois\n");
+
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t1 = f.ticket("gitproj", "um", json!({}));
+    let t2 = f.ticket("gitproj", "dois", json!({}));
+    let pr1_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha1);
+    let pr2_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t2, "feat/t2", &sha2);
+
+    // Sem auto_merge nao ha entrada automatica; estado explicito permanece.
+    let queue = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(queue.as_array().unwrap().len(), 0);
+
+    // Worker nao enfileira/processa.
+    let err = f
+        .service
+        .call_tool(
+            &worker,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr1_id}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+    let err = f
+        .service
+        .call_tool(
+            &worker,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+
+    let e1 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr1_id}),
+        )
+        .unwrap();
+    assert_eq!(e1["created"], true);
+    assert_eq!(e1["entry"]["status"], "queued");
+    assert_eq!(e1["entry"]["head_sha"], sha1);
+    assert_eq!(e1["entry"]["queue_id"], 1);
+    let dup = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr1_id}),
+        )
+        .unwrap();
+    assert_eq!(dup["created"], false);
+    assert_eq!(dup["existing"], true);
+    assert_eq!(dup["entry"]["queue_id"], 1);
+    let e2 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "enqueue_merge",
+            &json!({"project_id": "gitproj", "pr_id": pr2_id}),
+        )
+        .unwrap();
+    assert_eq!(e2["entry"]["queue_id"], 2);
+
+    let processed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    let actions = processed["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["queue_id"], 1);
+    assert_eq!(actions[0]["status"], "merged");
+    assert_eq!(actions[1]["queue_id"], 2);
+    assert_eq!(actions[1]["status"], "merged");
+    let queue = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    let queue = queue.as_array().unwrap();
+    assert_eq!(queue.len(), 2);
+    assert!(queue.iter().all(|e| e["status"] == "merged"));
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "dois\n");
+    let tickets = f
+        .service
+        .call_tool(
+            &f.admin,
+            "get_tickets",
+            &json!({"project_id": "gitproj", "filter": {"id": t1["ticket_id"]}}),
+        )
+        .unwrap();
+    assert_eq!(tickets[0]["status"], "done");
+}
+
+#[test]
+fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
+    let f = Fixture::new();
+    let project = f.register_project(
+        "gitproj",
+        json!({
+            "ticket_ready_mode": "auto",
+            "human_approval_required": false,
+            "auto_merge": true
+        }),
+    );
+    assert_eq!(project["auto_merge"], true);
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "dois\n");
+    let sha3 = make_branch(&repo, "feat/t3", "c.txt", "tres\n");
+    let sha4 = make_branch(&repo, "feat/t4", "d.txt", "quatro\n");
+
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+
+    // PR1: auto-enqueue no review approve e auto-process no tick.
+    let t1 = f.ticket("gitproj", "um", json!({}));
+    f.service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "gitproj", "ticket_id": t1["ticket_id"]}),
+        )
+        .unwrap();
+    let pr1 = open_pr(
+        &f,
+        &worker,
+        "gitproj",
+        t1["ticket_id"].as_str().unwrap(),
+        "feat/t1",
+    );
+    let pr1_id = pr1["pr_id"].as_str().unwrap().to_string();
+    let push = f
+        .service
+        .push_observed(&f.admin, "gitproj", &pr1_id, &sha1, "diff", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            "gitproj",
+            push["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    let review = f
+        .service
+        .call_tool(
+            &reviewer,
+            "review_pr",
+            &json!({
+                "project_id": "gitproj", "pr_id": pr1_id,
+                "reviewer_id": "agent-rev", "decision": "approve", "comments": []
+            }),
+        )
+        .unwrap();
+    assert_eq!(review["merge_queue"]["status"], "queued");
+    assert_eq!(review["merge_queue"]["head_sha"], sha1);
+    let tick = f.service.tick(&f.admin, "gitproj", Some(30)).unwrap();
+    assert!(tick["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["action"] == "merge_queue" && a["status"] == "merged"));
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+
+    // PR2: enfileirada automaticamente, push novo torna entrada stale.
+    let t2 = f.ticket("gitproj", "dois", json!({}));
+    f.service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "gitproj", "ticket_id": t2["ticket_id"]}),
+        )
+        .unwrap();
+    let pr2 = open_pr(
+        &f,
+        &worker,
+        "gitproj",
+        t2["ticket_id"].as_str().unwrap(),
+        "feat/t2",
+    );
+    let pr2_id = pr2["pr_id"].as_str().unwrap().to_string();
+    let push2 = f
+        .service
+        .push_observed(&f.admin, "gitproj", &pr2_id, &sha2, "diff", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            "gitproj",
+            push2["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    let review2 = f
+        .service
+        .call_tool(
+            &reviewer,
+            "review_pr",
+            &json!({
+                "project_id": "gitproj", "pr_id": pr2_id,
+                "reviewer_id": "agent-rev", "decision": "approve", "comments": []
+            }),
+        )
+        .unwrap();
+    assert_eq!(review2["merge_queue"]["status"], "queued");
+    f.service
+        .push_observed(&f.admin, "gitproj", &pr2_id, &sha4, "diff-new", false)
+        .unwrap();
+    let queue2 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj", "pr_id": pr2_id}),
+        )
+        .unwrap();
+    assert_eq!(queue2[0]["status"], "stale");
+    assert_eq!(queue2[0]["reason"], "head_changed");
+
+    // PR3 enfileirada mas com gate quebrado (CI alterada) -> blocked, e a
+    // PR4 seguinte continua sendo processada e mergeada.
+    let t3 = f.ticket("gitproj", "tres", json!({}));
+    let t4 = f.ticket("gitproj", "quatro", json!({}));
+    let pr3_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t3, "feat/t3", &sha3);
+    let pr4_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t4, "feat/t4", &sha4);
+    let queue3 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj", "pr_id": pr3_id}),
+        )
+        .unwrap();
+    assert_eq!(queue3[0]["status"], "queued");
+    let queue4 = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj", "pr_id": pr4_id}),
+        )
+        .unwrap();
+    assert_eq!(queue4[0]["status"], "queued");
+    {
+        let conn = f.raw_conn();
+        conn.execute(
+            "UPDATE prs SET ci_status = 'fail' WHERE project_id = 'gitproj' AND pr_id = ?1",
+            rusqlite::params![pr3_id],
+        )
+        .unwrap();
+    }
+    let processed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    let actions = processed["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["pr_id"], pr3_id);
+    assert_eq!(actions[0]["status"], "blocked");
+    assert_eq!(actions[0]["reason"], "ci_pending");
+    assert_eq!(actions[1]["pr_id"], pr4_id);
+    assert_eq!(actions[1]["status"], "merged");
+    assert_eq!(fs::read_to_string(repo.join("c.txt")).is_err(), true);
+    assert_eq!(fs::read_to_string(repo.join("d.txt")).unwrap(), "quatro\n");
+}
+
+#[test]
+fn auto_merge_enqueues_after_human_approval_and_validation() {
+    let f = Fixture::new();
+    f.register_project(
+        "gitproj",
+        json!({
+            "ticket_ready_mode": "auto",
+            "human_approval_required": true,
+            "validation_config": {"required": true, "phases": [{"name": "build", "kind": "build", "cmd": "true"}]},
+            "auto_merge": true
+        }),
+    );
+    let repo = f.tmp.join("gitproj");
+    init_git_project(&repo);
+    let sha = make_branch(&repo, "feat/v1", "v.txt", "v\n");
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let t = f.ticket("gitproj", "validado", json!({}));
+    let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t, "feat/v1", &sha);
+
+    // Review aprovada, mas gate humano/validacao pendentes: sem entrada ainda.
+    let queue = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(queue.as_array().unwrap().len(), 0);
+
+    let ap = f
+        .service
+        .call_tool(
+            &f.admin,
+            "request_approval",
+            &json!({"project_id": "gitproj", "pr_id": pr_id}),
+        )
+        .unwrap();
+    let ap_id = ap["approval_id"].as_str().unwrap().to_string();
+    let batch = f
+        .service
+        .call_tool(
+            &f.admin,
+            "decide_approval",
+            &json!({
+                "project_id": "gitproj", "approval_ids": [ap_id],
+                "decision": "approve"
+            }),
+        )
+        .unwrap();
+    // Validacao obrigatoria ainda ausente -> ainda nao enfileira.
+    assert!(batch["results"][0].get("merge_queue").is_none());
+
+    let val = f
+        .service
+        .call_tool(
+            &f.admin,
+            "request_validation",
+            &json!({"project_id": "gitproj", "pr_id": pr_id}),
+        )
+        .unwrap();
+    let val_id = val["validation_id"].as_str().unwrap().to_string();
+    let validator = f.token("gitproj", "val-1", "agent-val", "validator");
+    let claim = f
+        .service
+        .call_tool(
+            &validator,
+            "claim_validation",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(claim["validation"]["validation_id"], val_id);
+    // Ainda pending/running: gate bloqueia enfileiramento.
+    let record = f
+        .service
+        .call_tool(
+            &validator,
+            "record_validation",
+            &json!({
+                "project_id": "gitproj", "validation_id": val_id,
+                "status": "pass", "phases": [], "summary": "ok"
+            }),
+        )
+        .unwrap();
+    assert_eq!(record["status"], "pass");
+    assert_eq!(record["merge_queue"]["status"], "queued");
+    let processed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "process_merge_queue",
+            &json!({"project_id": "gitproj"}),
+        )
+        .unwrap();
+    assert_eq!(processed["actions"][0]["status"], "merged");
+}

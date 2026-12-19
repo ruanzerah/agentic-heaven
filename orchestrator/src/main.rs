@@ -13,7 +13,9 @@ use std::time::Duration;
 
 const USAGE: &str = "uso: orchestrator [--db PATH] <comando> [opcoes]\n\
 Comandos: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
-          call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |\n\
+          call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |
+          request-review | claim-review | release-review | list-review-tasks |
+          enqueue-merge | list-merge-queue | process-merge-queue |\n\
           smoke-run | standup | next-ready | sync-repo |\n\
           github-sync-pr | github-pr-status | run-ci |\n\
           list-audit | list-reviews | cleanup [--apply] [--repo-root DIR] ...";
@@ -573,17 +575,122 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 .unwrap_or_else(|| "[]".into());
             let comments: Value = serde_json::from_str(&comments_raw)
                 .map_err(|e| usage_err(format!("comments invalido: {e}")))?;
+            let mut payload = json!({
+                "project_id": project_id,
+                "pr_id": pr_id,
+                "reviewer_id": reviewer_id,
+                "decision": decision,
+                "comments": comments,
+            });
+            if let Some(task_id) = opts.get("review-task-id") {
+                payload["review_task_id"] = json!(task_id);
+            }
+            service.call_tool(&ctx, "review_pr", &payload)
+        }
+        "request-review" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let pr_id = req(&opts, "pr-id")?;
             service.call_tool(
                 &ctx,
-                "review_pr",
-                &json!({
-                    "project_id": project_id,
-                    "pr_id": pr_id,
-                    "reviewer_id": reviewer_id,
-                    "decision": decision,
-                    "comments": comments,
-                }),
+                "request_review",
+                &json!({"project_id": project_id, "pr_id": pr_id}),
             )
+        }
+        "claim-review" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let mut payload = json!({"project_id": project_id});
+            for key in ["review-task-id", "lease-seconds"] {
+                if let Some(value) = opts.get(key) {
+                    let snake = key.replace('-', "_");
+                    if snake == "lease_seconds" {
+                        let parsed = value
+                            .parse::<u64>()
+                            .map_err(|_| usage_err("--lease-seconds invalido"))?;
+                        payload[snake] = json!(parsed);
+                    } else {
+                        payload[snake] = json!(value);
+                    }
+                }
+            }
+            service.call_tool(&ctx, "claim_review", &payload)
+        }
+        "release-review" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let review_task_id = req(&opts, "review-task-id")?;
+            let status = opts
+                .get("status")
+                .cloned()
+                .unwrap_or_else(|| "pending".into());
+            let mut payload = json!({
+                "project_id": project_id,
+                "review_task_id": review_task_id,
+                "status": status,
+            });
+            if let Some(reason) = opts.get("reason") {
+                payload["reason"] = json!(reason);
+            }
+            service.call_tool(&ctx, "release_review", &payload)
+        }
+        "list-review-tasks" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let mut payload = json!({"project_id": project_id});
+            for key in ["pr-id", "status"] {
+                if let Some(value) = opts.get(key) {
+                    payload[key.replace('-', "_")] = json!(value);
+                }
+            }
+            service.call_tool(&ctx, "list_review_tasks", &payload)
+        }
+        "enqueue-merge" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let pr_id = req(&opts, "pr-id")?;
+            service.call_tool(
+                &ctx,
+                "enqueue_merge",
+                &json!({"project_id": project_id, "pr_id": pr_id}),
+            )
+        }
+        "list-merge-queue" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let mut payload = json!({"project_id": project_id});
+            for key in ["pr-id", "status"] {
+                if let Some(value) = opts.get(key) {
+                    payload[key.replace('-', "_")] = json!(value);
+                }
+            }
+            service.call_tool(&ctx, "list_merge_queue", &payload)
+        }
+        "process-merge-queue" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let mut payload = json!({"project_id": project_id});
+            if let Some(limit) = opts.get("limit") {
+                let parsed = limit
+                    .parse::<u64>()
+                    .map_err(|_| usage_err("--limit invalido"))?;
+                payload["limit"] = json!(parsed);
+            }
+            service.call_tool(&ctx, "process_merge_queue", &payload)
         }
         "tick" => {
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;

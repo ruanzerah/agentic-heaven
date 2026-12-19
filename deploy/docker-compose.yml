@@ -210,6 +210,48 @@ services:
     tmpfs:
       - /tmp:size=512m,mode=1777
 
+  # Reviewer independente (Fase F). Token proprio escopado ao projeto
+  # (REVIEWER_TOKEN, papel reviewer); sem chaves de provider, token admin ou
+  # token GitHub App. Supervisor root read-only (apenas SETUID/SETGID) segura
+  # o token e fala MCP (claim_review/review_pr/release_review); o filho que
+  # chama o model-proxy roda como uid/gid 10001 via setpriv --clear-groups com
+  # ambiente sanitizado (sem token/credenciais). Recebe diff/contexto via MCP;
+  # nao monta o workspace nem o repo de trabalho.
+  reviewer:
+    build:
+      context: ../reviewer
+    image: exodus-infra/reviewer:local
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    environment:
+      ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
+      REVIEWER_TOKEN: ${REVIEWER_TOKEN:-}
+      REVIEWER_PROJECT_ID: ${REVIEWER_PROJECT_ID:-exodus}
+      REVIEWER_AGENT_ID: ${REVIEWER_AGENT_ID:-reviewer-1}
+      MODEL_PROXY_URL: http://model-proxy:4000/v1
+      REVIEWER_WORK_DIR: /work
+      REVIEWER_LOG_LEVEL: ${REVIEWER_LOG_LEVEL:-info}
+      REVIEWER_CHILD_UID: "10001"
+      REVIEWER_CHILD_GID: "10001"
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+      model-proxy:
+        condition: service_healthy
+    volumes:
+      - reviewer-work:/work
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
 volumes:
   orchestrator-data:
   orchestrator-workspace:
@@ -217,3 +259,4 @@ volumes:
   worker-1-data:
   validator-work:
   validator-artifacts:
+  reviewer-work:

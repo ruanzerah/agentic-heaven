@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS projects (
   github_repo TEXT NOT NULL DEFAULT '',
   model_policy_json TEXT NOT NULL DEFAULT '{}',
   validation_config_json TEXT NOT NULL DEFAULT '{}',
+  auto_merge INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge IN (0,1)),
   round INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL,
@@ -280,3 +281,47 @@ CREATE TABLE IF NOT EXISTS claim_requests (
   PRIMARY KEY (project_id, claim_key),
   FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
+
+-- Fase F: fila de revisao (reviewer com contexto limpo) e merge queue sequencial.
+CREATE TABLE IF NOT EXISTS review_tasks (
+  project_id TEXT NOT NULL,
+  review_task_id TEXT NOT NULL,
+  pr_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','claimed','completed','failed','stale')),
+  attempt INTEGER NOT NULL DEFAULT 0,
+  claimed_by TEXT NOT NULL DEFAULT '',
+  claimed_at TEXT,
+  lease_expires_at TEXT,
+  model_decision_json TEXT NOT NULL DEFAULT '{}',
+  run_id TEXT NOT NULL DEFAULT '',
+  completed_review_id INTEGER,
+  result_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, review_task_id),
+  FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  project_id TEXT NOT NULL,
+  queue_id INTEGER NOT NULL,
+  pr_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued','processing','merged','blocked','stale','cancelled')),
+  reason TEXT NOT NULL DEFAULT '',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  enqueued_by TEXT NOT NULL DEFAULT '',
+  queued_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  PRIMARY KEY (project_id, queue_id),
+  FOREIGN KEY (project_id, pr_id) REFERENCES prs(project_id, pr_id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_tasks_pr ON review_tasks(project_id, pr_id, head_sha, status);
+CREATE INDEX IF NOT EXISTS idx_merge_queue_status ON merge_queue(project_id, status, queue_id);

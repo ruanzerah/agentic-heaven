@@ -4,7 +4,7 @@ pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
 pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 30] = [
+pub const TOOL_NAMES: [&str; 37] = [
     "register_project",
     "list_projects",
     "update_project",
@@ -35,6 +35,13 @@ pub const TOOL_NAMES: [&str; 30] = [
     "record_decision",
     "list_decisions",
     "select_model",
+    "request_review",
+    "claim_review",
+    "release_review",
+    "list_review_tasks",
+    "enqueue_merge",
+    "list_merge_queue",
+    "process_merge_queue",
 ];
 
 /// Ferramentas extras de leitura do repo, expostas apenas para o papel `pm`
@@ -77,6 +84,13 @@ pub fn tool_description(name: &str) -> &'static str {
         "record_decision" => "Registra decisao determinista de modelo/effort (admin).",
         "list_decisions" => "Lista decisoes de modelo registradas no projeto.",
         "select_model" => "Executa o rule engine deterministico (alias/effort) e registra a decisao (admin/operador ou papel para o proprio papel).",
+        "request_review" => "Enfileira tarefa de revisao para o head_sha atual de uma PR aberta (admin); idempotente enquanto pendente.",
+        "claim_review" => "Reviewer reivindica atomicamente a proxima tarefa de revisao (ou retoma a propria) com decisao de modelo registrada e contexto completo.",
+        "release_review" => "Reviewer devolve a tarefa reivindicada para a fila (pending) ou a encerra como failed (reviewer/admin).",
+        "list_review_tasks" => "Lista tarefas da fila de revisao do projeto com filtros pr_id/status.",
+        "enqueue_merge" => "Enfileira PR aprovada para a merge queue sequencial somente se o merge gate atual passar (admin).",
+        "list_merge_queue" => "Lista a merge queue do projeto com filtros status/pr_id.",
+        "process_merge_queue" => "Processa a merge queue sequencialmente revalidando gate/head/head_sha de cada entrada (admin).",
         "list_files" => "PM (read-only): lista arquivos do repo do projeto.",
         "read_file" => "PM (read-only): le um arquivo do repo do projeto.",
         "search_code" => "PM (read-only): busca texto no repo do projeto.",
@@ -188,7 +202,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "human_approval_required": {"type": "boolean"},
                 "github_repo": {"type": "string", "maxLength": 200},
                 "model_policy": model_policy_schema(),
-                "validation_config": validation_config_schema()
+                "validation_config": validation_config_schema(),
+                "auto_merge": {"type": "boolean"}
             }
         }),
         "list_projects" => json!({
@@ -209,7 +224,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "human_approval_required": {"type": "boolean"},
                 "github_repo": {"type": "string", "maxLength": 200},
                 "model_policy": model_policy_schema(),
-                "validation_config": validation_config_schema()
+                "validation_config": validation_config_schema(),
+                "auto_merge": {"type": "boolean"}
             }
         }),
         "create_ticket" => json!({
@@ -337,6 +353,7 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "pr_id": {"type": "string"},
                 "reviewer_id": {"type": "string"},
                 "decision": {"enum": ["approve", "request_changes"]},
+                "review_task_id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "comments": {
                     "type": "array",
                     "items": {
@@ -608,6 +625,74 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 },
                 "visual_validation": {"type": "boolean"},
                 "manual_override": {"type": "string", "minLength": 1, "maxLength": 160}
+            }
+        }),
+        "request_review" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        }),
+        "claim_review" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "review_task_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600}
+            }
+        }),
+        "release_review" => json!({
+            "type": "object",
+            "required": ["project_id", "review_task_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "review_task_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "status": {"enum": ["pending", "failed"]},
+                "reason": {"type": "string", "maxLength": 2000}
+            }
+        }),
+        "list_review_tasks" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "status": {"enum": ["pending", "claimed", "completed", "failed", "stale"]}
+            }
+        }),
+        "enqueue_merge" => json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        }),
+        "list_merge_queue" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "status": {"enum": ["queued", "processing", "merged", "blocked", "stale", "cancelled"]}
+            }
+        }),
+        "process_merge_queue" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
             }
         }),
         _ => return None,

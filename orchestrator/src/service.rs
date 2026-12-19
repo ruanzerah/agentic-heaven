@@ -74,6 +74,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
         "github_repo": row.get::<_, String>("github_repo")?,
         "model_policy": loads(&model_policy_json, json!({})),
         "validation_config": loads(&validation_config_json, json!({})),
+        "auto_merge": row.get::<_, i64>("auto_merge")? != 0,
         "round": row.get::<_, i64>("round")?,
         "status": row.get::<_, String>("status")?,
         "created_at": row.get::<_, String>("created_at")?,
@@ -140,6 +141,47 @@ fn row_to_review(row: &Row<'_>) -> rusqlite::Result<Value> {
         "comments": loads(&comments_json, json!([])),
         "valid": row.get::<_, i64>("valid")? != 0,
         "created_at": row.get::<_, String>("created_at")?,
+    }))
+}
+
+fn row_to_review_task(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let decision_json: String = row.get("model_decision_json")?;
+    let result_json: String = row.get("result_json")?;
+    Ok(json!({
+        "project_id": row.get::<_, String>("project_id")?,
+        "review_task_id": row.get::<_, String>("review_task_id")?,
+        "pr_id": row.get::<_, String>("pr_id")?,
+        "ticket_id": row.get::<_, String>("ticket_id")?,
+        "head_sha": row.get::<_, String>("head_sha")?,
+        "status": row.get::<_, String>("status")?,
+        "attempt": row.get::<_, i64>("attempt")?,
+        "claimed_by": row.get::<_, String>("claimed_by")?,
+        "claimed_at": row.get::<_, Option<String>>("claimed_at")?,
+        "lease_expires_at": row.get::<_, Option<String>>("lease_expires_at")?,
+        "model_decision": loads(&decision_json, json!({})),
+        "run_id": row.get::<_, String>("run_id")?,
+        "completed_review_id": row.get::<_, Option<i64>>("completed_review_id")?,
+        "result": loads(&result_json, json!({})),
+        "created_at": row.get::<_, String>("created_at")?,
+        "updated_at": row.get::<_, String>("updated_at")?,
+    }))
+}
+
+fn row_to_merge_queue(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let result_json: String = row.get("result_json")?;
+    Ok(json!({
+        "project_id": row.get::<_, String>("project_id")?,
+        "queue_id": row.get::<_, i64>("queue_id")?,
+        "pr_id": row.get::<_, String>("pr_id")?,
+        "ticket_id": row.get::<_, String>("ticket_id")?,
+        "head_sha": row.get::<_, String>("head_sha")?,
+        "status": row.get::<_, String>("status")?,
+        "reason": row.get::<_, String>("reason")?,
+        "result": loads(&result_json, json!({})),
+        "enqueued_by": row.get::<_, String>("enqueued_by")?,
+        "queued_at": row.get::<_, String>("queued_at")?,
+        "started_at": row.get::<_, Option<String>>("started_at")?,
+        "finished_at": row.get::<_, Option<String>>("finished_at")?,
     }))
 }
 
@@ -1595,6 +1637,10 @@ impl OrchestratorService {
             .get("validation_config")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let auto_merge = args
+            .get("auto_merge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let now = now_utc();
         self.db.with_tx(|conn| {
             let exists: Option<i64> = conn
@@ -1613,8 +1659,8 @@ impl OrchestratorService {
                 ));
             }
             conn.execute(
-                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, validation_config_json, round, status, created_at, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 'active', ?11, ?12)",
+                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, validation_config_json, auto_merge, round, status, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 'active', ?12, ?13)",
                 params![
                     project_id,
                     repo_path,
@@ -1626,6 +1672,7 @@ impl OrchestratorService {
                     github_repo,
                     dumps(&model_policy),
                     dumps(&validation_config),
+                    if auto_merge { 1i64 } else { 0i64 },
                     now,
                     now
                 ],
@@ -1665,6 +1712,7 @@ impl OrchestratorService {
             "github_repo",
             "model_policy",
             "validation_config",
+            "auto_merge",
         ] {
             if args.get(key).is_some() {
                 changed.push(key);
@@ -1714,10 +1762,14 @@ impl OrchestratorService {
                 .get("validation_config")
                 .cloned()
                 .unwrap_or_else(|| current["validation_config"].clone());
+            let auto_merge = args
+                .get("auto_merge")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| current["auto_merge"].as_bool().unwrap_or(false));
             conn.execute(
                 "UPDATE projects SET ci_config_json = ?1, smoke_test_cmd = ?2, required_approvals = ?3, \
                  ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, \
-                 model_policy_json = ?7, validation_config_json = ?8, updated_at = ?9 WHERE project_id = ?10",
+                 model_policy_json = ?7, validation_config_json = ?8, auto_merge = ?9, updated_at = ?10 WHERE project_id = ?11",
                 params![
                     dumps(&ci_config),
                     smoke_test_cmd,
@@ -1727,6 +1779,7 @@ impl OrchestratorService {
                     github_repo,
                     dumps(&model_policy),
                     dumps(&validation_config),
+                    if auto_merge { 1i64 } else { 0i64 },
                     now_utc(),
                     project_id
                 ],
@@ -2270,9 +2323,11 @@ impl OrchestratorService {
                     "github_pr_url": gh_url,
                 }),
             )?;
+            let review_task = self.ensure_review_task(conn, project_id, &pr_id, &ctx.agent_id)?;
             let mut result = self.pr(conn, project_id, &pr_id)?;
             if let Some(map) = result.as_object_mut() {
                 map.insert("ci_id".to_string(), json!(ci_id));
+                map.insert("review_task".to_string(), review_task.unwrap_or(Value::Null));
             }
             Ok((result, ci_id))
         })?;
@@ -2388,10 +2443,16 @@ impl OrchestratorService {
         let reviewer_id = s(args, "reviewer_id").to_string();
         let decision = s(args, "decision").to_string();
         let comments = args.get("comments").cloned().unwrap_or_else(|| json!([]));
+        let review_task_id = args
+            .get("review_task_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let reviewer_db = reviewer_id.clone();
         let decision_db = decision.clone();
         let comments_db = comments.clone();
-        let review = self.db.with_tx(move |conn| {
+        let review_task_db = review_task_id.clone();
+        let (review, auto_merge_entry) = self.db.with_tx(move |conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
@@ -2414,6 +2475,62 @@ impl OrchestratorService {
                     403,
                 ));
             }
+            let head_sha = pr["head_sha"].as_str().unwrap_or("").to_string();
+            if !review_task_db.is_empty() {
+                let task = conn
+                    .query_row(
+                        "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                        params![project_id, review_task_db],
+                        row_to_review_task,
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                    .ok_or_else(|| {
+                        OrchestratorError::new(
+                            "not_found",
+                            format!("review task nao encontrada: {review_task_db}"),
+                            404,
+                        )
+                    })?;
+                if task["pr_id"].as_str() != Some(pr_id) {
+                    return Err(OrchestratorError::new(
+                        "validation_error",
+                        "review_task_id nao pertence a PR informada",
+                        400,
+                    ));
+                }
+                if task["status"].as_str() == Some("stale") {
+                    return Err(OrchestratorError::new(
+                        "stale",
+                        "review task esta stale (head_sha da PR mudou)",
+                        409,
+                    ));
+                }
+                if task["status"].as_str() != Some("claimed") {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        format!(
+                            "review task precisa estar claimed (status={})",
+                            task["status"].as_str().unwrap_or("")
+                        ),
+                        409,
+                    ));
+                }
+                if task["claimed_by"].as_str() != Some(reviewer_db.as_str()) {
+                    return Err(OrchestratorError::new(
+                        "forbidden",
+                        "review task reivindicada por outro reviewer",
+                        403,
+                    ));
+                }
+                if task["head_sha"].as_str().unwrap_or("") != head_sha {
+                    return Err(OrchestratorError::new(
+                        "stale",
+                        "head_sha da PR mudou depois do claim da revisao",
+                        409,
+                    ));
+                }
+            }
             let review_id = self.next_int(conn, "reviews", "review_id", project_id)?;
             let now = now_utc();
             conn.execute(
@@ -2424,11 +2541,53 @@ impl OrchestratorService {
                     review_id,
                     pr_id,
                     reviewer_db,
-                    pr["head_sha"].as_str().unwrap_or(""),
+                    head_sha,
                     decision_db,
                     dumps(&comments_db),
                     now
                 ],
+            )
+            .map_err(db_err)?;
+            if !review_task_db.is_empty() {
+                let task = conn
+                    .query_row(
+                        "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                        params![project_id, review_task_db],
+                        row_to_review_task,
+                    )
+                    .map_err(db_err)?;
+                conn.execute(
+                    "UPDATE review_tasks SET status = 'completed', completed_review_id = ?1, result_json = ?2, \
+                     lease_expires_at = NULL, updated_at = ?3 WHERE project_id = ?4 AND review_task_id = ?5",
+                    params![
+                        review_id,
+                        dumps(&json!({
+                            "decision": decision_db,
+                            "review_id": review_id,
+                            "comments": comments_db.as_array().map(|v| v.len()).unwrap_or(0),
+                        })),
+                        now,
+                        project_id,
+                        review_task_db
+                    ],
+                )
+                .map_err(db_err)?;
+                let run_id = task["run_id"].as_str().unwrap_or("");
+                if !run_id.is_empty() {
+                    conn.execute(
+                        "UPDATE agent_runs SET status = 'completed', updated_at = ?1, finished_at = ?1 \
+                         WHERE project_id = ?2 AND run_id = ?3 AND status = 'running'",
+                        params![now, project_id, run_id],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            // Qualquer outra tarefa pendente/reivindicada para o mesmo PR/head
+            // fica obsoleta: a revisao ja foi registrada.
+            conn.execute(
+                "UPDATE review_tasks SET status = 'stale', claimed_by = '', lease_expires_at = NULL, updated_at = ?1 \
+                 WHERE project_id = ?2 AND pr_id = ?3 AND head_sha = ?4 AND status IN ('pending','claimed') AND review_task_id <> ?5",
+                params![now, project_id, pr_id, head_sha, review_task_db],
             )
             .map_err(db_err)?;
             if decision_db == "request_changes" {
@@ -2437,28 +2596,825 @@ impl OrchestratorService {
                     params![now, project_id, pr["ticket_id"].as_str().unwrap_or("")],
                 )
                 .map_err(db_err)?;
+                conn.execute(
+                    "UPDATE merge_queue SET status = 'cancelled', reason = 'request_changes', finished_at = ?1 \
+                     WHERE project_id = ?2 AND pr_id = ?3 AND status IN ('queued','processing')",
+                    params![now, project_id, pr_id],
+                )
+                .map_err(db_err)?;
             }
+            let auto_entry = if decision_db == "approve" {
+                self.maybe_enqueue_merge(conn, project_id, pr_id, &ctx.agent_id)?
+            } else {
+                None
+            };
             self.audit(
                 conn,
                 project_id,
                 &ctx.agent_id,
                 "review_pr",
                 Some(pr_id),
-                &json!({"review_id": review_id, "decision": decision_db, "head_sha": pr["head_sha"]}),
+                &json!({
+                    "review_id": review_id,
+                    "decision": decision_db,
+                    "head_sha": head_sha,
+                    "review_task_id": review_task_db,
+                }),
             )?;
-            conn.query_row(
-                "SELECT * FROM reviews WHERE project_id = ?1 AND review_id = ?2",
-                params![project_id, review_id],
-                row_to_review,
-            )
-            .map_err(db_err)
+            let review = conn
+                .query_row(
+                    "SELECT * FROM reviews WHERE project_id = ?1 AND review_id = ?2",
+                    params![project_id, review_id],
+                    row_to_review,
+                )
+                .map_err(db_err)?;
+            Ok((review, auto_entry))
         })?;
         let mut review = review;
         let sync = self.github_mirror_review(project_id, pr_id, &decision, &comments, &reviewer_id);
         if let Some(map) = review.as_object_mut() {
             map.insert("github_sync".to_string(), sync);
+            if let Some(entry) = auto_merge_entry {
+                map.insert("merge_queue".to_string(), entry);
+            }
         }
         Ok(review)
+    }
+
+    // ---------------------------------------------- fila de revisao (Fase F)
+    fn ensure_review_task(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        pr_id: &str,
+        actor: &str,
+    ) -> Result<Option<Value>, OrchestratorError> {
+        let pr = self.pr(conn, project_id, pr_id)?;
+        if pr["status"].as_str() != Some("open") {
+            return Ok(None);
+        }
+        let head_sha = pr["head_sha"].as_str().unwrap_or("").trim().to_string();
+        if head_sha.is_empty() || head_sha == "pending" {
+            return Ok(None);
+        }
+        let existing_task: Option<String> = conn
+            .query_row(
+                "SELECT review_task_id FROM review_tasks WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
+                 AND status IN ('pending','claimed','completed','failed') LIMIT 1",
+                params![project_id, pr_id, head_sha],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if existing_task.is_some() {
+            return Ok(None);
+        }
+        let reviewed: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM reviews WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND valid = 1 LIMIT 1",
+                params![project_id, pr_id, head_sha],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if reviewed.is_some() {
+            return Ok(None);
+        }
+        let review_task_id =
+            self.next_prefixed(conn, "review_tasks", "review_task_id", project_id, "RT")?;
+        let now = now_utc();
+        conn.execute(
+            "INSERT INTO review_tasks(project_id, review_task_id, pr_id, ticket_id, head_sha, status, attempt, created_at, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6)",
+            params![
+                project_id,
+                review_task_id,
+                pr_id,
+                pr["ticket_id"].as_str().unwrap_or(""),
+                head_sha,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        self.audit(
+            conn,
+            project_id,
+            actor,
+            "enqueue_review",
+            Some(&review_task_id),
+            &json!({"pr_id": pr_id, "head_sha": head_sha}),
+        )?;
+        let task = conn
+            .query_row(
+                "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                params![project_id, review_task_id],
+                row_to_review_task,
+            )
+            .map_err(db_err)?;
+        Ok(Some(task))
+    }
+
+    pub fn request_review(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("request_review", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let pr_id = s(args, "pr_id");
+        self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
+            let pr = self.pr(conn, project_id, pr_id)?;
+            if pr["status"].as_str() != Some("open") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "fila de revisao exige PR aberta",
+                    400,
+                ));
+            }
+            let head_sha = pr["head_sha"].as_str().unwrap_or("").trim().to_string();
+            if head_sha.is_empty() || head_sha == "pending" {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "PR ainda sem head_sha observado",
+                    400,
+                ));
+            }
+            let existing = conn
+                .query_row(
+                    "SELECT * FROM review_tasks WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 \
+                     AND status IN ('pending','claimed') ORDER BY review_task_id LIMIT 1",
+                    params![project_id, pr_id, head_sha],
+                    row_to_review_task,
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(task) = existing {
+                return Ok(json!({
+                    "project_id": project_id,
+                    "created": false,
+                    "existing": true,
+                    "task": task,
+                }));
+            }
+            let review_task_id =
+                self.next_prefixed(conn, "review_tasks", "review_task_id", project_id, "RT")?;
+            let now = now_utc();
+            conn.execute(
+                "INSERT INTO review_tasks(project_id, review_task_id, pr_id, ticket_id, head_sha, status, attempt, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6)",
+                params![
+                    project_id,
+                    review_task_id,
+                    pr_id,
+                    pr["ticket_id"].as_str().unwrap_or(""),
+                    head_sha,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "request_review",
+                Some(&review_task_id),
+                &json!({"pr_id": pr_id, "head_sha": head_sha}),
+            )?;
+            let task = conn
+                .query_row(
+                    "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                    params![project_id, review_task_id],
+                    row_to_review_task,
+                )
+                .map_err(db_err)?;
+            Ok(json!({
+                "project_id": project_id,
+                "created": true,
+                "existing": false,
+                "task": task,
+            }))
+        })
+    }
+
+    fn hydrate_review_claim(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        task: Value,
+        resumed: bool,
+    ) -> Result<Value, OrchestratorError> {
+        let pr_id = task["pr_id"].as_str().unwrap_or("").to_string();
+        let ticket_id = task["ticket_id"].as_str().unwrap_or("").to_string();
+        let head_sha = task["head_sha"].as_str().unwrap_or("").to_string();
+        let pr = self.pr(conn, project_id, &pr_id)?;
+        let ticket = self.ticket(conn, project_id, &ticket_id)?;
+        let ci = conn
+            .query_row(
+                "SELECT ci_id, pr_id, head_sha, status, logs_text, started_at, finished_at FROM ci_runs \
+                 WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 ORDER BY started_at DESC, ci_id DESC LIMIT 1",
+                params![project_id, pr_id, head_sha],
+                |r| {
+                    let logs: String = r.get(4)?;
+                    Ok(json!({
+                        "ci_id": r.get::<_, String>(0)?,
+                        "pr_id": r.get::<_, String>(1)?,
+                        "head_sha": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "logs_text": truncate_chars(&logs, 8000),
+                        "started_at": r.get::<_, String>(5)?,
+                        "finished_at": r.get::<_, Option<String>>(6)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(db_err)?
+            .unwrap_or(Value::Null);
+        let validations = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM validations WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 ORDER BY validation_id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![project_id, pr_id, head_sha], row_to_validation)
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+        };
+        let artifacts = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM artifacts WHERE project_id = ?1 AND ticket_id = ?2 ORDER BY artifact_id",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![project_id, ticket_id], row_to_artifact)
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+        };
+        let model_decision = task["model_decision"].clone();
+        Ok(json!({
+            "project_id": project_id,
+            "claimed": true,
+            "resumed": resumed,
+            "task": task,
+            "pr": pr,
+            "ticket": ticket,
+            "head_sha": head_sha,
+            "pr_head_sha": pr["head_sha"],
+            "diff": pr["diff"],
+            "ci": ci,
+            "validations": validations,
+            "artifacts": artifacts,
+            "model_decision": model_decision,
+        }))
+    }
+
+    pub fn claim_review(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("claim_review", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        if !(ctx.is_admin() || ctx.role == "reviewer") {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "claim_review exige admin ou reviewer",
+                403,
+            ));
+        }
+        let requested_id = args
+            .get("review_task_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string());
+        let lease_seconds = args
+            .get("lease_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(600);
+        // Evita consultar /admin/status do model-proxy em polls ociosos: so
+        // consulta quando ha indicio de nova tarefa para reivindicar.
+        let needs_decision = self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            let now = now_utc();
+            if let Some(task_id) = requested_id.as_deref() {
+                let row: Option<(String, String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT status, claimed_by, lease_expires_at FROM review_tasks \
+                         WHERE project_id = ?1 AND review_task_id = ?2",
+                        params![project_id, task_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                return Ok(match row {
+                    Some((status, claimed_by, lease)) => !(status == "claimed"
+                        && claimed_by == ctx.agent_id
+                        && lease.as_deref().map(|v| v > now.as_str()).unwrap_or(false)),
+                    None => false,
+                });
+            }
+            let own: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM review_tasks t JOIN prs p ON p.project_id = t.project_id AND p.pr_id = t.pr_id \
+                     WHERE t.project_id = ?1 AND t.status = 'claimed' AND t.claimed_by = ?2 \
+                     AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at > ?3 \
+                     AND p.status = 'open' AND p.author_agent_id <> ?2 AND p.head_sha = t.head_sha LIMIT 1",
+                    params![project_id, ctx.agent_id, now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if own.is_some() {
+                return Ok(false);
+            }
+            let pending: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM review_tasks t JOIN prs p ON p.project_id = t.project_id AND p.pr_id = t.pr_id \
+                     WHERE t.project_id = ?1 AND t.status = 'pending' AND p.status = 'open' \
+                     AND p.author_agent_id <> ?2 AND p.head_sha = t.head_sha AND t.head_sha <> 'pending' LIMIT 1",
+                    params![project_id, ctx.agent_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(pending.is_some())
+        })?;
+        let (availability, availability_meta) = if needs_decision {
+            let (availability, meta) = self.model_proxy_availability();
+            (availability, Some(meta))
+        } else {
+            (None, None)
+        };
+        self.db.with_tx(|conn| {
+            let project = self.project(conn, project_id)?;
+            let now = now_utc();
+            // Expira claims vencidos (volta para pending; run vira abandoned).
+            let expired: Vec<(String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT review_task_id, run_id FROM review_tasks \
+                         WHERE project_id = ?1 AND status = 'claimed' \
+                         AND (lease_expires_at IS NULL OR lease_expires_at <= ?2)",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![project_id, now], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            for (task_id, run_id) in expired {
+                conn.execute(
+                    "UPDATE review_tasks SET status = 'pending', claimed_by = '', claimed_at = NULL, \
+                     lease_expires_at = NULL, updated_at = ?1 WHERE project_id = ?2 AND review_task_id = ?3",
+                    params![now, project_id, task_id],
+                )
+                .map_err(db_err)?;
+                if !run_id.is_empty() {
+                    conn.execute(
+                        "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
+                         WHERE project_id = ?2 AND run_id = ?3 AND status = 'running'",
+                        params![now, project_id, run_id],
+                    )
+                    .map_err(db_err)?;
+                }
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "review_lease_expired",
+                    Some(&task_id),
+                    &json!({"run_id": run_id}),
+                )?;
+            }
+            // Tarefas cujo PR fechou ou o head_sha mudou ficam stale.
+            let stale: Vec<(String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT t.review_task_id, t.run_id FROM review_tasks t \
+                         JOIN prs p ON p.project_id = t.project_id AND p.pr_id = t.pr_id \
+                         WHERE t.project_id = ?1 AND t.status IN ('pending','claimed') \
+                         AND (p.status <> 'open' OR p.head_sha <> t.head_sha OR t.head_sha = 'pending')",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![project_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            for (task_id, run_id) in stale {
+                conn.execute(
+                    "UPDATE review_tasks SET status = 'stale', claimed_by = '', claimed_at = NULL, \
+                     lease_expires_at = NULL, updated_at = ?1 WHERE project_id = ?2 AND review_task_id = ?3",
+                    params![now, project_id, task_id],
+                )
+                .map_err(db_err)?;
+                if !run_id.is_empty() {
+                    conn.execute(
+                        "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
+                         WHERE project_id = ?2 AND run_id = ?3 AND status = 'running'",
+                        params![now, project_id, run_id],
+                    )
+                    .map_err(db_err)?;
+                }
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "review_task_stale",
+                    Some(&task_id),
+                    &json!({"run_id": run_id}),
+                )?;
+            }
+            let mut resumed = false;
+            let selected: Option<Value> = if let Some(task_id) = requested_id.as_deref() {
+                let row = conn
+                    .query_row(
+                        "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                        params![project_id, task_id],
+                        row_to_review_task,
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                    .ok_or_else(|| {
+                        OrchestratorError::new(
+                            "not_found",
+                            format!("review task nao encontrada: {task_id}"),
+                            404,
+                        )
+                    })?;
+                match row["status"].as_str().unwrap_or("") {
+                    "pending" => Some(row),
+                    "claimed" if row["claimed_by"].as_str() == Some(ctx.agent_id.as_str()) => {
+                        resumed = true;
+                        Some(row)
+                    }
+                    "stale" => {
+                        return Err(OrchestratorError::new(
+                            "stale",
+                            format!("review task {task_id} esta stale"),
+                            409,
+                        ));
+                    }
+                    other => {
+                        return Err(OrchestratorError::new(
+                            "invalid_state",
+                            format!("review task {task_id} nao esta reivindicavel ({other})"),
+                            409,
+                        ));
+                    }
+                }
+            } else {
+                let own = conn
+                    .query_row(
+                        "SELECT t.* FROM review_tasks t JOIN prs p ON p.project_id = t.project_id AND p.pr_id = t.pr_id \
+                         WHERE t.project_id = ?1 AND t.status = 'claimed' AND t.claimed_by = ?2 \
+                         AND p.status = 'open' AND p.author_agent_id <> ?2 AND p.head_sha = t.head_sha \
+                         ORDER BY t.review_task_id LIMIT 1",
+                        params![project_id, ctx.agent_id],
+                        row_to_review_task,
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if own.is_some() {
+                    resumed = true;
+                    own
+                } else {
+                    conn.query_row(
+                        "SELECT t.* FROM review_tasks t JOIN prs p ON p.project_id = t.project_id AND p.pr_id = t.pr_id \
+                         WHERE t.project_id = ?1 AND t.status = 'pending' AND p.status = 'open' \
+                         AND p.author_agent_id <> ?2 AND p.head_sha = t.head_sha AND t.head_sha <> 'pending' \
+                         ORDER BY t.review_task_id LIMIT 1",
+                        params![project_id, ctx.agent_id],
+                        row_to_review_task,
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                }
+            };
+            let Some(task) = selected else {
+                return Ok(json!({
+                    "project_id": project_id,
+                    "claimed": false,
+                    "task": Value::Null,
+                }));
+            };
+            // Nunca permitir que o autor revise o proprio PR, inclusive quando
+            // a task e solicitada explicitamente por review_task_id.
+            {
+                let pr_id_check = task["pr_id"].as_str().unwrap_or("");
+                let pr_check = self.pr(conn, project_id, pr_id_check)?;
+                if pr_check["author_agent_id"].as_str() == Some(ctx.agent_id.as_str()) {
+                    return Err(OrchestratorError::new(
+                        "forbidden",
+                        "autor nao pode reivindicar revisao do proprio PR",
+                        403,
+                    ));
+                }
+                if pr_check["status"].as_str() != Some("open")
+                    || pr_check["head_sha"].as_str() != task["head_sha"].as_str()
+                {
+                    return Err(OrchestratorError::new(
+                        "stale",
+                        "review task nao corresponde ao head_sha atual da PR",
+                        409,
+                    ));
+                }
+            }
+            let task_id = task["review_task_id"].as_str().unwrap_or("").to_string();
+            if resumed {
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "claim_review",
+                    Some(&task_id),
+                    &json!({"pr_id": task["pr_id"], "head_sha": task["head_sha"], "resumed": true}),
+                )?;
+                return self.hydrate_review_claim(conn, project_id, task, true);
+            }
+            let pr_id = task["pr_id"].as_str().unwrap_or("").to_string();
+            let ticket_id = task["ticket_id"].as_str().unwrap_or("").to_string();
+            let pr = self.pr(conn, project_id, &pr_id)?;
+            let ticket = self.ticket(conn, project_id, &ticket_id)?;
+            let attempt = task["attempt"].as_i64().unwrap_or(0) + 1;
+            let failures = count_ticket_failures(conn, project_id, &ticket_id)?;
+            let diff = pr["diff"].as_str().unwrap_or("");
+            let (diff_lines, diff_files) = diff_stats(diff);
+            let mut target_files: Vec<String> = ticket["target_files"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for line in diff.lines() {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    if let Some(b_idx) = rest.find(" b/") {
+                        target_files.push(rest[b_idx + 3..].trim().to_string());
+                    }
+                }
+            }
+            let mut areas = derive_areas(&target_files);
+            areas.sort();
+            areas.dedup();
+            let visual_validation = ticket_visual_signals(conn, project_id, &ticket_id, &ticket)?;
+            let manual_override = project_model_override(&project, "reviewer")?;
+            let rule_input = RuleInput {
+                role: "reviewer".to_string(),
+                stage: "review".to_string(),
+                difficulty: ticket["difficulty"]
+                    .as_str()
+                    .unwrap_or("normal")
+                    .to_string(),
+                ticket_type: ticket["type"].as_str().unwrap_or("feature").to_string(),
+                priority: ticket["priority"].as_str().unwrap_or("medium").to_string(),
+                attempts: attempt.max(0) as u32,
+                failures,
+                diff_lines,
+                diff_files,
+                areas,
+                visual_validation,
+                manual_override,
+                availability: availability.clone(),
+            };
+            let decision = rule_engine::select(&rule_input).map_err(rule_error)?;
+            let stage = decision.details["inputs"]["stage"]
+                .as_str()
+                .unwrap_or("review")
+                .to_string();
+            let meta = availability_meta
+                .clone()
+                .unwrap_or_else(|| json!({"configured": false, "checked": false}));
+            let model_decision = self.insert_model_decision(
+                conn,
+                project_id,
+                &ticket_id,
+                &ctx.agent_id,
+                "reviewer",
+                &stage,
+                &decision,
+                &meta,
+            )?;
+            let run_id =
+                self.next_prefixed(conn, "agent_runs", "run_id", project_id, "RUN")?;
+            let durable_task_id =
+                format!("review:{project_id}/{task_id}/attempt-{attempt}");
+            let worker_id = ctx.worker_id.clone().unwrap_or_default();
+            conn.execute(
+                "INSERT INTO agent_runs(project_id, run_id, ticket_id, role, agent_id, worker_id, attempt, durable_task_id, status, started_at, updated_at) \
+                 VALUES(?1, ?2, ?3, 'reviewer', ?4, ?5, ?6, ?7, 'running', ?8, ?8)",
+                params![
+                    project_id,
+                    run_id,
+                    ticket_id,
+                    ctx.agent_id,
+                    worker_id,
+                    attempt,
+                    durable_task_id,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            let expires_at = now_plus_secs(lease_seconds);
+            let updated = conn
+                .execute(
+                    "UPDATE review_tasks SET status = 'claimed', attempt = ?1, claimed_by = ?2, \
+                     claimed_at = ?3, lease_expires_at = ?4, model_decision_json = ?5, run_id = ?6, \
+                     result_json = '{}', updated_at = ?3 \
+                     WHERE project_id = ?7 AND review_task_id = ?8 AND status = 'pending'",
+                    params![
+                        attempt,
+                        ctx.agent_id,
+                        now,
+                        expires_at,
+                        dumps(&model_decision),
+                        run_id,
+                        project_id,
+                        task_id
+                    ],
+                )
+                .map_err(db_err)?;
+            if updated != 1 {
+                return Err(OrchestratorError::new(
+                    "conflict",
+                    "review task foi alterada concorrentemente",
+                    409,
+                ));
+            }
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "claim_review",
+                Some(&task_id),
+                &json!({
+                    "pr_id": pr_id,
+                    "head_sha": task["head_sha"],
+                    "resumed": false,
+                    "attempt": attempt,
+                    "run_id": run_id,
+                    "model_decision_id": model_decision["decision_id"],
+                    "model_alias": model_decision["model_alias"],
+                    "effort": model_decision["effort"],
+                }),
+            )?;
+            let task = conn
+                .query_row(
+                    "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                    params![project_id, task_id],
+                    row_to_review_task,
+                )
+                .map_err(db_err)?;
+            self.hydrate_review_claim(conn, project_id, task, false)
+        })
+    }
+
+    pub fn release_review(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("release_review", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        if !(ctx.is_admin() || ctx.role == "reviewer") {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "release_review exige admin ou reviewer",
+                403,
+            ));
+        }
+        let task_id = s(args, "review_task_id").to_string();
+        let status = s(args, "status").to_string();
+        let reason = s(args, "reason").to_string();
+        self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
+            let task = conn
+                .query_row(
+                    "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                    params![project_id, task_id],
+                    row_to_review_task,
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| {
+                    OrchestratorError::new(
+                        "not_found",
+                        format!("review task nao encontrada: {task_id}"),
+                        404,
+                    )
+                })?;
+            if !ctx.is_admin() && task["claimed_by"].as_str() != Some(ctx.agent_id.as_str()) {
+                return Err(OrchestratorError::new(
+                    "forbidden",
+                    "reviewer so libera review task reivindicada por ele",
+                    403,
+                ));
+            }
+            if task["status"].as_str() != Some("claimed") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!(
+                        "review task precisa estar claimed (status={})",
+                        task["status"].as_str().unwrap_or("")
+                    ),
+                    409,
+                ));
+            }
+            let now = now_utc();
+            if status == "pending" {
+                conn.execute(
+                    "UPDATE review_tasks SET status = 'pending', claimed_by = '', claimed_at = NULL, \
+                     lease_expires_at = NULL, result_json = ?1, updated_at = ?2 \
+                     WHERE project_id = ?3 AND review_task_id = ?4",
+                    params![dumps(&json!({"reason": reason})), now, project_id, task_id],
+                )
+                .map_err(db_err)?;
+            } else {
+                conn.execute(
+                    "UPDATE review_tasks SET status = 'failed', lease_expires_at = NULL, result_json = ?1, \
+                     updated_at = ?2 WHERE project_id = ?3 AND review_task_id = ?4",
+                    params![dumps(&json!({"reason": reason})), now, project_id, task_id],
+                )
+                .map_err(db_err)?;
+            }
+            let run_id = task["run_id"].as_str().unwrap_or("");
+            if !run_id.is_empty() {
+                let run_status = if status == "pending" {
+                    "abandoned"
+                } else {
+                    "failed"
+                };
+                conn.execute(
+                    "UPDATE agent_runs SET status = ?1, updated_at = ?2, finished_at = ?2 \
+                     WHERE project_id = ?3 AND run_id = ?4 AND status = 'running'",
+                    params![run_status, now, project_id, run_id],
+                )
+                .map_err(db_err)?;
+            }
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "release_review",
+                Some(&task_id),
+                &json!({"status": status, "reason": reason, "run_id": run_id}),
+            )?;
+            conn.query_row(
+                "SELECT * FROM review_tasks WHERE project_id = ?1 AND review_task_id = ?2",
+                params![project_id, task_id],
+                row_to_review_task,
+            )
+            .map_err(db_err)
+        })
+    }
+
+    pub fn list_review_tasks(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("list_review_tasks", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        let pr_id = args
+            .get("pr_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        let status = args
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            let mut sql = String::from("SELECT * FROM review_tasks WHERE project_id = ?1");
+            let mut values: Vec<String> = vec![project_id.to_string()];
+            if let Some(pr) = pr_id {
+                values.push(pr.to_string());
+                sql.push_str(&format!(" AND pr_id = ?{}", values.len()));
+            }
+            if let Some(st) = status {
+                values.push(st.to_string());
+                sql.push_str(&format!(" AND status = ?{}", values.len()));
+            }
+            sql.push_str(" ORDER BY review_task_id");
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(values.iter()), row_to_review_task)
+                .map_err(db_err)?;
+            let tasks = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
+            Ok(Value::Array(tasks))
+        })
     }
 
     pub fn log_private_note(
@@ -3364,13 +4320,22 @@ impl OrchestratorService {
                     Some(&approval_id),
                     &json!({"decision": new_status, "note": note, "pr_id": pr_id, "head_sha": approval["head_sha"]}),
                 )?;
-                results.push(json!({
+                let auto_entry = if new_status == "approved" {
+                    self.maybe_enqueue_merge(conn, project_id, &pr_id, &ctx.agent_id)?
+                } else {
+                    None
+                };
+                let mut item = json!({
                     "approval_id": approval_id,
                     "ok": true,
                     "status": new_status,
                     "pr_id": pr_id,
                     "head_sha": approval["head_sha"]
-                }));
+                });
+                if let Some(entry) = auto_entry {
+                    item["merge_queue"] = entry;
+                }
+                results.push(item);
             }
             Ok(json!({
                 "project_id": project_id,
@@ -3723,12 +4688,33 @@ impl OrchestratorService {
                 Some(validation_id),
                 &json!({"status": status}),
             )?;
-            conn.query_row(
-                "SELECT * FROM validations WHERE project_id = ?1 AND validation_id = ?2",
-                params![project_id, validation_id],
-                row_to_validation,
-            )
-            .map_err(db_err)
+            let mut result = conn
+                .query_row(
+                    "SELECT * FROM validations WHERE project_id = ?1 AND validation_id = ?2",
+                    params![project_id, validation_id],
+                    row_to_validation,
+                )
+                .map_err(db_err)?;
+            if status == "pass" {
+                let pr_id = result["pr_id"].as_str().unwrap_or("").to_string();
+                let head_sha = result["head_sha"].as_str().unwrap_or("");
+                let pr = self.pr(conn, project_id, &pr_id).ok();
+                let head_current = pr
+                    .as_ref()
+                    .and_then(|p| p["head_sha"].as_str())
+                    .map(|h| h == head_sha)
+                    .unwrap_or(false);
+                if head_current {
+                    if let Some(entry) =
+                        self.maybe_enqueue_merge(conn, project_id, &pr_id, &ctx.agent_id)?
+                    {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("merge_queue".to_string(), entry);
+                        }
+                    }
+                }
+            }
+            Ok(result)
         })
     }
 
@@ -4273,6 +5259,51 @@ impl OrchestratorService {
                 )
                 .map_err(db_err)? as i64;
             let now = now_utc();
+            // Tarefas de revisao de heads anteriores tornam-se obsoletas e
+            // entradas da merge queue sao invalidadas (push invalida reviews e
+            // aprovacoes).
+            let old_tasks: Vec<(String, String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT review_task_id, head_sha, run_id FROM review_tasks \
+                         WHERE project_id = ?1 AND pr_id = ?2 AND status IN ('pending','claimed')",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![project_id, pr_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    })
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            for (task_id, task_head, run_id) in old_tasks {
+                if task_head == head_sha {
+                    // Mesmo head re-observado (ex.: re-review manual): mantem
+                    // a tarefa se ainda pendente; senao stale.
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE review_tasks SET status = 'stale', claimed_by = '', claimed_at = NULL, \
+                     lease_expires_at = NULL, updated_at = ?1 WHERE project_id = ?2 AND review_task_id = ?3",
+                    params![now, project_id, task_id],
+                )
+                .map_err(db_err)?;
+                if !run_id.is_empty() {
+                    conn.execute(
+                        "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
+                         WHERE project_id = ?2 AND run_id = ?3 AND status = 'running'",
+                        params![now, project_id, run_id],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            let stale_queue = conn
+                .execute(
+                    "UPDATE merge_queue SET status = 'stale', reason = 'head_changed', finished_at = ?1 \
+                     WHERE project_id = ?2 AND pr_id = ?3 AND status IN ('queued','processing')",
+                    params![now, project_id, pr_id],
+                )
+                .map_err(db_err)? as i64;
             conn.execute(
                 "UPDATE prs SET head_sha = ?1, diff_text = ?2, ci_status = 'pending', merge_conflict = ?3, updated_at = ?4 \
                  WHERE project_id = ?5 AND pr_id = ?6",
@@ -4293,6 +5324,7 @@ impl OrchestratorService {
                 params![project_id, ci_id, pr_id, head_sha, now],
             )
             .map_err(db_err)?;
+            let review_task = self.ensure_review_task(conn, project_id, pr_id, &ctx.agent_id)?;
             self.audit(
                 conn,
                 project_id,
@@ -4302,7 +5334,8 @@ impl OrchestratorService {
                 &json!({
                     "head_sha": head_sha,
                     "invalidated": invalidated,
-                    "invalidated_approvals": invalidated_approvals
+                    "invalidated_approvals": invalidated_approvals,
+                    "stale_merge_queue": stale_queue,
                 }),
             )?;
             Ok(json!({
@@ -4311,7 +5344,9 @@ impl OrchestratorService {
                 "head_sha": head_sha,
                 "invalidated_reviews": invalidated,
                 "invalidated_approvals": invalidated_approvals,
+                "stale_merge_queue": stale_queue,
                 "ci_id": ci_id,
+                "review_task": review_task,
             }))
         })
     }
@@ -4372,13 +5407,26 @@ impl OrchestratorService {
                 Some(ci_id),
                 &json!({"status": status, "head_sha": head_sha, "pr_id": pr_id}),
             )?;
-            Ok(json!({
+            let mut result = json!({
                 "project_id": project_id,
                 "pr_id": pr_id,
                 "ci_id": ci_id,
                 "status": status,
                 "head_sha": head_sha,
-            }))
+            });
+            if status == "pass" {
+                let pr_now = self.pr(conn, project_id, &pr_id)?;
+                if pr_now["head_sha"].as_str() == Some(head_sha.as_str()) {
+                    if let Some(entry) =
+                        self.maybe_enqueue_merge(conn, project_id, &pr_id, &ctx.agent_id)?
+                    {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("merge_queue".to_string(), entry);
+                        }
+                    }
+                }
+            }
+            Ok(result)
         })?;
         let sync = self.github_ci_check(project_id, ci_id, Some((status, logs)), None);
         if let Some(map) = result.as_object_mut() {
@@ -4547,6 +5595,414 @@ impl OrchestratorService {
         Ok((pr, approvals))
     }
 
+    /// Enfileira automaticamente a PR na merge queue quando o projeto tem
+    /// `auto_merge` habilitado e o merge gate atual passa. Idempotente para o
+    /// mesmo (pr_id, head_sha) enquanto houver entrada ativa.
+    fn maybe_enqueue_merge(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        pr_id: &str,
+        actor: &str,
+    ) -> Result<Option<Value>, OrchestratorError> {
+        let project = self.project(conn, project_id)?;
+        if !project["auto_merge"].as_bool().unwrap_or(false) {
+            return Ok(None);
+        }
+        let pr = self.pr(conn, project_id, pr_id)?;
+        if pr["status"].as_str() != Some("open") {
+            return Ok(None);
+        }
+        let head_sha = pr["head_sha"].as_str().unwrap_or("").trim().to_string();
+        if head_sha.is_empty() || !is_hex_sha(&head_sha) {
+            return Ok(None);
+        }
+        let existing: Option<Value> = conn
+            .query_row(
+                "SELECT * FROM merge_queue WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND status IN ('queued','processing') ORDER BY queue_id LIMIT 1",
+                params![project_id, pr_id, head_sha],
+                row_to_merge_queue,
+            )
+            .optional()
+            .map_err(db_err)?;
+        if existing.is_some() {
+            return Ok(None);
+        }
+        if self.check_merge_gate(conn, project_id, pr_id).is_err() {
+            return Ok(None);
+        }
+        let queue_id = self.next_int(conn, "merge_queue", "queue_id", project_id)?;
+        let now = now_utc();
+        conn.execute(
+            "INSERT INTO merge_queue(project_id, queue_id, pr_id, ticket_id, head_sha, status, reason, result_json, enqueued_by, queued_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, 'queued', '', '{}', ?6, ?7)",
+            params![
+                project_id,
+                queue_id,
+                pr_id,
+                pr["ticket_id"].as_str().unwrap_or(""),
+                head_sha,
+                actor,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        self.audit(
+            conn,
+            project_id,
+            actor,
+            "enqueue_merge",
+            Some(&queue_id.to_string()),
+            &json!({"pr_id": pr_id, "head_sha": head_sha, "source": "auto_merge"}),
+        )?;
+        let entry = conn
+            .query_row(
+                "SELECT * FROM merge_queue WHERE project_id = ?1 AND queue_id = ?2",
+                params![project_id, queue_id],
+                row_to_merge_queue,
+            )
+            .map_err(db_err)?;
+        Ok(Some(entry))
+    }
+
+    pub fn enqueue_merge(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("enqueue_merge", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let pr_id = s(args, "pr_id");
+        self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
+            let pr = self.pr(conn, project_id, pr_id)?;
+            if pr["status"].as_str() != Some("open") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "merge queue exige PR aberta",
+                    400,
+                ));
+            }
+            let head_sha = pr["head_sha"].as_str().unwrap_or("").trim().to_string();
+            if head_sha.is_empty() || !is_hex_sha(&head_sha) {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "PR ainda sem head_sha observado",
+                    400,
+                ));
+            }
+            let existing: Option<Value> = conn
+                .query_row(
+                    "SELECT * FROM merge_queue WHERE project_id = ?1 AND pr_id = ?2 AND head_sha = ?3 AND status IN ('queued','processing') ORDER BY queue_id LIMIT 1",
+                    params![project_id, pr_id, head_sha],
+                    row_to_merge_queue,
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(entry) = existing {
+                return Ok(json!({
+                    "project_id": project_id,
+                    "created": false,
+                    "existing": true,
+                    "entry": entry,
+                }));
+            }
+            let gate = self.check_merge_gate(conn, project_id, pr_id)?;
+            let _ = gate;
+            let now = now_utc();
+            // Entradas de head anterior tornam-se obsoletas.
+            conn.execute(
+                "UPDATE merge_queue SET status = 'stale', reason = 'head_changed', finished_at = ?1 \
+                 WHERE project_id = ?2 AND pr_id = ?3 AND head_sha <> ?4 AND status IN ('queued','processing')",
+                params![now, project_id, pr_id, head_sha],
+            )
+            .map_err(db_err)?;
+            let queue_id = self.next_int(conn, "merge_queue", "queue_id", project_id)?;
+            conn.execute(
+                "INSERT INTO merge_queue(project_id, queue_id, pr_id, ticket_id, head_sha, status, reason, result_json, enqueued_by, queued_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'queued', '', '{}', ?6, ?7)",
+                params![
+                    project_id,
+                    queue_id,
+                    pr_id,
+                    pr["ticket_id"].as_str().unwrap_or(""),
+                    head_sha,
+                    ctx.agent_id,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "enqueue_merge",
+                Some(&queue_id.to_string()),
+                &json!({"pr_id": pr_id, "head_sha": head_sha, "source": "manual"}),
+            )?;
+            let entry = conn
+                .query_row(
+                    "SELECT * FROM merge_queue WHERE project_id = ?1 AND queue_id = ?2",
+                    params![project_id, queue_id],
+                    row_to_merge_queue,
+                )
+                .map_err(db_err)?;
+            Ok(json!({
+                "project_id": project_id,
+                "created": true,
+                "existing": false,
+                "entry": entry,
+            }))
+        })
+    }
+
+    pub fn list_merge_queue(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("list_merge_queue", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        let pr_id = args
+            .get("pr_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        let status = args
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            let mut sql = String::from("SELECT * FROM merge_queue WHERE project_id = ?1");
+            let mut values: Vec<String> = vec![project_id.to_string()];
+            if let Some(pr) = pr_id {
+                values.push(pr.to_string());
+                sql.push_str(&format!(" AND pr_id = ?{}", values.len()));
+            }
+            if let Some(st) = status {
+                values.push(st.to_string());
+                sql.push_str(&format!(" AND status = ?{}", values.len()));
+            }
+            sql.push_str(" ORDER BY queue_id");
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(values.iter()), row_to_merge_queue)
+                .map_err(db_err)?;
+            let entries = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
+            Ok(Value::Array(entries))
+        })
+    }
+
+    fn finalize_merge_queue_entry(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        queue_id: i64,
+        pr_id: &str,
+        status: &str,
+        reason: &str,
+        result: &Value,
+    ) -> Result<Value, OrchestratorError> {
+        self.db.with_tx(|conn| {
+            let now = now_utc();
+            conn.execute(
+                "UPDATE merge_queue SET status = ?1, reason = ?2, result_json = ?3, finished_at = ?4 \
+                 WHERE project_id = ?5 AND queue_id = ?6",
+                params![status, reason, dumps(result), now, project_id, queue_id],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "merge_queue_result",
+                Some(&queue_id.to_string()),
+                &json!({"pr_id": pr_id, "status": status, "reason": reason}),
+            )?;
+            conn.query_row(
+                "SELECT * FROM merge_queue WHERE project_id = ?1 AND queue_id = ?2",
+                params![project_id, queue_id],
+                row_to_merge_queue,
+            )
+            .map_err(db_err)
+        })
+    }
+
+    /// Processa a merge queue FIFO: cada entrada e revalidada contra gate,
+    /// head_sha e status atual da PR; entradas invalidas viram stale/blocked e
+    /// o processamento segue para a proxima. O merge e sempre sequencial.
+    fn process_merge_queue_actions(
+        &self,
+        ctx: &AuthContext,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, OrchestratorError> {
+        self.require_admin(ctx)?;
+        let mut actions: Vec<Value> = Vec::new();
+        for _ in 0..limit.max(1) {
+            let next: Option<Value> = self.db.with_tx(|conn| {
+                self.project(conn, project_id)?;
+                let entry = conn
+                    .query_row(
+                        "SELECT * FROM merge_queue WHERE project_id = ?1 AND status = 'queued' ORDER BY queue_id LIMIT 1",
+                        params![project_id],
+                        row_to_merge_queue,
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let Some(entry) = entry else {
+                    return Ok(None);
+                };
+                let queue_id = entry["queue_id"].as_i64().unwrap_or(0);
+                let now = now_utc();
+                let updated = conn
+                    .execute(
+                        "UPDATE merge_queue SET status = 'processing', started_at = ?1 WHERE project_id = ?2 AND queue_id = ?3 AND status = 'queued'",
+                        params![now, project_id, queue_id],
+                    )
+                    .map_err(db_err)?;
+                if updated != 1 {
+                    return Ok(None);
+                }
+                let claimed = conn
+                    .query_row(
+                        "SELECT * FROM merge_queue WHERE project_id = ?1 AND queue_id = ?2",
+                        params![project_id, queue_id],
+                        row_to_merge_queue,
+                    )
+                    .map_err(db_err)?;
+                Ok(Some(claimed))
+            })?;
+            let Some(entry) = next else { break };
+            let queue_id = entry["queue_id"].as_i64().unwrap_or(0);
+            let pr_id = entry["pr_id"].as_str().unwrap_or("").to_string();
+            let entry_head = entry["head_sha"].as_str().unwrap_or("").to_string();
+
+            // Revalida estado da PR e gate antes de tocar no git.
+            // Codigo no formato "<status>|<code>" para preservar o tipo
+            // OrchestratorError exigido por with_conn.
+            let precheck: Result<(), OrchestratorError> = self.db.with_conn(|conn| {
+                let pr = self.pr(conn, project_id, &pr_id).map_err(|err| {
+                    OrchestratorError::new(&format!("stale|{}", err.code), err.message.clone(), 409)
+                })?;
+                if pr["status"].as_str() != Some("open") {
+                    return Err(OrchestratorError::new(
+                        "stale|pr_not_open",
+                        "PR nao esta mais aberta",
+                        409,
+                    ));
+                }
+                if pr["head_sha"].as_str().unwrap_or("") != entry_head {
+                    return Err(OrchestratorError::new(
+                        "stale|head_mismatch",
+                        "head_sha da PR mudou desde o enfileiramento",
+                        409,
+                    ));
+                }
+                if let Err(err) = self.check_merge_gate(conn, project_id, &pr_id) {
+                    let status = match err.code.as_str() {
+                        "changes_requested" | "merge_conflict" | "validation_failed" => "blocked",
+                        _ => "blocked",
+                    };
+                    return Err(OrchestratorError::new(
+                        &format!("{status}|{}", err.code),
+                        err.message.clone(),
+                        409,
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(err) = precheck {
+                let (status, code) = err
+                    .code
+                    .split_once('|')
+                    .map(|(st, cd)| (st.to_string(), cd.to_string()))
+                    .unwrap_or_else(|| ("blocked".to_string(), err.code.clone()));
+                let message = err.message.clone();
+                let result = json!({"ok": false, "error": {"code": code, "message": message}});
+                let finalized = self.finalize_merge_queue_entry(
+                    ctx, project_id, queue_id, &pr_id, &status, &code, &result,
+                )?;
+                actions.push(json!({
+                    "action": "merge_queue",
+                    "pr_id": pr_id,
+                    "queue_id": queue_id,
+                    "status": status,
+                    "reason": code,
+                    "entry": finalized,
+                }));
+                continue;
+            }
+
+            match self.merge_pr_git(ctx, project_id, &pr_id) {
+                Ok(merged) => {
+                    let finalized = self.finalize_merge_queue_entry(
+                        ctx,
+                        project_id,
+                        queue_id,
+                        &pr_id,
+                        "merged",
+                        "",
+                        &json!({"ok": true, "merge": merged}),
+                    )?;
+                    actions.push(json!({
+                        "action": "merge_queue",
+                        "pr_id": pr_id,
+                        "queue_id": queue_id,
+                        "status": "merged",
+                        "entry": finalized,
+                    }));
+                }
+                Err(err) => {
+                    let (status, reason) = match err.code.as_str() {
+                        "head_mismatch" | "github_head_mismatch" | "branch_not_found" => {
+                            ("stale", err.code.clone())
+                        }
+                        _ => ("blocked", err.code.clone()),
+                    };
+                    let result = json!({
+                        "ok": false,
+                        "error": {"code": err.code, "message": err.message},
+                    });
+                    let finalized = self.finalize_merge_queue_entry(
+                        ctx, project_id, queue_id, &pr_id, status, &reason, &result,
+                    )?;
+                    actions.push(json!({
+                        "action": "merge_queue",
+                        "pr_id": pr_id,
+                        "queue_id": queue_id,
+                        "status": status,
+                        "reason": reason,
+                        "error": {"code": err.code, "message": err.message},
+                        "entry": finalized,
+                    }));
+                }
+            }
+        }
+        Ok(actions)
+    }
+
+    pub fn process_merge_queue(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("process_merge_queue", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+        self.db
+            .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
+        let actions = self.process_merge_queue_actions(ctx, project_id, limit)?;
+        Ok(json!({
+            "project_id": project_id,
+            "processed": actions.len(),
+            "actions": actions,
+        }))
+    }
+
     pub fn merge_pr(
         &self,
         ctx: &AuthContext,
@@ -4571,6 +6027,18 @@ impl OrchestratorService {
             conn.execute(
                 "UPDATE projects SET round = round + 1, updated_at = ?1 WHERE project_id = ?2",
                 params![now, project_id],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE review_tasks SET status = 'stale', claimed_by = '', lease_expires_at = NULL, updated_at = ?1 \
+                 WHERE project_id = ?2 AND pr_id = ?3 AND status IN ('pending','claimed')",
+                params![now, project_id, pr_id],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE merge_queue SET status = 'stale', reason = 'pr_merged', finished_at = ?1 \
+                 WHERE project_id = ?2 AND pr_id = ?3 AND status = 'queued'",
+                params![now, project_id, pr_id],
             )
             .map_err(db_err)?;
             self.audit(
@@ -5323,6 +6791,19 @@ impl OrchestratorService {
                 }
             }
         }
+        if project["auto_merge"].as_bool().unwrap_or(false) {
+            match self.process_merge_queue_actions(ctx, project_id, 100) {
+                Ok(queue_actions) => {
+                    actions.extend(queue_actions);
+                }
+                Err(err) => {
+                    actions.push(json!({
+                        "action": "merge_queue_error",
+                        "error": err.message,
+                    }));
+                }
+            }
+        }
         Ok(json!({
             "project_id": project_id,
             "open_prs": actions.iter().filter(|a| a["action"] == "ci" || a["action"] == "push_observed").count(),
@@ -5862,6 +7343,13 @@ impl OrchestratorService {
             "record_decision" => self.record_decision(arguments, ctx),
             "list_decisions" => self.list_decisions(arguments, ctx),
             "select_model" => self.select_model(arguments, ctx),
+            "request_review" => self.request_review(arguments, ctx),
+            "claim_review" => self.claim_review(arguments, ctx),
+            "release_review" => self.release_review(arguments, ctx),
+            "list_review_tasks" => self.list_review_tasks(arguments, ctx),
+            "enqueue_merge" => self.enqueue_merge(arguments, ctx),
+            "list_merge_queue" => self.list_merge_queue(arguments, ctx),
+            "process_merge_queue" => self.process_merge_queue(arguments, ctx),
             "list_files" => self.pm_list_files(arguments, ctx),
             "read_file" => self.pm_read_file(arguments, ctx),
             "search_code" => self.pm_search_code(arguments, ctx),

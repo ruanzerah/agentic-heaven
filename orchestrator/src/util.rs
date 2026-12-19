@@ -51,6 +51,12 @@ pub fn now_plus_secs(secs: u64) -> String {
     format_unix_utc(unix_now().saturating_add(secs as i64))
 }
 
+/// Timestamp UTC `secs` segundos no passado (ex.: corte de recuperacao de
+/// processamento orfao).
+pub fn now_minus_secs(secs: u64) -> String {
+    format_unix_utc(unix_now().saturating_sub(secs as i64))
+}
+
 pub fn sha256_hex(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());

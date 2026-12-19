@@ -41,9 +41,12 @@ ou credenciais de outros containers.
   `human_approval_required` (padrao `true`; desligavel por projeto) faz o merge
   gate exigir aprovacao valida.
 - **Ready modes**: `auto` (PM cria/promove ready) ou `manual` (operador promove).
-- **Merge queue**: sequencial, com rebase/conflito e re-review obrigatorios
-  (Fase F; gate atual ja bloqueia conflito, CI pendente, review faltando,
-  aprovacao ausente/stale/rejeitada).
+- **Fila de revisao + merge queue** (Fase F): `review_tasks` com claim
+  atomico/resume/lease, contexto limpo e decisao de modelo registrada; push
+  invalida tarefas pendentes/reivindicadas; `merge_queue` sequencial que
+  revalida PR/head/gate e aplica somente o `head_sha` aprovado, com
+  rebase/re-review obrigatorios em conflito. `auto_merge` e opt-in por projeto
+  (default `false`); aprovacao humana continua controlada pelo usuario.
 - **Smoke falho** cria ticket de hotfix e mensagem `EMERGENCY MEETING` no chat.
 - **CI sandbox** (`orchestrator/src/ci.rs` + `orchestrator/src/cgroup.rs`):
   copia descartavel em tmpfs de um checkout root-owned exportado do cache para
@@ -196,6 +199,35 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   volumes `validator-work`/`validator-artifacts` (uid/gid `10001`), token
   `VALIDATOR_TOKEN` proprio.
 
+## Reviewer independente e merge queue (Fase F — concluida)
+
+- **Reviewer** (`reviewer/`, Node 22 sem deps): supervisor root read-only
+  guarda `REVIEWER_TOKEN` (papel `reviewer`, sem fallback para token master);
+  cada tentativa cria filho novo como uid/gid `10001` via
+  `setpriv --clear-groups` com ambiente fechado (`MODEL_PROXY_URL` etc, sem
+  token/credenciais) que chama o model-proxy com `model`/`reasoning_effort` da
+  decisao registrada. O supervisor valida JSON estrito
+  (`decision`/`summary`/`comments`), chama `review_pr` com `review_task_id` e
+  devolve a task para `pending`/`failed` em falha. Nunca revisa PR do proprio
+  autor.
+- **Fila de revisao**: `open_pr`/`push_observed` criam `review_tasks`;
+  `claim_review` e atomico (lease/resume/own-first, exclui autor, marca stale
+  por PR fechado/head alterado, registra decisao `reviewer|reviewer-deep` em
+  `decisions` e devolve task/PR/ticket/diff/CI/validacoes/artefatos);
+  `release_review` devolve ou falha; `review_pr` aceita `review_task_id` e
+  conclui a task; novo push invalida tarefas e entradas da merge queue antigas.
+- **Aprovacoes + merge queue**: fila de aprovacao nao bloqueia outros tickets;
+  `decide_approval` em lote; aprovacoes ligadas a `pr_id+head_sha` viram
+  `stale` em novo push. `enqueue_merge` (admin) exige gate valido e e
+  idempotente por `(pr_id, head_sha)`; `process_merge_queue` processa FIFO,
+  revalida gate/head/PR aberta e chama o merge real, marcando `merged`,
+  `stale` ou `blocked` sem travar as entradas seguintes. `auto_merge=true`
+  enfileira automaticamente apos o gate passar e `tick` processa a fila
+  (default `false`: enfileiramento/processamento explicitos).
+- **Compose/CI**: servico `reviewer` isolado (rootfs read-only, sem chaves de
+  provider/GitHub/admin, `SETUID`/`SETGID`, volume `/work` uid/gid `10001`);
+  testes Rust `phase_f` e `reviewer` (`npm test`) no CI.
+
 ## OpenBot (Fase G)
 
 - Container proprio; cliente mobile do dono.
@@ -228,6 +260,6 @@ Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Fase C — model-proxy + sync de catalogo + rule engine.
 - [x] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
 - [x] Fase E — validator deterministico + artefatos.
-- [ ] Fase F — reviewer completo + fila de aprovacao + merge queue.
+- [x] Fase F — reviewer completo + fila de aprovacao + merge queue.
 - [ ] Fase G — OpenBot + PM.
 - [ ] Fase H — 1 worker ponta a ponta; depois 2 workers.

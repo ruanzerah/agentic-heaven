@@ -94,6 +94,12 @@ impl Database {
         )?;
         add_column_if_missing(
             &conn,
+            "projects",
+            "auto_merge",
+            "INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge IN (0,1))",
+        )?;
+        add_column_if_missing(
+            &conn,
             "validations",
             "claimed_by",
             "TEXT NOT NULL DEFAULT ''",

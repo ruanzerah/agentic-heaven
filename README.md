@@ -5,18 +5,21 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
-> Status: **Fases A, B, C, D e E concluidas** (control plane Rust + SQLite + MCP +
-> schema de leases, aprovacoes, validacoes, artefatos e decisoes; adaptador
-> GitHub App com clone/fetch/push via installation token, PR, checks,
+> Status: **Fases A, B, C, D, E e F concluidas** (control plane Rust + SQLite +
+> MCP + schema de leases, aprovacoes, validacoes, artefatos e decisoes;
+> adaptador GitHub App com clone/fetch/push via installation token, PR, checks,
 > comentarios/reviews, sync e merge; model-proxy em container separado com
 > aliases/fallback/rate-limit/budget/catalogo e rule engine deterministico de
 > modelo/effort registrado em `decisions`; runner duravel do worker com Pi
 > Durable, checkpoint/retomada apos crash sem repetir efeitos laterais e
 > finalizacao idempotente de PR/lease; validator deterministico separado com
 > fases build/Lua/server-side/visual/smoke, harness Xvfb+XFCE+scrot e
-> artefatos ligados a ticket/PR/validacao). Aprovacao humana de PR e o padrao;
-> `--no-human-approval-required` desliga so para dev/testes. As proximas fases
-> estao em [`docs/blueprint.md`](docs/blueprint.md).
+> artefatos ligados a ticket/PR/validacao; fila de revisao com reviewer
+> independente, contexto limpo, decisao de modelo registrada, invalidacao por
+> push e merge queue sequencial aplicando somente o `head_sha` aprovado).
+> Aprovacao humana de PR e o padrao; `--no-human-approval-required` desliga so
+> para dev/testes. As proximas fases estao em
+> [`docs/blueprint.md`](docs/blueprint.md).
 
 ## Estrutura
 
@@ -27,6 +30,7 @@ orchestrator/        crate Rust (MCP HTTP/JSON-RPC + SQLite + CLI administrativo
 model-proxy/         gateway Node de providers/modelos (chat/responses, admin, catalogo, budget)
 worker/              runner duravel Node (Pi Durable + pi-ai via MODEL_PROXY_URL, tools, lease, PR)
 validator/           runner deterministico Node de validacao (build/Lua/server/visual/smoke) + artefatos
+reviewer/            runner independente Node (claim_review via MCP, filho sanitizado no model-proxy, JSON estrito)
 docs/                blueprint e decisoes de arquitetura
 deploy/              compose local, seccomp do sandbox e configuracao de containers
 .github/workflows/   CI do proprio repo de infra
@@ -364,7 +368,82 @@ foi adotada.
   volumes `validator-work` (`/work`) e `validator-artifacts` (`/artifacts`)
   pertencentes ao uid/gid `10001`, `VALIDATOR_TOKEN` proprio.
 
-### Superficie MCP (30 tools + 3 read-only do PM)
+### Fase F: reviewer independente, fila de revisao e merge queue
+
+**Control plane** (`orchestrator/src/{schema.sql,db.rs,service.rs,schemas.rs,main.rs}`):
+
+- Tabelas novas `review_tasks` e `merge_queue`; projeto ganha `auto_merge`
+  (default `false`, migracao automatica em bancos existentes).
+- `open_pr` (quando ja ha `head_sha` valido) e `push_observed` criam uma
+  `review_task` pendente para o head atual; novo push marca tarefas
+  pendentes/reivindicadas anteriores como `stale`, abandona o `agent_run` da
+  tarefa e marca entradas ativas da merge queue daquele PR/head como `stale`.
+- `claim_review` e atomico: expira leases vencidos devolvendo a `pending`,
+  marca `stale` tarefas cujo PR fechou ou cujo head mudou, retoma primeiro a
+  propria tarefa reivindicada (idempotente), nunca entrega PR do proprio autor
+  e registra a decisao do rule engine (`reviewer`/`reviewer-deep`) em
+  `decisions` + `review_tasks.model_decision_json`. O claim devolve contexto
+  completo: tarefa, PR, ticket, `head_sha`, diff, ultima CI (logs truncados),
+  validacoes, artefatos e `model_decision`.
+- `review_pr` aceita `review_task_id`: exige posse da task, mesmo PR/head e
+  task nao stale/concluida; completa a task com `completed_review_id`, encerra
+  o `agent_run` como `completed`, invalida outras tarefas do mesmo PR/head e,
+  em `request_changes`, cancela entradas da merge queue. `release_review`
+  devolve a task reivindicada para `pending` ou encerra como `failed`.
+- **Fila de aprovacao**: `request_approval`/`list_approvals`/`decide_approval`
+  (em lote) continuam nao bloqueantes (outros tickets seguem em paralelo);
+  aprovacoes sao vinculadas a `pr_id + head_sha` e viram `stale` em novo push.
+- **Merge queue** (`enqueue_merge`, `list_merge_queue`, `process_merge_queue`):
+  sequencial FIFO, revalida PR aberta/`head_sha`/gate antes de cada merge e
+  chama o merge real (`merge_pr_git`), registrando `merged`, `stale` ou
+  `blocked` (uma entrada bloqueada nao impede as seguintes). Conflito exige
+  rebase e novo push/re-review. `enqueue_merge` manual (admin) exige merge gate
+  valido e e idempotente para o mesmo `(pr_id, head_sha)`; com
+  `auto_merge=true` o projeto enfileira automaticamente quando o gate passa
+  (apos `review_pr` approve, `decide_approval` approve, `record_validation`
+  pass ou CI pass) e `tick` processa a fila. Com `auto_merge=false` (default)
+  a fila so roda por `enqueue_merge`/`process_merge_queue` explicitos.
+
+**Runner** (`reviewer/`, Node 22 ESM sem dependencias externas, `npm test`):
+
+- Ambiente: `ORCHESTRATOR_MCP_URL`, `REVIEWER_TOKEN` (obrigatorio, token papel
+  `reviewer`; nao aceita fallback para `ORCHESTRATOR_TOKEN`),
+  `REVIEWER_PROJECT_ID`, `REVIEWER_AGENT_ID`, `MODEL_PROXY_URL`,
+  `REVIEWER_WORK_DIR` (`/work`), `REVIEWER_CHILD_UID`/`REVIEWER_CHILD_GID`
+  (`10001`), `REVIEWER_ONCE`, `REVIEWER_POLL_MS`, timeouts,
+  `REVIEWER_MAX_TOKENS`, `REVIEWER_MAX_DIFF_CHARS`, `REVIEWER_MAX_CONTEXT_CHARS`,
+  `REVIEWER_MAX_COMMENTS`, `REVIEWER_MAX_COMMENT_ISSUE_CHARS`,
+  `REVIEWER_MAX_ATTEMPTS`, `REVIEWER_LOG_LEVEL`.
+- **Contexto limpo e isolamento**: o processo supervisor guarda o token MCP e
+  fala apenas `claim_review`/`review_pr`/`release_review`; para cada tentativa
+  cria um filho novo (sem historico) via `node src/child.js` rebaixado para
+  uid/gid `10001` com `setpriv --clear-groups` e ambiente explicito fechado
+  (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`),
+  sem herdar token/credenciais. O filho recebe contexto/diff por stdin (com
+  truncamento configuravel), monta o prompt de revisao e chama
+  `/v1/chat/completions` no model-proxy com `model`/`reasoning_effort` vindos
+  de `model_decision`; token/segredos nunca entram no ambiente, log ou payload
+  do filho.
+- **Saida estrita**: o supervisor faz parse de JSON unico do modelo (objeto
+  com apenas `decision`, `summary`, `comments`; `approve|request_changes`;
+  `request_changes` exige >=1 comment `{file,line,issue}` com limites e sem
+  caracteres de controle; campos desconhecidos/linha invalida sao rejeitados),
+  chama `review_pr` com `review_task_id`, e em falha de modelo/parse/execucao
+  chama `release_review` `pending` (ou `failed` ao atingir
+  `REVIEWER_MAX_ATTEMPTS`, o que escala a proxima tentativa para
+  `reviewer-deep`). Resposta `stale`/`not_found`/`invalid_state` do
+  `review_pr` e ignorada sem falhar; erro de autenticacao e fatal.
+- **Testes** (`reviewer/test/`): unitarios + e2e com MCP HTTP mock e model-proxy
+  mock cobrindo approve/request_changes, contexto completo (diff/ticket/CI/
+  validacoes/artefatos), JSON invalido -> release pending, max attempts ->
+  failed, erro HTTP do proxy, ambiente sanitizado do filho (lista fechada sem
+  tokens/segredos), `review_pr` stale, sem tarefa pendente e token invalido.
+- **Compose** `reviewer`: imagem `exodus-infra/reviewer:local` (Node 22 +
+  util-linux), rootfs read-only, `cap_drop: ALL` + `SETUID`/`SETGID`,
+  `init: true`, sem chaves de provider/GitHub/admin, volume `reviewer-work`
+  (`/work`, uid/gid `10001`), `REVIEWER_TOKEN` proprio.
+
+### Superficie MCP (37 tools + 3 read-only do PM)
 
 Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
 `get_tickets`, `update_ticket_status`, `read_chat`, `post_chat`, `open_pr`,
@@ -372,7 +451,9 @@ Globais: `register_project`, `list_projects`, `update_project`, `create_ticket`,
 `claim_ticket`, `renew_lease`, `release_lease`, `list_agent_runs`,
 `request_approval`, `list_approvals`, `decide_approval`, `request_validation`,
 `claim_validation`, `record_validation`, `list_validations`, `register_artifact`,
-`list_artifacts`, `record_decision`, `list_decisions`, `select_model`.
+`list_artifacts`, `record_decision`, `list_decisions`, `select_model`,
+`request_review`, `claim_review`, `release_review`, `list_review_tasks`,
+`enqueue_merge`, `list_merge_queue`, `process_merge_queue`.
 
 Somente papel `pm`: `list_files`, `read_file`, `search_code` (read-only, restritos
 ao `repo_path` do projeto).
@@ -502,7 +583,9 @@ Comandos de bootstrap/operacao: `init`, `issue-admin-token`, `issue-worker-token
 `register-project`, `serve`, `call-tool`, `tick`, `merge-pr`, `standup`,
 `next-ready`, `sync-repo`, `run-ci`, `run-smoke`, `cleanup`,
 `github-sync-pr`, `github-pr-status`,
-`list-audit`, `list-reviews`, entre outros (rode sem argumentos para ver a lista).
+`request-review`, `claim-review`, `release-review`, `list-review-tasks`,
+`enqueue-merge`, `list-merge-queue`, `process-merge-queue`, `list-audit`,
+`list-reviews`, entre outros (rode sem argumentos para ver a lista).
 
 `call-tool` permite chamar qualquer tool MCP com um token:
 
@@ -566,17 +649,18 @@ host:
    no checkout, renova lease e abre PR (`open_pr`).
 3. Orquestrador observa novos commits, invalida reviews/aprovacoes antigas, roda
    CI e registra validacoes/artefatos.
-4. Reviewer independente aprova ou pede mudancas.
-5. Gates tecnicos passam; pedido de aprovacao humana e enfileirado.
+4. Reviewer independente (`claim_review`) recebe contexto limpo, decide com
+   modelo/effort registrado e chama `review_pr` (approve ou request_changes).
+5. Gates tecnicos passam; pedido de aprovacao humana e enfileirado sem
+   bloquear os workers nos proximos tickets.
 6. Operador aprova/rejeita (inclusive em lote); merge queue aplica em sequencia
-   somente para o `head_sha` aprovado.
+   somente para o `head_sha` aprovado (com `auto_merge=true` o enfileiramento e
+   automatico quando o gate passa; default e manual).
 7. Workers seguem nos proximos tickets enquanto aprovacoes aguardam.
 
 ## Proximas fases
 
-- **D**: spike Pi-Bolt + Pi Durable no worker (crash/retomada) e runner completo.
-- **E**: validator deterministico (build, testes Lua, server-side, visual
-  Xvfb/XFCE/scrot, smoke) com artefatos.
-- **F/G/H**: reviewer, merge queue, OpenBot/PM e rollout de 1 -> 2 workers.
+- **G**: OpenBot como container (UI/PM) e integracao com o control plane.
+- **H**: rollout de 1 -> 2 workers ponta a ponta.
 
 Detalhes em [`docs/blueprint.md`](docs/blueprint.md).
