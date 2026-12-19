@@ -204,6 +204,8 @@ async function handleOpen(message) {
       job: currentJob,
       checkoutDir,
       home,
+      workspaceRoot: config.workspaceRoot,
+      projectId: config.projectId,
       systemPrompt,
       onPrOpened: (pr) => {
         if (pr?.pr_id) updateJob({ pr_id: pr.pr_id });
@@ -251,6 +253,8 @@ async function handleRun() {
         commitHead = await commitForPullRequest({
           checkoutDir,
           home,
+          workspaceRoot: config.workspaceRoot,
+          projectId: config.projectId,
           job: currentJob,
           finalAnswer: result.answer,
           logger,

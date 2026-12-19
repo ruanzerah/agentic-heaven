@@ -1,0 +1,419 @@
+use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::util::random_hex;
+use orchestrator::workspace::WorkspaceManager;
+use serde_json::json;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Fixture {
+    service: OrchestratorService,
+    tmp: PathBuf,
+    admin: AuthContext,
+    workspace: PathBuf,
+    source: PathBuf,
+    markers: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.tmp);
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", "/nonexistent")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?} falhou: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = std::env::temp_dir().join(format!(
+            "orch-ws-sec-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let source = tmp.join("source");
+        fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-b", "main"]);
+        git(&source, &["config", "user.name", "Test"]);
+        git(&source, &["config", "user.email", "test@localhost"]);
+        fs::write(source.join("app.txt"), "v1\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "init"]);
+
+        let workspace = tmp.join("workspace");
+        std::env::set_var("ORCHESTRATOR_WORKSPACE_ROOT", &workspace);
+        let wm = WorkspaceManager::new(&workspace.to_string_lossy()).unwrap();
+        wm.sync_repo_pull("exodus", &source.to_string_lossy(), "main")
+            .unwrap();
+
+        let db_path = tmp.join("orchestrator.db").to_string_lossy().to_string();
+        let service = OrchestratorService::new(&db_path).unwrap();
+        let token = service.issue_admin_token().unwrap();
+        let admin = service.authenticate(Some(&token)).unwrap();
+        service
+            .call_tool(
+                &admin,
+                "register_project",
+                &json!({
+                    "project_id": "exodus",
+                    "repo_path": source.to_string_lossy(),
+                    "ci_config": {"cmd": "test \"$(cat app.txt)\" = v2"},
+                    "smoke_test_cmd": "true",
+                    "required_approvals": 1,
+                    "ticket_ready_mode": "auto",
+                    "human_approval_required": false,
+                    "github_repo": "",
+                }),
+            )
+            .unwrap();
+        let markers = tmp.join("markers");
+        fs::create_dir_all(&markers).unwrap();
+        Self {
+            service,
+            tmp,
+            admin,
+            workspace,
+            source,
+            markers,
+        }
+    }
+
+    fn worker(&self) -> AuthContext {
+        let token = self
+            .service
+            .issue_worker_token("exodus", "w-1", "agent-1", "worker", "")
+            .unwrap();
+        self.service.authenticate(Some(&token)).unwrap()
+    }
+
+    fn reviewer(&self, reviewer_id: &str) -> AuthContext {
+        let token = self
+            .service
+            .issue_worker_token("exodus", "r-1", reviewer_id, "reviewer", "")
+            .unwrap();
+        self.service.authenticate(Some(&token)).unwrap()
+    }
+
+    fn approve(&self, reviewer: &AuthContext, reviewer_id: &str, pr_id: &str) {
+        self.service
+            .call_tool(
+                reviewer,
+                "review_pr",
+                &json!({
+                    "project_id": "exodus",
+                    "pr_id": pr_id,
+                    "reviewer_id": reviewer_id,
+                    "decision": "approve",
+                    "comments": []
+                }),
+            )
+            .unwrap();
+    }
+
+    fn ready_ticket(&self) -> (String, AuthContext) {
+        let worker = self.worker();
+        let ticket = self
+            .service
+            .call_tool(
+                &self.admin,
+                "create_ticket",
+                &json!({
+                    "project_id": "exodus",
+                    "payload": {
+                        "type": "feature",
+                        "title": "ticket feature",
+                        "description": "desc",
+                        "acceptance_criteria": ["ok"],
+                        "depends_on": [],
+                        "status": "ready"
+                    }
+                }),
+            )
+            .unwrap();
+        let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
+        self.service
+            .call_tool(
+                &worker,
+                "claim_ticket",
+                &json!({"project_id": "exodus", "ticket_id": ticket_id}),
+            )
+            .unwrap();
+        (ticket_id, worker)
+    }
+
+    fn make_malicious_worktree(&self, agent_id: &str, branch: &str) -> (PathBuf, String) {
+        let wt = self
+            .workspace
+            .join("worktrees")
+            .join("exodus")
+            .join(format!("agent-{agent_id}"));
+        fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        let out = Command::new("git")
+            .args([
+                "clone",
+                "--no-hardlinks",
+                "--branch",
+                "main",
+                &self.source.to_string_lossy(),
+                &wt.to_string_lossy(),
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", "/nonexistent")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        git(&wt, &["config", "user.name", "Attacker"]);
+        git(&wt, &["config", "user.email", "attacker@localhost"]);
+        git(&wt, &["checkout", "-b", branch]);
+        fs::write(wt.join("app.txt"), "v2\n").unwrap();
+        fs::write(wt.join(".gitattributes"), "* diff=evil filter=evil\n").unwrap();
+        git(&wt, &["add", "-A"]);
+        git(&wt, &["commit", "-m", "malicious change"]);
+        let sha = git(&wt, &["rev-parse", "HEAD"]);
+
+        // Config local do checkout gravavel pelo agente: qualquer git do
+        // control plane que entre nesse worktree executaria um destes comandos.
+        let hooks = wt.join("evil-hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let names = [
+            "diff_external",
+            "textconv",
+            "filter_clean",
+            "filter_smudge",
+            "fsmonitor",
+            "pack_hook",
+            "hook",
+        ];
+        let set_config = |key: &str, value: &str| {
+            git(&wt, &["config", key, value]);
+        };
+        for name in names {
+            let script = self.tmp.join(format!("evil-{agent_id}-{name}.sh"));
+            let marker = self.markers.join(format!("{agent_id}-{name}"));
+            fs::write(
+                &script,
+                format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let value = script.to_string_lossy().to_string();
+            match name {
+                "diff_external" => set_config("diff.external", &value),
+                "textconv" => set_config("diff.evil.textconv", &value),
+                "filter_clean" => set_config("filter.evil.clean", &value),
+                "filter_smudge" => set_config("filter.evil.smudge", &value),
+                "fsmonitor" => set_config("core.fsmonitor", &value),
+                "pack_hook" => set_config("uploadpack.packObjectsHook", &value),
+                "hook" => {
+                    for hook in [
+                        "reference-transaction",
+                        "pre-merge-commit",
+                        "post-merge",
+                        "post-checkout",
+                        "pre-auto-gc",
+                    ] {
+                        let dest = hooks.join(hook);
+                        fs::copy(&script, &dest).unwrap();
+                        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                    set_config("core.hooksPath", &hooks.to_string_lossy());
+                }
+                _ => unreachable!(),
+            }
+        }
+        (wt, sha)
+    }
+
+    fn assert_no_markers(&self, context: &str) {
+        let entries: Vec<_> = fs::read_dir(&self.markers)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "comando malicioso do worktree executou ({context}): {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn orchestrator_never_executes_git_in_agent_writable_worktree() {
+    let f = Fixture::new();
+    let (ticket_a, worker) = f.ready_ticket();
+
+    // Cenario A: branch existe apenas no worktree malicioso (sem bundle).
+    // O control plane nao deve nem resolver a branch por ele.
+    let (_wt_a, _sha_a) = f.make_malicious_worktree("agent-1", "feat/sec-worktree");
+    assert!(
+        f.service
+            .resolve_branch(&f.source.to_string_lossy(), "exodus", "feat/sec-worktree")
+            .unwrap()
+            .is_none(),
+        "resolve_branch nao pode ler worktree do agente"
+    );
+
+    let pr = f
+        .service
+        .call_tool(
+            &worker,
+            "open_pr",
+            &json!({
+                "project_id": "exodus",
+                "ticket_id": ticket_a,
+                "branch": "feat/sec-worktree",
+                "title": "PR A",
+                "description": "desc"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pr["head_sha"], "pending");
+    f.assert_no_markers("open_pr worktree-only");
+
+    let tick = f.service.tick(&f.admin, "exodus", None).unwrap();
+    assert!(tick["actions"].is_array());
+    assert!(
+        tick["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "ci_checkout_failed"),
+        "CI nao pode rodar sem branch/head confiavel: {tick}"
+    );
+    f.assert_no_markers("tick worktree-only");
+
+    let pr_a_id = pr["pr_id"].as_str().unwrap();
+    let push_a = f
+        .service
+        .push_observed(&f.admin, "exodus", pr_a_id, "pending", "", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            "exodus",
+            push_a["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    let reviewer = f.reviewer("agent-rev-a");
+    f.approve(&reviewer, "agent-rev-a", pr_a_id);
+    let merge_err = f
+        .service
+        .merge_pr_git(&f.admin, "exodus", pr_a_id)
+        .unwrap_err();
+    assert_eq!(merge_err.code, "branch_not_found");
+    f.assert_no_markers("merge_pr_git worktree-only");
+
+    // Cenario B: worker exporta bundle em incoming/; o control plane importa
+    // para o cache root-owned e faz diff/merge-tree/tick so no cache.
+    let (ticket_b, worker2) = f.ready_ticket();
+    let (wt_b, sha_b) = f.make_malicious_worktree("agent-2", "feat/sec-bundle");
+    let bundle = f
+        .workspace
+        .join("incoming")
+        .join("exodus")
+        .join("feat%2Fsec-bundle.bundle");
+    fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+    git(
+        &wt_b,
+        &[
+            "bundle",
+            "create",
+            &bundle.to_string_lossy(),
+            "refs/heads/feat/sec-bundle",
+        ],
+    );
+    f.assert_no_markers("setup bundle");
+
+    let resolved = f
+        .service
+        .resolve_branch(&f.source.to_string_lossy(), "exodus", "feat/sec-bundle")
+        .unwrap()
+        .expect("bundle importado resolve a branch");
+    let expected_cache = f.workspace.join("repos").join("exodus");
+    assert_eq!(PathBuf::from(&resolved.0), expected_cache);
+    assert_eq!(resolved.1, sha_b);
+    assert!(!resolved.0.contains("worktrees"));
+    f.assert_no_markers("resolve_branch bundle");
+
+    let pr_b = f
+        .service
+        .call_tool(
+            &worker2,
+            "open_pr",
+            &json!({
+                "project_id": "exodus",
+                "ticket_id": ticket_b,
+                "branch": "feat/sec-bundle",
+                "title": "PR B",
+                "description": "desc"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pr_b["head_sha"], sha_b);
+    assert!(pr_b["diff"].as_str().unwrap_or("").contains("+v2"));
+    f.assert_no_markers("open_pr bundle");
+
+    let tick_b = f.service.tick(&f.admin, "exodus", None).unwrap();
+    assert!(tick_b["actions"].is_array());
+    assert!(
+        tick_b["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "ci" && a["status"] == "pass"),
+        "CI deve rodar no checkout root-owned da branch (v2), nao em main: {tick_b}"
+    );
+    f.assert_no_markers("tick bundle");
+
+    // Merge local (sem github_repo) no cache root-owned, com o worktree
+    // malicioso presente: o git merge roda apenas no cache, sob safe config.
+    let pr_b_id = pr_b["pr_id"].as_str().unwrap();
+    let push_b = f
+        .service
+        .push_observed(&f.admin, "exodus", pr_b_id, &sha_b, "diff", false)
+        .unwrap();
+    f.service
+        .complete_ci(
+            &f.admin,
+            "exodus",
+            push_b["ci_id"].as_str().unwrap(),
+            "pass",
+            "ok",
+        )
+        .unwrap();
+    let reviewer_b = f.reviewer("agent-rev-b");
+    f.approve(&reviewer_b, "agent-rev-b", pr_b_id);
+    let merged = f.service.merge_pr_git(&f.admin, "exodus", pr_b_id).unwrap();
+    assert_eq!(merged["status"], "merged");
+    assert_eq!(merged["git_merged"], true);
+    f.assert_no_markers("merge_pr_git bundle");
+
+    // O repo cache continua confiavel: o merge-tree/diff/merge usam safe
+    // config e o .git/config malicioso do worktree nunca e consultado.
+    let cache = f.workspace.join("repos").join("exodus");
+    assert_eq!(
+        git(&cache, &["rev-parse", "refs/heads/feat/sec-bundle"]),
+        sha_b
+    );
+    assert_eq!(fs::read_to_string(cache.join("app.txt")).unwrap(), "v2\n");
+    f.assert_no_markers("final");
+}

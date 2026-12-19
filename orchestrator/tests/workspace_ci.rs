@@ -1,9 +1,10 @@
 use orchestrator::ci::{run_ci, run_ci_unconfined_for_tests};
 use orchestrator::util::random_hex;
-use orchestrator::workspace::{WorkspaceError, WorkspaceManager};
+use orchestrator::workspace::WorkspaceManager;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,88 +52,157 @@ fn fixture() -> GitFixture {
     GitFixture { base, repo }
 }
 
+fn cache_repo(wm: &WorkspaceManager, fx: &GitFixture, project: &str) -> String {
+    let pull = wm
+        .sync_repo_pull(project, &fx.repo.to_string_lossy(), "main")
+        .unwrap();
+    pull["path"].as_str().unwrap().to_string()
+}
+
 #[test]
-fn checkout_is_self_contained_and_branch_isolated() {
+fn worker_bundle_import_is_safe_and_rejects_untrusted_inputs() {
+    use std::os::unix::fs::symlink;
+
     let fx = fixture();
-    let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
-    let info = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "agent-a",
-            "feat/T-0001",
-            "main",
-        )
-        .unwrap();
-    let dest = PathBuf::from(info["path"].as_str().unwrap());
-    assert!(dest.join(".git").is_dir());
-    assert!(!dest.join(".git").is_file());
-    assert_eq!(git(&dest, &["branch", "--show-current"]), "feat/T-0001");
-    // O .git do checkout e um diretorio real, sem gitdir apontando para o repo fonte.
-    let gitdir_file = dest.join(".git").join("gitdir");
-    assert!(!gitdir_file.exists());
-    fs::write(dest.join("app.txt"), "v2\n").unwrap();
-    let sha = wm
-        .commit_all(&dest.to_string_lossy(), "change app")
-        .unwrap();
-    assert_eq!(sha.len(), 40);
-    let diff = wm.diff(&dest.to_string_lossy(), "main", "HEAD").unwrap();
-    assert!(diff.contains("-v1"), "diff inesperado: {diff}");
-    assert!(diff.contains("+v2"), "diff inesperado: {diff}");
-    assert_eq!(wm.head_sha(&dest.to_string_lossy()).unwrap(), sha);
-    // Outro projeto/agente recebe outro checkout, sem arquivo novo do primeiro.
-    let other = wm
-        .prepare_checkout(
-            "project-b",
-            &fx.repo.to_string_lossy(),
-            "agent-b",
-            "feat/T-0001",
-            "main",
-        )
-        .unwrap();
-    assert_ne!(info["path"], other["path"]);
-    assert_eq!(
-        fs::read_to_string(PathBuf::from(other["path"].as_str().unwrap()).join("app.txt")).unwrap(),
-        "v1\n"
+    // Cria uma branch com um commit novo no repo fonte e exporta um bundle.
+    git(&fx.repo, &["checkout", "-b", "feat/T-0001"]);
+    fs::write(fx.repo.join("app.txt"), "v2\n").unwrap();
+    git(&fx.repo, &["commit", "-am", "change app"]);
+    let branch_sha = git(&fx.repo, &["rev-parse", "refs/heads/feat/T-0001"]);
+    let bundle_src = fx.base.join("valid.bundle");
+    git(
+        &fx.repo,
+        &[
+            "bundle",
+            "create",
+            &bundle_src.to_string_lossy(),
+            "refs/heads/feat/T-0001",
+        ],
     );
+
+    let state = fx.base.join("state");
+    let wm = WorkspaceManager::new(&state.to_string_lossy()).unwrap();
+    let cache = PathBuf::from(cache_repo(&wm, &fx, "project-a"));
+    wm.ensure_worker_dirs("project-a").unwrap();
+    let incoming = state.join("incoming").join("project-a");
+    assert!(incoming.is_dir());
+    let wt = state.join("worktrees").join("project-a");
+    assert!(wt.is_dir());
+    let mode = fs::metadata(&incoming).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode & 0o2770, 0o2770, "modo inesperado: {mode:o}");
+
+    let bundle = wm.incoming_bundle_path("project-a", "feat/T-0001").unwrap();
+    fs::write(&bundle, fs::read(&bundle_src).unwrap()).unwrap();
+    assert!(wm.import_worker_bundle("project-a", "feat/T-0001").unwrap());
+    assert_eq!(
+        git(&cache, &["rev-parse", "refs/heads/feat/T-0001"]),
+        branch_sha
+    );
+    assert!(bundle.exists(), "bundle nao deve ser removido com corrida");
+
+    // Symlink nunca e seguido.
+    fs::remove_file(&bundle).unwrap();
+    symlink(&bundle_src, &bundle).unwrap();
     let err = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "../escape",
-            "feat/T-0001",
-            "main",
-        )
+        .import_worker_bundle("project-a", "feat/T-0001")
         .unwrap_err();
-    assert!(matches!(err, WorkspaceError(_)));
+    assert!(err.0.contains("symlink"), "erro inesperado: {}", err.0);
+    assert!(!err.0.is_empty());
+
+    // Diretorio no lugar do arquivo e rejeitado.
+    fs::remove_file(&bundle).unwrap();
+    fs::create_dir(&bundle).unwrap();
     let err = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "agent-a",
-            "main",
-            "main",
-        )
+        .import_worker_bundle("project-a", "feat/T-0001")
         .unwrap_err();
-    assert!(matches!(err, WorkspaceError(_)));
-    wm.remove_checkout("project-a", "agent-a").unwrap();
-    assert!(!dest.exists());
+    assert!(err.0.contains("regular"), "erro inesperado: {}", err.0);
+    fs::remove_dir(&bundle).unwrap();
+
+    // Bundle vazio e rejeitado sem deixar temporario.
+    fs::write(&bundle, b"").unwrap();
+    let err = wm
+        .import_worker_bundle("project-a", "feat/T-0001")
+        .unwrap_err();
+    assert!(err.0.contains("vazio"), "erro inesperado: {}", err.0);
+
+    // Bundle acima do limite e rejeitado antes da leitura.
+    {
+        let f = fs::File::create(&bundle).unwrap();
+        f.set_len(512 * 1024 * 1024 + 1).unwrap();
+    }
+    let err = wm
+        .import_worker_bundle("project-a", "feat/T-0001")
+        .unwrap_err();
+    assert!(err.0.contains("limite"), "erro inesperado: {}", err.0);
+
+    // Branch invalida/escapando do diretorio e recusada na montagem do caminho.
+    assert!(wm.incoming_bundle_path("project-a", "../escape").is_err());
+    assert!(wm.incoming_bundle_path("project-a", "main").is_err());
+}
+
+#[test]
+fn ci_checkout_exports_branch_from_trusted_cache() {
+    let fx = fixture();
+    // Branch da PR com conteudo diferente de main.
+    git(&fx.repo, &["checkout", "-b", "feat/T-0002"]);
+    fs::write(fx.repo.join("app.txt"), "branch-v2\n").unwrap();
+    git(&fx.repo, &["commit", "-am", "branch change"]);
+    let branch_sha = git(&fx.repo, &["rev-parse", "refs/heads/feat/T-0002"]);
+    let bundle_src = fx.base.join("ci.bundle");
+    git(
+        &fx.repo,
+        &[
+            "bundle",
+            "create",
+            &bundle_src.to_string_lossy(),
+            "refs/heads/feat/T-0002",
+        ],
+    );
+
+    let state = fx.base.join("state");
+    let wm = WorkspaceManager::new(&state.to_string_lossy()).unwrap();
+    let cache = cache_repo(&wm, &fx, "project-a");
+    wm.ensure_worker_dirs("project-a").unwrap();
+    let bundle = wm.incoming_bundle_path("project-a", "feat/T-0002").unwrap();
+    fs::write(&bundle, fs::read(&bundle_src).unwrap()).unwrap();
+    assert!(wm.import_worker_bundle("project-a", "feat/T-0002").unwrap());
+
+    let checkout = wm
+        .export_branch_checkout("project-a", "feat/T-0002", &branch_sha)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(checkout.join("app.txt")).unwrap(),
+        "branch-v2\n"
+    );
+    assert!(checkout.join(".git/HEAD").is_file());
+    assert_eq!(
+        git(Path::new(&cache), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main",
+        "o cache confiavel nao pode mudar de branch para a CI"
+    );
+
+    // Head divergente e recusado e o diretorio temporario e removido.
+    let bogus = "0".repeat(40);
+    let err = wm
+        .export_branch_checkout("project-a", "feat/T-0002", &bogus)
+        .unwrap_err();
+    assert!(err.0.contains("head observado"), "erro: {}", err.0);
+    let leftovers: Vec<_> = fs::read_dir(state.join("ci-checkouts").join("project-a"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(&bogus[..12]))
+        .collect();
+    assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+
+    fs::remove_dir_all(&checkout).unwrap();
 }
 
 #[test]
 fn ci_runs_in_clean_copy_with_sanitized_env() {
     let fx = fixture();
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
-    let info = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "agent-a",
-            "feat/T-0001",
-            "main",
-        )
-        .unwrap();
-    let path = info["path"].as_str().unwrap().to_string();
+    let path = cache_repo(&wm, &fx, "project-a");
 
     std::env::set_var("BANSOS_KEY", "deve-sumir");
     let ok = run_ci_unconfined_for_tests(
@@ -339,16 +409,7 @@ fn ci_sandbox_hides_control_plane_and_limits_writes() {
     require_bwrap();
     let fx = fixture();
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
-    let info = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "agent-a",
-            "feat/T-0001",
-            "main",
-        )
-        .unwrap();
-    let path = info["path"].as_str().unwrap().to_string();
+    let path = cache_repo(&wm, &fx, "project-a");
     let secret = fx.base.join("control-plane-secret.txt");
     fs::write(&secret, "segredo").unwrap();
     std::env::set_var("BANSOS_KEY", "deve-sumir");
@@ -380,16 +441,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     require_bwrap();
     let fx = fixture();
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
-    let info = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "agent-a",
-            "feat/T-0001",
-            "main",
-        )
-        .unwrap();
-    let path = info["path"].as_str().unwrap().to_string();
+    let path = cache_repo(&wm, &fx, "project-a");
 
     // Os limites declarados na configuracao aparecem no processo da CI.
     let limits = run_ci(
@@ -574,16 +626,7 @@ fn ci_disk_quotas_bound_writable_bytes_and_inodes() {
     require_bwrap();
     let fx = fixture();
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
-    let info = wm
-        .prepare_checkout(
-            "project-a",
-            &fx.repo.to_string_lossy(),
-            "agent-a",
-            "feat/T-0001",
-            "main",
-        )
-        .unwrap();
-    let path = info["path"].as_str().unwrap().to_string();
+    let path = cache_repo(&wm, &fx, "project-a");
     let script = r#"set -e
 test -f app.txt
 test -f .git/HEAD

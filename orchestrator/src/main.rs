@@ -14,9 +14,8 @@ use std::time::Duration;
 const USAGE: &str = "uso: orchestrator [--db PATH] <comando> [opcoes]\n\
 Comandos: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
           call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |\n\
-          smoke-run | standup | next-ready | sync-repo | sync-worktrees |\n\
-          github-sync-pr | github-pr-status |\n\
-          prepare-checkout | remove-checkout | commit-all | diff | run-ci |\n\
+          smoke-run | standup | next-ready | sync-repo |\n\
+          github-sync-pr | github-pr-status | run-ci |\n\
           list-audit | list-reviews | cleanup [--apply] [--repo-root DIR] ...";
 
 fn usage_err(message: impl Into<String>) -> OrchestratorError {
@@ -731,122 +730,6 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let project_id = req(&opts, "project-id")?;
             let pr_id = req(&opts, "pr-id")?;
             service.github_pr_status(&ctx, &project_id, &pr_id)
-        }
-        "sync-worktrees" => {
-            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
-            let token = token_opt(&opts)?;
-            let ctx = service.authenticate(Some(&token))?;
-            let project_id = req(&opts, "project-id")?;
-            let root = req(&opts, "workspace-root")?;
-            let base_branch = opts
-                .get("base-branch")
-                .cloned()
-                .unwrap_or_else(|| "main".into());
-            let projects = service.list_projects(&json!({}), &ctx)?;
-            let project = projects
-                .as_array()
-                .and_then(|items| items.iter().find(|p| p["project_id"] == json!(project_id)))
-                .cloned()
-                .ok_or_else(|| usage_err(format!("projeto nao encontrado: {project_id}")))?;
-            let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
-            let repo_path = service.effective_repo_path(&project_id, &raw_repo_path);
-            let workers = service.list_workers(&ctx, &project_id)?;
-            let wm = WorkspaceManager::new(&root).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
-            })?;
-            let mut synced = Vec::new();
-            for worker in workers.as_array().cloned().unwrap_or_default() {
-                let agent_id = worker["agent_id"].as_str().unwrap_or("").to_string();
-                let branch = worker["branch"]
-                    .as_str()
-                    .filter(|b| !b.is_empty())
-                    .map(|b| b.to_string())
-                    .unwrap_or_else(|| format!("feat/{project_id}-{agent_id}"));
-                let info = wm
-                    .prepare_checkout(&project_id, &repo_path, &agent_id, &branch, &base_branch)
-                    .map_err(|e| {
-                        OrchestratorError::new("internal_error", format!("checkout: {e}"), 500)
-                    })?;
-                synced.push(info);
-            }
-            Ok(Value::Array(synced))
-        }
-        "prepare-checkout" => {
-            let (opts, flags) = parse_opts(args, &["reuse"]).map_err(usage_err)?;
-            let root = req(&opts, "workspace-root")?;
-            let project_id = req(&opts, "project-id")?;
-            let repo_path = req(&opts, "repo-path")?;
-            let agent_id = req(&opts, "agent-id")?;
-            let branch = req(&opts, "branch")?;
-            let base_branch = opts
-                .get("base-branch")
-                .cloned()
-                .unwrap_or_else(|| "main".into());
-            let wm = WorkspaceManager::new(&root).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
-            })?;
-            let dest = wm.worktree_path(&project_id, &agent_id).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("checkout: {e}"), 500)
-            })?;
-            if flags.contains("reuse") && dest.join(".git").is_dir() {
-                let base_sha = wm
-                    .sync_base_branch(&project_id, &agent_id, &repo_path, &base_branch)
-                    .unwrap_or_else(|_| "".to_string());
-                return Ok(json!({
-                    "project_id": project_id,
-                    "agent_id": agent_id,
-                    "path": dest.to_string_lossy(),
-                    "branch": branch,
-                    "base_branch": base_branch,
-                    "base_sha": base_sha,
-                    "self_contained": true,
-                    "reused": true,
-                }));
-            }
-            wm.prepare_checkout(&project_id, &repo_path, &agent_id, &branch, &base_branch)
-                .map_err(|e| {
-                    OrchestratorError::new("internal_error", format!("checkout: {e}"), 500)
-                })
-        }
-        "remove-checkout" => {
-            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
-            let root = req(&opts, "workspace-root")?;
-            let project_id = req(&opts, "project-id")?;
-            let agent_id = req(&opts, "agent-id")?;
-            let wm = WorkspaceManager::new(&root).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
-            })?;
-            wm.remove_checkout(&project_id, &agent_id).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("checkout: {e}"), 500)
-            })?;
-            Ok(json!({"removed": true}))
-        }
-        "commit-all" => {
-            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
-            let root = req(&opts, "workspace-root")?;
-            let path = req(&opts, "path")?;
-            let message = req(&opts, "message")?;
-            let wm = WorkspaceManager::new(&root).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
-            })?;
-            let sha = wm.commit_all(&path, &message).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("commit: {e}"), 500)
-            })?;
-            Ok(json!({"head_sha": sha}))
-        }
-        "diff" => {
-            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
-            let root = req(&opts, "workspace-root")?;
-            let path = req(&opts, "path")?;
-            let base = opts.get("base").cloned().unwrap_or_else(|| "main".into());
-            let head = opts.get("head").cloned().unwrap_or_else(|| "HEAD".into());
-            let wm = WorkspaceManager::new(&root).map_err(|e| {
-                OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
-            })?;
-            let diff = wm
-                .diff(&path, &base, &head)
-                .map_err(|e| OrchestratorError::new("internal_error", format!("diff: {e}"), 500))?;
-            Ok(json!({"diff": diff}))
         }
         "run-ci" => {
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;

@@ -46,8 +46,9 @@ ou credenciais de outros containers.
   aprovacao ausente/stale/rejeitada).
 - **Smoke falho** cria ticket de hotfix e mensagem `EMERGENCY MEETING` no chat.
 - **CI sandbox** (`orchestrator/src/ci.rs` + `orchestrator/src/cgroup.rs`):
-  copia descartavel em tmpfs (o checkout entra read-only em `/ci-src` e e
-  copiado para `/workspace`), ambiente sanitizado, bubblewrap sem rede/rootfs
+  copia descartavel em tmpfs de um checkout root-owned exportado do cache para
+  o `head_sha` observado (o checkout entra read-only em `/ci-src` e e copiado
+  para `/workspace`), ambiente sanitizado, bubblewrap sem rede/rootfs
   read-only/sem `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
   + **cgroup v2 dedicado por execucao** (`memory.max`, `memory.swap.max=0`,
   `memory.oom.group=1`, `pids.max`, `cpu.max` 1 CPU + orcamento de CPU por
@@ -97,8 +98,16 @@ ou credenciais de outros containers.
   agente, token proprio escopado apenas no supervisor, rootfs read-only,
   `cap_drop: ALL` + `SETUID`/`SETGID`; volume compartilhado
   `orchestrator-workspace` (`/data/workspace` no orchestrator, `/workspace` no
-  worker) com gid `10001` e git `core.sharedRepository=group` para o
-  orchestrator importar branch/diff sem DAC_OVERRIDE.
+  worker) com gid `10001` e git `core.sharedRepository=group`.
+- **Fronteira git do control plane**: o worker exporta a branch como bundle
+  atomico em `incoming/<project>/<branch>.bundle` (mode `660`); o orchestrator
+  valida o arquivo (regular, sem symlink, <= 512 MiB), copia para o cache
+  root-owned e roda todo fetch/diff/merge-tree/merge/push com ambiente e config
+  isolados (`HOME=/nonexistent`, config global/system neutra,
+  `--no-ext-diff --no-textconv --no-color`). Ele nunca executa git em
+  worktree/checkout gravavel pelo agente, eliminando RCE via `diff.external`,
+  filters, `textconv`, hooks ou `uploadpack.packObjectsHook` com credenciais do
+  GitHub App.
 - Orquestrador guarda o estado do trabalho (ticket, lease, PR, aprovacoes);
   Pi Durable guarda o estado da execucao longa; git e a rede de seguranca do
   codigo (commits incrementais).

@@ -22,9 +22,10 @@ services:
     cap_add:
       - SETUID
       - SETGID
-    # Grupo infra (gid 10001): o worker grava o checkout compartilhado com
-    # core.sharedRepository=group/umask 007; sem DAC_OVERRIDE, o orchestrator
-    # precisa pertencer ao grupo para importar a branch e rodar git diff.
+    # Grupo infra (gid 10001): o worker grava o checkout/bundle compartilhado
+    # com core.sharedRepository=group/umask 007; sem DAC_OVERRIDE, o
+    # orchestrator precisa pertencer ao grupo para ler/importar o bundle em
+    # incoming/<project> (nunca roda git em worktrees).
     group_add:
       - "10001"
     environment:
@@ -53,8 +54,9 @@ services:
       - "127.0.0.1:8765:8765"
     volumes:
       - orchestrator-data:/data
-      # Workspace compartilhado com os workers: repos cache do control plane e
-      # worktrees dos workers (montado em /workspace nos containers worker).
+      # Workspace compartilhado com os workers: repos cache do control plane,
+      # worktrees dos workers e bundles incoming/ (montado em /workspace nos
+      # containers worker). O control plane nunca roda git nos worktrees.
       - orchestrator-workspace:/data/workspace
       # Criado por deploy/setup-ci-cgroup.sh no host (root, cgroup v2 com
       # cpu/memory/pids habilitados em subtree_control).

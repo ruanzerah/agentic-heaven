@@ -1,4 +1,4 @@
-import { commitAll } from "./git.js";
+import { commitAll, exportBranchBundle } from "./git.js";
 import { McpToolError, errorCode } from "./errors.js";
 import { truncateText } from "./prompt.js";
 
@@ -73,6 +73,8 @@ function buildOpenPrArgs({ job, finalAnswer = "", title, description }) {
 export async function commitForPullRequest({
   checkoutDir,
   home,
+  workspaceRoot,
+  projectId,
   job,
   finalAnswer = "",
   logger,
@@ -80,9 +82,17 @@ export async function commitForPullRequest({
   const { payload } = buildOpenPrArgs({ job, finalAnswer });
   const commitMessage = `Implement ${job.ticket_id}: ${payload.title}`;
   const head = await commitAll({ cwd: checkoutDir, home, message: commitMessage });
-  logger?.info("commit criado no checkout do worker", {
+  const bundlePath = await exportBranchBundle({
+    workspaceRoot,
+    projectId: projectId ?? job.project_id,
+    branch: job.branch,
+    cwd: checkoutDir,
+    home,
+  });
+  logger?.info("commit e bundle criados no checkout do worker", {
     ticket_id: job.ticket_id,
     head_sha: head,
+    bundle_path: bundlePath,
   });
   return head;
 }
@@ -114,6 +124,8 @@ export async function ensurePullRequest({
   job,
   checkoutDir,
   home,
+  workspaceRoot,
+  projectId,
   finalAnswer = "",
   title,
   description,
@@ -128,7 +140,15 @@ export async function ensurePullRequest({
     return { status: "existing", pr: existing };
   }
 
-  await commitForPullRequest({ checkoutDir, home, job, finalAnswer, logger });
+  await commitForPullRequest({
+    checkoutDir,
+    home,
+    workspaceRoot,
+    projectId,
+    job,
+    finalAnswer,
+    logger,
+  });
   const { args } = buildOpenPrArgs({ job, finalAnswer, title, description });
   const pr = await callOpenPr(mcp, args);
   logger?.info("PR aberta", { ticket_id: job.ticket_id, pr_id: pr?.pr_id });

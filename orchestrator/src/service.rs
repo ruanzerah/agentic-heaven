@@ -29,6 +29,28 @@ impl AuthContext {
     }
 }
 
+/// Remove o checkout temporario root-owned usado pela CI mesmo em erro/panic
+/// do loop; nunca e um diretorio gravavel pelo worker.
+struct CiCheckoutGuard {
+    path: PathBuf,
+}
+
+impl CiCheckoutGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for CiCheckoutGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn s<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -483,57 +505,68 @@ fn latest_pr_for_ticket(
     }
 }
 
-fn git_output(repo_path: &str, args: &[&str]) -> String {
+/// Comando git do control plane sempre com ambiente isolado e config
+/// global/system neutra: nunca le HOME/config de diretorios gravaveis pelo
+/// worker; so a config local do repo confiavel (cache/fixture) e aplicada,
+/// mais `safe.directory=*` via ambiente. Diffs usam `--no-ext-diff
+/// --no-textconv --no-color` nos chamadores.
+fn safe_git_command(repo_path: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
+    cmd.env_clear();
+    cmd.env(
+        "PATH",
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+    );
+    cmd.env("HOME", "/nonexistent");
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_COUNT", "1");
     cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
     cmd.env("GIT_CONFIG_VALUE_0", "*");
+    cmd
+}
+
+fn git_output(repo_path: &str, args: &[&str]) -> String {
+    let mut cmd = safe_git_command(repo_path, args);
     match cmd.output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => String::new(),
     }
 }
 
+fn git_diff(repo_path: &str, base: &str, head: &str) -> String {
+    git_output(
+        repo_path,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &format!("{base}...{head}"),
+        ],
+    )
+}
+
 /// Detecta conflito real de merge da branch contra a base atual usando
-/// `git merge-tree --write-tree` num checkout que tenha os dois commits.
-/// Retorna true somente quando o merge produz conflito (exit code 1).
-fn detect_merge_conflict(
-    repo_path: &str,
-    checkout_path: &str,
-    base_branch: &str,
-    head_sha: &str,
-) -> bool {
-    let same = Path::new(repo_path) == Path::new(checkout_path);
-    let base_ref = if same {
-        format!("refs/heads/{base_branch}")
-    } else {
-        let refspec = format!("refs/heads/{base_branch}:refs/remotes/orchestrator/{base_branch}");
-        let _ = git_run(checkout_path, &["fetch", "--no-tags", repo_path, &refspec]);
-        format!("refs/remotes/orchestrator/{base_branch}")
-    };
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(checkout_path)
-        .args(["merge-tree", "--write-tree", &base_ref, head_sha]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env("GIT_CONFIG_COUNT", "1");
-    cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
-    cmd.env("GIT_CONFIG_VALUE_0", "*");
+/// `git merge-tree --write-tree` no repo confiavel (cache/fixture).
+fn detect_merge_conflict(repo_path: &str, base_branch: &str, head_sha: &str) -> bool {
+    let base_ref = format!("refs/heads/{base_branch}");
+    let mut cmd = safe_git_command(
+        repo_path,
+        &["merge-tree", "--write-tree", &base_ref, head_sha],
+    );
     match cmd.output() {
-        Ok(out) => out.status.code() == Some(1),
-        Err(_) => false,
+        Ok(out) => out.status.code() != Some(0),
+        Err(_) => true,
     }
 }
 
 fn git_run(repo_path: &str, args: &[&str]) -> (bool, String) {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_path).args(args);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env("GIT_CONFIG_COUNT", "1");
-    cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
-    cmd.env("GIT_CONFIG_VALUE_0", "*");
+    let mut cmd = safe_git_command(repo_path, args);
     match cmd.output() {
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -594,14 +627,6 @@ impl OrchestratorService {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-    }
-
-    fn workers_root(&self) -> Option<PathBuf> {
-        std::env::var("ORCHESTRATOR_WORKERS_ROOT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.workspace_root())
     }
 
     fn github_app_optional(&self) -> Result<Option<GitHubApp>, OrchestratorError> {
@@ -875,11 +900,14 @@ impl OrchestratorService {
             wm.sync_remote_pull(project_id, &url, base_branch, Some(&auth))
                 .map_err(workspace_err)?;
         }
-        match self.resolve_branch(raw_repo_path, project_id, branch) {
+        match self.resolve_branch(raw_repo_path, project_id, branch)? {
             Some((path, _sha)) => {
                 if Path::new(&path) != cache.as_path() {
-                    wm.import_branch(project_id, &path, branch)
-                        .map_err(workspace_err)?;
+                    return Err(OrchestratorError::new(
+                        "internal_error",
+                        "branch resolvida fora do cache confiavel do control plane",
+                        500,
+                    ));
                 }
             }
             None => {
@@ -945,8 +973,8 @@ impl OrchestratorService {
             if let Ok(cache) = wm.repo_cache_path(project_id) {
                 if cache.join(".git").is_dir() {
                     let cache_s = cache.to_string_lossy().to_string();
-                    let diff = git_output(&cache_s, &["diff", &format!("{base}...{head}")]);
-                    let conflict = detect_merge_conflict(&cache_s, &cache_s, base, head);
+                    let diff = git_diff(&cache_s, base, head);
+                    let conflict = detect_merge_conflict(&cache_s, base, head);
                     return (diff, conflict);
                 }
             }
@@ -1200,95 +1228,50 @@ impl OrchestratorService {
         repo_path.to_string()
     }
 
-    /// Localiza a branch de um worker no cache git ou no checkout
-    /// gerenciado pelo control plane (`worktrees/<project>/agent-*`).
-    /// Retorna (path_do_checkout, head_sha).
+    /// Resolve a branch somente em repo confiavel do control plane: quando o
+    /// workspace esta configurado, importa o bundle exportado pelo worker
+    /// (`incoming/<project>/<branch>.bundle`) para o cache root-owned e usa
+    /// exclusivamente o cache; nunca executa git em worktrees gravaveis pelo
+    /// agente. Sem workspace (testes/unidades), usa repo_path como fixture
+    /// confiavel. Retorna (path, head_sha), ou Err se o bundle for invalido.
     pub fn resolve_branch(
         &self,
         repo_path: &str,
         project_id: &str,
         branch: &str,
-    ) -> Option<(String, String)> {
+    ) -> Result<Option<(String, String)>, OrchestratorError> {
         if branch.is_empty() || branch.contains("..") {
-            return None;
+            return Ok(None);
         }
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        // Checkouts privados dos workers: e onde os commits novos aparecem.
-        if let Some(root) = self.workers_root() {
-            let dir = root.join("worktrees").join(project_id);
-            if let Ok(entries) = fs::read_dir(&dir) {
-                let mut paths: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect();
-                paths.sort();
-                for path in paths {
-                    let p = path.to_string_lossy().to_string();
-                    let sha = git_output(
-                        &p,
-                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-                    );
-                    if !sha.is_empty() {
-                        candidates.push((p, sha));
-                    }
-                }
+        let effective = if let Some(root) = self.workspace_root() {
+            let cache = root.join("repos").join(project_id);
+            if !cache.join(".git").is_dir() {
+                return Ok(None);
             }
-        }
-        let effective = self.effective_repo_path(project_id, repo_path);
-        let mut repo_candidates = vec![effective];
-        if repo_path != repo_candidates[0] {
-            repo_candidates.push(repo_path.to_string());
-        }
-        for repo in repo_candidates {
-            if !Path::new(&repo).is_dir() || candidates.iter().any(|(p, _)| p == &repo) {
-                continue;
+            if let Some(wm) = self.workspace_manager()? {
+                wm.import_worker_bundle(project_id, branch)
+                    .map_err(workspace_err)?;
             }
-            let sha = git_output(
-                &repo,
-                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            );
-            let sha = if !sha.is_empty() {
-                sha
-            } else {
-                git_output(&repo, &["rev-parse", "--verify", branch])
-            };
-            if !sha.is_empty() {
-                candidates.push((repo, sha));
-            }
-        }
-        if candidates.is_empty() {
-            return None;
-        }
-        if candidates.len() == 1 {
-            return candidates.into_iter().next();
-        }
-        // Entre cache e worktrees, prefere o commit mais avancado (maior
-        // historico/timestamp; cache ganha empate). Assim um worktree defasado
-        // nao sobrescreve um head remoto ja sincronizado no cache.
-        let cache = self.workspace_root().map(|root| {
-            root.join("repos")
-                .join(project_id)
-                .to_string_lossy()
-                .to_string()
-        });
-        let rank = |(path, sha): &(String, String)| -> (u64, i64, u8) {
-            let count = git_output(path, &["rev-list", "--count", sha])
-                .parse::<u64>()
-                .unwrap_or(0);
-            let timestamp = git_output(path, &["log", "-1", "--format=%ct", sha])
-                .parse::<i64>()
-                .unwrap_or(0);
-            let is_cache = cache.as_deref() == Some(path.as_str());
-            (count, timestamp, if is_cache { 1 } else { 0 })
+            cache.to_string_lossy().to_string()
+        } else {
+            repo_path.to_string()
         };
-        let mut best = candidates.remove(0);
-        for candidate in candidates {
-            if rank(&candidate) > rank(&best) {
-                best = candidate;
-            }
+        if !Path::new(&effective).is_dir() {
+            return Ok(None);
         }
-        Some(best)
+        let sha = git_output(
+            &effective,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        );
+        let sha = if !sha.is_empty() {
+            sha
+        } else {
+            git_output(&effective, &["rev-parse", "--verify", branch])
+        };
+        if sha.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((effective, sha)))
     }
 
     fn check(&self, name: &str, args: &Value) -> Result<(), OrchestratorError> {
@@ -2146,15 +2129,15 @@ impl OrchestratorService {
         })?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
-        let (head_sha, diff, conflict) = match self.resolve_branch(&repo_path, project_id, &branch)
-        {
-            Some((path, sha)) => {
-                let diff = git_output(&path, &["diff", &format!("{base}...{sha}")]);
-                let conflict = detect_merge_conflict(&repo_path, &path, &base, &sha);
-                (sha, diff, conflict)
-            }
-            None => ("pending".to_string(), String::new(), false),
-        };
+        let (head_sha, diff, conflict) =
+            match self.resolve_branch(&repo_path, project_id, &branch)? {
+                Some((path, sha)) => {
+                    let diff = git_diff(&path, &base, &sha);
+                    let conflict = detect_merge_conflict(&path, &base, &sha);
+                    (sha, diff, conflict)
+                }
+                None => ("pending".to_string(), String::new(), false),
+            };
 
         // Publica no GitHub App antes de gravar a PR local: credenciais
         // ausentes ou falha de push/PR abortam sem deixar estado local
@@ -2544,6 +2527,12 @@ impl OrchestratorService {
             .get("claim_key")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
+        // Garante os unicos diretorios gravaveis pelo worker para o projeto
+        // (worktrees/<project> e incoming/<project>, root:infra 2770) antes de
+        // conceder o lease que levara o agente a preparar checkout/exportar.
+        if let Some(wm) = self.workspace_manager()? {
+            wm.ensure_worker_dirs(project_id).map_err(workspace_err)?;
+        }
         let (model_availability, model_meta) = self.model_proxy_availability();
 
         self.db.with_tx(|conn| {
@@ -4910,12 +4899,25 @@ impl OrchestratorService {
             let branch = pr["branch"].as_str().unwrap_or("").to_string();
             let base = pr["base_branch"].as_str().unwrap_or("main").to_string();
             let current_head = pr["head_sha"].as_str().unwrap_or("").to_string();
-            let resolved = self.resolve_branch(&repo_path, project_id, &branch);
+            let resolved = match self.resolve_branch(&repo_path, project_id, &branch) {
+                Ok(value) => value,
+                Err(err) => {
+                    // Bundle invalido/symlink/oversize nao pode derrubar o tick
+                    // dos demais PRs; a PR fica sem push/CI ate um bundle
+                    // valido ser exportado pelo worker.
+                    actions.push(json!({
+                        "action": "bundle_invalid",
+                        "pr_id": pr_id,
+                        "error": err.message,
+                    }));
+                    continue;
+                }
+            };
             let mut checkout_path: Option<String> = None;
             let known_conflict = pr["merge_conflict"].as_bool().unwrap_or(false);
             if let Some((path, sha)) = resolved {
                 checkout_path = Some(path.clone());
-                let conflict = detect_merge_conflict(&repo_path, &path, &base, &sha);
+                let conflict = detect_merge_conflict(&path, &base, &sha);
                 if sha != current_head || current_head == "pending" {
                     if pr["github_pr_number"].as_i64().unwrap_or(0) > 0 {
                         if let Some((repo, app)) = github_context.as_ref() {
@@ -4940,7 +4942,7 @@ impl OrchestratorService {
                             }
                         }
                     }
-                    let diff = git_output(&path, &["diff", &format!("{base}...{sha}")]);
+                    let diff = git_diff(&path, &base, &sha);
                     let push =
                         self.push_observed(ctx, project_id, &pr_id, &sha, &diff, conflict)?;
                     actions.push(json!({
@@ -4989,18 +4991,44 @@ impl OrchestratorService {
                 .optional()
                 .map_err(db_err)
             })?;
-            if let Some((ci_id, status, _ci_sha)) = ci {
+            if let Some((ci_id, status, ci_sha)) = ci {
                 if status == "pending" {
-                    let path = checkout_path
-                        .clone()
-                        .or_else(|| {
-                            self.resolve_branch(&repo_path, project_id, &branch)
-                                .map(|(p, _)| p)
-                        })
-                        .unwrap_or_else(|| repo_path.clone());
+                    // A CI roda numa copia root-owned da branch/head exportada
+                    // do cache confiavel; nunca no worktree do agente nem no
+                    // working tree do cache (que pode estar em main).
+                    let checkout_guard = match self.workspace_manager()? {
+                        Some(wm) => match wm.export_branch_checkout(project_id, &branch, &ci_sha) {
+                            Ok(path) => Some(CiCheckoutGuard::new(path)),
+                            Err(err) => {
+                                actions.push(json!({
+                                    "action": "ci_checkout_failed",
+                                    "pr_id": pr_id,
+                                    "ci_id": ci_id,
+                                    "error": err.0,
+                                }));
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    let path = match checkout_guard.as_ref() {
+                        Some(guard) => guard.path_str(),
+                        None => match checkout_path.clone() {
+                            Some(path) => path,
+                            None => {
+                                actions.push(json!({
+                                    "action": "ci_checkout_missing",
+                                    "pr_id": pr_id,
+                                    "ci_id": ci_id,
+                                }));
+                                continue;
+                            }
+                        },
+                    };
                     let result = run_ci(&path, &ci_config, timeout_secs, None).map_err(|e| {
                         OrchestratorError::new("ci_error", format!("falha na CI: {e}"), 500)
                     })?;
+                    drop(checkout_guard);
                     let ci_status = result["status"].as_str().unwrap_or("fail").to_string();
                     let logs = result["logs"].as_str().unwrap_or("").to_string();
                     self.complete_ci(ctx, project_id, &ci_id, &ci_status, &logs)?;
@@ -5044,7 +5072,7 @@ impl OrchestratorService {
             .with_conn(|conn| self.check_merge_gate(conn, project_id, pr_id).map(|_| ()))?;
 
         let (source, sha) = self
-            .resolve_branch(&repo_path, project_id, &branch)
+            .resolve_branch(&repo_path, project_id, &branch)?
             .ok_or_else(|| {
                 OrchestratorError::new(
                     "branch_not_found",
@@ -5061,7 +5089,7 @@ impl OrchestratorService {
                 409,
             ));
         }
-        if detect_merge_conflict(&repo_path, &source, &base, &sha) {
+        if detect_merge_conflict(&source, &base, &sha) {
             // Atualiza o flag para o gate de merge reportar o conflito.
             let _ = self.db.with_tx(|conn| {
                 conn.execute(
@@ -5146,6 +5174,9 @@ impl OrchestratorService {
             return Ok(result);
         }
 
+        // O merge local so acontece no repo confiavel resolvido (cache ou
+        // fixture sem workspace); a branch ja foi importada via bundle.
+        let repo_path = source;
         if !(Path::new(&repo_path).join(".git").exists()
             || Path::new(&repo_path).join("HEAD").exists())
         {
@@ -5157,25 +5188,6 @@ impl OrchestratorService {
         }
 
         let mut git_detail = String::new();
-        if source != repo_path {
-            let (ok, out) = git_run(
-                &repo_path,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    &source,
-                    &format!("+refs/heads/{branch}:refs/heads/{branch}"),
-                ],
-            );
-            git_detail.push_str(&out);
-            if !ok {
-                return Err(OrchestratorError::new(
-                    "git_merge_failed",
-                    format!("fetch da branch {branch} falhou: {out}"),
-                    409,
-                ));
-            }
-        }
         let before_merge = git_output(&repo_path, &["rev-parse", "HEAD"]);
         if before_merge.is_empty() {
             return Err(OrchestratorError::new(

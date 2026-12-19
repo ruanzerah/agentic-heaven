@@ -1,8 +1,13 @@
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const INFRA_GID: u32 = 10001;
+const MAX_WORKER_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceError(pub String);
@@ -69,6 +74,64 @@ fn safe_ref(value: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
 }
 
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Ajusta o grupo dos diretorios compartilhados para `infra` (10001) quando
+/// o processo roda como root no container. Root sem CAP_CHOWN ainda pode
+/// trocar o grupo para um gid suplementar (o compose adiciona 10001).
+fn set_group_infra(path: &Path) -> Result<(), WorkspaceError> {
+    if !is_root() {
+        return Ok(());
+    }
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let raw = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| WorkspaceError(format!("caminho invalido: {}", path.display())))?;
+    let rc = unsafe { libc::chown(raw.as_ptr(), u32::MAX, INFRA_GID as libc::gid_t) };
+    if rc != 0 {
+        return Err(WorkspaceError(format!(
+            "falha ao ajustar grupo de {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_secure_dir(path: &Path, mode: u32, group_infra: bool) -> Result<(), WorkspaceError> {
+    fs::create_dir_all(path)
+        .map_err(|e| WorkspaceError(format!("nao consegui criar {}: {e}", path.display())))?;
+    if group_infra {
+        set_group_infra(path)?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        WorkspaceError(format!(
+            "nao consegui ajustar permissoes de {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Codifica a branch em um unico componente de nome de arquivo, sem `/` nem
+/// `..` (o bundle do worker fica em `incoming/<project>/<branch>.bundle`).
+/// `%` nao e permitido em branches validas, entao a codificacao e injetiva.
+fn branch_file_component(branch: &str) -> Result<String, WorkspaceError> {
+    if !valid_branch(branch) {
+        return Err(WorkspaceError(format!("branch invalida: {branch}")));
+    }
+    let mut out = String::with_capacity(branch.len() + 8);
+    for byte in branch.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(out)
+}
+
 /// Autorizacao temporaria de rede para um comando git (ex.: installation token
 /// do GitHub App). O header entra apenas no ambiente do processo via
 /// `http.<scope>.extraheader`; nunca vai para URL/remote/config persistido.
@@ -99,14 +162,20 @@ impl RemoteAuth {
     }
 }
 
-fn base_git_auth(home: &Path, auth: Option<&RemoteAuth>) -> Command {
+fn base_git_auth(_home: &Path, auth: Option<&RemoteAuth>) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
     cmd.env(
         "PATH",
         std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
     );
-    cmd.env("HOME", home);
+    // Nunca leia config global/system de um HOME que possa ser gravavel pelo
+    // worker (ex.: /data/workspace). Toda config vem apenas do ambiente
+    // controlado abaixo (safe.directory e, quando preciso, o header HTTP).
+    cmd.env("HOME", "/nonexistent");
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     // O container roda como root sobre o volume /data (uid 10001); aceitar o
@@ -168,14 +237,30 @@ impl WorkspaceManager {
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| base.clone());
+        fs::create_dir_all(&base)
+            .map_err(|e| WorkspaceError(format!("nao consegui criar workspace: {e}")))?;
+        // A raiz do workspace e somente leitura para o uid/gid do agente
+        // (grupo infra 0750): o worker so escreve em worktrees/<project> e
+        // incoming/<project>, preparados pelo orchestrator com 2770. Assim o
+        // agente nao consegue trocar o cache repos/<project> nem criar links
+        // nos diretorios controlados pelo control plane.
+        set_group_infra(&base)?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o750)).map_err(|e| {
+            WorkspaceError(format!(
+                "nao consegui ajustar permissoes de {}: {e}",
+                base.display()
+            ))
+        })?;
         for sub in ["repos", "ci-logs"] {
-            fs::create_dir_all(base.join(sub))
-                .map_err(|e| WorkspaceError(format!("nao consegui criar {sub}: {e}")))?;
+            ensure_secure_dir(&base.join(sub), 0o750, true)
+                .map_err(|e| WorkspaceError(format!("nao consegui criar {sub}: {}", e.0)))?;
         }
-        fs::create_dir_all(workers_base.join("worktrees"))
-            .map_err(|e| WorkspaceError(format!("nao consegui criar worktrees: {e}")))?;
+        ensure_secure_dir(&workers_base.join("worktrees"), 0o750, true)
+            .map_err(|e| WorkspaceError(format!("nao consegui criar worktrees: {}", e.0)))?;
+        ensure_secure_dir(&base.join("incoming"), 0o750, true)
+            .map_err(|e| WorkspaceError(format!("nao consegui criar incoming: {}", e.0)))?;
         let root = fs::canonicalize(&base)
-            .map_err(|e| WorkspaceError(format!("nao consegui resolver {root}: {e}")))?;
+            .map_err(|e| WorkspaceError(format!("nao consegui resolver {base:?}: {e}")))?;
         let workers_root = fs::canonicalize(&workers_base).map_err(|e| {
             WorkspaceError(format!(
                 "nao consegui resolver workers root {}: {e}",
@@ -203,6 +288,222 @@ impl WorkspaceManager {
             .join(format!("agent-{agent_id}")))
     }
 
+    /// Prepara os unicos diretorios gravaveis pelo agente do worker para o
+    /// projeto: `worktrees/<project>` (checkouts) e `incoming/<project>`
+    /// (bundles exportados pelo worker). Ambos ficam root:infra 2770; o cache
+    /// `repos/<project>` e a raiz continuam somente leitura para o grupo.
+    pub fn ensure_worker_dirs(&self, project_id: &str) -> Result<(), WorkspaceError> {
+        if !safe_id(project_id) {
+            return Err(WorkspaceError(format!("project_id invalido: {project_id}")));
+        }
+        let worktrees = self.workers_root.join("worktrees").join(project_id);
+        ensure_secure_dir(&worktrees, 0o2770, true)?;
+        let incoming = self.root.join("incoming").join(project_id);
+        ensure_secure_dir(&incoming, 0o2770, true)?;
+        Ok(())
+    }
+
+    /// Caminho do bundle exportado pelo worker (`incoming/<project>/<branch>.bundle`)
+    /// em um unico componente de arquivo (sem subdiretorios controlados pelo agente).
+    pub fn incoming_bundle_path(
+        &self,
+        project_id: &str,
+        branch: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        if !safe_id(project_id) {
+            return Err(WorkspaceError(format!("project_id invalido: {project_id}")));
+        }
+        let component = branch_file_component(branch)?;
+        Ok(self
+            .root
+            .join("incoming")
+            .join(project_id)
+            .join(format!("{component}.bundle")))
+    }
+
+    /// Importa o bundle do worker para o cache confiavel do control plane.
+    /// O bundle e apenas um arquivo regular de dados: validamos tipo/tamanho,
+    /// lemos via O_NOFOLLOW/O_NONBLOCK e copiamos para um arquivo root-owned no
+    /// cache antes de rodar `git fetch` com config isolada (sem credenciais)
+    /// contra o cache, nunca contra o checkout gravavel do agente. Se o bundle
+    /// nao existir retorna Ok(false).
+    pub fn import_worker_bundle(
+        &self,
+        project_id: &str,
+        branch: &str,
+    ) -> Result<bool, WorkspaceError> {
+        let bundle = self.incoming_bundle_path(project_id, branch)?;
+        let meta = match fs::symlink_metadata(&bundle) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(WorkspaceError(format!(
+                    "nao consegui inspecionar bundle {}: {err}",
+                    bundle.display()
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(WorkspaceError(format!(
+                "bundle do worker recusado (symlink): {}",
+                bundle.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(WorkspaceError(format!(
+                "bundle do worker nao e arquivo regular: {}",
+                bundle.display()
+            )));
+        }
+        if meta.len() > MAX_WORKER_BUNDLE_BYTES {
+            return Err(WorkspaceError(format!(
+                "bundle do worker excede o limite de {MAX_WORKER_BUNDLE_BYTES} bytes"
+            )));
+        }
+        let cache = self.repo_cache_path(project_id)?;
+        if !cache.join(".git").is_dir() {
+            return Err(WorkspaceError(format!(
+                "cache do projeto {project_id} nao existe para importar bundle"
+            )));
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&bundle)
+            .map_err(|e| {
+                WorkspaceError(format!(
+                    "falha ao abrir bundle {} com seguranca: {e}",
+                    bundle.display()
+                ))
+            })?;
+        let opened_meta = file
+            .metadata()
+            .map_err(|e| WorkspaceError(format!("falha ao ler metadados do bundle: {e}")))?;
+        if !opened_meta.is_file() || opened_meta.len() > MAX_WORKER_BUNDLE_BYTES {
+            return Err(WorkspaceError(
+                "bundle do worker invalido apos open (tipo/tamanho)".into(),
+            ));
+        }
+        let tmpdir = cache.join(".git").join("worker-imports");
+        ensure_secure_dir(&tmpdir, 0o700, false)?;
+        let tmp_path = tmpdir.join(format!("{}.bundle", crate::util::random_hex(8)));
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| WorkspaceError(format!("falha ao criar bundle temporario: {e}")))?;
+        let mut limited = file.take(MAX_WORKER_BUNDLE_BYTES + 1);
+        let copied = std::io::copy(&mut limited, &mut out)
+            .map_err(|e| WorkspaceError(format!("falha ao copiar bundle do worker: {e}")))?;
+        drop(out);
+        if copied == 0 || copied > MAX_WORKER_BUNDLE_BYTES {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(WorkspaceError(
+                "bundle do worker vazio ou acima do limite".into(),
+            ));
+        }
+        let tmp_str = tmp_path.to_string_lossy().to_string();
+        let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
+        let result = git_output(
+            &cache,
+            &["fetch", "--no-tags", &tmp_str, &refspec],
+            &self.root,
+        );
+        let _ = fs::remove_file(&tmp_path);
+        let (ok, _, stderr) = result?;
+        if !ok {
+            return Err(WorkspaceError(format!(
+                "falha ao importar bundle do worker para {branch}: {}",
+                stderr.chars().take(1000).collect::<String>()
+            )));
+        }
+        // O bundle em incoming/ nao e removido aqui para evitar corrida com
+        // um re-export atomico do worker; ele e apenas dados inertes e a
+        // importacao e idempotente (o worker reescreve o arquivo via rename).
+        Ok(true)
+    }
+
+    /// Materializa um checkout root-owned da branch/head confiavel do cache
+    /// para a CI. O clone e feito a partir do cache do control plane (nunca de
+    /// um worktree gravavel pelo agente), com config/env isolados; o HEAD do
+    /// clone precisa ser exatamente o `head_sha` observado. O chamador remove
+    /// o diretorio ao final.
+    pub fn export_branch_checkout(
+        &self,
+        project_id: &str,
+        branch: &str,
+        head_sha: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        if !safe_id(project_id) {
+            return Err(WorkspaceError(format!("project_id invalido: {project_id}")));
+        }
+        if !valid_branch(branch) {
+            return Err(WorkspaceError(format!("branch invalida: {branch}")));
+        }
+        if !(40..=64).contains(&head_sha.len()) || !head_sha.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(WorkspaceError(format!("head_sha invalido: {head_sha}")));
+        }
+        let cache = self.repo_cache_path(project_id)?;
+        if !cache.join(".git").is_dir() {
+            return Err(WorkspaceError(format!(
+                "cache do projeto {project_id} nao existe para checkout de CI"
+            )));
+        }
+        let ci_root = self.root.join("ci-checkouts").join(project_id);
+        ensure_secure_dir(&ci_root, 0o750, true)?;
+        let dest = ci_root.join(format!(
+            "{}-{}",
+            &head_sha[..12],
+            crate::util::random_hex(6)
+        ));
+        if dest.exists() {
+            return Err(WorkspaceError(format!(
+                "checkout de CI ja existe: {}",
+                dest.display()
+            )));
+        }
+        let mut cmd = base_git(&self.root);
+        cmd.arg("clone")
+            .arg("--no-local")
+            .arg("--depth")
+            .arg("1")
+            .arg("--single-branch")
+            .arg("--branch")
+            .arg(branch)
+            .arg("--no-tags")
+            .arg(&cache)
+            .arg(&dest);
+        let out = cmd
+            .output()
+            .map_err(|e| WorkspaceError(format!("falha ao executar git clone da CI: {e}")))?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&dest);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(WorkspaceError(format!(
+                "falha ao exportar checkout de CI de {branch}: {}",
+                err.trim().chars().take(1000).collect::<String>()
+            )));
+        }
+        set_group_infra(&dest)?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o750)).map_err(|e| {
+            WorkspaceError(format!(
+                "nao consegui ajustar permissoes do checkout de CI {}: {e}",
+                dest.display()
+            ))
+        })?;
+        let (ok, sha, stderr) = git_output(&dest, &["rev-parse", "HEAD"], &self.root)?;
+        if !ok || sha != head_sha {
+            let _ = fs::remove_dir_all(&dest);
+            return Err(WorkspaceError(format!(
+                "checkout de CI de {branch} nao corresponde ao head observado ({head_sha}): {}",
+                if ok { sha } else { stderr }
+            )));
+        }
+        Ok(dest)
+    }
+
     /// Cache git do projeto no volume do control plane (`repos/<project>`):
     /// usado para PM/merge/conflito/CI sem montar o checkout dos workers.
     pub fn repo_cache_path(&self, project_id: &str) -> Result<PathBuf, WorkspaceError> {
@@ -214,6 +515,25 @@ impl WorkspaceManager {
 
     pub fn canonical_repo(&self, project_id: &str) -> Result<PathBuf, WorkspaceError> {
         self.repo_cache_path(project_id)
+    }
+
+    /// Recusa fontes/origens de git que estejam dentro de worktrees gravaveis
+    /// pelo agente: o control plane nunca deve executar git ali.
+    fn reject_worker_writable_source(
+        &self,
+        path: &Path,
+        label: &str,
+    ) -> Result<(), WorkspaceError> {
+        let worktrees = self.workers_root.join("worktrees");
+        if let (Ok(candidate), Ok(wt)) = (fs::canonicalize(path), fs::canonicalize(&worktrees)) {
+            if candidate.starts_with(&wt) {
+                return Err(WorkspaceError(format!(
+                    "{label} dentro de worktree gravavel pelo worker recusado: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn import_repo(
@@ -229,6 +549,7 @@ impl WorkspaceManager {
                 source.display()
             )));
         }
+        self.reject_worker_writable_source(&source, "repo de origem")?;
         let dest = self.canonical_repo(project_id)?;
         if dest.exists() {
             return Ok(dest);
@@ -251,135 +572,6 @@ impl WorkspaceManager {
             )));
         }
         Ok(dest)
-    }
-
-    pub fn prepare_checkout(
-        &self,
-        project_id: &str,
-        repo_path: &str,
-        agent_id: &str,
-        branch: &str,
-        base_branch: &str,
-    ) -> Result<Value, WorkspaceError> {
-        if !valid_branch(branch) {
-            return Err(WorkspaceError(format!("branch invalida: {branch}")));
-        }
-        let dest = self.worktree_path(project_id, agent_id)?;
-        let source = PathBuf::from(repo_path);
-        if !source.is_dir() {
-            return Err(WorkspaceError(format!(
-                "repo_path nao existe: {}",
-                source.display()
-            )));
-        }
-        if dest.exists() {
-            fs::remove_dir_all(&dest)
-                .map_err(|e| WorkspaceError(format!("nao consegui limpar checkout antigo: {e}")))?;
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                WorkspaceError(format!("nao consegui criar diretorio do checkout: {e}"))
-            })?;
-        }
-        let mut cmd = base_git(&self.root);
-        cmd.arg("clone")
-            .arg("--no-hardlinks")
-            .arg("--branch")
-            .arg(base_branch)
-            .arg(&source)
-            .arg(&dest);
-        let out = cmd
-            .output()
-            .map_err(|e| WorkspaceError(format!("falha ao executar git clone: {e}")))?;
-        if !out.status.success() {
-            let _ = fs::remove_dir_all(&dest);
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(WorkspaceError(format!(
-                "falha ao clonar checkout {project_id}/{agent_id}: {}",
-                err.trim().chars().take(1000).collect::<String>()
-            )));
-        }
-        // Clone autocontido: .git e diretorio proprio, sem gitdir apontando para fora.
-        if !dest.join(".git").is_dir() {
-            let _ = fs::remove_dir_all(&dest);
-            return Err(WorkspaceError(
-                "checkout nao ficou autocontido (gitdir externo detectado)".into(),
-            ));
-        }
-        let (ok, _, stderr) = git_output(&dest, &["checkout", "-B", branch], &dest)?;
-        if !ok {
-            let _ = fs::remove_dir_all(&dest);
-            return Err(WorkspaceError(format!(
-                "falha ao criar branch {branch}: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        Ok(json!({
-            "project_id": project_id,
-            "agent_id": agent_id,
-            "path": dest.to_string_lossy(),
-            "branch": branch,
-            "base_branch": base_branch,
-            "self_contained": true,
-        }))
-    }
-
-    pub fn commit_all(&self, path: &str, message: &str) -> Result<String, WorkspaceError> {
-        let repo = PathBuf::from(path);
-        let (ok, _, stderr) = git_output(&repo, &["add", "-A"], &repo)?;
-        if !ok {
-            return Err(WorkspaceError(format!(
-                "git add falhou: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        let (ok, _, stderr) = git_output(
-            &repo,
-            &[
-                "-c",
-                "user.name=OpenCode Orchestrator",
-                "-c",
-                "user.email=orchestrator@localhost",
-                "commit",
-                "--allow-empty",
-                "-m",
-                message,
-            ],
-            &repo,
-        )?;
-        if !ok {
-            return Err(WorkspaceError(format!(
-                "commit falhou: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        let (ok, sha, stderr) = git_output(&repo, &["rev-parse", "HEAD"], &repo)?;
-        if !ok {
-            return Err(WorkspaceError(format!("nao consegui obter HEAD: {stderr}")));
-        }
-        Ok(sha)
-    }
-
-    pub fn diff(&self, path: &str, base: &str, head: &str) -> Result<String, WorkspaceError> {
-        let repo = PathBuf::from(path);
-        let (ok, stdout, stderr) =
-            git_output(&repo, &["diff", &format!("{base}...{head}")], &repo)?;
-        if !ok {
-            return Err(WorkspaceError(format!(
-                "diff falhou: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        Ok(stdout)
-    }
-
-    pub fn head_sha(&self, path: &str) -> Result<String, WorkspaceError> {
-        let repo = PathBuf::from(path);
-        let (ok, stdout, stderr) = git_output(&repo, &["rev-parse", "HEAD"], &repo)?;
-        if !ok {
-            return Err(WorkspaceError(format!("HEAD indisponivel: {stderr}")));
-        }
-        Ok(stdout)
     }
 
     /// Sincroniza o cache git do projeto a partir do repo de origem
@@ -436,6 +628,7 @@ impl WorkspaceManager {
                     source.display()
                 )));
             }
+            self.reject_worker_writable_source(&source, "repo de origem")?;
             if !(source.join(".git").exists() || source.join("HEAD").exists()) {
                 return Err(WorkspaceError(format!(
                     "repo de origem nao e git: {}",
@@ -530,56 +723,6 @@ impl WorkspaceManager {
             "head_sha": sha,
             "cloned": cloned,
         }))
-    }
-
-    /// Traz uma branch de um checkout local (ex.: worker) para o cache do
-    /// control plane antes de publicar/abrir PR.
-    pub fn import_branch(
-        &self,
-        project_id: &str,
-        source_repo: &str,
-        branch: &str,
-    ) -> Result<String, WorkspaceError> {
-        if !valid_branch(branch) {
-            return Err(WorkspaceError(format!("branch invalida: {branch}")));
-        }
-        let dest = self.repo_cache_path(project_id)?;
-        if !dest.join(".git").is_dir() {
-            return Err(WorkspaceError(format!(
-                "cache do projeto {project_id} nao existe"
-            )));
-        }
-        let source = PathBuf::from(source_repo);
-        if !source.is_dir() {
-            return Err(WorkspaceError(format!(
-                "repo de origem nao existe: {}",
-                source.display()
-            )));
-        }
-        if source != dest {
-            let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
-            let source_str = source.to_string_lossy().to_string();
-            let (ok, _, stderr) =
-                git_output(&dest, &["fetch", "--no-tags", &source_str, &refspec], &dest)?;
-            if !ok {
-                return Err(WorkspaceError(format!(
-                    "falha ao importar branch {branch}: {}",
-                    stderr.chars().take(1000).collect::<String>()
-                )));
-            }
-        }
-        let (ok, sha, stderr) = git_output(
-            &dest,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            &dest,
-        )?;
-        if !ok {
-            return Err(WorkspaceError(format!(
-                "branch {branch} ausente no cache: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        Ok(sha)
     }
 
     /// Publica uma branch de feature do cache no remote HTTPS (GitHub App)
@@ -753,6 +896,7 @@ impl WorkspaceManager {
                 origin.display()
             )));
         }
+        self.reject_worker_writable_source(&origin, "repo de origem")?;
         let is_worktree = origin.join(".git").is_dir();
         if !is_worktree && !origin.join("HEAD").exists() {
             return Err(WorkspaceError(format!(
@@ -854,70 +998,6 @@ impl WorkspaceManager {
             "detail": out,
         }))
     }
-
-    /// Atualiza a branch base (ex.: main) dentro de um checkout ja existente,
-    /// para o worker conseguir rebasear/conflitar localmente sem acessar o
-    /// repositorio canonico (/projects nao e montado no sandbox).
-    pub fn sync_base_branch(
-        &self,
-        project_id: &str,
-        agent_id: &str,
-        repo_path: &str,
-        base_branch: &str,
-    ) -> Result<String, WorkspaceError> {
-        if !safe_id(base_branch) {
-            return Err(WorkspaceError(format!(
-                "base_branch invalida: {base_branch}"
-            )));
-        }
-        let dest = self.worktree_path(project_id, agent_id)?;
-        if !dest.join(".git").is_dir() {
-            return Err(WorkspaceError("checkout nao existe".into()));
-        }
-        if !Path::new(repo_path).is_dir() {
-            return Err(WorkspaceError(format!("repo_path nao existe: {repo_path}")));
-        }
-        let refspec_local = format!("+refs/heads/{base_branch}:refs/heads/{base_branch}");
-        let refspec_remote = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
-        let (ok, _stdout, stderr) = git_output(
-            &dest,
-            &[
-                "fetch",
-                "--no-tags",
-                repo_path,
-                &refspec_local,
-                &refspec_remote,
-            ],
-            &dest,
-        )?;
-        if !ok {
-            return Err(WorkspaceError(format!(
-                "falha ao sincronizar {base_branch}: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        let (ok, sha, stderr) = git_output(
-            &dest,
-            &["rev-parse", &format!("refs/heads/{base_branch}")],
-            &dest,
-        )?;
-        if !ok {
-            return Err(WorkspaceError(format!(
-                "base {base_branch} indisponivel apos sync: {}",
-                stderr.chars().take(1000).collect::<String>()
-            )));
-        }
-        Ok(sha)
-    }
-
-    pub fn remove_checkout(&self, project_id: &str, agent_id: &str) -> Result<(), WorkspaceError> {
-        let dest = self.worktree_path(project_id, agent_id)?;
-        if dest.exists() {
-            fs::remove_dir_all(&dest)
-                .map_err(|e| WorkspaceError(format!("nao consegui remover checkout: {e}")))?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -957,11 +1037,15 @@ mod tests {
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(args.is_empty());
-        // Sem auth, apenas safe.directory e configurado.
+        // Sem auth, apenas safe.directory e configurado; config global/system
+        // e HOME nao apontam para diretorios que o worker possa gravar.
         let plain = base_git_auth(Path::new("/tmp"), None);
         let plain_env = env_map(&plain);
         assert_eq!(plain_env.get("GIT_CONFIG_COUNT").unwrap(), "1");
         assert!(!plain_env.contains_key("GIT_CONFIG_KEY_1"));
+        assert_eq!(plain_env.get("GIT_CONFIG_GLOBAL").unwrap(), "/dev/null");
+        assert_eq!(plain_env.get("GIT_CONFIG_NOSYSTEM").unwrap(), "1");
+        assert_eq!(plain_env.get("HOME").unwrap(), "/nonexistent");
     }
 
     #[test]

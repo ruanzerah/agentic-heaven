@@ -16,6 +16,8 @@ export function createWorkerToolsExtension({
   job,
   checkoutDir,
   home,
+  workspaceRoot,
+  projectId,
   systemPrompt,
   onPrOpened,
   logger,
@@ -36,6 +38,8 @@ export function createWorkerToolsExtension({
           job,
           checkoutDir,
           home,
+          workspaceRoot,
+          projectId,
           title: typeof args?.title === "string" ? args.title : undefined,
           description:
             typeof args?.description === "string" ? args.description : undefined,

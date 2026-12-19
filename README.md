@@ -117,14 +117,18 @@ usa o App `app-exodus-bot` para falar com o GitHub em nome da instalacao:
   local (o `open_pr` retorna `github_sync: local_only`). Projeto com
   `github_repo` usa o App e **falha fechado** (`github_not_configured`, HTTP
   503) se as credenciais estiverem ausentes/invalidas, sem gravar PR orfa.
-- **`open_pr`**: importa a branch do checkout do worker para o cache do control
-  plane, publica a branch no GitHub, abre/atualiza a PR (idempotente por branch)
-  e cria o check run `orchestrator/ci` `in_progress`; a PR local guarda
+- **`open_pr`**: o worker exporta a branch do checkout como git bundle atomico
+  em `incoming/<project>/<branch>.bundle`; o control plane valida o arquivo
+  (regular, sem symlink, limite de 512 MiB), importa para o cache root-owned e
+  publica a branch no GitHub, abre/atualiza a PR (idempotente por branch) e cria
+  o check run `orchestrator/ci` `in_progress`; a PR local guarda
   `github_pr_number`/`github_pr_url`.
-- **`tick`**: ao observar novo `head_sha` de PR vinculada, publica a branch no
-  GitHub antes de aplicar `push_observed` (que invalida reviews/aprovacoes
-  antigas e agenda CI do novo head); `complete_ci` espelha o resultado no check
-  run `orchestrator/ci` (best-effort, com auditoria em falha).
+- **`tick`**: ao observar novo `head_sha` de PR vinculada, importa o bundle do
+  worker no cache, publica a branch no GitHub antes de aplicar `push_observed`
+  (que invalida reviews/aprovacoes antigas e agenda CI do novo head). A CI roda
+  numa copia root-owned exportada do cache para o `head_sha` observado, nunca
+  no worktree do agente; `complete_ci` espelha o resultado no check run
+  `orchestrator/ci` (best-effort, com auditoria em falha).
 - **`review_pr`**: a revisao local e o gate; o resultado tambem e espelhado como
   comentario na PR do GitHub (best-effort, auditado se falhar).
 - **`merge-pr`**: com `github_repo`, exige PR vinculada e `head_sha` remoto igual
@@ -282,8 +286,12 @@ foi adotada.
   repo visivel (`WORKER_SOURCE_REPO`, cache `<workspace>/repos/<project>` ou
   `repo_path` registrado com remap `/data/workspace/` -> `<workspace>/`);
   branch `feat/<slug>-attempt-<n>`. Worker grava com
-  `core.sharedRepository=group` e umask `007` (gid `10001`), permitindo ao
-  orchestrator importar branch/diff sem DAC_OVERRIDE.
+  `core.sharedRepository=group` e umask `007` (gid `10001`) e, ao abrir a PR,
+  exporta a branch como bundle atomico em
+  `<workspace>/incoming/<project>/<branch>.bundle` (mode `660`). O
+  orchestrator importa esse arquivo inerte para o cache root-owned; ele nunca
+  executa git no checkout gravavel pelo agente (sem `diff.external`, filters,
+  `textconv` ou hooks do worktree).
 - Testes (`worker/test/`): unitarios + e2e com MCP HTTP mock, modelo SSE mock
   e repo git temporario, incluindo `SIGKILL`/retomada sem duplicar `bash`,
   lease expirado/re-claim, lease perdido, estado obsoleto pos-release,
@@ -379,8 +387,8 @@ execucao de CI. Sem cgroup delegado, a CI falha fechada (o servidor MCP sobe,
 mas `run-ci`/`wait_for_ci` retornam erro explicando como configurar).
 
 O compose guarda o SQLite em `orchestrator-data`, o workspace compartilhado
-(cache de repos + worktrees) em `orchestrator-workspace` (montado em
-`/data/workspace` no orchestrator e `/workspace` no worker-1), o estado do
+(cache de repos, worktrees e bundles `incoming/`) em `orchestrator-workspace`
+(montado em `/data/workspace` no orchestrator e `/workspace` no worker-1), o estado do
 model-proxy em `model-proxy-data` e o estado duravel do worker-1 em
 `worker-1-data`. O `orchestrator` escuta apenas em `127.0.0.1:8765` e o
 `model-proxy` em `127.0.0.1:4000` (rede interna do compose na porta 4000).
@@ -392,7 +400,8 @@ worker-1 --agent-id worker-1 --role worker`). O `worker-1` roda read-only,
 `cap_drop: ALL` com apenas `SETUID`/`SETGID` para o supervisor root iniciar o
 processo do agente como uid/gid `10001` (`infra`), sem portas e sem
 credenciais de GitHub/provider no processo do agente; o `orchestrator` recebe
-`group_add: ["10001"]` para ler o checkout do worker. O repo cache do projeto
+`group_add: ["10001"]` para ler/importar o bundle exportado pelo worker (e os
+worktrees compartilhados) sem DAC_OVERRIDE. O repo cache do projeto
 precisa existir em `/data/workspace/repos/<project>`
 (use `sync-repo --direction pull` ou `github-sync-pr`/primeiro `open_pr`); para
 projeto local-only, `WORKER_SOURCE_REPO` pode apontar um caminho visivel aos
@@ -426,8 +435,8 @@ Para consultar o modelo/effort escolhido antes de trabalhar, o agente chama
 
 Comandos de bootstrap/operacao: `init`, `issue-admin-token`, `issue-worker-token`,
 `register-project`, `serve`, `call-tool`, `tick`, `merge-pr`, `standup`,
-`next-ready`, `sync-repo`, `prepare-checkout`/`remove-checkout`, `run-ci`,
-`run-smoke`, `cleanup`, `sync-repo`, `github-sync-pr`, `github-pr-status`,
+`next-ready`, `sync-repo`, `run-ci`, `run-smoke`, `cleanup`,
+`github-sync-pr`, `github-pr-status`,
 `list-audit`, `list-reviews`, entre outros (rode sem argumentos para ver a lista).
 
 `call-tool` permite chamar qualquer tool MCP com um token:

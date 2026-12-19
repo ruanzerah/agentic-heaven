@@ -57,6 +57,29 @@ export function gitEnv(home) {
   };
 }
 
+export function encodeBranchComponent(branch) {
+  validateBranch(branch);
+  let out = "";
+  for (const byte of Buffer.from(branch, "utf8")) {
+    const ch = String.fromCharCode(byte);
+    if (/[A-Za-z0-9._-]/.test(ch)) out += ch;
+    else out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+export function branchBundlePath(workspaceRoot, projectId, branch) {
+  if (!SAFE_PROJECT_ID.test(projectId)) {
+    throw new Error(`project_id invalido: ${projectId}`);
+  }
+  return path.join(
+    workspaceRoot,
+    "incoming",
+    projectId,
+    `${encodeBranchComponent(branch)}.bundle`,
+  );
+}
+
 function runGit(args, { cwd, home, timeoutMs = 120_000 }) {
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, {
@@ -213,4 +236,56 @@ export async function currentBranch({ cwd, home }) {
     timeoutMs: 15_000,
   });
   return result.ok ? result.stdout : "";
+}
+
+
+/**
+ * Exporta a branch do checkout do worker como git bundle atomico em
+ * incoming/<project>/<branch-codificada>.bundle. O orchestrator importa esse
+ * arquivo (dados inertes) para o cache root-owned; ele nunca roda git no
+ * checkout gravavel pelo agente. O nome do arquivo e um unico componente
+ * (mesma codificacao %XX do Rust) e a troca e via rename atomico.
+ */
+export async function exportBranchBundle({
+  workspaceRoot,
+  projectId,
+  branch,
+  cwd,
+  home,
+  timeoutMs = 120_000,
+}) {
+  if (!workspaceRoot) throw new Error("workspaceRoot ausente para exportar bundle");
+  if (!SAFE_PROJECT_ID.test(projectId)) {
+    throw new Error(`project_id invalido: ${projectId}`);
+  }
+  const target = branchBundlePath(workspaceRoot, projectId, branch);
+  const dir = path.dirname(target);
+  const component = path.basename(target, ".bundle");
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(
+    dir,
+    `.${component}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
+  );
+  try {
+    const result = await runGit(["bundle", "create", tmp, `refs/heads/${branch}`], {
+      cwd,
+      home,
+      timeoutMs,
+    });
+    if (!result.ok) {
+      throw new Error(
+        `git bundle create falhou para ${branch}: ${result.stderr.slice(0, 1000)}`,
+      );
+    }
+    fs.chmodSync(tmp, 0o660);
+    fs.renameSync(tmp, target);
+    return target;
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore
+    }
+    throw error;
+  }
 }

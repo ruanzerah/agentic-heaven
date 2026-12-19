@@ -13,10 +13,13 @@ import {
 import { McpClient } from "../src/mcp.js";
 import { WorkerState } from "../src/state.js";
 import {
+  branchBundlePath,
   buildBranchName,
   checkoutIsUsable,
   commitAll,
   currentBranch,
+  encodeBranchComponent,
+  exportBranchBundle,
   prepareCheckout,
   validateBranch,
   worktreePath,
@@ -143,6 +146,46 @@ test("git: valida branches, prepara checkout e commita", async () => {
       "",
       "checkout deve ficar limpo apos commit",
     );
+
+    // Bundle exportado em incoming/<project>/<branch codificada>.bundle,
+    // atomico (rename) e legivel pelo grupo infra (0660).
+    assert.equal(encodeBranchComponent("feat/T-1-attempt-1"), "feat%2FT-1-attempt-1");
+    const bundle = await exportBranchBundle({
+      workspaceRoot: workspace,
+      projectId: "exodus",
+      branch: "feat/T-1-attempt-1",
+      cwd: dest,
+      home,
+    });
+    assert.equal(bundle, branchBundlePath(workspace, "exodus", "feat/T-1-attempt-1"));
+    assert.equal(path.basename(bundle), "feat%2FT-1-attempt-1.bundle");
+    assert.equal(fs.lstatSync(bundle).isFile(), true);
+    assert.equal(fs.lstatSync(bundle).mode & 0o777, 0o660);
+    let heads = git(["bundle", "list-heads", bundle], { cwd: tmp });
+    assert.match(
+      heads,
+      new RegExp(`^${head} refs/heads/feat/T-1-attempt-1$`, "m"),
+    );
+
+    fs.writeFileSync(path.join(dest, "hello.txt"), "v2\n", "utf8");
+    const head2 = await commitAll({ cwd: dest, home, message: "segundo" });
+    const bundle2 = await exportBranchBundle({
+      workspaceRoot: workspace,
+      projectId: "exodus",
+      branch: "feat/T-1-attempt-1",
+      cwd: dest,
+      home,
+    });
+    assert.equal(bundle2, bundle);
+    heads = git(["bundle", "list-heads", bundle], { cwd: tmp });
+    assert.match(
+      heads,
+      new RegExp(`^${head2} refs/heads/feat/T-1-attempt-1$`, "m"),
+    );
+    const leftovers = fs
+      .readdirSync(path.dirname(bundle))
+      .filter((name) => name.endsWith(".tmp"));
+    assert.deepEqual(leftovers, []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

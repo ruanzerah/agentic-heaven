@@ -189,19 +189,45 @@ export async function startMcpServer(options = {}) {
     return `RUN-${String(state.runSeq).padStart(4, "0")}`;
   }
 
+  // Mimetiza o orchestrator: resolve a branch importando o bundle exportado
+  // pelo worker em incoming/<project>/<encoded>.bundle; nunca le git de dentro
+  // do worktree gravavel pelo agente.
   function resolveHead(branch) {
-    const worktrees = opts.workspaceRoot
-      ? path.join(opts.workspaceRoot, "worktrees", state.projectId)
-      : "";
-    if (!worktrees || !fs.existsSync(worktrees)) return "unknown";
-    for (const entry of fs.readdirSync(worktrees)) {
-      const dir = path.join(worktrees, entry);
-      try {
-        const sha = git(["rev-parse", "--verify", `refs/heads/${branch}`], { cwd: dir });
-        if (sha) return sha;
-      } catch {
-        // checkout em outra branch
+    if (!opts.workspaceRoot) return "unknown";
+    let bundle;
+    try {
+      let component = "";
+      for (const byte of Buffer.from(branch, "utf8")) {
+        const ch = String.fromCharCode(byte);
+        if (/[A-Za-z0-9._-]/.test(ch)) component += ch;
+        else component += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
       }
+      bundle = path.join(
+        opts.workspaceRoot,
+        "incoming",
+        state.projectId,
+        `${component}.bundle`,
+      );
+    } catch {
+      return "unknown";
+    }
+    let stat;
+    try {
+      stat = fs.lstatSync(bundle);
+    } catch {
+      return "unknown";
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) return "unknown";
+    if (stat.size <= 0 || stat.size > 512 * 1024 * 1024) return "unknown";
+    try {
+      const out = git(["bundle", "list-heads", bundle], { cwd: opts.workspaceRoot });
+      for (const line of out.split("\n")) {
+        const [sha, ref] = line.trim().split(/\s+/);
+        if (ref === `refs/heads/${branch}` && /^[0-9a-f]{40}$/.test(sha)) return sha;
+        if (ref === `refs/heads/${branch}` && /^[0-9a-f]{64}$/.test(sha)) return sha;
+      }
+    } catch {
+      // bundle invalido/ausente
     }
     return "unknown";
   }
