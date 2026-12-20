@@ -2643,12 +2643,32 @@ impl OrchestratorService {
                 403,
             ));
         }
+        let expected_run = args.get("expected_run_id").and_then(Value::as_str);
+        if expected_run.is_some() && (ctx.role != "worker" || sender != ctx.agent_id) {
+            return Err(OrchestratorError::new("forbidden", "remetente do run invalido", 403));
+        }
         let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
             if let Some(prev) = self.mutation_request(conn, project_id, request_id, "post_chat", args)? {
                 return Ok(prev);
             }
             self.project(conn, project_id)?;
+            // Check the run in the same transaction as the insert. A renewal
+            // made by the supervisor can race with reassignment.
+            if let Some(run_id) = expected_run {
+                let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
+                let active: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN leases l \
+                     USING(project_id, ticket_id, attempt, agent_id, worker_id, durable_task_id) \
+                     WHERE r.project_id=?1 AND r.run_id=?2 AND r.role='worker' \
+                     AND r.status='running' AND r.agent_id=?3 AND r.worker_id=?4 AND l.expires_at>?5)",
+                    params![project_id, run_id, ctx.agent_id, worker, now_utc()],
+                    |row| row.get(0),
+                ).map_err(db_err)?;
+                if !active {
+                    return Err(OrchestratorError::new("lease_expired", "execucao de chat inativa", 409));
+                }
+            }
             let message_id = self.next_int(conn, "chat_messages", "message_id", project_id)?;
             let now = now_utc();
             conn.execute(

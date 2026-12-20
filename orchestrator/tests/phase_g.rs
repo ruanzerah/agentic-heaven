@@ -490,6 +490,26 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
 }
 
 #[test]
+fn bolt_chat_replays_receipt_but_rejects_new_messages_after_release() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "chat", json!({"status":"ready"}));
+    let args = json!({"project_id":"proj","ticket_id":ticket["ticket_id"]});
+    let claim = f.service.call_tool(&worker, "claim_ticket", &args).unwrap();
+    let mut msg = json!({"project_id":"proj","sender":"agent-w","message":"ok",
+        "expected_run_id":claim["run"]["run_id"],"request_id":"bolt-chat:1"});
+    let post = |body: &Value| f.service.call_tool(&worker, "post_chat", body);
+    let receipt = post(&msg).unwrap();
+    f.service.call_tool(&worker, "release_lease", &args).unwrap();
+    assert_eq!(post(&msg).unwrap(), receipt);
+    msg["request_id"] = json!("bolt-chat:2");
+    assert_eq!(post(&msg).unwrap_err().code, "lease_expired");
+    msg["sender"] = json!("another");
+    assert_eq!(post(&msg).unwrap_err().code, "forbidden");
+}
+
+#[test]
 fn owner_openbot_role_decides_approvals_and_manual_ready() {
     let f = Fixture::new();
     f.register_project(

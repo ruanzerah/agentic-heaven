@@ -111,5 +111,7 @@ if (step === "start") {
   assert.equal(prs[0].author_agent_id, "worker-1");
   const { diff } = await call("get_pr_diff", { pr_id: prs[0].pr_id });
   assert.match(diff, /^\+BOLT_RPC_OK$/m);
+  const messages = await call("read_chat");
+  assert.deepEqual(messages.filter(m => m.message === "BOLT_CHAT_OK").map(m => m.sender), ["worker-1"]);
   console.log("PHASE_S_BOLT_OK");
 } else throw Error("etapa desconhecida");

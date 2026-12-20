@@ -164,7 +164,8 @@ wait
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
       if (!count) return { toolCalls: [{ name: "list_prs", arguments: {} }] };
-      if (count === 1) return { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Bolt" } }] };
+      if (count === 1) return { toolCalls: [{ name: "post_chat", arguments: { message: "  Progresso: ação 1  " } }] };
+      if (count === 2) return { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Bolt" } }] };
       return { text: "feito" };
     } });
     try {
@@ -172,11 +173,29 @@ wait
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.equal(ctx.mcp.state.prs.length, 1, worker.stderr);
-      assert.equal(ctx.model.requests.length, 3);
+      assert.equal(ctx.model.requests.length, 4);
+      assert.equal(ctx.mcp.state.chats.length, 1);
+      assert.equal(ctx.mcp.state.chats[0].sender, "agent-1");
+      assert.equal(ctx.mcp.state.chats[0].message, "Progresso: ação 1");
+      assert.match(toolResultContents(ctx.model.requests[2].body).join(" "), /MSG-0001/);
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
-        ["edit", "list_prs", "read", "write"]);
+        ["edit", "list_prs", "post_chat", "read", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt: troca de tentativa impede post_chat", async () => {
+    const ctx = await setup({ handler() {
+      ctx.mcp.state.leases.get("T-1").attempt++;
+      return { toolCalls: [{ name: "post_chat", arguments: { message: "obsoleta" } }] };
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 1, worker.stderr);
+      assert.equal(ctx.model.requests.length, 1);
+      assert.equal(ctx.mcp.state.chats.length, 0);
     } finally { await ctx.cleanup(); }
   });
 

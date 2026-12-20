@@ -348,6 +348,7 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "sender": {"type": "string", "maxLength": 128},
                 "message": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "request_id": {
                     "type": "string", "minLength": 8, "maxLength": 200,
                     "pattern": CLAIM_KEY_PATTERN

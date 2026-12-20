@@ -41,7 +41,14 @@ fonte do job (inclusive quando o Compose o monta em outro caminho, como
 `core.sharedRepository = group`: o repositório fonte pertence ao orquestrador
 (outro UID) e o `git-upload-pack` do clone local valida o gitdir e só aceita
 `safe.directory` vindo de configuração protegida, não de `GIT_CONFIG_*`. Sem
-esses dois caminhos o Compose falha com "detected dubious ownership". A extensão expõe `list_prs` pelo supervisor. O perfil inclui
+esses dois caminhos o Compose falha com "detected dubious ownership".
+O supervisor entra no checkout com `env -C` após o `setpriv`.
+A extensão oferece `list_prs` e `post_chat` pelo supervisor. Para o chat,
+o Rust fixa remetente e projeto, renova o lease e identifica cada envio
+pelo run e número sequencial. O orquestrador confere `expected_run_id` e
+lease na transação da mensagem. Um reenvio com o mesmo `request_id` e
+conteúdo recupera o recibo. Uma nova chamada do modelo é um novo envio.
+O perfil inclui
 `read`, `write` e `edit`. A entrega automática usa o bundle depois de encerrar
 o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
 agente. O supervisor usa grupos de processos e subreaper Linux para limpar

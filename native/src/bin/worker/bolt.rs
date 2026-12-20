@@ -96,7 +96,7 @@ impl Worker {
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--mode","rpc","--offline","--no-session","--no-mcp","--no-context-files",
                 "--no-skills","--no-extensions","-e"]).arg(extension)
-            .args(["--tools","read,write,edit,list_prs","--model",&format!("exodus/{alias}"),
+            .args(["--tools","read,write,edit,list_prs,post_chat","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
@@ -127,6 +127,7 @@ impl Worker {
         let mut turns = 0;
         let mut answer = None;
         let mut queries = std::collections::HashSet::new();
+        let mut chat_seq = 0;
         while let Some(line) = lines.next().await {
             let event: Value = serde_json::from_str(&line?)?;
             match text(&event, "type") {
@@ -142,7 +143,7 @@ impl Worker {
                 "extension_ui_request"
                     if accepted
                         && event["method"] == "input"
-                        && event["title"] == "exodus:list_prs" =>
+                        && matches!(text(&event, "title"), "exodus:list_prs" | "exodus:post_chat") =>
                 {
                     let id = text(&event, "id");
                     ensure!(
@@ -152,12 +153,27 @@ impl Worker {
                             && queries.insert(id.to_owned()),
                         "consulta invalida"
                     );
-                    let prs = m
-                        .call("list_prs", bound_args(j, "list_prs", &json!({}))?)
-                        .await?;
+                    let reply = if event["title"] == "exodus:list_prs" {
+                        m.call("list_prs", bound_args(j, "list_prs", &json!({}))?).await?
+                    } else {
+                        let message = text(&event, "placeholder").trim();
+                        ensure!(!message.is_empty(), "mensagem vazia");
+                        let mut args = bound_args(j, "post_chat", &json!({"message":message}))?;
+                        chat_seq += 1;
+                        let run_id = text(j, "run_id");
+                        ensure!(!run_id.is_empty(), Reconciliation);
+                        args["expected_run_id"] = json!(run_id);
+                        args["request_id"] = json!(format!("bolt-chat:{run_id}:{chat_seq}"));
+                        let lease = self.renew(m, j).await?;
+                        for key in ["project_id", "ticket_id", "worker_id", "agent_id", "attempt", "durable_task_id"] {
+                            ensure!(!j[key].is_null() && j[key] == lease[key], Reconciliation);
+                        }
+                        let posted = m.call("post_chat", args).await?;
+                        json!({"sent":true,"message_id":posted["message_id"],"sender":j["agent_id"]})
+                    };
                     send(
                         &mut input,
-                        json!({"type":"extension_ui_response","id":id,"value":prs.to_string()}),
+                        json!({"type":"extension_ui_response","id":id,"value":reply.to_string()}),
                     )
                     .await?;
                 }
