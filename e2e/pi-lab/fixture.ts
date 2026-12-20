@@ -69,6 +69,7 @@ export default async function fixture(pi) {
   });
   pi.on("agent_end", (_event, ctx) => {
     const { user, system } = process.cpuUsage();
+    ctx.ui.notify(`rss:${process.memoryUsage().rss}`, "info");
     ctx.ui.notify(`cpu:${Math.round((user + system) / 1000)}`, "info");
   });
 }
