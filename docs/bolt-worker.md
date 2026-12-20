@@ -11,8 +11,9 @@ O binário Bolt não faz parte da imagem. Para o teste local com usuário
 sem privilégios, use o diretório do binário verificado no laboratório R.1:
 
 ```sh
-cargo build --locked --manifest-path native/Cargo.toml --bin worker
+cargo build --locked --manifest-path native/Cargo.toml --bin worker --bin model-proxy
 WORKER_BIN="$PWD/native/target/debug/worker" WORKER_NODE="$(command -v node)" \
+  PROXY_BIN="$PWD/native/target/debug/model-proxy" \
   BOLT_DIR=/caminho/pi-bolt-linux-x64 node --test worker/test/*.test.js
 ```
 
@@ -99,3 +100,9 @@ e reabre a tarefa para sinalizar `pass`, `fail`, `stale` ou `timeout`.
 Reiniciar o worker mantém o prazo e não cria outro claim enquanto houver uma
 espera. O sinal é informativo: a autorização de merge permanece no orquestrador.
 Os recibos SQLite ficam no volume até a limpeza pelo operador.
+
+Com `PROXY_BIN`, o teste de recuperação de bundle usa o proxy Rust com
+preços sintéticos e verifica duas chamadas faturadas, custo positivo e
+igualdade do registro de uso antes e depois das retomadas. Isso cobre o
+replay da entrega local; falhas durante uma requisição ainda podem exigir
+conferência junto ao provedor.

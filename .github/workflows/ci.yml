@@ -25,7 +25,13 @@ jobs:
       - run: PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix model-proxy test
       - run: VALIDATOR_BIN="$PWD/native/target/debug/validator" npm --prefix validator test
       - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
-      - run: WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" npm --prefix worker test
+      - name: Worker recovery with pinned Bolt and Rust accounting
+        run: |
+          BOLT_DIR="$(bash e2e/bolt-runtime.sh)"
+          export BOLT_DIR
+          test -x "$BOLT_DIR/pi"
+          WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" \
+            PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix worker test
 
   phase-h:
     # Use the same kernel environment as the orchestrator sandbox tests.
@@ -52,9 +58,9 @@ jobs:
         env:
           E2E_APPARMOR: "1"
         run: |
-          export BOLT_ARCHIVE="$RUNNER_TEMP/bolt.tar.xz"
-          curl --fail --silent --show-error --location --retry 3 -o "$BOLT_ARCHIVE" \
-            https://github.com/opensec-git/Pi-Bolt/releases/download/bolt-v1.5.0/pi-bolt-linux-x64.tar.xz
+          BOLT_ARCHIVE="$(bash e2e/bolt-runtime.sh --archive)"
+          export BOLT_ARCHIVE
+          test -s "$BOLT_ARCHIVE"
           bash e2e/run.sh
       - name: Verify worker image built by Compose
         run: |
