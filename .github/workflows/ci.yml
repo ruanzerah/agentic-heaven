@@ -28,7 +28,8 @@ jobs:
       - run: WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" npm --prefix worker test
 
   phase-h:
-    runs-on: ubuntu-latest
+    # Use the same kernel environment as the orchestrator sandbox tests.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

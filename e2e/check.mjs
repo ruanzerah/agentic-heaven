@@ -56,7 +56,14 @@ if (step === "start") {
   assert.equal(prs.length, 1);
   const [pr] = prs;
   assert.equal(pr.author_agent_id, "worker-1");
-  assert.equal(pr.ci_status, "pass", JSON.stringify(pr));
+  const ci = await call("wait_for_ci", { pr_id: pr.pr_id });
+  assert.equal(ci.head_sha, pr.head_sha);
+  if (ci.status !== "pass") {
+    const diagnostic = /mount: .*permission denied/i.test(ci.logs) ? "mount denied"
+      : /bwrap:/i.test(ci.logs) ? "bubblewrap startup"
+      : /cgroup/i.test(ci.logs) ? "cgroup" : "unclassified CI failure";
+    assert.fail(`CI ${ci.ci_id} status=${ci.status} head=${ci.head_sha}: ${diagnostic}`);
+  }
   await call("request_validation", { pr_id: pr.pr_id });
 } else if (step === "merge") {
   const [{ pr_id, head_sha }] = await call("list_prs");
