@@ -40,13 +40,30 @@ http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   }
   const bolt = messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("Bolt RPC"));
-  if (bolt && tools?.map(t => t.function.name).sort().join() !== "edit,list_prs,post_chat,read,write") {
+  if (bolt && tools?.map(t => t.function.name).sort().join() !== "edit,find,grep,list_prs,ls,post_chat,read,write") {
     return res.writeHead(400).end("unexpected Bolt tool profile");
   }
   const result = messages.find(m => m.role === "tool");
   if (result && !bolt && !JSON.stringify(result).includes("CHECK_OK")) {
     console.error(result.content);
     return res.writeHead(400).end("worker check failed");
+  }
+  const results = messages.filter(m => m.role === "tool");
+  const steps = [
+    ["post_chat", { message: "BOLT_CHAT_OK" }, "message_id"],
+    ["write", { path: "bolt.txt", content: "BOLT_PENDING\n" }, "bolt.txt"],
+    ["read", { path: "bolt.txt" }, "BOLT_PENDING"],
+    ["edit", { path: "bolt.txt", edits: [{ oldText: "BOLT_PENDING", newText: "BOLT_RPC_OK" }] }, "bolt.txt"],
+    ["ls", {}, "bolt.txt"],
+    ["find", { pattern: "*.txt" }, "bolt.txt"],
+    ["grep", { pattern: "BOLT_RPC" }, "BOLT_RPC_OK"],
+  ];
+  if (bolt) {
+    const failed = results.findIndex((m, i) => !steps[i] || !JSON.stringify(m.content).includes(steps[i][2]));
+    if (failed >= 0) {
+      console.error("unexpected Bolt result:", steps[failed]?.[0]);
+      return res.writeHead(400).end("unexpected Bolt tool result");
+    }
   }
   res.writeHead(200, { "content-type": "text/event-stream" });
   function send(delta, finish_reason = null) {
@@ -55,15 +72,12 @@ http.createServer(async (req, res) => {
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   }
   send({ role: "assistant" });
-  const chat = bolt && !result;
-  const write = bolt && messages.filter(m => m.role === "tool").length === 1;
-  if (chat) send({ tool_calls: [{ index: 0, id: "call_1", type: "function",
-    function: { name: "post_chat", arguments: JSON.stringify({message:"BOLT_CHAT_OK"}) } }] });
-  else if (write) send({ tool_calls: [{ index: 0, id: "call_2", type: "function",
-    function: { name: "write", arguments: JSON.stringify({path:"bolt.txt", content:"BOLT_RPC_OK\n"}) } }] });
+  const step = bolt && steps[results.length];
+  if (step) send({ tool_calls: [{ index: 0, id: `call_${results.length + 1}`, type: "function",
+    function: { name: step[0], arguments: JSON.stringify(step[1]) } }] });
   else if (result) send({ content: "Verificado." });
   else send({ tool_calls: [{ index: 0, id: "call_1", type: "function",
     function: { name: "bash", arguments: JSON.stringify({ command }) } }] });
-  send({}, result && !write ? "stop" : "tool_calls");
+  send({}, result && !step ? "stop" : "tool_calls");
   res.end("data: [DONE]\n\n");
 }).listen(4000);

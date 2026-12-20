@@ -14,7 +14,7 @@ FROM node:22-bookworm-slim
 # validar o checkout do Exodus (git, bash, toolchain C/C++, cmake, lua5.1).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux \
+      bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux ripgrep fd-find \
       curl dbus fonts-dejavu-core python3 scrot x11-utils xfwm4 xdotool xvfb mariadb-client \
       libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-regex-dev \
       libboost-iostreams-dev libmariadb-dev-compat libluajit-5.1-dev libpugixml-dev \
