@@ -135,6 +135,9 @@ exit 1
       ctx.mcp.state.prs.push({...receipt, pr_id:"PR-other"});
       await assertBlocked();
       ctx.mcp.state.prs[0] = receipt;
+      ctx.mcp.state.listPrsFailWith = true;
+      await assertBlocked();
+      ctx.mcp.state.listPrsFailWith = false;
       const next = spawnWorker(ctx.env);
       assert.equal((await next.exited).code, 0, next.stderr);
       assert.equal(ctx.mcp.state.calls.filter(c => c.name === "open_pr").length, 1);

@@ -371,6 +371,9 @@ impl Worker {
                     status = "completed"
                 }
                 Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
+                Err(_) if j["executor"] == "bolt" && !j["pr_id"].is_null() => {
+                    return Err(Reconciliation.into());
+                }
                 Err(e) if !e.auth() && !e.transport() => log("PR recusada"),
                 Err(e) => return Err(e.into()),
             }
