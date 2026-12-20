@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { prepareCheckoutForJob, resolveSourceRepo } from "../src/checkout.js";
 import { worktreePath } from "../src/git.js";
@@ -14,16 +15,19 @@ fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 // montado em outro caminho dentro do worker (ex.: /workspace-src/repos/...).
 // O clone local usa git-upload-pack, que so aceita safe.directory vindo de
 // config protegida (global) para o caminho efetivamente acessado; variaveis
-// GIT_CONFIG_* nao valem para essa checagem. Restrinja ao repo fonte resolvido
-// para este job: o HOME e exclusivo deste job.
+// GIT_CONFIG_* nao valem para essa checagem. O upload-pack valida o gitdir
+// (repo/.git), nao so a raiz do checkout. Restrinja esses caminhos ao repo
+// fonte resolvido para este job: o HOME e exclusivo deste job.
 const sourceRepo = resolveSourceRepo(project, config);
+const sourceGitDir = path.join(sourceRepo, ".git");
 const gitconfig = `${home}/.gitconfig`;
 const gitConfig = args =>
   execFileSync("git", ["config", "--file", gitconfig, ...args], {
     env: { PATH: process.env.PATH },
     stdio: ["ignore", "ignore", "pipe"],
   });
-gitConfig(["safe.directory", sourceRepo]);
+gitConfig(["--add", "safe.directory", sourceRepo]);
+if (fs.existsSync(sourceGitDir)) gitConfig(["--add", "safe.directory", sourceGitDir]);
 gitConfig(["core.sharedRepository", "group"]);
 fs.chmodSync(gitconfig, 0o600);
 if (action === "prepare") {

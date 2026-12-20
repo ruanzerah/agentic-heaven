@@ -7,7 +7,9 @@ import { createSourceRepo, makeTempDir, WORKER_ROOT } from "./helpers.js";
 
 // Regressao do Compose: o repo fonte pertence ao orchestrator (outro uid) e o
 // clone do Bolt precisa de safe.directory em config protegida (global), nao em
-// GIT_CONFIG_*. Sem isso o git recusa com "detected dubious ownership".
+// GIT_CONFIG_*. O git-upload-pack valida o gitdir (repo/.git), entao a lista
+// protegida inclui o repo fonte e o seu .git. Sem isso o git recusa com
+// "detected dubious ownership".
 const foreign = process.env.BOLT_FOREIGN_UID ?? "65534:65534";
 
 function chown(dir) {
@@ -59,9 +61,29 @@ test("bolt/git.js prepara checkout de repo pertencente a outro uid", async t => 
     spawnSync("git", ["config", "--file", gitconfig, ...args], { encoding: "utf8" });
   const dirs = readConfig(["--get-all", "safe.directory"]);
   assert.equal(dirs.status, 0, dirs.stderr);
-  assert.deepEqual(dirs.stdout.trimEnd().split("\n"), [source]);
+  assert.deepEqual(dirs.stdout.trimEnd().split("\n"), [source, path.join(source, ".git")]);
   assert.equal(readConfig(["--get", "core.sharedRepository"]).stdout.trim(), "group");
   assert.equal(fs.statSync(gitconfig).mode & 0o777, 0o600);
+
+  // Simula o git do Compose sem GIT_CONFIG_COUNT/KEY/VALUE (e isolado da
+  // config de sistema do host): so a config protegida do HOME pode autorizar
+  // o clone do repo fonte de outro uid.
+  const cloneDest = path.join(tmp, "clone-protected-only");
+  const clone = spawnSync(
+    "git",
+    ["clone", "--no-hardlinks", "--branch", "main", source, cloneDest],
+    {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    },
+  );
+  assert.equal(clone.status, 0, clone.stderr);
+  assert.equal(fs.existsSync(path.join(cloneDest, ".git")), true);
 });
 
 test("bolt/git.js usa o caminho montado do repo fonte no safe.directory", async t => {
@@ -105,5 +127,5 @@ test("bolt/git.js usa o caminho montado do repo fonte no safe.directory", async 
     { encoding: "utf8" },
   );
   assert.equal(dirs.status, 0, dirs.stderr);
-  assert.deepEqual(dirs.stdout.trimEnd().split("\n"), [source]);
+  assert.deepEqual(dirs.stdout.trimEnd().split("\n"), [source, path.join(source, ".git")]);
 });
