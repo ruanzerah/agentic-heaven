@@ -270,7 +270,12 @@ impl Worker {
             "job fora de escopo"
         );
         match self.renew(m, j).await {
-            Ok(v) => j["lease"] = v,
+            Ok(v) => {
+                if j["executor"] == "bolt" {
+                    bolt::verify_lease(j, &v)?;
+                }
+                j["lease"] = v;
+            }
             // A recusa de posse da ferramenta distingue-se de HTTP 401/403
             // e JSON-RPC -32001, que o cliente traduz para unauthorized.
             Err(e) if e.0 == "forbidden" && e.1 == "lease pertence a outro worker/agente" => {
@@ -278,6 +283,9 @@ impl Worker {
                 return Ok(false);
             }
             Err(e) if matches!(e.0.as_str(), "lease_expired" | "not_found") => {
+                if j["executor"] == "bolt" {
+                    return Err(Reconciliation.into());
+                }
                 let tickets = m
                     .call("get_tickets", json!({"filter":{"id":j["ticket_id"]}}))
                     .await?;
@@ -353,12 +361,16 @@ impl Worker {
         let mut status = "failed";
         let mut pr = String::new();
         if r["status"] == "done" && r["commitError"].is_null() {
+            if j["executor"] == "bolt" {
+                bolt::verify_lease(&j, &self.renew(m, &j).await?)?;
+            }
             match deliver(m, &j, text(r, "answer")).await {
                 Ok(v) => {
                     pr = v;
                     reason = "done";
                     status = "completed"
                 }
+                Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
                 Err(e) if !e.auth() && !e.transport() => log("PR recusada"),
                 Err(e) => return Err(e.into()),
             }
@@ -634,7 +646,13 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
                     && p["ticket_id"] == j["ticket_id"]
             })
         }) {
+            if j["executor"] == "bolt" && !j["pr_id"].is_null() && j["pr_id"] != pr["pr_id"] {
+                return Err(Failure("checkpoint_mismatch".into(), String::new()));
+            }
             return Ok(text(pr, "pr_id").into());
+        }
+        if j["executor"] == "bolt" && !j["pr_id"].is_null() {
+            return Err(Failure("checkpoint_mismatch".into(), String::new()));
         }
         if pass == 1 {
             break;
@@ -643,7 +661,15 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
             "{}\n\nResultado do worker:\n{answer}",
             text(&j["ticket"], "description")
         );
-        let args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000)});
+        let mut args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000)});
+        if j["executor"] == "bolt" {
+            for key in ["title", "description"] {
+                let value = text(&j["bolt_pr"], key).trim();
+                if !value.is_empty() {
+                    args[key] = json!(value);
+                }
+            }
+        }
         match m.call("open_pr", args).await {
             Err(e) if e.0 == "conflict" => continue,
             v => return Ok(text(&v?, "pr_id").into()),

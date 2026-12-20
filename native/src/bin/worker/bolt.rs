@@ -1,6 +1,22 @@
 use super::*;
 use std::process::Stdio;
 
+pub(super) fn verify_lease(job: &Value, lease: &Value) -> Result<()> {
+    for key in [
+        "project_id",
+        "ticket_id",
+        "worker_id",
+        "agent_id",
+        "durable_task_id",
+        "attempt",
+    ] {
+        if job[key].is_null() || job[key] != lease[key] {
+            return Err(Reconciliation.into());
+        }
+    }
+    Ok(())
+}
+
 impl Worker {
     pub(super) async fn bolt(
         &self,
@@ -28,9 +44,11 @@ impl Worker {
         let work = async {
             self.git_step(node, j, project, &home, "prepare").await?;
             let mut descendants = AttemptChildren::begin()?;
-            let result = self.rpc(m, j, &home).await?;
+            let result = self.rpc(m, j, &home, project, node).await?;
             descendants.finish()?;
-            self.git_step(node, j, project, &home, "bundle").await?;
+            if j["pr_id"].is_null() {
+                self.git_step(node, j, project, &home, "bundle").await?;
+            }
             Ok(result)
         };
         let outcome = tokio::select! {
@@ -75,7 +93,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str) -> Result<Value> {
+    async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str, project: &Value, node: &str) -> Result<Value> {
         let exe = if unsafe { libc::geteuid() } == 0 {
             "/opt/pi-bolt/pi".to_owned()
         } else {
@@ -96,7 +114,7 @@ impl Worker {
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--mode","rpc","--offline","--no-session","--no-mcp","--no-context-files",
                 "--no-skills","--no-extensions","-e"]).arg(extension)
-            .args(["--tools","read,write,edit,list_prs,post_chat,ls,find,grep","--model",&format!("exodus/{alias}"),
+            .args(["--tools","read,write,edit,list_prs,post_chat,open_pr,ls,find,grep","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
@@ -143,7 +161,8 @@ impl Worker {
                 "extension_ui_request"
                     if accepted
                         && event["method"] == "input"
-                        && matches!(text(&event, "title"), "exodus:list_prs" | "exodus:post_chat") =>
+                        && matches!(text(&event, "title"), "exodus:list_prs" | "exodus:post_chat" | "exodus:open_pr")
+                        && (event["title"] != "exodus:open_pr" || (turns > 0 && event["placeholder"].is_string())) =>
                 {
                     let id = text(&event, "id");
                     ensure!(
@@ -155,6 +174,27 @@ impl Worker {
                     );
                     let reply = if event["title"] == "exodus:list_prs" {
                         m.call("list_prs", bound_args(j, "list_prs", &json!({}))?).await?
+                    } else if event["title"] == "exodus:open_pr" {
+                        let existing = !j["pr_id"].is_null();
+                        if !existing {
+                            let raw: Value = serde_json::from_str(text(&event, "placeholder"))?;
+                            ensure!(raw.as_object().is_some_and(|fields| fields.iter().all(
+                                |(k, v)| matches!(k.as_str(), "title" | "description") && v.is_string()
+                            )), "dados da PR invalidos");
+                            let args = bound_args(j, "open_pr", &raw)?;
+                            j["bolt_pr"] = json!({"title":args["title"],"description":args["description"]});
+                            verify_lease(j, &self.renew(m, j).await?)?;
+                            self.git_step(node, j, project, home, "bundle").await?;
+                            verify_lease(j, &self.renew(m, j).await?)?;
+                            j["delivery"] = json!({"status":"done","answer":"Entrega explícita pelo Bolt"});
+                            self.persist(j)?;
+                            let pr = deliver(m, j, "").await?;
+                            ensure!(!pr.is_empty(), Reconciliation);
+                            j["pr_id"] = json!(pr);
+                            self.persist(j)?;
+                        }
+                        json!({"status":if existing {"existing"} else {"opened"},
+                            "pr_id":j["pr_id"],"ticket_id":j["ticket_id"],"branch":j["branch"]})
                     } else {
                         let message = text(&event, "placeholder").trim();
                         ensure!(!message.is_empty(), "mensagem vazia");
@@ -164,10 +204,7 @@ impl Worker {
                         ensure!(!run_id.is_empty(), Reconciliation);
                         args["expected_run_id"] = json!(run_id);
                         args["request_id"] = json!(format!("bolt-chat:{run_id}:{chat_seq}"));
-                        let lease = self.renew(m, j).await?;
-                        for key in ["project_id", "ticket_id", "worker_id", "agent_id", "attempt", "durable_task_id"] {
-                            ensure!(!j[key].is_null() && j[key] == lease[key], Reconciliation);
-                        }
+                        verify_lease(j, &self.renew(m, j).await?)?;
                         let posted = m.call("post_chat", args).await?;
                         json!({"sent":true,"message_id":posted["message_id"],"sender":j["agent_id"]})
                     };

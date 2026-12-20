@@ -40,7 +40,7 @@ http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   }
   const bolt = messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("Bolt RPC"));
-  if (bolt && tools?.map(t => t.function.name).sort().join() !== "edit,find,grep,list_prs,ls,post_chat,read,write") {
+  if (bolt && tools?.map(t => t.function.name).sort().join() !== "edit,find,grep,list_prs,ls,open_pr,post_chat,read,write") {
     return res.writeHead(400).end("unexpected Bolt tool profile");
   }
   const result = messages.find(m => m.role === "tool");
@@ -57,6 +57,7 @@ http.createServer(async (req, res) => {
     ["ls", {}, "bolt.txt"],
     ["find", { pattern: "*.txt" }, "bolt.txt"],
     ["grep", { pattern: "BOLT_RPC" }, "BOLT_RPC_OK"],
+    ["open_pr", { title: "Bolt imediato" }, "pr_id"],
   ];
   if (bolt) {
     const failed = results.findIndex((m, i) => !steps[i] || !JSON.stringify(m.content).includes(steps[i][2]));
