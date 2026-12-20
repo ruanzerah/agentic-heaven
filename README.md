@@ -691,6 +691,18 @@ local. Depois `PHASE_H_TWO_OK` confirma dois autores com tickets, branches
 e commits distintos. Os comandos do agente testam o banco e display e gravam
 marcadores no mesmo caminho em cada volume privado.
 
+Para exercitar o [candidato Bolt](docs/bolt-worker.md) depois das duas
+rodadas Q, defina `BOLT_ARCHIVE` com o caminho do `pi-bolt-linux-x64.tar.xz`
+da [versao verificada](e2e/pi-lab/README.md). O teste confere o SHA-256 e
+monta o pacote somente para leitura no worker temporario. `PHASE_S_BOLT_OK`
+indica uma PR local do Bolt. A imagem de producao continua com Q.
+
+Em runners Ubuntu com AppArmor, `docker-default` pode recusar a propagacao
+de mounts do Bubblewrap. O job `phase-h` carrega um perfil exclusivo do
+E2E no runner descartavel e verifica uma montagem antes da build completa.
+O perfil nao e aplicado no deploy. Mantenha os testes de isolamento ativos;
+se a montagem for recusada, a CI deve falhar.
+
 No deploy, comece sem perfil. Para atualizar um ambiente anterior, finalize
 os tickets ativos antes da troca de volumes: os checkouts e bundles antigos
 permanecem no volume original. Preserve os IDs dos autores de PRs abertas.
