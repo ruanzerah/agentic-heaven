@@ -125,7 +125,10 @@ impl Worker {
             .join(format!("agent-{}", text(j, "agent_id")));
         let extension = std::env::current_dir()?.join("bolt/worker.js");
         let alias = text(j, "model_alias").to_owned();
-        let mut process = child("WORKER",&exe).current_dir(cwd)
+        // Command::current_dir runs before setpriv. Only the agent can
+        // traverse its private checkout with the Compose capability set.
+        let mut process = child("WORKER", "/usr/bin/env")
+            .arg("-C").arg(cwd).arg("--").arg(&exe)
             .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
             .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
