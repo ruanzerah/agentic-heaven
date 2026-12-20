@@ -18,6 +18,9 @@ export function sandboxCommand(backend = process.env.PI_LAB_SANDBOX ?? "bwrap") 
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp",
     "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/tmp",
   );
+  if (process.env.LAB_DB_ROOT) {
+    args.push("--ro-bind", realpathSync(process.env.LAB_DB_ROOT), "/opt/db");
+  }
   return { file, args, state, cleanup() {
     if (state) rmSync(state, { recursive: true, force: true });
   } };

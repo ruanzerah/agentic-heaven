@@ -11,6 +11,14 @@ test("refuse unsupported backends instead of changing isolation", () => {
 });
 
 test("two isolated sessions compile C++, use SQLite and run a private display", async t => {
+  const db = process.env.LAB_DB_ROOT ? `
+      /opt/db/bin/mariadb-install-db --no-defaults --datadir=/tmp/data --auth-root-authentication-method=normal --skip-test-db > /tmp/dbinit.log 2>&1
+      /opt/db/bin/mariadbd --no-defaults --datadir=/tmp/data --socket=/tmp/db.sock --skip-networking --skip-grant-tables --user=root > /tmp/dbd.log 2>&1 &
+      db=$!
+      trap 'kill "$db" "$display" 2>/dev/null || true; wait "$display" || true' EXIT
+      for i in {1..400}; do [ -S /tmp/db.sock ] && break; sleep .05; done
+      mariadb --no-defaults --socket=/tmp/db.sock -e "CREATE DATABASE t; SELECT VERSION();" | grep -q MariaDB
+  ` : "";
   const run = async label => {
     const { file, args, cleanup } = sandboxCommand();
     t.after(cleanup);
@@ -41,9 +49,10 @@ test("two isolated sessions compile C++, use SQLite and run a private display", 
       grep -q '320x240 pixels' /tmp/visual
       DISPLAY=:98 scrot -o /tmp/screen.png
       test -s /tmp/screen.png
+      ${db}
       sqlite3 /tmp/result.db 'SELECT v FROM t'
     `, "lab", label], {
-      env: { PATH: "/usr/bin", LAB_PRIVATE: "fixture" }, timeout: 30000, killSignal: "SIGKILL",
+      env: { PATH: "/usr/bin", LAB_PRIVATE: "fixture", ...(process.env.LAB_DB_ROOT ? { LAB_DB_ROOT: "1" } : {}) }, timeout: 30000, killSignal: "SIGKILL",
     });
     assert.equal(stdout.trim(), label);
     return Math.round(performance.now() - start);

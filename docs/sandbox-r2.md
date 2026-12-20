@@ -50,8 +50,49 @@ RPC envia SIGKILL ao ambiente convidado via `runsc kill --all`, preservando
 o processo responsável pela limpeza. Matar só o launcher deixou auxiliares
 ativos no primeiro ensaio. Cada sandbox recebe um diretório de estado temporário.
 
-O ensaio usa `--ignore-cgroups`: não configura limites nem mede picos do grupo.
-CPU e RSS vistos pelo convidado não permitem comparar custos totais.
+O ensaio de compatibilidade usa `--ignore-cgroups`: não configura limites nem
+mede picos do grupo. CPU e RSS vistos pelo convidado não permitem comparar
+custos totais.
+
+## Medição de recursos (2026-12-20)
+
+`e2e/pi-lab/measure.mjs` cria um cgroup v2 delegado próprio e mede o grupo
+inteiro. O kernel impede mover processo da sessão para um cgroup irmão sem
+privilégio, então um wrapper curto com `sudo` escreve o PID no cgroup e cai
+de volta para o UID original antes de executar o sandbox — sem isso, o
+`runsc` recusa iniciar. Amostrar `/proc` do host subconta o gVisor: processos
+convidados são threads dentro do sentry (2–3 PIDs visíveis contra 59–60 do
+cgroup), então só os totais do cgroup valem para a comparação.
+
+Mesmo CachyOS x86-64, Node 26.15, duas rodadas alternadas por backend,
+carga sintética (sem provedor, sem checkout do Exodus). Valores por rodada:
+
+| Carga | Backend | Tempo (ms) | CPU do grupo (ms) | Pico de memória (MiB) | Pico de tarefas |
+|---|---|---:|---:|---:|---:|
+| C++, SQLite, Xvfb, scrot | Bubblewrap | 185 / 194 | 143 / 153 | 20 / 20 | 6 / 6 |
+| C++, SQLite, Xvfb, scrot | gVisor systrap | 323 / 358 | 504 / 556 | 50 / 55 | 59 / 60 |
+| MariaDB init + consulta | Bubblewrap | 980 / 750 | 859 / 616 | 306 / 305 | 20 / 20 |
+| MariaDB init + consulta | gVisor systrap | 1629 / 1700 | 2208 / 2280 | 314 / 313 | 77 / 80 |
+
+Leitura: na carga curta o `systrap` levou ~1,8× o tempo e ~3,5× a CPU, com
+2,5–2,7× a memória; com MariaDB, ~2× o tempo, ~3× a CPU e memória semelhante
+(≈305 vs ≈314 MiB). O número de tarefas inclui as threads do sentry. São duas
+rodadas em uma máquina; não são medianas nem substituem medição com o worker
+real, checkout do Exodus, AOT e dois workers. O gVisor pode expor métricas
+mais finas via `runsc metric-server`, ainda não coletadas.
+
+O teste `sandbox.test.mjs` aceita `LAB_DB_ROOT` (raiz do pacote MariaDB
+extraído, montada em `/opt/db`): com a variável, cada sessão inicializa o
+MariaDB e consulta a versão. Passou nos dez testes e nos dois backends.
+
+```bash
+sudo bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-r2
+sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/exodus-r2
+LAB_CGROUP_ROOT=/sys/fs/cgroup/exodus-r2 RUNSC_BIN="$LAB/runsc" node e2e/pi-lab/measure.mjs
+LAB_DB=1 LAB_DB_ROOT="$LAB/db/usr" LAB_CGROUP_ROOT=/sys/fs/cgroup/exodus-r2 \
+  RUNSC_BIN="$LAB/runsc" node e2e/pi-lab/measure.mjs
+sudo rmdir /sys/fs/cgroup/exodus-r2   # após esvaziar
+```
 
 ## Comparação a executar
 
