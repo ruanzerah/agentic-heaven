@@ -286,7 +286,7 @@ wait
       assert.equal(ctx.mcp.state.chats[0].message, "Progresso: ação 1");
       assert.match(toolResultContents(ctx.model.requests[2].body).join(" "), /MSG-0001/);
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
-        ["edit", "list_prs", "post_chat", "read", "write"]);
+        ["edit", "find", "grep", "list_prs", "ls", "post_chat", "read", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
     } finally { await ctx.cleanup(); }
@@ -316,6 +316,9 @@ wait
         fs.symlinkSync(ctx.tmp, path.join(checkout, "escape-dir"));
         return { toolCalls: [
           { name: "read", arguments: { path: "escape" } },
+          { name: "ls", arguments: { path: "escape-dir" } },
+          { name: "find", arguments: { path: "escape-dir", pattern: "*.txt" } },
+          { name: "grep", arguments: { path: "escape", pattern: "SEGREDO" } },
           { name: "read", arguments: { path: "../../../../secret.txt" } },
           { name: "write", arguments: { path: "escape-dir/escape-out.txt", content: "fora" } },
           { name: "write", arguments: { path: "allowed.txt", content: "ok" } },
@@ -330,6 +333,7 @@ wait
       assert.equal(ctx.mcp.state.prs.length, 1, worker.stderr);
       const results = toolResultContents(ctx.model.requests[1].body).join(" ");
       assert.doesNotMatch(results, /SEGREDO-EXTERNO/);
+      assert.equal((results.match(/fora do checkout/g) ?? []).length, 6);
       assert.match(results, /fora do checkout/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/allowed.txt"), "utf8"), "ok");
       assert.equal(fs.existsSync(path.join(ctx.tmp, "escape-out.txt")), false);

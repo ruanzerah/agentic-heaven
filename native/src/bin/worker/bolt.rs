@@ -134,7 +134,7 @@ impl Worker {
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--mode","rpc","--offline","--no-session","--no-mcp","--no-context-files",
                 "--no-skills","--no-extensions","-e"]).arg(extension)
-            .args(["--tools","read,write,edit,list_prs,post_chat","--model",&format!("exodus/{alias}"),
+            .args(["--tools","read,write,edit,list_prs,post_chat,ls,find,grep","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();

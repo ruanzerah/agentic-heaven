@@ -49,8 +49,10 @@ o Rust fixa remetente e projeto, renova o lease e identifica cada envio
 pelo run e número sequencial. O orquestrador confere `expected_run_id` e
 lease na transação da mensagem. Um reenvio com o mesmo `request_id` e
 conteúdo recupera o recibo. Uma nova chamada do modelo é um novo envio.
-O perfil inclui
-`read`, `write` e `edit`. A entrega automática usa o bundle depois de encerrar
+O perfil inclui `read`, `write`, `edit`, `ls`, `find` e `grep`. O filtro
+valida também a raiz de cada busca (por padrão, o checkout). A imagem traz
+`fd-find` e `ripgrep` para o agente pesquisar sem baixar executáveis.
+A entrega automática usa o bundle depois de encerrar
 o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
 agente. O supervisor usa grupos de processos e subreaper Linux para limpar
 descendentes; requer `/proc` e permissão de sinalizar o UID do agente.

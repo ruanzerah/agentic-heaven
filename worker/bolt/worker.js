@@ -2,6 +2,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { resolveConfinedPath } from "./paths.js";
 
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
+const SEARCH_TOOLS = new Set(["ls", "find", "grep"]);
 
 // No MCP credentials or second agent loop. Delivery happens after Bolt exits.
 export default function worker(pi) {
@@ -17,8 +18,9 @@ export default function worker(pi) {
   // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
   // da execucao (fail-safe: erro no filtro tambem bloqueia).
   pi.on("tool_call", async (event, ctx) => {
-    if (!FILE_TOOLS.has(event.toolName)) return undefined;
-    const target = event.input?.path;
+    const search = SEARCH_TOOLS.has(event.toolName);
+    if (!search && !FILE_TOOLS.has(event.toolName)) return undefined;
+    const target = search && event.input?.path === undefined ? "." : event.input?.path;
     try {
       const resolved = resolveConfinedPath(ctx.cwd, target);
       if (resolved && event.input && typeof event.input === "object") {
