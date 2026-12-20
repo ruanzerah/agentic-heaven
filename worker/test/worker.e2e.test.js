@@ -259,6 +259,32 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: SIGKILL após recibo real não repete modelo nem publicação", async () => {
+    let first;
+    const ctx = await setup({ handler(body) {
+      const count = body.messages.filter(m => m.role === "tool").length;
+      if (!count) return { toolCalls: [{ name: "write", arguments: { path: "once", content: "ok" } }] };
+      if (count === 1) return { toolCalls: [{ name: "open_pr", arguments: {} }] };
+      // O provedor recebeu a confirmação da ferramenta, mas ainda não respondeu.
+      first.kill("SIGKILL");
+      return { text: "fim" };
+    } });
+    try {
+      first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await first.exited).signal, "SIGKILL", first.stderr);
+      const receipt = JSON.parse(toolResultContents(ctx.model.requests[2].body).at(-1));
+      assert.equal(receipt.pr_id, ctx.mcp.state.prs[0].pr_id);
+      assert.equal(ctx.mcp.state.calls.filter(c => c.name === "release_lease").length, 0);
+      const next = spawnWorker(ctx.env);
+      assert.equal((await next.exited).code, 0, next.stderr);
+      assert.equal(ctx.model.requests.length, 3);
+      assert.equal(ctx.mcp.state.calls.filter(c => c.name === "open_pr").length, 1);
+      const releases = ctx.mcp.state.calls.filter(c => c.name === "release_lease");
+      assert.deepEqual(releases.map(c => c.args.final_status), ["completed"]);
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt: troca de tentativa impede post_chat", async () => {
     const ctx = await setup({ handler() {
       ctx.mcp.state.leases.get("T-1").attempt++;
