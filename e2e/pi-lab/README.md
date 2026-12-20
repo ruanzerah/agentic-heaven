@@ -4,6 +4,38 @@ Teste de laboratório Linux x86-64. O script Node inicia os dois executáveis
 em sandboxes descartáveis do Bubblewrap e mede o início de cada sessão.
 O supervisor de produção continua em Rust. Nenhuma imagem da V1 é necessária.
 
+## S.3 — Duas sessões com extensão dinâmica
+
+Com as variáveis da reprodução abaixo, execute cinco vezes
+`node --test --test-reporter=spec e2e/pi-lab/turn.test.mjs`. Cada rodada
+inicia duas sessões simultâneas por runtime, primeiro Pi e depois Bolt.
+Medianas de dez sessões por runtime, Bubblewrap, Intel i5-13420H, Node
+26.15.0, Pi 1.10.0 e Bolt 1.5.0. Sem descarte de aquecimento.
+
+| Runtime | Até get_state (ms) | Primeira resposta (ms) | RSS final (MiB) | CPU (ms) | Total (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pi | 445,26 | 49,45 | 191,43 | 887 | 659,5 |
+| Bolt | 47,32 | 6,93 | 72,70 | 413,5 | 411,5 |
+
+`startupMs` inclui a criação do sandbox. `firstResponseMs` mede do envio
+do prompt até o primeiro `message_end` do assistente com provedor local
+simulado. O total termina em `agent_settled`. RSS e CPU são do processo
+em `agent_end`, sem subprocessos.
+
+`toolMs` segue a ordem de conclusão validada no teste. Intervalos observados
+entre eventos RPC no cliente, em ms:
+
+| Runtime | write | edit | read | find | ls | grep | bash | tool_search | diagnóstico | read interno | codemode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pi | 2,925 | 2,744 | 2,852 | 14,969 | 1,653 | 4,250 | 4,308 | 2,112 | 0,237 | 1,765 | 72,211 |
+| Bolt | 1,330 | 1,187 | 0,004 | 0,955 | 0,004 | 0,783 | 2,569 | 0,004 | 0,003 | 0,072 | 330,876 |
+
+Eventos podem chegar juntos pelo pipe, comprimindo intervalos curtos.
+O `read` interno está incluído em `codemode`. A regressão observada em
+Code Mode exige investigação antes da promoção. Continuam pendentes o
+orçamento aprovado, inferência externa, comparação com extensão AOT própria
+e métricas dos dois workers completos em Compose.
+
 ## Reprodução
 
 Linux com namespaces de usuário, `bwrap`, `rustc` ≥ 1.77 no PATH, `rg`, `fd`,

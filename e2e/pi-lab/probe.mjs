@@ -129,9 +129,12 @@ export async function runProbe(runtime) {
 export async function runTurn(runtime, experiment) {
   const start = performance.now();
   const tools = [], deltas = [];
-  let cpuMs;
+  const starts = new Map(), toolMs = [];
+  let cpuMs, startupMs, firstResponseMs, rssBytes;
   for await (const { event, send } of rpc(runtime, experiment)) {
+    const now = performance.now();
     if (event.id === "lab") {
+      startupMs = now - start;
       send(experiment.label === "reopen"
         ? { type: "get_messages", id: "history" }
         : { type: "prompt", message: experiment.label });
@@ -139,14 +142,24 @@ export async function runTurn(runtime, experiment) {
     if (event.id === "history") return event.data;
     if (event.type === "tool_execution_update" && experiment.label === "crash"
       && JSON.stringify(event.partialResult).includes("effect-written")) return "interrupted";
-    if (event.type === "tool_execution_end") tools.push(event);
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      firstResponseMs ??= now - start - startupMs;
+    }
+    if (event.type === "tool_execution_start") starts.set(event.toolCallId, now);
+    if (event.type === "tool_execution_end") {
+      tools.push(event);
+      toolMs.push(now - starts.get(event.toolCallId));
+      starts.delete(event.toolCallId);
+    }
     if (event.assistantMessageEvent?.type === "text_delta") deltas.push(event.assistantMessageEvent.delta);
     if (event.type === "message_end" && event.message.stopReason === "error") {
       throw new Error(event.message.errorMessage);
     }
     if (event.method === "notify" && event.message.startsWith("cpu:")) cpuMs = Number(event.message.slice(4));
+    if (event.method === "notify" && event.message.startsWith("rss:")) rssBytes = Number(event.message.slice(4));
     if (event.type === "agent_settled") {
-      return { tools, deltas, cpuMs, elapsedMs: Math.round(performance.now() - start) };
+      return { tools, deltas, cpuMs, startupMs, firstResponseMs, rssBytes, toolMs,
+        elapsedMs: Math.round(now - start) };
     }
   }
 }
