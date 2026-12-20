@@ -63,3 +63,47 @@ test("bolt/git.js prepara checkout de repo pertencente a outro uid", async t => 
   assert.equal(readConfig(["--get", "core.sharedRepository"]).stdout.trim(), "group");
   assert.equal(fs.statSync(gitconfig).mode & 0o777, 0o600);
 });
+
+test("bolt/git.js usa o caminho montado do repo fonte no safe.directory", async t => {
+  const tmp = makeTempDir("bolt-git-mount-");
+  t.after(() => remove(tmp));
+  const source = createSourceRepo(path.join(tmp, "source"));
+  if (!chown(source)) {
+    t.skip("sem permissao para simular outro dono do repo fonte");
+    return;
+  }
+  const home = path.join(tmp, "home");
+  const workspace = path.join(tmp, "workspace");
+  fs.mkdirSync(home);
+  fs.mkdirSync(workspace);
+  const job = {
+    action: "prepare",
+    job: { branch: "feat/T-2-attempt-1" },
+    // O control plane registra o caminho do container dele; o worker acessa o
+    // volume montado em sourceRepo.
+    project: { project_id: "exodus", repo_path: "/data/workspace/repos/exodus" },
+    config: {
+      workspaceRoot: workspace,
+      projectId: "exodus",
+      agentId: "agent-1",
+      sourceRepo: source,
+    },
+  };
+  const run = spawnSync(process.execPath, [path.join(WORKER_ROOT, "bolt/git.js")], {
+    cwd: WORKER_ROOT,
+    input: JSON.stringify(job),
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: home },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const dest = path.join(workspace, "worktrees", "exodus", "agent-agent-1");
+  assert.equal(fs.existsSync(path.join(dest, ".git")), true);
+  const gitconfig = path.join(home, ".gitconfig");
+  const dirs = spawnSync(
+    "git",
+    ["config", "--file", gitconfig, "--get-all", "safe.directory"],
+    { encoding: "utf8" },
+  );
+  assert.equal(dirs.status, 0, dirs.stderr);
+  assert.deepEqual(dirs.stdout.trimEnd().split("\n"), [source]);
+});
