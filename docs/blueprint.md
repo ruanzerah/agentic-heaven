@@ -493,9 +493,9 @@ ativos. Documentar a escolha por hardware e o modo de descarregar modelos.
 
 | Etapa | Evidência local de 2026-12-20 | Estado |
 |---|---|---|
-| R.1 | Laboratório com duas sessões por runtime, Code Mode, sinais, SIGKILL e recibo Rust. Candidato: extensão no Bolt oficial. | Revisado em `2f44886`; build AOT próprio não validado |
-| R.2 | Medições de cinco rodadas com Bubblewrap, gVisor systrap e referência Docker runc. | Revisado até `c70cb7f`; [limites da comparação](sandbox-r2.md) |
-| S | [Supervisor Bolt do worker](bolt-worker.md), fallback Q em nova tentativa, cancelamento inclusive de neto em outra sessão. | `f8e6743`; opt-in, Q segue padrão |
-| T.1–T.5 | Entrega local pelo SHA, bloqueio de repetição entre workers, espera por CI com Pi Durable, cobrança local e checkout de repo de outro UID. 37 testes do worker. | `dd753f8`, `eb04dd0`, `9ea7ceb`, `5bbed59`; interrupções antes de gravar o commit exigem reconciliação |
-| U.1–U.2 | Comandos, hooks, raciocínio, sessões, ferramentas e recursos MCP locais. 19 testes em Bubblewrap e 19 em systrap. | `6e30273`; [matriz Linux e limites no Windows](../e2e/pi-lab/README.md) |
+| R.1 | Laboratório com duas sessões por runtime, Code Mode, sinais, SIGKILL e recibo Rust. Candidato: extensão no Bolt oficial. | Revisado em `ceacbdc`; build AOT próprio não validado |
+| R.2 | Medições de cinco rodadas com Bubblewrap, gVisor systrap e referência Docker runc. | Revisado até `df2b69e`; [limites da comparação](sandbox-r2.md) |
+| S | [Supervisor Bolt do worker](bolt-worker.md), fallback Q em nova tentativa, cancelamento inclusive de neto em outra sessão, caminhos de arquivo confinados ao checkout. | `71f0627`, `d6b5efa`, `a0bc5e4`; opt-in, Q segue padrão |
+| T.1–T.5 | Entrega local pelo SHA, bloqueio de repetição entre workers, espera por CI com Pi Durable, cobrança local e checkout de repo de outro UID. 40 testes do worker. | `c470b1e`, `8b69c3b`, `1aa688c`, `c5dcd59`; interrupções antes de gravar o commit exigem reconciliação |
+| U.1–U.2 | Comandos, hooks, raciocínio, sessões, ferramentas e recursos MCP locais. 19 testes em Bubblewrap e 19 em systrap. | `d58bec5`; [matriz Linux e limites no Windows](../e2e/pi-lab/README.md) |
 | Roteamento (base da fase C) | Teste Rust de indisponibilidade por papel; 7 testes da fase C e 26 do proxy passaram. A seleção global AG.1 e o circuito AG.2 seguem pendentes. | Aguardando revisão independente |
