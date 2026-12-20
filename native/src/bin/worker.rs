@@ -3,16 +3,143 @@ use futures_util::StreamExt;
 use infra_services::*;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, time::Duration};
-use tokio::{io::AsyncWriteExt, process::ChildStdin, time};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin},
+    time,
+};
 use tokio_util::codec::{FramedRead, LinesCodec};
 
+#[path = "worker/bolt.rs"]
+mod bolt;
+
+const ALLOWED_CHILD_TOOLS: &[&str] = &["open_pr", "list_prs", "post_chat"];
+
+// The worker runs one attempt on a current-thread runtime. Reparent double
+// forks and setsid() descendants here, preserving entrypoint services (Xvfb).
+struct AttemptChildren {
+    baseline: Vec<i32>,
+    active: bool,
+}
+
+impl AttemptChildren {
+    fn children() -> Result<Vec<i32>> {
+        let path = format!("/proc/self/task/{}/children", std::process::id());
+        Ok(fs::read_to_string(path)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    fn begin() -> Result<Self> {
+        ensure!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
+            "subreaper indisponivel"
+        );
+        Ok(Self {
+            baseline: Self::children()?,
+            active: true,
+        })
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut pending = false;
+            for pid in Self::children()? {
+                if self.baseline.contains(&pid) {
+                    continue;
+                }
+                pending = true;
+                // Only signal our own unreaped children; their PIDs are pinned.
+                if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+            if !pending {
+                self.active = false;
+                return Ok(());
+            }
+            ensure!(std::time::Instant::now() < deadline, "descendentes ativos");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+impl Drop for AttemptChildren {
+    fn drop(&mut self) {
+        if self.active && self.finish().is_err() {
+            log("falha ao limpar arvore do agente");
+            std::process::exit(1);
+        }
+    }
+}
+
+struct ProcessGroupGuard {
+    pgid: i32,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: &Child) -> Result<Self> {
+        Ok(Self {
+            pgid: child.id().context("pid do agente ausente")? as i32,
+            armed: true,
+        })
+    }
+
+    fn signal(&self, signal: i32) {
+        // `child()` creates a new process group before exec. Descendants such
+        // as bash, compilers and Xvfb inherit it, so cancellation reaches the
+        // whole attempt even when the RPC process is already unresponsive.
+        unsafe {
+            libc::kill(-self.pgid, signal);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.signal(libc::SIGKILL);
+        }
+    }
+}
+
+async fn stop_process_group(child: &mut Child, group: &mut ProcessGroupGuard) {
+    // Do not signal a recycled PGID once the leader has been reaped.
+    // AttemptChildren handles remaining descendants, including other sessions.
+    if child.id().is_some() {
+        group.signal(libc::SIGTERM);
+        if time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+        {
+            group.signal(libc::SIGKILL);
+            let _ = time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+    group.disarm();
+}
+
 struct Worker {
+    executor: String,
     config: Value,
     file: PathBuf,
     lease: u64,
     interval: Duration,
 }
 fn configure() -> Result<Worker> {
+    let executor = var("WORKER_EXECUTOR", "q");
+    ensure!(
+        matches!(executor.as_str(), "q" | "bolt"),
+        "executor invalido"
+    );
     let project = id(required("PROJECT_ID")?)?;
     ensure!(project == project.to_ascii_lowercase(), "projeto invalido");
     let worker = id(required("WORKER_ID")?)?;
@@ -35,6 +162,7 @@ fn configure() -> Result<Worker> {
         "modelContextWindow":num("WORKER_MODEL_CONTEXT_WINDOW",128000,1024,10000000),
         "modelMaxTokens":num("WORKER_MODEL_MAX_TOKENS",16384,128,1000000)});
     Ok(Worker {
+        executor,
         config,
         file: PathBuf::from(data).join("state.json"),
         lease,
@@ -65,6 +193,7 @@ impl Worker {
     async fn claim(&self, m: &Mcp, mut p: Value) -> Result<Value> {
         if p.is_null() {
             p = json!({"key":format!("claim-{}",uuid::Uuid::new_v4()),"project_id":m.project,"ticket_id":std::env::var("WORKER_TICKET_ID").ok(),"created_at":chrono::Utc::now()});
+            p["executor"] = json!(self.executor);
             save(
                 &self.file,
                 &json!({"version":1,"job":null,"pending_claim":p}),
@@ -110,7 +239,12 @@ impl Worker {
             .unwrap_or_else(|| format!("{}/{ticket}/attempt-{attempt}", m.project));
         let request = format!("worker:{durable}:initial");
         let now = chrono::Utc::now();
-        let j = json!({"project_id":m.project,"worker_id":self.config["workerId"],"agent_id":self.config["agentId"],
+        let executor = if attempt == 1 && p["executor"] == "bolt" {
+            "bolt"
+        } else {
+            "q"
+        };
+        let j = json!({"executor":executor,"project_id":m.project,"worker_id":self.config["workerId"],"agent_id":self.config["agentId"],
         "ticket_id":ticket,"ticket":c["ticket"],"branch":branch(ticket,attempt),"attempt":attempt,"durable_task_id":durable,
         "run_id":c["run"]["run_id"],"lease":c["lease"],"lease_expires_at":c["lease"]["expires_at"],
         "model_alias":alias,"effort":c["model_decision"]["effort"].as_str().unwrap_or("low"),
@@ -189,6 +323,9 @@ impl Worker {
             "estado invalido"
         );
         let mut j = state["job"].clone();
+        if j["executor"] == "bolt" && j.get("bolt_started").is_some() && j["delivery"].is_null() {
+            return Err(Reconciliation.into());
+        }
         let fresh = j.is_null();
         if fresh {
             j = self.claim(m, state["pending_claim"].clone()).await?;
@@ -200,7 +337,10 @@ impl Worker {
             return Ok(true);
         }
         if j["delivery"].is_null() {
-            let result = self.agent(m, &mut j, fresh).await?;
+            let mut children = AttemptChildren::begin()?;
+            let result = self.agent(m, &mut j, fresh).await;
+            children.finish()?;
+            let result = result?;
             j["delivery"] = result;
             self.persist(&j)?;
         }
@@ -246,6 +386,13 @@ impl Worker {
         } else {
             var("WORKER_NODE", "/usr/local/bin/node")
         };
+        if j["executor"] == "bolt" {
+            return self.bolt(m, j, project, &node).await;
+        }
+        ensure!(
+            j.get("executor").is_none() || j["executor"] == "q",
+            "executor invalido"
+        );
         let mut cmd = child("WORKER", &node);
         cmd.arg("src/agent-child.js")
             .env(
@@ -270,6 +417,7 @@ impl Worker {
             }
         }
         let mut process = cmd.spawn()?;
+        let mut process_group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
         let mut lines = FramedRead::new(
             process.stdout.take().unwrap(),
@@ -282,6 +430,7 @@ impl Worker {
         let work = async {
             while let Some(line) = lines.next().await {
                 let msg: Value = serde_json::from_str(&line?)?;
+                validate_child_message(&msg)?;
                 match text(&msg, "type") {
                     "opened" if !running => {
                         running = true;
@@ -357,7 +506,7 @@ impl Worker {
                 }
             }
         };
-        let result = tokio::select! {biased; e=renewals=>Err(e.into()),r=work=>r};
+        let result = tokio::select! {biased; e=renewals=>Err(e.into()),r=time::timeout(attempt_limit(),work)=>r?};
         let _ = time::timeout(Duration::from_secs(2), async {
             send(
                 &mut input,
@@ -369,8 +518,12 @@ impl Worker {
             Ok::<_, anyhow::Error>(())
         })
         .await;
+        stop_process_group(&mut process, &mut process_group).await;
         result
     }
+}
+fn attempt_limit() -> Duration {
+    Duration::from_secs(num("WORKER_TIMEOUT_SECONDS", 7200, 1, 86400))
 }
 fn bound_args(j: &Value, name: &str, raw: &Value) -> Result<Value> {
     Ok(match name {
@@ -381,6 +534,89 @@ fn bound_args(j: &Value, name: &str, raw: &Value) -> Result<Value> {
         "post_chat" => json!({"sender":j["agent_id"],"message":clip(text(raw,"message"),20000)}),
         _ => anyhow::bail!("tool proibida"),
     })
+}
+
+fn validate_child_message(msg: &Value) -> Result<()> {
+    ensure!(msg.is_object(), "mensagem do agente invalida");
+    let mut keys = msg.as_object().unwrap().keys();
+    match text(msg, "type") {
+        "opened" => {
+            ensure!(
+                keys.all(|key| matches!(
+                    key.as_str(),
+                    "type" | "checkoutDir" | "reused" | "conversation_id"
+                )) && msg["checkoutDir"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 4096)
+                    && msg["reused"].is_boolean(),
+                "abertura do agente invalida"
+            );
+        }
+        "job_patch" => {
+            ensure!(
+                keys.all(|key| matches!(key.as_str(), "type" | "patch")),
+                "campos extras no patch"
+            );
+            let patch = msg["patch"]
+                .as_object()
+                .context("patch do agente invalido")?;
+            ensure!(patch.len() <= 5, "patch do agente grande");
+            for (key, value) in patch {
+                ensure!(
+                    matches!(
+                        key.as_str(),
+                        "conversation_id"
+                            | "active_kind"
+                            | "active_request_id"
+                            | "continues"
+                            | "last_submission_id"
+                    ),
+                    "campo de patch proibido"
+                );
+                let valid = match key.as_str() {
+                    "continues" => value.as_u64().is_some_and(|n| n <= 100),
+                    "conversation_id" | "last_submission_id" => {
+                        value.is_null()
+                            || value.as_u64().is_some()
+                            || value
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+                    }
+                    _ => {
+                        value.is_null()
+                            || value
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+                    }
+                };
+                ensure!(valid, "valor de patch invalido");
+            }
+        }
+        "mcp_call" => ensure!(
+            keys.all(|key| matches!(key.as_str(), "type" | "id" | "name" | "args"))
+                && msg["id"].as_u64().is_some_and(|id| id > 0)
+                && ALLOWED_CHILD_TOOLS.contains(&text(msg, "name"))
+                && msg["args"].is_object(),
+            "chamada MCP invalida"
+        ),
+        "result" => {
+            let result = &msg["result"];
+            ensure!(
+                keys.all(|key| matches!(key.as_str(), "type" | "result"))
+                    && matches!(text(result, "status"), "done" | "failed")
+                    && result
+                        .get("answer")
+                        .is_none_or(|v| { v.as_str().is_some_and(|s| s.len() <= 200_000) })
+                    && result.get("settled").is_none_or(Value::is_object)
+                    && result
+                        .get("commitError")
+                        .is_none_or(|v| v.is_null() || v.is_object()),
+                "resultado do agente invalido"
+            );
+        }
+        _ => anyhow::bail!("tipo de mensagem do agente proibido"),
+    }
+    Ok(())
 }
 async fn send(pipe: &mut ChildStdin, v: Value) -> Result<()> {
     let mut buf = serde_json::to_vec(&v)?;
@@ -444,6 +680,15 @@ async fn release(m: &Mcp, j: &Value, status: &str, note: &str) -> Result<()> {
         }
     }
 }
+#[derive(Debug)]
+struct Reconciliation;
+impl std::fmt::Display for Reconciliation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Bolt interrompido: reconciliacao necessaria")
+    }
+}
+impl std::error::Error for Reconciliation {}
+
 async fn run(w: Worker) -> Result<()> {
     let data = w.file.parent().unwrap();
     if unsafe { libc::geteuid() } == 0 {
@@ -469,7 +714,7 @@ async fn run(w: Worker) -> Result<()> {
     let once = flag("WORKER_ONCE");
     loop {
         match w.cycle(&m).await {
-            Err(e) if fatal(&e) || once => return Err(e),
+            Err(e) if fatal(&e) || once || e.is::<Reconciliation>() => return Err(e),
             Err(_) => log("falha no ciclo; estado preservado"),
             Ok(true) if !once => continue,
             Ok(_) if once => return Ok(()),
@@ -511,4 +756,44 @@ fn child_cannot_override_claim() {
         "agent"
     );
     assert!(bound_args(&j, "review_pr", &raw).is_err());
+}
+
+#[test]
+fn child_protocol_rejects_unknown_or_privileged_messages() {
+    assert!(validate_child_message(&json!({
+        "type":"mcp_call","id":1,"name":"open_pr","args":{}
+    }))
+    .is_ok());
+    for message in [
+        json!({"type":"mcp_call","id":1,"name":"delete_project","args":{}}),
+        json!({"type":"mcp_call","id":"1","name":"open_pr","args":{}}),
+        json!({"type":"mcp_call","id":2,"name":"open_pr","args":[],"project_id":"other"}),
+        json!({"type":"job_patch","patch":{"project_id":"other"}}),
+        json!({"type":"result","result":{"status":"running"}}),
+        json!({"type":"shutdown","signal":"SIGKILL"}),
+    ] {
+        assert!(
+            validate_child_message(&message).is_err(),
+            "accepted {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_kills_the_agent_process_group() {
+    use std::process::Stdio;
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c", "exec sleep 60"])
+        .env_clear()
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut process = cmd.spawn().unwrap();
+    let mut group = ProcessGroupGuard::new(&process).unwrap();
+    stop_process_group(&mut process, &mut group).await;
+    assert!(process.try_wait().unwrap().is_some());
+    assert!(!group.armed);
+    assert_eq!(unsafe { libc::kill(-group.pgid, 0) }, -1);
 }

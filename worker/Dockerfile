@@ -39,6 +39,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY src/agent-child.js src/checkout.js src/codemode.js src/config.js \
     src/durable.js src/errors.js src/git.js src/log.js src/models.js \
     src/pr.js src/prompt.js src/tools.js ./src/
+COPY bolt ./bolt/
 COPY --from=supervisor /worker /usr/local/bin/worker
 COPY --chmod=755 entrypoint.sh /usr/local/bin/worker-start
 
@@ -46,7 +47,7 @@ ENV NODE_ENV=production \
     WORKER_WORKSPACE_ROOT=/workspace \
     WORKER_DATA_DIR=/data
 
-# O supervisor roda como root com apenas SETUID/SETGID (compose) para
+# O supervisor usa SETUID/SETGID e KILL (cancelamento entre UIDs) para
 # iniciar o processo do agente como uid/gid 10001 (infra), sem o token do
 # worker no ambiente/memoria do processo que executa comandos/modelo.
 # /data fica 0750 root:infra (state.json root 0600) e /data/agent pertence

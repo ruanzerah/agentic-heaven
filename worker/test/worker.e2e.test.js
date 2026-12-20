@@ -8,6 +8,7 @@ import {
   git,
   makeTempDir,
   makeTicket,
+  waitFor,
   messagesHaveToolResult,
   spawnWorker,
   startMcpServer,
@@ -71,6 +72,90 @@ test("Code Mode combina ferramentas dentro da conversa duravel", async () => {
     assert.equal(ctx.mcp.state.prs.length, 1);
   } finally { await ctx.cleanup(); }
 });
+
+if (process.env.WORKER_BIN && process.getuid() !== 0) {
+  test("Bolt: resposta interrompida nao reinicia no Q nem renova indefinidamente", async () => {
+    const ctx = await setup();
+    try {
+      const exe = path.join(ctx.tmp, "fake-pi");
+      fs.writeFileSync(exe, `#!/bin/sh
+read -r init
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"messageCount":0}}'
+read -r task
+echo '{"type":"response","command":"prompt","id":"task","success":true}'
+echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:open_pr"}'
+`, { mode: 0o700 });
+      const first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe });
+      assert.equal((await first.exited).code, 1);
+      assert.match(first.stderr, /evento Bolt inesperado/);
+      const state = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json")));
+      assert.equal(state.job.executor, "bolt");
+      assert.equal(state.job.bolt_started, true);
+      const before = ctx.mcp.state.calls.length;
+      const next = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "q" });
+      assert.equal((await next.exited).code, 1);
+      assert.match(next.stderr, /reconciliacao/);
+      assert.equal(ctx.mcp.state.calls.length, before);
+      assert.equal(ctx.mcp.state.prs.length, 0);
+      assert.equal(ctx.model.requests.length, 0);
+    } finally { await ctx.cleanup(); }
+  });
+  test("Bolt: perda de lease elimina inclusive neto em outra sessao", async () => {
+    const ctx = await setup();
+    try {
+      const exe = path.join(ctx.tmp, "fake-pi");
+      const pid = path.join(ctx.tmp, "pid");
+      fs.writeFileSync(exe, `#!/bin/sh
+setsid sh -c 'trap "" TERM; echo $$ > "${pid}"; exec sleep 30' &
+wait
+`, { mode: 0o700 });
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe,
+        WORKER_RENEW_INTERVAL_MS: "100" });
+      await waitFor(() => fs.existsSync(pid));
+      ctx.mcp.state.renewFailWith = { code: "lease_expired", message: "expired" };
+      assert.equal((await worker.exited).code, 1);
+      const descendant = Number(fs.readFileSync(pid, "utf8"));
+      assert.throws(() => process.kill(descendant, 0), { code: "ESRCH" });
+      assert.equal(ctx.mcp.state.prs.length, 0);
+      assert.equal(ctx.mcp.state.leases.size, 1);
+    } finally { await ctx.cleanup(); }
+  });
+  test("Bolt ausente encerra a tentativa antes do fallback Q", async () => {
+    const ctx = await setup({ handler: body => messagesHaveToolResult(body)
+      ? { text: "feito" }
+      : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Q" } }] } });
+    try {
+      const env = { ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: "/nonexistent/pi" };
+      const first = spawnWorker(env);
+      assert.equal((await first.exited).code, 0, first.stderr);
+      assert.equal(ctx.model.requests.length, 0);
+      assert.equal(ctx.mcp.state.tickets.get("T-1").status, "ready");
+      const next = spawnWorker(env);
+      assert.equal((await next.exited).code, 0, next.stderr);
+      assert.equal(ctx.mcp.state.prs[0].branch, "feat/T-1-attempt-2");
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt RPC: consulta Rust, edita e entrega uma PR", async () => {
+    const ctx = await setup({ handler(body) {
+      const count = body.messages.filter(m => m.role === "tool").length;
+      if (!count) return { toolCalls: [{ name: "list_prs", arguments: {} }] };
+      if (count === 1) return { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Bolt" } }] };
+      return { text: "feito" };
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.equal(ctx.mcp.state.prs.length, 1, worker.stderr);
+      assert.equal(ctx.model.requests.length, 3);
+      assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
+        ["edit", "list_prs", "read", "write"]);
+      assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
+      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
+    } finally { await ctx.cleanup(); }
+  });
+}
 
 test("e2e: implementa com write, abre PR automaticamente e libera completed", async () => {
   const ctx = await setup({

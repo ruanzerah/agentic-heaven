@@ -389,7 +389,7 @@ servico e parar a imagem atual antes de reutilizar os volumes.
   Verificar limites de rede, arquivos, segredos, processos e memória; medir
   impacto em AOT, compilação, MariaDB, Xvfb e execução de dois workers.
   [Inventário inicial e cenários](sandbox-r2.md).
-- [ ] **S — Pi-Bolt.** Supervisor Rust, protocolo limitado, cancelamento,
+- [ ] **S — Pi-Bolt.** [Candidato do worker](bolt-worker.md). Supervisor Rust, protocolo limitado, cancelamento,
   seleção por papel e retorno ao runner Q entre tentativas. Validar falha de
   inicialização, perda de lease e encerramento de toda a árvore de processos.
 - [ ] **T — Durable.** Checkpoints, sinais, espera por CI ou resposta humana

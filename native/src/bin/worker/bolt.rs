@@ -1,0 +1,200 @@
+use super::*;
+use std::process::Stdio;
+
+impl Worker {
+    pub(super) async fn bolt(
+        &self,
+        m: &Mcp,
+        j: &mut Value,
+        project: &Value,
+        node: &str,
+    ) -> Result<Value> {
+        // Once a prompt could have reached the runtime, replay requires
+        // reconciliation. Never start another model loop for that task.
+        let ticket = j["ticket_id"].clone();
+        let heartbeat = async {
+            loop {
+                time::sleep(self.interval.min(Duration::from_secs(self.lease / 3))).await;
+                if let Err(error) = self.renew(m, &json!({"ticket_id":ticket})).await {
+                    return error;
+                }
+            }
+        };
+        let home = format!(
+            "{}/agent/bolt-{}",
+            text(&self.config, "dataDir"),
+            uuid::Uuid::new_v4()
+        );
+        let work = async {
+            self.git_step(node, j, project, &home, "prepare").await?;
+            let mut descendants = AttemptChildren::begin()?;
+            let result = self.rpc(m, j, &home).await?;
+            descendants.finish()?;
+            self.git_step(node, j, project, &home, "bundle").await?;
+            Ok(result)
+        };
+        let outcome = tokio::select! {
+            biased;
+            e=heartbeat => return Err(e.into()),
+            r=time::timeout(attempt_limit(),work) => r.context("timeout Bolt").and_then(|v|v),
+        };
+        match outcome {
+            Err(e) if j.get("bolt_started").is_none() && e.downcast_ref::<Failure>().is_none() => {
+                log("falha na inicializacao Bolt; encerrando tentativa");
+                Ok(json!({"status":"failed","settled":{"reason":"bolt_startup"}}))
+            }
+            other => other,
+        }
+    }
+
+    async fn git_step(
+        &self,
+        node: &str,
+        j: &Value,
+        project: &Value,
+        home: &str,
+        action: &str,
+    ) -> Result<()> {
+        let mut process = child("WORKER", node)
+            .arg("bolt/git.js")
+            .env("HOME", home)
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut group = ProcessGroupGuard::new(&process)?;
+        let mut input = process.stdin.take().unwrap();
+        send(
+            &mut input,
+            json!({"action":action,"job":j,"config":self.config,
+            "project":{"project_id":j["project_id"],"repo_path":project["repo_path"]}}),
+        )
+        .await?;
+        drop(input);
+        let status = process.wait().await?;
+        stop_process_group(&mut process, &mut group).await;
+        ensure!(status.success(), "git Bolt falhou");
+        Ok(())
+    }
+
+    async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str) -> Result<Value> {
+        let exe = if unsafe { libc::geteuid() } == 0 {
+            "/opt/pi-bolt/pi".to_owned()
+        } else {
+            var("WORKER_BOLT_BIN", "/opt/pi-bolt/pi")
+        };
+        let cwd = PathBuf::from(text(&self.config, "workspaceRoot"))
+            .join("worktrees")
+            .join(&m.project)
+            .join(format!("agent-{}", text(j, "agent_id")));
+        let extension = std::env::current_dir()?.join("bolt/worker.js");
+        let alias = text(j, "model_alias").to_owned();
+        let mut process = child("WORKER",&exe).current_dir(cwd)
+            .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
+            .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
+                "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
+            .args(["--mode","rpc","--offline","--no-session","--no-mcp","--no-context-files",
+                "--no-skills","--no-extensions","-e"]).arg(extension)
+            .args(["--tools","read,write,edit,list_prs","--model",&format!("exodus/{alias}"),
+                "--thinking",text(j,"effort")]).spawn()?;
+        let mut group = ProcessGroupGuard::new(&process)?;
+        let mut input = process.stdin.take().unwrap();
+        let mut lines = FramedRead::new(
+            process.stdout.take().unwrap(),
+            LinesCodec::new_with_max_length(4 << 20),
+        );
+        send(&mut input, json!({"type":"get_state","id":"init"})).await?;
+        let state: Value = serde_json::from_str(
+            &time::timeout(Duration::from_secs(30), lines.next())
+                .await?
+                .context("Bolt encerrou")??,
+        )?;
+        let model = &state["data"]["model"];
+        ensure!(
+            response(&state, "init", "get_state")
+                && model["provider"] == "exodus"
+                && model["id"] == alias
+                && state["data"]["messageCount"] == 0,
+            "estado Bolt invalido"
+        );
+        self.renew(m, j).await?;
+        j["bolt_started"] = json!(true);
+        self.persist(j)?;
+        send(&mut input,json!({"type":"prompt","id":"task","message":format!(
+            "Implemente o ticket no checkout atual. Leia AGENTS.md. O supervisor entrega a PR. Resuma o resultado. Dados: {}",j["ticket"])})).await?;
+        let mut accepted = false;
+        let mut turns = 0;
+        let mut answer = None;
+        let mut queries = std::collections::HashSet::new();
+        while let Some(line) = lines.next().await {
+            let event: Value = serde_json::from_str(&line?)?;
+            match text(&event, "type") {
+                "response" if !accepted && response(&event, "task", "prompt") => accepted = true,
+                "turn_start" => {
+                    turns += 1;
+                    ensure!(
+                        turns <= self.config["maxTurns"].as_u64().unwrap(),
+                        "limite de turnos"
+                    );
+                    answer = None;
+                }
+                "extension_ui_request"
+                    if accepted
+                        && event["method"] == "input"
+                        && event["title"] == "exodus:list_prs" =>
+                {
+                    let id = text(&event, "id");
+                    ensure!(
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && queries.len() < 100
+                            && queries.insert(id.to_owned()),
+                        "consulta invalida"
+                    );
+                    let prs = m
+                        .call("list_prs", bound_args(j, "list_prs", &json!({}))?)
+                        .await?;
+                    send(
+                        &mut input,
+                        json!({"type":"extension_ui_response","id":id,"value":prs.to_string()}),
+                    )
+                    .await?;
+                }
+                "message_end" => {
+                    let msg = &event["message"];
+                    if msg["role"] == "assistant" && msg["stopReason"] == "stop" {
+                        let content = msg["content"].as_array().context("resposta Bolt")?;
+                        let s: String = content
+                            .iter()
+                            .filter(|v| v["type"] == "text")
+                            .map(|v| text(v, "text"))
+                            .collect();
+                        ensure!(!s.is_empty() && s.len() <= 200_000, "texto Bolt invalido");
+                        answer = Some(s);
+                    }
+                }
+                "agent_settled" if accepted && turns > 0 && event["aborted"] == false => {
+                    let answer = answer.context("Bolt sem resposta final")?;
+                    drop(input);
+                    stop_process_group(&mut process, &mut group).await;
+                    return Ok(json!({"status":"done","answer":answer}));
+                }
+                "agent_start"
+                | "agent_end"
+                | "turn_end"
+                | "message_start"
+                | "message_update"
+                | "tool_execution_start"
+                | "tool_execution_update"
+                | "tool_execution_end" => (),
+                _ => anyhow::bail!("evento Bolt inesperado"),
+            }
+        }
+        anyhow::bail!("Bolt encerrou sem resultado")
+    }
+}
+
+fn response(event: &Value, id: &str, command: &str) -> bool {
+    event["type"] == "response"
+        && event["id"] == id
+        && event["command"] == command
+        && event["success"] == true
+}
