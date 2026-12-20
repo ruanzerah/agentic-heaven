@@ -72,7 +72,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: orchestrator
-      - run: cargo test --locked
+      - name: Run tests inside the delegated cgroup
+        run: |
+          # cgroup v2 checks write access at the common ancestor of both
+          # leaves. Keep the delegation root empty and run Cargo unprivileged.
+          root="${ORCHESTRATOR_CI_CGROUP_ROOT:?}"
+          sudo chown "$(id -u):$(id -g)" "$root/cgroup.procs"
+          mkdir "$root/runner"
+          echo "$$" | sudo tee "$root/runner/cgroup.procs" >/dev/null
+          exec cargo test --locked
       - run: cargo build --release --locked
 
   model-proxy:
