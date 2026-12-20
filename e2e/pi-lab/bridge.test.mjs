@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { runBridge } from "./probe.mjs";
+
+test("Bolt tool: reconcile an external effect after SIGKILL and reject a stale lease", async t => {
+  const root = mkdtempSync(join(tmpdir(), "bolt-gate-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gate = join(root, "gate");
+  execFileSync("rustc", ["--edition=2021", "e2e/pi-lab/gate.rs", "-o", gate]);
+  const dir = join(root, "session");
+  mkdirSync(dir);
+  const lease = join(root, "owner");
+  writeFileSync(lease, "worker-1");
+  const apply = (call, taskId) => execFileSync(gate, [call, taskId], { cwd: root, encoding: "utf8" }).trim();
+  assert.equal(apply("other", "unknown"), "denied");
+  assert.equal(apply("call_0", "unknown"), "denied");
+  const first = await runBridge(dir, apply, true);
+  assert.equal(first.decision, "created");
+  assert.ok(first.taskId);
+  assert.equal(apply("call_0", "01234567-89ab-cdef-0123-456789abcdef"), "denied");
+  writeFileSync(lease, "worker-2");
+  const stale = await runBridge(dir, apply);
+  assert.deepEqual(stale, { decision: "denied", taskId: first.taskId });
+  writeFileSync(lease, "worker-1");
+  const resumed = await runBridge(dir, apply);
+  assert.deepEqual(resumed, { decision: "existing", taskId: first.taskId, result: "acknowledged" });
+  assert.deepEqual(readdirSync(root).sort(), ["effect", "gate", "owner", "session"]);
+});

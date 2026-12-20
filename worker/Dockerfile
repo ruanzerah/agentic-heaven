@@ -3,8 +3,8 @@ FROM rust:1.100-bookworm AS supervisor
 WORKDIR /build
 COPY --from=native Cargo.toml Cargo.lock ./
 COPY --from=native src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+RUN --mount=type=cache,id=infra-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=infra-cargo-target,sharing=locked,target=/build/target \
     cargo build --locked --release --bin worker && cp target/release/worker /worker
 
 FROM node:22-bookworm-slim

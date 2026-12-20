@@ -1,0 +1,6 @@
+services:
+  orchestrator:
+    security_opt: !override
+      - no-new-privileges:true
+      - seccomp=./seccomp-bubblewrap.json
+      - apparmor=exodus-e2e-bwrap

@@ -8,8 +8,10 @@ cg() {
   docker run --rm --network none --cgroupns host --read-only --cap-drop ALL --cap-add DAC_OVERRIDE \
     --mount "type=bind,src=$parent,dst=/ci" node:22-bookworm-slim "$@"
 }
+files=(-f deploy/docker-compose.yml -f e2e/compose.yml)
+if [[ ${E2E_APPARMOR:-0} == 1 ]]; then files+=(-f e2e/apparmor.yml); fi
 dc() {
-  docker compose --env-file /dev/null -p "$project" -f deploy/docker-compose.yml -f e2e/compose.yml "$@"
+  docker compose --env-file /dev/null -p "$project" "${files[@]}" "$@"
 }
 cleanup() {
   if (( $? != 0 )); then dc logs model-proxy orchestrator >&2 || true; fi

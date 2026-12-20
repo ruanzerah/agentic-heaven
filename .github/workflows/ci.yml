@@ -28,7 +28,8 @@ jobs:
       - run: WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" npm --prefix worker test
 
   phase-h:
-    runs-on: ubuntu-latest
+    # Use the same kernel environment as the orchestrator sandbox tests.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +39,18 @@ jobs:
             echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns >/dev/null
           fi
           sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh
+      - name: Verify nested bubblewrap mounts before building the stack
+        run: |
+          sudo apparmor_parser -a e2e/apparmor-bwrap
+          bash e2e/verify-bwrap.sh
+      - name: Diagnose AppArmor denials in the empty test container
+        if: failure()
+        run: |
+          sudo journalctl -k --no-pager | grep 'apparmor="DENIED"' | grep 'profile="exodus-e2e-bwrap"' \
+            | grep -oE '(operation|info|flags|fstype|comm)="[a-zA-Z0-9 ,_-]+"' | tail -20 || true
       - name: One worker through merge, then two isolated workers
+        env:
+          E2E_APPARMOR: "1"
         run: bash e2e/run.sh
       - name: Verify worker image built by Compose
         run: |
@@ -50,7 +62,9 @@ jobs:
           '
 
   orchestrator:
-    runs-on: ubuntu-latest
+    # 26.04 rejects the tmpfs remount in the unprivileged bubblewrap tests.
+    # Keep byte and inode enforcement enabled on the 24.04 runner.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: orchestrator
@@ -63,7 +77,18 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns >/dev/null
           fi
-          bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
+          # Fail closed if the runner can create namespaces but cannot
+          # enforce both tmpfs quotas. No user-supplied commands run here.
+          bwrap --unshare-all --die-with-parent --uid 0 --gid 0 \
+            --cap-drop ALL --cap-add CAP_SYS_ADMIN --size 16777216 --tmpfs / \
+            --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+            --ro-bind /bin /bin --ro-bind /etc /etc --dev /dev --clearenv \
+            -- /bin/bash -ec '
+              mount -t tmpfs -o remount,size=8388608,nr_inodes=128 tmpfs /
+              read -r size blocks inodes <<< "$(stat -f -c "%S %b %c" /)"
+              test "$((size * blocks))" -eq 8388608
+              test "$inodes" -eq 128
+            '
       - name: Setup delegated cgroup v2 for CI sandbox
         run: |
           sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/exodus-infra-ci
@@ -72,7 +97,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: orchestrator
-      - run: cargo test --locked
+      - name: Run tests inside the delegated cgroup
+        run: |
+          # cgroup v2 checks write access at the common ancestor of both
+          # leaves. Keep the delegation root empty and run Cargo unprivileged.
+          root="${ORCHESTRATOR_CI_CGROUP_ROOT:?}"
+          sudo chown "$(id -u):$(id -g)" "$root/cgroup.procs"
+          mkdir "$root/runner"
+          echo "$$" | sudo tee "$root/runner/cgroup.procs" >/dev/null
+          exec cargo test --locked
       - run: cargo build --release --locked
 
   model-proxy:
