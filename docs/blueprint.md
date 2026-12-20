@@ -495,7 +495,7 @@ ativos. Documentar a escolha por hardware e o modo de descarregar modelos.
 |---|---|---|
 | R.1 | Laboratório com duas sessões por runtime, Code Mode, sinais, SIGKILL e recibo Rust. Candidato: extensão no Bolt oficial. | Revisado em `ceacbdc`; build AOT próprio não validado |
 | R.2 | Medições de cinco rodadas com Bubblewrap, gVisor systrap e referência Docker runc. | Revisado até `df2b69e`; [limites da comparação](sandbox-r2.md) |
-| S | [Supervisor Bolt do worker](bolt-worker.md), fallback Q em nova tentativa, cancelamento inclusive de neto em outra sessão, caminhos de arquivo confinados ao checkout. | `71f0627`, `d6b5efa`, `a0bc5e4`; opt-in, Q segue padrão |
-| T.1–T.5 | Entrega local pelo SHA, bloqueio de repetição entre workers, espera por CI com Pi Durable, cobrança local e checkout de repo de outro UID. 40 testes do worker. | `c470b1e`, `8b69c3b`, `1aa688c`, `c5dcd59`; interrupções antes de gravar o commit exigem reconciliação |
-| U.1–U.2 | Comandos, hooks, raciocínio, sessões, ferramentas e recursos MCP locais. 19 testes em Bubblewrap e 19 em systrap. | `d58bec5`; [matriz Linux e limites no Windows](../e2e/pi-lab/README.md) |
+| S | [Supervisor Bolt do worker](bolt-worker.md), fallback Q em nova tentativa, cancelamento inclusive de neto em outra sessão, caminhos de arquivo confinados ao checkout. | `c041788`, `23015d7`, `d458206`; opt-in, Q segue padrão |
+| T.1–T.5 | Entrega local pelo SHA, bloqueio de repetição entre workers, espera por CI com Pi Durable, cobrança local e checkout de repo de outro UID. 40 testes do worker. | `d85e38b`, `e941909`, `441323a`, `49f888d`; interrupções antes de gravar o commit exigem reconciliação |
+| U.1–U.2 | Comandos, hooks, raciocínio, sessões, ferramentas e recursos MCP locais. 19 testes em Bubblewrap e 19 em systrap. | `a729961`; [matriz Linux e limites no Windows](../e2e/pi-lab/README.md) |
 | Roteamento (base da fase C) | Teste Rust de indisponibilidade por papel; 7 testes da fase C e 26 do proxy passaram. A seleção global AG.1 e o circuito AG.2 seguem pendentes. | Aguardando revisão independente |
