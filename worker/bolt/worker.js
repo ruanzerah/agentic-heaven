@@ -36,6 +36,16 @@ export default function worker(pi) {
     };
   });
   pi.registerTool({
+    name: "post_chat", label: "Chat", description: "Publica uma mensagem no canal do projeto como o worker atual.",
+    parameters: Type.Object({ message: Type.String() }),
+    async execute(_id, { message }, _signal, _update, ctx) {
+      if (!message.trim()) throw new Error("mensagem vazia");
+      const text = await ctx.ui.input("exodus:post_chat", message);
+      if (!text) throw new Error("envio recusado");
+      return { content: [{ type: "text", text }], details: {} };
+    },
+  });
+  pi.registerTool({
     name: "list_prs", label: "List PRs", description: "Lista PRs abertas do projeto.",
     parameters: Type.Object({}),
     async execute(_id, _args, _signal, _update, ctx) {
