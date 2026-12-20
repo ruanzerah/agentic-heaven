@@ -13,12 +13,15 @@ profile exodus-e2e-bwrap flags=(attach_disconnected,mediate_deleted) {
   file,
   umount,
   pivot_root,
-  mount options=(rw,rslave) -> /,
-  mount options=(rw,rprivate) -> /oldroot/,
+  # Bubblewrap 0.8 sets MS_SILENT on propagation and bind mounts.
+  mount options=(rw,silent,rslave) -> /,
+  mount options=(rw,silent,rprivate) -> /oldroot/,
   mount fstype=tmpfs,
   mount fstype=devpts,
   mount options=(rw,rbind),
   mount options=(rw,bind),
+  mount options=(rw,silent,rbind),
+  mount options=(rw,silent,bind),
   remount,
 
   deny @{PROC}/* w,

@@ -43,6 +43,11 @@ jobs:
         run: |
           sudo apparmor_parser -a e2e/apparmor-bwrap
           bash e2e/verify-bwrap.sh
+      - name: Diagnose AppArmor denials in the empty test container
+        if: failure()
+        run: |
+          sudo journalctl -k --no-pager | grep 'apparmor="DENIED"' | grep 'profile="exodus-e2e-bwrap"' \
+            | grep -oE '(operation|info|flags|fstype|comm)="[a-zA-Z0-9 ,_-]+"' | tail -20 || true
       - name: One worker through merge, then two isolated workers
         env:
           E2E_APPARMOR: "1"
