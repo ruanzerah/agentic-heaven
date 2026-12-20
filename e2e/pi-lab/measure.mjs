@@ -3,12 +3,16 @@
 // own memory.peak, pids.peak and cpu.stat. The launcher is moved into the
 // cgroup before it forks, because moving only the parent leaves already-forked
 // children (bwrap's init, runsc helpers) charged to the caller's cgroup.
-import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, rmdirSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { sandboxCommand } from "./sandbox.mjs";
 
 const WORKLOAD = `
 set -euo pipefail
+test ! -e /dev/kvm
+test ! -e /var/run/docker.sock
+test ! -e /home/ruanzerah
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
 printf 'int main(){return 0;}' > /tmp/a.cc
 g++ -O1 /tmp/a.cc -o /tmp/a
 /tmp/a
@@ -24,8 +28,10 @@ test -s /tmp/s.png
 `;
 
 export const DB_WORKLOAD = `set -euo pipefail
-/opt/db/bin/mariadb-install-db --no-defaults --datadir=/tmp/data --auth-root-authentication-method=normal --skip-test-db >/tmp/i.log 2>&1
-/opt/db/bin/mariadbd --no-defaults --datadir=/tmp/data --socket=/tmp/d.sock --skip-networking --skip-grant-tables --user=root >/tmp/d.log 2>&1 &
+I=/opt/db/bin/mariadb-install-db D=/opt/db/bin/mariadbd OPT=""
+if [ ! -x "$I" ]; then I=mariadb-install-db D=mariadbd OPT=--basedir=/usr; fi
+"$I" --no-defaults $OPT --datadir=/tmp/data --auth-root-authentication-method=normal --skip-test-db >/tmp/i.log 2>&1
+"$D" --no-defaults --datadir=/tmp/data --socket=/tmp/d.sock --skip-networking --skip-grant-tables >/tmp/d.log 2>&1 &
 trap "kill %1 2>/dev/null || true" EXIT
 for i in {1..400}; do [ -S /tmp/d.sock ] && break; sleep .05; done
 mariadb --no-defaults --socket=/tmp/d.sock -e "CREATE DATABASE t; SELECT VERSION();" >/tmp/v.out
@@ -108,13 +114,126 @@ export async function measure(backend, workload = WORKLOAD) {
   return result;
 }
 
+// Reference Docker runc with the Compose policy: read-only rootfs, all caps
+// dropped, no external network, no-new-privileges, tmpfs /tmp. Uses the
+// systemd-driver parent slice name and reads the container scope afterwards.
+const TIMEOUT = Symbol("timeout");
+function waitWithTimeout(promise, ms) {
+  return new Promise(resolve => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      resolve(TIMEOUT);
+    }, ms);
+    promise.then(value => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    });
+  });
+}
+
+export async function measureDocker(workload = WORKLOAD,
+  { readyTimeoutMs = 120000, opTimeoutMs = 15000 } = {}) {
+  const name = `lab-runc-${process.pid}-${Date.now()}`;
+  const dir = mkdtempSync("/tmp/runc-marker-");
+  chmodSync(dir, 0o777);
+  const readyPath = `${dir}/ready`, stopPath = `${dir}/stop`;
+  // The container signals completion and waits for Node to read the cgroup
+  // scope before exiting, so systemd does not remove the scope too early.
+  const script = `${workload}\ntouch /marker/ready\n` +
+    `for ((i=0; i<600; i++)); do [ -e /marker/stop ] && break; sleep .05; done`;
+  const start = performance.now();
+  let child, finished, stderr = "", spawnError, closed = false, closeCode, primaryError;
+  try {
+    child = spawn("docker", ["run", "--name", name, "--runtime=runc",
+      "--cgroup-parent=exodus-r2.slice", "--user", "10001:10001",
+      "--read-only", "--cap-drop", "ALL", "--network", "none",
+      "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,exec",
+      "--mount", `type=bind,source=${dir},target=/marker`, "exodus-r2-ref",
+      "/bin/bash", "-euc", script], { stdio: ["ignore", "ignore", "pipe"] });
+    child.on("error", err => { spawnError = err; });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    finished = new Promise(resolve => child.on("close", code => {
+      closed = true;
+      closeCode = code;
+      resolve(code);
+    }));
+    let ready = false;
+    const deadline = performance.now() + readyTimeoutMs;
+    while (!ready) {
+      if (spawnError || closed) break;
+      if (performance.now() > deadline) {
+        throw new Error(`runc timed out waiting for workload: ${stderr.slice(-400)}`);
+      }
+      ready = existsSync(readyPath);
+      if (!ready) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    if (spawnError) throw new Error(`docker spawn failed: ${spawnError.message}`);
+    const elapsedMs = Math.round(performance.now() - start);
+    if (!ready) throw new Error(
+      `runc did not finish (code ${closeCode}, signal ${child.signalCode}): ${stderr.slice(-400)}`);
+    const inspect = spawnSync("docker",
+      ["inspect", "-f", "{{.Id}} {{.HostConfig.Runtime}}", name],
+      { encoding: "utf8", timeout: opTimeoutMs, killSignal: "SIGKILL" });
+    if (inspect.error?.code === "ETIMEDOUT") {
+      throw new Error(`docker inspect timed out after ${opTimeoutMs} ms`);
+    }
+    if (inspect.error) throw new Error(`docker inspect error: ${inspect.error.message}`);
+    if (inspect.status !== 0) throw new Error(`docker inspect failed: ${inspect.stderr.slice(-400)}`);
+    const [id, runtime] = inspect.stdout.trim().split(" ");
+    if (runtime !== "runc") throw new Error(`docker runtime was ${runtime}, expected runc`);
+    const scope = `/sys/fs/cgroup/exodus.slice/exodus-r2.slice/docker-${id}.scope`;
+    const read = f => {
+      try { return readFileSync(`${scope}/${f}`, "utf8"); } catch { return null; }
+    };
+    const peak = read("memory.peak"), pids = read("pids.peak"), cpu = read("cpu.stat");
+    const cpuMatch = cpu && cpu.match(/usage_usec (\d+)/);
+    if (!peak || !pids || !cpuMatch) throw new Error(`missing cgroup metrics in ${scope}`);
+    const result = { backend: "runc", elapsedMs,
+      cgroupRssMiB: Math.round(Number(peak) / 1048576),
+      cgroupPids: Number(pids),
+      cpuMs: Math.round(Number(cpuMatch[1]) / 1000) };
+    writeFileSync(stopPath, "1");
+    const code = await waitWithTimeout(finished, opTimeoutMs);
+    if (code === TIMEOUT) throw new Error(`runc did not exit within ${opTimeoutMs} ms after stop`);
+    if (code !== 0) throw new Error(`runc exited ${code}: ${stderr.slice(-400)}`);
+    return result;
+  } catch (err) {
+    primaryError = err;
+    throw err;
+  } finally {
+    const cleanupErrors = [];
+    if (child) {
+      const rm = spawnSync("docker", ["rm", "-f", name],
+        { stdio: "ignore", timeout: opTimeoutMs, killSignal: "SIGKILL" });
+      if (rm.error?.code === "ETIMEDOUT") cleanupErrors.push(`docker rm timed out after ${opTimeoutMs} ms`);
+      else if (rm.error) cleanupErrors.push(`docker rm error: ${rm.error.message}`);
+      else if (rm.status !== 0) cleanupErrors.push(`docker rm exited ${rm.status ?? rm.signal}`);
+      if (!closed) child.kill("SIGKILL");
+      if (finished) {
+        const end = await waitWithTimeout(finished, opTimeoutMs);
+        if (end === TIMEOUT) cleanupErrors.push("docker client did not exit after SIGKILL");
+      }
+    }
+    rmSync(dir, { recursive: true, force: true });
+    if (cleanupErrors.length) {
+      if (primaryError) primaryError.message += ` (cleanup: ${cleanupErrors.join("; ")})`;
+      else throw new Error(`cleanup failed: ${cleanupErrors.join("; ")}`);
+    }
+  }
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const rounds = Number(process.env.LAB_ROUNDS ?? 3);
-  const backends = (process.env.LAB_BACKENDS ?? "bwrap,systrap").split(",");
+  const backends = (process.env.LAB_BACKENDS ?? "bwrap,systrap,runc").split(",");
   const workload = process.env.LAB_DB ? DB_WORKLOAD : WORKLOAD;
   for (let i = 0; i < rounds; i++) {
     for (const backend of i % 2 ? [...backends].reverse() : backends) {
-      console.log(JSON.stringify({ ...await measure(backend, workload), db: !!process.env.LAB_DB }));
+      const run = backend === "runc" ? measureDocker : measure;
+      console.log(JSON.stringify({ ...await run(backend === "runc" ? workload : backend, workload), db: !!process.env.LAB_DB }));
     }
   }
 }

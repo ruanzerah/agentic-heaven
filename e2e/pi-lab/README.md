@@ -13,10 +13,11 @@ O teste usa o layout do CachyOS (`/usr/lib` contém o carregador ELF),
 Mesa por software e `/usr/share/glvnd/egl_vendor.d/50_mesa.json`.
 O laboratório fica fora da CI Ubuntu por depender desse layout, de namespaces
 locais e de binários externos verificados. Executar manualmente antes de
-promover qualquer candidato; para o segundo backend ver [R.2](../../docs/sandbox-r2.md).
-Opcionalmente, `LAB_DB_ROOT=<usr extraído do pacote mariadb>` acrescenta
-MariaDB ao ensaio de sandbox; `measure.mjs` mede tempo, CPU, memória e tarefas
-com um cgroup v2 delegado (ver R.2).
+promover qualquer candidato; para o segundo backend e a referência Docker ver
+[R.2](../../docs/sandbox-r2.md). Opcionalmente, `LAB_DB_ROOT=<usr extraído do
+pacote mariadb>` acrescenta MariaDB ao ensaio de sandbox; `measure.mjs` mede
+tempo, CPU, memória e tarefas dos três backends com um cgroup v2 delegado
+(ver R.2).
 
 ```bash
 # Na raiz do infra-exodus, em filesystem com execução permitida.
