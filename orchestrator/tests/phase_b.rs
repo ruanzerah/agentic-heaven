@@ -191,6 +191,36 @@ fn migrate_adds_github_columns_to_existing_db() {
 }
 
 #[test]
+fn checkpoint_requires_exact_local_head_before_open_pr() {
+    let f = Fixture::new();
+    f.register_project("localproj", "");
+    let repo = f.tmp.join("localproj");
+    init_git_project(&repo);
+    git_in(&repo, &["branch", "feat/T-0001"]);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let worker = f.token("localproj", "agent-w", "worker");
+    let ticket_id = f.ready_ticket(&worker, "localproj");
+    let mut args = json!({
+        "project_id":"localproj", "ticket_id":ticket_id, "branch":"feat/T-0001",
+        "title":"checkpoint", "description":"local", "expected_local_head":"a".repeat(40), "expected_attempt":1
+    });
+    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    args["expected_local_head"] = json!(head);
+    args["expected_attempt"] = json!(2);
+    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    let prs = f
+        .service
+        .call_tool(&worker, "list_prs", &json!({"project_id":"localproj"}))
+        .unwrap();
+    assert_eq!(prs, json!([]));
+    args["expected_attempt"] = json!(1);
+    let pr = f.service.call_tool(&worker, "open_pr", &args).unwrap();
+    assert_eq!(pr["head_sha"], head);
+}
+
+#[test]
 fn open_pr_local_only_marks_github_sync_local_only_and_persists_title() {
     let f = Fixture::new();
     f.register_project("localproj", "");

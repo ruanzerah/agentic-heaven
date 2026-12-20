@@ -47,8 +47,21 @@ o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
 agente. O supervisor usa grupos de processos e subreaper Linux para limpar
 descendentes; requer `/proc` e permissão de sinalizar o UID do agente.
 
-Se o supervisor gravou `bolt_started` e não persistiu `delivery`, ele para
-antes de renovar ou executar novamente. Preserve o volume e confira o run,
-o checkout, os custos e as PRs antes de autorizar nova tentativa. A expiração
-do lease pode tornar o ticket elegível em outro worker. Falta reconciliação
-global e retomada Durable (fase T). Não habilitar em produção.
+## Recuperação da entrega local (T.1)
+
+O Rust persiste `bolt_started` antes do prompt. Depois que o Bolt encerra e o
+Git cria o commit, persiste `bolt_commit` com SHA e resultado em `state.json`.
+Se a exportação falhar, o supervisor pode recriar o bundle do mesmo commit
+com o lease da mesma tentativa. Ele confere branch e SHA sem iniciar o Bolt,
+sem criar outro commit e sem repetir inferência. O orquestrador aceita
+`expected_local_head` e `expected_attempt` juntos em `open_pr`: confere o
+SHA importado e, dentro da transação, o lease ativo do worker. Esses parâmetros
+exigem projeto sem GitHub remoto. Uma PR existente só serve como recibo se
+corresponder ao autor, ticket, branch e SHA.
+
+Se o supervisor gravou `bolt_started` e ainda não persistiu `bolt_commit`
+nem `delivery`, ele para antes de renovar ou executar novamente. Preserve o
+volume e confira o run, o checkout, os custos e as PRs antes de autorizar nova
+tentativa. A expiração do lease pode tornar o ticket elegível em outro worker.
+Falta reconciliação global e retomada Durable da geração (fase T). Não
+habilitar em produção.

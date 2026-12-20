@@ -160,6 +160,36 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: recupera bundle pelo SHA sem repetir commit, modelo ou PR", async () => {
+    const ctx = await setup({ handler: body => messagesHaveToolResult(body)
+      ? { text: "feito" }
+      : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "feito" } }] } });
+    try {
+      fs.mkdirSync(ctx.sharedRoot, { recursive: true });
+      const blocker = path.join(ctx.sharedRoot, "incoming");
+      fs.writeFileSync(blocker, "indisponivel");
+      const first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await first.exited).code, 1, first.stderr);
+      const job = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
+      assert.match(job.bolt_commit.head, /^[0-9a-f]{40}$/);
+      assert.equal(ctx.mcp.state.prs.length, 0);
+      fs.unlinkSync(blocker);
+      const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+      git(["switch", "-c", "other"], { cwd });
+      const wrong = spawnWorker(ctx.env);
+      assert.equal((await wrong.exited).code, 1);
+      assert.equal(ctx.mcp.state.prs.length, 0);
+      git(["switch", job.branch], { cwd });
+      const next = spawnWorker(ctx.env);
+      assert.equal((await next.exited).code, 0, next.stderr);
+      assert.equal(ctx.mcp.state.prs.length, 1);
+      assert.equal(ctx.mcp.state.prs[0].head_sha, job.bolt_commit.head);
+      assert.equal(ctx.model.requests.length, 2);
+      assert.equal(ctx.mcp.state.runs.length, 1);
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt RPC: consulta Rust, edita e entrega uma PR", async () => {
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;

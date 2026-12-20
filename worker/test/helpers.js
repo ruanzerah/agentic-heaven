@@ -488,6 +488,7 @@ export async function startMcpServer(options = {}) {
     const pr = {
       project_id: state.projectId,
       pr_id: `PR-${String(state.prSeq).padStart(4, "0")}`,
+      author_agent_id: opts.agentId,
       ticket_id: args.ticket_id,
       branch: args.branch,
       title: args.title,
@@ -499,6 +500,9 @@ export async function startMcpServer(options = {}) {
       created_at: now,
       updated_at: now,
     };
+    if (args.expected_local_head && args.expected_local_head !== pr.head_sha) {
+      throw new MockToolFailure("checkpoint_mismatch", "head divergente");
+    }
     state.prs.push(pr);
     ticket.status = "in_review";
     ticket.updated_at = now;

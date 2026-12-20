@@ -2678,6 +2678,13 @@ impl OrchestratorService {
 
     pub fn open_pr(&self, args: &Value, ctx: &AuthContext) -> Result<Value, OrchestratorError> {
         self.check("open_pr", args)?;
+        let checkpoint = args.get("expected_local_head").and_then(Value::as_str);
+        let attempt = args.get("expected_attempt").and_then(Value::as_i64);
+        let mismatch =
+            || OrchestratorError::new("checkpoint_mismatch", "checkpoint local divergente", 409);
+        if checkpoint.is_some() != attempt.is_some() {
+            return Err(mismatch());
+        }
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
         let ticket_id = s(args, "ticket_id").to_string();
@@ -2734,11 +2741,19 @@ impl OrchestratorService {
                 None => ("pending".to_string(), String::new(), false),
             };
 
+        if let Some(expected) = checkpoint {
+            if expected != head_sha || !s(&project, "github_repo").is_empty() {
+                return Err(mismatch());
+            }
+        }
         // Publica no GitHub App antes de gravar a PR local: credenciais
         // ausentes ou falha de push/PR abortam sem deixar estado local
         // inconsistente. Retry e idempotente (find_open_pr por branch).
         let github_context = self.project_github_context(project_id)?;
         let mut github_pr: Option<(i64, String)> = None;
+        if checkpoint.is_some() && github_context.is_some() {
+            return Err(mismatch());
+        }
         if let Some((repo, app)) = github_context.as_ref() {
             if !is_hex_sha(&head_sha) {
                 return Err(OrchestratorError::new(
@@ -2781,7 +2796,19 @@ impl OrchestratorService {
         }
 
         let (result, ci_id) = self.db.with_tx(|conn| {
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
+            if let Some(attempt) = attempt {
+                let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
+                let owned: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
+                     AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
+                    params![project_id,ticket_id,worker,ctx.agent_id,attempt,now_utc()],
+                    |row| row.get(0),
+                ).map_err(db_err)?;
+                if ctx.role != "worker" || !owned || !s(&project, "github_repo").is_empty() {
+                    return Err(mismatch());
+                }
+            }
             let ticket = self.ticket(conn, project_id, &ticket_id)?;
             let status = ticket["status"].as_str().unwrap_or("");
             if status != "in_progress" && status != "changes_requested" {

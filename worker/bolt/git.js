@@ -2,8 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { prepareCheckoutForJob, resolveSourceRepo } from "../src/checkout.js";
-import { worktreePath } from "../src/git.js";
-import { commitForPullRequest } from "../src/pr.js";
+import { commitAll, currentBranch, exportBranchBundle, headSha, worktreePath } from "../src/git.js";
 
 process.umask(0o007);
 let input = "";
@@ -32,9 +31,15 @@ gitConfig(["core.sharedRepository", "group"]);
 fs.chmodSync(gitconfig, 0o600);
 if (action === "prepare") {
   await prepareCheckoutForJob(job, { fresh: true, config, project, home });
-} else if (action === "bundle") {
-  await commitForPullRequest({
-    job, home, sharedRoot: config.sharedRoot,
-    checkoutDir: worktreePath(config.workspaceRoot, config.projectId, config.agentId),
-  });
-} else throw new Error("unknown git action");
+} else {
+  const cwd = worktreePath(config.workspaceRoot, config.projectId, config.agentId);
+  if (await currentBranch({ cwd, home }) !== job.branch) throw new Error("branch divergente");
+  if (action === "commit") {
+    const head = await commitAll({ cwd, home, message: `Implement ${job.ticket_id}: ${job.ticket.title}` });
+    process.stdout.write(head);
+  } else if (action === "bundle") {
+    if (await headSha({ cwd, home }) !== job.bolt_commit.head) throw new Error("HEAD divergente");
+    await exportBranchBundle({ cwd, home, sharedRoot: config.sharedRoot,
+      projectId: config.projectId, branch: job.branch });
+  } else throw new Error("unknown git action");
+}

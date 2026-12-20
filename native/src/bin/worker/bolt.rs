@@ -1,5 +1,20 @@
 use super::*;
-use std::process::Stdio;
+
+pub(super) fn verify_lease(job: &Value, lease: &Value) -> Result<()> {
+    for key in [
+        "project_id",
+        "ticket_id",
+        "worker_id",
+        "agent_id",
+        "durable_task_id",
+        "attempt",
+    ] {
+        if job[key].is_null() || job[key] != lease[key] {
+            return Err(Reconciliation.into());
+        }
+    }
+    Ok(())
+}
 
 impl Worker {
     pub(super) async fn bolt(
@@ -11,12 +26,17 @@ impl Worker {
     ) -> Result<Value> {
         // Once a prompt could have reached the runtime, replay requires
         // reconciliation. Never start another model loop for that task.
-        let ticket = j["ticket_id"].clone();
+        let identity = j.clone();
         let heartbeat = async {
             loop {
                 time::sleep(self.interval.min(Duration::from_secs(self.lease / 3))).await;
-                if let Err(error) = self.renew(m, &json!({"ticket_id":ticket})).await {
-                    return error;
+                match self.renew(m, &identity).await {
+                    Err(e) => return anyhow::Error::from(e),
+                    Ok(v) => {
+                        if let Err(e) = verify_lease(&identity, &v) {
+                            return e;
+                        }
+                    }
                 }
             }
         };
@@ -26,20 +46,38 @@ impl Worker {
             uuid::Uuid::new_v4()
         );
         let work = async {
-            self.git_step(node, j, project, &home, "prepare").await?;
-            let mut descendants = AttemptChildren::begin()?;
-            let result = self.rpc(m, j, &home).await?;
-            descendants.finish()?;
+            if j.get("bolt_commit").is_none() {
+                self.git_step(node, j, project, &home, "prepare").await?;
+                let mut descendants = AttemptChildren::begin()?;
+                let result = self.rpc(m, j, &home).await?;
+                descendants.finish()?;
+                verify_lease(j, &self.renew(m, j).await?)?;
+                let head = self.git_step(node, j, project, &home, "commit").await?;
+                j["bolt_commit"] = json!({"head":head,"result":result});
+                self.persist(j)?;
+            }
+            let head = text(&j["bolt_commit"], "head");
+            ensure!(
+                j["bolt_started"] == true
+                    && head.len() == 40
+                    && head.bytes().all(|c| c.is_ascii_hexdigit())
+                    && j["bolt_commit"]["result"]["status"] == "done",
+                "checkpoint Bolt invalido"
+            );
             self.git_step(node, j, project, &home, "bundle").await?;
-            Ok(result)
+            Ok(j["bolt_commit"]["result"].clone())
         };
         let outcome = tokio::select! {
             biased;
-            e=heartbeat => return Err(e.into()),
+            e=heartbeat => return Err(e),
             r=time::timeout(attempt_limit(),work) => r.context("timeout Bolt").and_then(|v|v),
         };
         match outcome {
-            Err(e) if j.get("bolt_started").is_none() && e.downcast_ref::<Failure>().is_none() => {
+            Err(e)
+                if j.get("bolt_started").is_none()
+                    && !e.is::<Failure>()
+                    && !e.is::<Reconciliation>() =>
+            {
                 log("falha na inicializacao Bolt; encerrando tentativa");
                 Ok(json!({"status":"failed","settled":{"reason":"bolt_startup"}}))
             }
@@ -54,11 +92,10 @@ impl Worker {
         project: &Value,
         home: &str,
         action: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let mut process = child("WORKER", node)
             .arg("bolt/git.js")
             .env("HOME", home)
-            .stdout(Stdio::null())
             .spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
@@ -69,10 +106,11 @@ impl Worker {
         )
         .await?;
         drop(input);
+        let output = read_cap(process.stdout.take().unwrap(), 64).await?;
         let status = process.wait().await?;
         stop_process_group(&mut process, &mut group).await;
         ensure!(status.success(), "git Bolt falhou");
-        Ok(())
+        Ok(String::from_utf8(output)?)
     }
 
     async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str) -> Result<Value> {
@@ -115,7 +153,7 @@ impl Worker {
                 && state["data"]["messageCount"] == 0,
             "estado Bolt invalido"
         );
-        self.renew(m, j).await?;
+        verify_lease(j, &self.renew(m, j).await?)?;
         j["bolt_started"] = json!(true);
         self.persist(j)?;
         send(&mut input,json!({"type":"prompt","id":"task","message":format!(
