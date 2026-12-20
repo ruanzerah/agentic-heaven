@@ -160,6 +160,52 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) for (const outcome of ["pass", "fail", "stale", "timeout"]) {
+    test(`Bolt Durable: espera CI apos liberar lease e retoma com ${outcome}`, async () => {
+      const ctx = await setup({ handler: body => messagesHaveToolResult(body)
+        ? { text: "feito" }
+        : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "feito" } }] } });
+      let first;
+      try {
+        first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+          WORKER_BOLT_WAIT_CI_SECONDS: "60", WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+        const file = path.join(ctx.dataDir, "state.json");
+        const read = () => JSON.parse(fs.readFileSync(file));
+        await waitFor(() => first.child.exitCode !== null || read().job.ci_wait.parked);
+        assert.equal(first.child.exitCode, null, first.stderr);
+        assert.equal(ctx.mcp.state.leases.size, 0);
+        first.kill("SIGKILL");
+        await first.exited;
+        const state = read();
+        if (outcome === "timeout") {
+          state.job.ci_wait.deadline = Date.now() - 1;
+          fs.writeFileSync(file, JSON.stringify(state));
+        } else {
+          if (outcome === "stale") ctx.mcp.state.prs[0].head_sha = "f".repeat(40);
+          ctx.mcp.state.ciStatus = outcome === "fail" ? "fail" : "pass";
+        }
+        const next = spawnWorker(ctx.env);
+        assert.equal((await next.exited).code, 0, next.stderr);
+        assert.match(next.stderr, new RegExp(`CI Bolt: ${outcome}`));
+        assert.equal(read().job, null);
+        // Simulate a crash after the Durable commit but before clearing state.json.
+        state.job.ci_wait.status = outcome;
+        fs.writeFileSync(file, JSON.stringify(state));
+        const before = ctx.mcp.state.calls.length;
+        const replay = spawnWorker(ctx.env);
+        assert.equal((await replay.exited).code, 0, replay.stderr);
+        assert.equal(ctx.mcp.state.calls.length, before);
+        assert.equal(read().job, null);
+        assert.equal(ctx.model.requests.length, 2);
+        assert.equal(ctx.mcp.state.prs.length, 1);
+        assert.equal(ctx.mcp.state.runs.length, 1);
+      } finally {
+        if (first?.child.exitCode === null) first.kill();
+        await ctx.cleanup();
+      }
+    });
+  }
+
   if (process.env.BOLT_DIR) test("Bolt: recupera bundle pelo SHA sem repetir commit, modelo ou PR", async () => {
     const ctx = await setup({ handler: body => messagesHaveToolResult(body)
       ? { text: "feito" }

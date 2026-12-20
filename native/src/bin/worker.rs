@@ -12,6 +12,8 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 #[path = "worker/bolt.rs"]
 mod bolt;
+#[path = "worker/ci_wait.rs"]
+mod ci_wait;
 
 const ALLOWED_CHILD_TOOLS: &[&str] = &["open_pr", "list_prs", "post_chat"];
 
@@ -331,6 +333,9 @@ impl Worker {
             "estado invalido"
         );
         let mut j = state["job"].clone();
+        if j.get("ci_wait").is_some() {
+            return self.wait_ci(m, &mut j).await;
+        }
         if j["executor"] == "bolt"
             && j.get("bolt_started").is_some()
             && j["delivery"].is_null()
@@ -385,6 +390,14 @@ impl Worker {
             text(&j, "branch"),
             text(r, "answer")
         );
+        let seconds = num("WORKER_BOLT_WAIT_CI_SECONDS", 0, 0, 86400);
+        if j["executor"] == "bolt" && status == "completed" && seconds > 0 {
+            j["ci_wait"] = json!({"pr":pr,"note":clip(&note,4000),
+                "id":uuid::Uuid::new_v4().to_string(),
+                "deadline":chrono::Utc::now().timestamp_millis()+seconds as i64*1000});
+            self.persist(&j)?;
+            return self.wait_ci(m, &mut j).await;
+        }
         release(m, &j, status, &clip(&note, 4000)).await?;
         self.persist(&Value::Null)?;
         Ok(true)
@@ -397,11 +410,7 @@ impl Worker {
             .iter()
             .find(|v| v["project_id"] == m.project)
             .context("projeto ausente")?;
-        let node = if unsafe { libc::geteuid() } == 0 {
-            "/usr/local/bin/node".to_owned()
-        } else {
-            var("WORKER_NODE", "/usr/local/bin/node")
-        };
+        let node = worker_node();
         if j["executor"] == "bolt" {
             return self.bolt(m, j, project, &node).await;
         }
@@ -536,6 +545,13 @@ impl Worker {
         .await;
         stop_process_group(&mut process, &mut process_group).await;
         result
+    }
+}
+fn worker_node() -> String {
+    if unsafe { libc::geteuid() } == 0 {
+        "/usr/local/bin/node".to_owned()
+    } else {
+        var("WORKER_NODE", "/usr/local/bin/node")
     }
 }
 fn attempt_limit() -> Duration {

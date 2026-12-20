@@ -86,3 +86,16 @@ Essa transição remove a intenção e registra `bolt_reconciled`. Preserve o
 `state.json` antigo fora do caminho ativo antes de reiniciar o worker. O
 próximo claim usa Q. A retomada Durable da geração ainda está pendente.
 Não habilitar em produção.
+
+## Espera pela CI com Pi Durable (T.3)
+
+`WORKER_BOLT_WAIT_CI_SECONDS` habilita a espera após entregar uma PR local
+(0 desabilita, máximo 86400). O supervisor persiste o prazo absoluto e libera
+o lease antes de iniciar uma tarefa Pi Durable sem ferramentas ou modelo.
+O worker fica ocupado durante a espera. O processo Node fecha após gravar a
+tarefa adormecida em `/data/agent/ci-<uuid>.sqlite`. O supervisor Rust consulta
+`wait_for_ci` a cada dois segundos, confere projeto, PR e SHA, grava o resultado
+e reabre a tarefa para sinalizar `pass`, `fail`, `stale` ou `timeout`.
+Reiniciar o worker mantém o prazo e não cria outro claim enquanto houver uma
+espera. O sinal é informativo: a autorização de merge permanece no orquestrador.
+Os recibos SQLite ficam no volume até a limpeza pelo operador.

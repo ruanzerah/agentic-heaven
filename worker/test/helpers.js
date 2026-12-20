@@ -564,6 +564,12 @@ export async function startMcpServer(options = {}) {
         return openPr(args);
       case "list_prs":
         return listPrs(args);
+      case "wait_for_ci": {
+        const pr = state.prs.find(p => p.pr_id === args.pr_id);
+        if (!pr) throw new MockToolFailure("not_found", "PR inexistente");
+        return { project_id: state.projectId, pr_id: pr.pr_id, head_sha: pr.head_sha,
+          status: state.ciStatus ?? "pending" };
+      }
       case "get_tickets":
         return getTickets(args);
       case "post_chat":
