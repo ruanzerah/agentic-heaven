@@ -109,6 +109,7 @@ if (step === "start") {
   const prs = (await call("list_prs", { status: "open" })).filter(p => p.ticket_id === target.ticket_id);
   assert.equal(prs.length, 1);
   assert.equal(prs[0].author_agent_id, "worker-1");
+  assert.equal(prs[0].title, "Bolt imediato");
   const { diff } = await call("get_pr_diff", { pr_id: prs[0].pr_id });
   assert.match(diff, /^\+BOLT_RPC_OK$/m);
   const messages = await call("read_chat");

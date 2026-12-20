@@ -380,6 +380,9 @@ impl Worker {
                     status = "completed"
                 }
                 Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
+                Err(_) if j["executor"] == "bolt" && !j["pr_id"].is_null() => {
+                    return Err(Reconciliation.into());
+                }
                 Err(e) if !e.auth() && !e.transport() => log("PR recusada"),
                 Err(e) => return Err(e.into()),
             }
@@ -678,7 +681,13 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
                     && p["ticket_id"] == j["ticket_id"]
             })
         }) {
+            if j["executor"] == "bolt" && !j["pr_id"].is_null() && j["pr_id"] != pr["pr_id"] {
+                return Err(Failure("checkpoint_mismatch".into(), String::new()));
+            }
             return checked_pr(j, pr);
+        }
+        if j["executor"] == "bolt" && !j["pr_id"].is_null() {
+            return Err(Failure("checkpoint_mismatch".into(), String::new()));
         }
         if pass == 1 {
             break;
@@ -692,6 +701,12 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
             args["expected_local_head"] = j["bolt_commit"]["head"].clone();
             args["bolt_checkpoint"] = json!(true);
             args["expected_attempt"] = j["attempt"].clone();
+            for key in ["title", "description"] {
+                let value = text(&j["bolt_pr"], key).trim();
+                if !value.is_empty() {
+                    args[key] = json!(value);
+                }
+            }
         }
         match m.call("open_pr", args).await {
             Err(e) if e.0 == "conflict" => continue,
