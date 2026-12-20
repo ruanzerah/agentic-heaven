@@ -28,7 +28,12 @@ for (const runtime of ["pi", "bolt"]) {
       }
       assert.deepEqual(result.deltas, ["Concluído: ", label]);
       assert.ok(result.cpuMs > 0);
-      console.log({ runtime, label, cpuMs: result.cpuMs, elapsedMs: result.elapsedMs });
+      const { startupMs, rssBytes, toolMs, firstResponseMs, cpuMs, elapsedMs } = result;
+      assert.ok(startupMs > 0 && startupMs <= elapsedMs + 1);
+      assert.ok(rssBytes > 0 && firstResponseMs > 0);
+      assert.equal(toolMs.length, tools.length);
+      assert.ok(toolMs.every(ms => Number.isFinite(ms) && ms >= 0));
+      console.log(JSON.stringify({ runtime, label, cpuMs, elapsedMs, startupMs, rssBytes, firstResponseMs, toolMs }));
     }
   });
 }
