@@ -62,7 +62,9 @@ jobs:
           '
 
   orchestrator:
-    runs-on: ubuntu-latest
+    # 26.04 rejects the tmpfs remount in the unprivileged bubblewrap tests.
+    # Keep byte and inode enforcement enabled on the 24.04 runner.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: orchestrator
@@ -75,7 +77,18 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns >/dev/null
           fi
-          bwrap --unshare-all --die-with-parent --ro-bind / / -- /bin/true
+          # Fail closed if the runner can create namespaces but cannot
+          # enforce both tmpfs quotas. No user-supplied commands run here.
+          bwrap --unshare-all --die-with-parent --uid 0 --gid 0 \
+            --cap-drop ALL --cap-add CAP_SYS_ADMIN --size 16777216 --tmpfs / \
+            --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+            --ro-bind /bin /bin --ro-bind /etc /etc --dev /dev --clearenv \
+            -- /bin/bash -ec '
+              mount -t tmpfs -o remount,size=8388608,nr_inodes=128 tmpfs /
+              read -r size blocks inodes <<< "$(stat -f -c "%S %b %c" /)"
+              test "$((size * blocks))" -eq 8388608
+              test "$inodes" -eq 128
+            '
       - name: Setup delegated cgroup v2 for CI sandbox
         run: |
           sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/exodus-infra-ci
