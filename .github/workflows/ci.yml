@@ -40,8 +40,12 @@ jobs:
           fi
           sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh
       - name: Verify nested bubblewrap mounts before building the stack
-        run: bash e2e/verify-bwrap.sh
+        run: |
+          sudo apparmor_parser -a e2e/apparmor-bwrap
+          bash e2e/verify-bwrap.sh
       - name: One worker through merge, then two isolated workers
+        env:
+          E2E_APPARMOR: "1"
         run: bash e2e/run.sh
       - name: Verify worker image built by Compose
         run: |

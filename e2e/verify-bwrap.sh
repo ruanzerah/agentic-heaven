@@ -9,9 +9,10 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap util-linux
 EOF
 docker run --rm --network none --read-only --user 10001:10001 \
+  --security-opt apparmor=exodus-e2e-bwrap \
   --security-opt no-new-privileges:true --security-opt "seccomp=$PWD/deploy/seccomp-bubblewrap.json" \
   --cap-drop ALL "$image" /bin/bash -ec '
-    cat /proc/self/attr/current || true
+    grep -Fqx "exodus-e2e-bwrap (enforce)" /proc/self/attr/current
     bwrap --version
     exec bwrap --unshare-all --die-with-parent --new-session --uid 0 --gid 0 \
       --cap-drop ALL --cap-add CAP_SYS_ADMIN --cap-add CAP_SETPCAP \
