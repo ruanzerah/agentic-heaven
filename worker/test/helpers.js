@@ -510,6 +510,7 @@ export async function startMcpServer(options = {}) {
   }
 
   function listPrs(args) {
+    if (state.listPrsFailWith) throw new MockToolFailure("internal_error", "consulta indisponivel");
     return state.prs
       .filter((pr) => pr.project_id === state.projectId)
       .filter((pr) => !args.status || pr.status === args.status)

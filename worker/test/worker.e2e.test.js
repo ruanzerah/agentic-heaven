@@ -102,6 +102,50 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
       assert.equal(ctx.model.requests.length, 0);
     } finally { await ctx.cleanup(); }
   });
+  test("Bolt: perda do RPC após open_pr recupera o recibo sem outra entrega", async () => {
+    const ctx = await setup();
+    try {
+      const exe = path.join(ctx.tmp, "fake-pi");
+      fs.writeFileSync(exe, `#!/bin/sh
+read -r init
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"messageCount":0}}'
+read -r task
+echo '{"type":"response","command":"prompt","id":"task","success":true}'
+echo '{"type":"turn_start"}'
+echo ok > before
+echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
+read -r receipt
+exit 1
+`, {mode:0o700});
+      const worker = spawnWorker({...ctx.env, WORKER_EXECUTOR:"bolt", WORKER_BOLT_BIN:exe});
+      assert.equal((await worker.exited).code, 1);
+      assert.equal(ctx.mcp.state.prs.length, 1);
+      const job = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
+      assert.equal(job.pr_id, ctx.mcp.state.prs[0].pr_id);
+      const lease = ctx.mcp.state.leases.get(job.ticket_id);
+      const assertBlocked = async () => {
+        const blocked = spawnWorker(ctx.env);
+        assert.equal((await blocked.exited).code, 1, blocked.stderr);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job.pr_id, job.pr_id);
+        assert.equal(ctx.mcp.state.calls.filter(c => c.name === "release_lease").length, 0);
+      };
+      lease.attempt++;
+      await assertBlocked();
+      lease.attempt--;
+      const receipt = ctx.mcp.state.prs.pop();
+      await assertBlocked();
+      ctx.mcp.state.prs.push({...receipt, pr_id:"PR-other"});
+      await assertBlocked();
+      ctx.mcp.state.prs[0] = receipt;
+      ctx.mcp.state.listPrsFailWith = true;
+      await assertBlocked();
+      ctx.mcp.state.listPrsFailWith = false;
+      const next = spawnWorker(ctx.env);
+      assert.equal((await next.exited).code, 0, next.stderr);
+      assert.equal(ctx.mcp.state.calls.filter(c => c.name === "open_pr").length, 1);
+      assert.equal(ctx.model.requests.length, 0);
+    } finally { await ctx.cleanup(); }
+  });
   test("Bolt: heartbeat renova o lease sem campo lease", async () => {
     const ctx = await setup();
     try {
@@ -286,9 +330,39 @@ wait
       assert.equal(ctx.mcp.state.chats[0].message, "Progresso: ação 1");
       assert.match(toolResultContents(ctx.model.requests[2].body).join(" "), /MSG-0001/);
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
-        ["edit", "find", "grep", "list_prs", "ls", "post_chat", "read", "write"]);
+        ["edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt: open_pr devolve o ID antes do fim e preserva o commit", async () => {
+    const calls = [
+      ["write", {path:"before", content:"ok"}],
+      ["open_pr", {title:"PR explícita", description:"corpo"}],
+      ["open_pr", {}],
+      ["write", {path:"after", content:"late"}],
+    ];
+    const ctx = await setup({ handler(body) {
+      const next = calls[body.messages.filter(m => m.role === "tool").length];
+      return next ? {toolCalls:[{name:next[0], arguments:next[1]}]} : {text:"fim"};
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.equal(ctx.mcp.state.prs.length, 1);
+      const [pr] = ctx.mcp.state.prs;
+      assert.equal(pr.title, "PR explícita");
+      assert.equal(pr.description, "corpo");
+      for (const i of [2, 3]) {
+        const receipt = JSON.parse(toolResultContents(ctx.model.requests[i].body).at(-1));
+        assert.equal(receipt.pr_id, pr.pr_id);
+        assert.equal(receipt.branch, pr.branch);
+      }
+      const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+      assert.equal(fs.existsSync(path.join(cwd, "after")), false);
+      assert.equal(git(["rev-parse", "HEAD"], {cwd}).trim(), pr.head_sha);
     } finally { await ctx.cleanup(); }
   });
 

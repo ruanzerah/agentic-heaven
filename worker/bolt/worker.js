@@ -4,8 +4,9 @@ import { resolveConfinedPath } from "./paths.js";
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
 const SEARCH_TOOLS = new Set(["ls", "find", "grep"]);
 
-// No MCP credentials or second agent loop. Delivery happens after Bolt exits.
+// MCP credentials and publication stay in the supervisor.
 export default function worker(pi) {
+  let submitted = false;
   const { proxy, alias, contextWindow, maxTokens } = JSON.parse(process.env.EXODUS_MODEL);
   pi.registerProvider("exodus", {
     baseUrl: proxy, apiKey: "local", api: "openai-completions",
@@ -18,6 +19,9 @@ export default function worker(pi) {
   // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
   // da execucao (fail-safe: erro no filtro tambem bloqueia).
   pi.on("tool_call", async (event, ctx) => {
+    if (submitted && ["write", "edit"].includes(event.toolName)) {
+      return { block: true, reason: "checkout fechado para entrega da PR" };
+    }
     const search = SEARCH_TOOLS.has(event.toolName);
     if (!search && !FILE_TOOLS.has(event.toolName)) return undefined;
     const target = search && event.input?.path === undefined ? "." : event.input?.path;
@@ -36,6 +40,18 @@ export default function worker(pi) {
       block: true,
       reason: `caminho fora do checkout do job: ${String(target).slice(0, 200)}`,
     };
+  });
+  pi.registerTool({
+    name: "open_pr", label: "Abrir PR",
+    description: "Finaliza as edições e abre ou reutiliza a PR do ticket. Depois disso o checkout fica somente para leitura.",
+    parameters: Type.Object({ title: Type.Optional(Type.String()), description: Type.Optional(Type.String()) }),
+    executionMode: "sequential",
+    async execute(_id, { title, description }, _signal, _update, ctx) {
+      submitted = true;
+      const text = await ctx.ui.input("exodus:open_pr", JSON.stringify({ title, description }));
+      if (!text) throw new Error("entrega sem confirmação");
+      return { content: [{ type: "text", text }], details: {} };
+    },
   });
   pi.registerTool({
     name: "post_chat", label: "Chat", description: "Publica uma mensagem no canal do projeto como o worker atual.",

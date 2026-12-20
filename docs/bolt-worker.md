@@ -28,8 +28,8 @@ checkout: bloqueia caminhos absolutos externos, `..`, `~`, NUL e symlinks
 canônico já validado. O filtro falha fechado e é coberto por teste unitário e
 E2E com o Bolt real; o container segue como segunda camada, especialmente
 contra o que não passe por essas ferramentas. Não há na imagem do worker outro
-processo com escrita no checkout durante o Bolt (o supervisor só faz prepare
-antes e bundle depois), e escrever/editar é sequencial no Bolt; o modelo não
+processo independente com escrita no checkout. As edições e `open_pr`
+são sequenciais no Bolt; o modelo não
 cria symlinks. Por isso a validação estática cobre o modelo de ameaças atual,
 mas confinamento por SO fica para quando houver escritor concorrente no mesmo
 checkout.
@@ -52,7 +52,11 @@ conteúdo recupera o recibo. Uma nova chamada do modelo é um novo envio.
 O perfil inclui `read`, `write`, `edit`, `ls`, `find` e `grep`. O filtro
 valida também a raiz de cada busca (por padrão, o checkout). A imagem traz
 `fd-find` e `ripgrep` para o agente pesquisar sem baixar executáveis.
-A entrega automática usa o bundle depois de encerrar
+`open_pr` encerra as edições da tentativa. Enquanto a ferramenta aguarda,
+o supervisor confere o lease, prepara a entrega, publica e persiste o ID
+antes de devolvê-lo à conversa. Chamadas seguintes devolvem esse ID;
+o finalizador confere a PR aberta e não recria uma PR já entregue.
+Sem pedido explícito, a entrega automática usa o bundle depois de encerrar
 o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
 agente. O supervisor usa grupos de processos e subreaper Linux para limpar
 descendentes; requer `/proc` e permissão de sinalizar o UID do agente.
