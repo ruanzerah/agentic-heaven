@@ -26,6 +26,9 @@ test "$(db 'SELECT display_id FROM marker')" = "$DISPLAY"
 echo "$DISPLAY" > "$(git branch --show-current | cut -d/ -f2).txt"
 echo CHECK_OK`;
 
+// A primeira sessão só recebe resposta quando a outra também está ativa.
+const arrivals = new Set();
+const pair = Promise.withResolvers();
 http.createServer(async (req, res) => {
   if (req.url === "/health") return res.end("ok");
   if (req.headers.authorization !== "Bearer provider-test") return res.writeHead(401).end();
@@ -39,7 +42,8 @@ http.createServer(async (req, res) => {
       : { decision: "approve", summary: "ok", comments: [] });
     return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   }
-  const bolt = messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("Bolt RPC"));
+  const bolt = messages.filter(m => m.role === "user")
+    .map(m => JSON.stringify(m.content).match(/Bolt RPC ([AB])\b/)?.[1]).find(Boolean);
   if (bolt && tools?.map(t => t.function.name).sort().join() !== "edit,find,grep,list_prs,ls,open_pr,post_chat,read,write") {
     return res.writeHead(400).end("unexpected Bolt tool profile");
   }
@@ -49,15 +53,23 @@ http.createServer(async (req, res) => {
     return res.writeHead(400).end("worker check failed");
   }
   const results = messages.filter(m => m.role === "tool");
+  if (bolt && !results.length) {
+    arrivals.add(bolt);
+    if (arrivals.size === 2) pair.resolve(true);
+    const timeout = setTimeout(() => pair.resolve(false), 20000);
+    const concurrent = await pair.promise;
+    clearTimeout(timeout);
+    if (!concurrent) return res.writeHead(400).end("missing concurrent Bolt session");
+  }
   const steps = [
-    ["post_chat", { message: "BOLT_CHAT_OK" }, "message_id"],
+    ["post_chat", { message: `BOLT_CHAT_OK_${bolt}` }, "message_id"],
     ["write", { path: "bolt.txt", content: "BOLT_PENDING\n" }, "bolt.txt"],
     ["read", { path: "bolt.txt" }, "BOLT_PENDING"],
-    ["edit", { path: "bolt.txt", edits: [{ oldText: "BOLT_PENDING", newText: "BOLT_RPC_OK" }] }, "bolt.txt"],
+    ["edit", { path: "bolt.txt", edits: [{ oldText: "BOLT_PENDING", newText: `BOLT_RPC_OK_${bolt}` }] }, "bolt.txt"],
     ["ls", {}, "bolt.txt"],
     ["find", { pattern: "*.txt" }, "bolt.txt"],
-    ["grep", { pattern: "BOLT_RPC" }, "BOLT_RPC_OK"],
-    ["open_pr", { title: "Bolt imediato" }, "pr_id"],
+    ["grep", { pattern: "BOLT_RPC" }, `BOLT_RPC_OK_${bolt}`],
+    ["open_pr", { title: `Bolt imediato ${bolt}` }, "pr_id"],
   ];
   if (bolt) {
     const failed = results.findIndex((m, i) => !steps[i] || !JSON.stringify(m.content).includes(steps[i][2]));

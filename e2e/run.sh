@@ -78,7 +78,17 @@ if [[ -n ${BOLT_ARCHIVE:-} ]]; then
   echo "2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
   tar --no-same-owner -xf "$bolt_tmp/bolt.tar.xz" -C "$bolt_tmp"
   check bolt-start
-  dc run --rm -T --no-deps -e WORKER_ONCE=1 -e WORKER_EXECUTOR=bolt \
-    -v "$bolt_tmp/pi-bolt-linux-x64:/opt/pi-bolt:ro" worker-1
+  bolt_worker() {
+    dc run --rm -T --no-deps -e WORKER_ONCE=1 -e WORKER_EXECUTOR=bolt \
+      -v "$bolt_tmp/pi-bolt-linux-x64:/opt/pi-bolt:ro" "worker-$1"
+  }
+  bolt_worker 1 &
+  first=$!
+  bolt_worker 2 &
+  second=$!
+  rc=0
+  wait "$first" || rc=$?
+  wait "$second" || rc=$?
+  if ((rc)); then exit "$rc"; fi
   check bolt-check
 fi
