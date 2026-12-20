@@ -389,16 +389,58 @@ servico e parar a imagem atual antes de reutilizar os volumes.
   Verificar limites de rede, arquivos, segredos, processos e memória; medir
   impacto em AOT, compilação, MariaDB, Xvfb e execução de dois workers.
   [Inventário inicial e cenários](sandbox-r2.md).
-- [ ] **S — Pi-Bolt.** [Candidato do worker](bolt-worker.md). Supervisor Rust, protocolo limitado, cancelamento,
-  seleção por papel e retorno ao runner Q entre tentativas. Validar falha de
-  inicialização, perda de lease e encerramento de toda a árvore de processos.
+- [ ] **S — Pi-Bolt.** [Candidato do worker](bolt-worker.md). Supervisor Rust,
+  cancelamento, seleção por papel e retorno ao runner Q entre tentativas.
+  Validar falha de inicialização, perda de lease e encerramento de toda a
+  árvore de processos.
+  - **S.1 — Paridade funcional com o Q.** O perfil de produção do Bolt deve
+    habilitar o mesmo conjunto de recursos do runner Q: `bash`, `read`,
+    `write`, `edit`, `grep`, `find`, `ls`, `codemode`, `tool_search`,
+    ferramentas e recursos MCP, comandos, hooks, sessões, context files, skills
+    e níveis de raciocínio, além de `open_pr`/`post_chat` mediados pelo
+    supervisor. Nenhum recurso pode ser omitido silenciosamente; qualquer
+    ausência exige decisão registrada do dono.
+  - **S.2 — Ciclo de vida.** Validar falha de inicialização, perda de lease,
+    SIGKILL, cancelamento de descendentes em outra sessão, duas sessões
+    concorrentes e dois workers isolados. Um único executor por tentativa;
+    falha do Bolt volta para Q na tentativa seguinte.
+  - **S.3 — Desempenho.** Medir startup, RSS, CPU, latência de ferramenta e de
+    inferência, duas sessões e dois workers. Comparar AOT versus extensão
+    dinâmica. Definir orçamento e não aceitar regressão sem aprovação.
+  - **Critérios de aceite:** matriz Pi versus Bolt por ferramenta/recurso; E2E
+    com Bolt real; testes de falha e cancelamento; benchmark registrado;
+    limites documentados.
 - [ ] **T — Durable.** Checkpoints, sinais, espera por CI ou resposta humana
   com prazo, retomada e reconciliação. Repetir só operações seguras; provar
   que falhas e reinícios não duplicam PR, cobrança local ou comando destrutivo.
+  - **T.6 — Durable no loop do Bolt.** Persistir turno, tool calls, resultados
+    e sinais no Durable; retomar após SIGKILL/reinício sem repetir efeitos;
+    reconciliar resposta ambígua; manter checkpoints por SHA.
+  - **T.7 — Idempotência de entrega.** PR, commit, bundle e cobrança não podem
+    duplicar em crash antes ou depois de cada etapa. O teste de cobrança deve
+    continuar provando uso inalterado após retomada.
+  - **T.8 — Espera durável.** CI ou resposta humana com prazo, sinais e
+    reabertura; validar projeto, PR e SHA; revalidar lease e orçamento ao
+    retomar.
+  - **Critérios de aceite:** injeção de falha em cada ponto; dois workers;
+    estado sobrevive ao reinício; nenhum efeito duplicado; testes com Bolt e
+    proxy Rust reais.
 - [ ] **U — Paridade Pi.** Testar execução de read, write, edit, bash, grep,
   find, ls, codemode, tool_search, recursos e ferramentas MCP. Documentar
   PowerShell em Windows. Incluir comandos, hooks, contexto, sessões, modelos,
   níveis de raciocínio e inventário por versão, plataforma e papel.
+  - **U.1 — Matriz completa.** Testar comandos, hooks, sessões,
+    modelos/thinking, contexto, skills, MCP tools/resources, Code Mode e
+    ferramentas de arquivo/shell. Documentar Linux e os limites de PowerShell
+    no Windows.
+  - **U.2 — Perfil de produção.** Cada recurso da matriz deve estar habilitado
+    ou explicitamente adiado com aprovação do dono. Nada de "desconhecido" ou
+    omissão silenciosa.
+  - **U.3 — Regressão.** Rodar a mesma matriz em Pi e Bolt; automatizar no CI o
+    que for possível e manter o laboratório manual para dependências de host.
+  - **Critérios de aceite:** matriz 100% classificada; testes para tudo que
+    estiver habilitado; documentação dos limites; aprovação do dono para
+    qualquer adiamento.
 - [ ] **V — Subtarefas.** Grafo ao vivo, filhos supervisionados, cotas herdadas,
   cancelamento e retomada. Manter dois workers isolados e reviewer independente.
 - [ ] **W — Extensibilidade.** Perfis, skills, templates, temas e plugins com
