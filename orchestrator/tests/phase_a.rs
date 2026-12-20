@@ -271,6 +271,68 @@ fn auto_vs_manual_ready_mode() {
 }
 
 #[test]
+fn bolt_generation_fences_reclaim_until_admin_reconciliation() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode":"auto"}));
+    let (w1, _) = f.token("proj", "w-1", "a-1", "worker");
+    let (w2, _) = f.token("proj", "w-2", "a-2", "worker");
+    let t = f.ticket(&f.admin, "proj", "bolt", "ready", json!({}));
+    let args = json!({"project_id":"proj","ticket_id":t["ticket_id"]});
+    f.service.call_tool(&w1, "claim_ticket", &args).unwrap();
+    let mut begin = args.clone();
+    begin["expected_attempt"] = json!(1);
+    begin["begin_bolt"] = json!(true);
+    f.service.call_tool(&w1, "renew_lease", &begin).unwrap();
+    assert_eq!(
+        f.service
+            .call_tool(&w1, "renew_lease", &begin)
+            .unwrap_err()
+            .code,
+        "reconciliation_required"
+    );
+    assert!(f.service.call_tool(&w1, "release_lease", &args).is_err());
+    f.raw_conn()
+        .execute("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'", [])
+        .unwrap();
+    assert_eq!(
+        f.service
+            .call_tool(&w2, "claim_ticket", &args)
+            .unwrap_err()
+            .code,
+        "reconciliation_required"
+    );
+    assert_eq!(
+        f.service
+            .call_tool(&w2, "claim_ticket", &json!({"project_id":"proj"}))
+            .unwrap_err()
+            .code,
+        "no_ready_ticket"
+    );
+    let mut status = args.clone();
+    status["status"] = json!("blocked");
+    f.service
+        .call_tool(&f.admin, "update_ticket_status", &status)
+        .unwrap();
+    status["status"] = json!("ready");
+    assert!(f
+        .service
+        .call_tool(&w1, "update_ticket_status", &status)
+        .is_err());
+    f.service
+        .call_tool(&f.admin, "update_ticket_status", &status)
+        .unwrap();
+    let second = f.service.call_tool(&w1, "claim_ticket", &args).unwrap();
+    assert_eq!(second["lease"]["attempt"], 2);
+    begin.as_object_mut().unwrap().remove("begin_bolt");
+    for tool in ["renew_lease", "release_lease"] {
+        assert_eq!(
+            f.service.call_tool(&w1, tool, &begin).unwrap_err().code,
+            "checkpoint_mismatch"
+        );
+    }
+}
+
+#[test]
 fn claim_lease_renew_release_and_expired_reclaim() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));

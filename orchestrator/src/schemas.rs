@@ -364,6 +364,7 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "ticket_id": {"type": "string"},
                 "branch": {"type": "string", "pattern": BRANCH_PATTERN},
                 "expected_local_head": {"type": "string", "pattern": LOCAL_HEAD_PATTERN},
+                "bolt_checkpoint": {"type":"boolean"},
                 "expected_attempt": {"type":"integer","minimum":1},
                 "title": {"type": "string", "maxLength": 300},
                 "description": {"type": "string", "maxLength": 20000}
@@ -482,7 +483,9 @@ pub fn schema_for(name: &str) -> Option<Value> {
             "properties": {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
-                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600}
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+                "expected_attempt": {"type":"integer","minimum":1},
+                "begin_bolt": {"type":"boolean"}
             }
         }),
         "release_lease" => json!({
@@ -493,6 +496,7 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "final_status": {"enum": ["completed", "failed"]},
+                "expected_attempt": {"type":"integer","minimum":1},
                 "note": {"type": "string", "maxLength": 4000}
             }
         }),

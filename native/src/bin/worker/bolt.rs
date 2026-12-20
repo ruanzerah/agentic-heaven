@@ -153,9 +153,20 @@ impl Worker {
                 && state["data"]["messageCount"] == 0,
             "estado Bolt invalido"
         );
-        verify_lease(j, &self.renew(m, j).await?)?;
         j["bolt_started"] = json!(true);
         self.persist(j)?;
+        // The orchestrator records the intent atomically with lease renewal.
+        // An ambiguous response must never trigger a second prompt.
+        let lease = m
+            .call(
+                "renew_lease",
+                json!({
+                    "ticket_id":j["ticket_id"], "lease_seconds":self.lease,
+                    "expected_attempt":j["attempt"], "begin_bolt":true
+                }),
+            )
+            .await?;
+        verify_lease(j, &lease)?;
         send(&mut input,json!({"type":"prompt","id":"task","message":format!(
             "Implemente o ticket no checkout atual. Leia AGENTS.md. O supervisor entrega a PR. Resuma o resultado. Dados: {}",j["ticket"])})).await?;
         let mut accepted = false;

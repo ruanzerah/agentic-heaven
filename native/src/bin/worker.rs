@@ -254,11 +254,11 @@ impl Worker {
         Ok(j)
     }
     async fn renew(&self, m: &Mcp, j: &Value) -> Result<Value, Failure> {
-        m.call(
-            "renew_lease",
-            json!({"ticket_id":j["ticket_id"],"lease_seconds":self.lease}),
-        )
-        .await
+        let mut args = json!({"ticket_id":j["ticket_id"],"lease_seconds":self.lease});
+        if j["executor"] == "bolt" {
+            args["expected_attempt"] = j["attempt"].clone();
+        }
+        m.call("renew_lease", args).await
     }
     async fn recover(&self, m: &Mcp, j: &mut Value) -> Result<bool> {
         ensure!(
@@ -674,6 +674,7 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
         let mut args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000)});
         if j["executor"] == "bolt" {
             args["expected_local_head"] = j["bolt_commit"]["head"].clone();
+            args["bolt_checkpoint"] = json!(true);
             args["expected_attempt"] = j["attempt"].clone();
         }
         match m.call("open_pr", args).await {
@@ -684,13 +685,11 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
     Err(Failure("conflict".into(), String::new()))
 }
 async fn release(m: &Mcp, j: &Value, status: &str, note: &str) -> Result<()> {
-    match m
-        .call(
-            "release_lease",
-            json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note}),
-        )
-        .await
-    {
+    let mut args = json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note});
+    if j["executor"] == "bolt" {
+        args["expected_attempt"] = j["attempt"].clone();
+    }
+    match m.call("release_lease", args).await {
         Err(e) if e.0 == "not_found" => {
             let tickets = m
                 .call("get_tickets", json!({"filter":{"id":j["ticket_id"]}}))

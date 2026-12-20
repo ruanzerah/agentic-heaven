@@ -62,6 +62,27 @@ corresponder ao autor, ticket, branch e SHA.
 Se o supervisor gravou `bolt_started` e ainda não persistiu `bolt_commit`
 nem `delivery`, ele para antes de renovar ou executar novamente. Preserve o
 volume e confira o run, o checkout, os custos e as PRs antes de autorizar nova
-tentativa. A expiração do lease pode tornar o ticket elegível em outro worker.
-Falta reconciliação global e retomada Durable da geração (fase T). Não
-habilitar em produção.
+tentativa.
+
+## Reconciliação entre workers (T.2)
+
+Depois da gravação local e antes do prompt, `renew_lease` com `begin_bolt`
+e `expected_attempt` registra a geração no SQLite do orquestrador. Somente a
+primeira tentativa de um projeto local pode começar. O supervisor acrescenta
+`bolt_checkpoint: true` à abertura da PR. O orquestrador exige que a marca
+corresponda à geração pendente, mantendo a entrega de checkpoints locais de
+outros executores quando não há geração Bolt. A intenção sobrevive à
+expiração do lease. Impede novo claim explícito ou automático, abertura de
+PR sem checkpoint e liberação do lease até a transação de criação da PR.
+Uma resposta perdida ao início exige reconciliação mesmo se nenhum prompt
+tiver sido enviado. Instale o orquestrador antes de atualizar o worker e
+drene as tentativas experimentais anteriores antes da troca.
+
+Para resolver uma geração interrompida, pare o worker e guarde o estado
+local. Confira os efeitos e a auditoria `bolt_started`. Caso seja seguro
+autorizar outra tentativa, um administrador deve mover o ticket para
+`blocked` e, após expirar o lease, para `ready` via `update_ticket_status`.
+Essa transição remove a intenção e registra `bolt_reconciled`. Preserve o
+`state.json` antigo fora do caminho ativo antes de reiniciar o worker. O
+próximo claim usa Q. A retomada Durable da geração ainda está pendente.
+Não habilitar em produção.

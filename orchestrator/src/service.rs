@@ -344,6 +344,42 @@ fn row_to_merge_queue(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+fn bolt_generation(
+    conn: &Connection,
+    project: &str,
+    ticket: &str,
+) -> Result<Option<i64>, OrchestratorError> {
+    conn.query_row(
+        "SELECT attempt FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
+        params![project, ticket],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+fn reconcile_bolt() -> OrchestratorError {
+    OrchestratorError::new(
+        "reconciliation_required",
+        "geracao Bolt pendente de reconciliacao",
+        409,
+    )
+}
+
+fn match_attempt(args: &Value, lease: &Value) -> Result<(), OrchestratorError> {
+    if args
+        .get("expected_attempt")
+        .is_some_and(|a| *a != lease["attempt"])
+    {
+        return Err(OrchestratorError::new(
+            "checkpoint_mismatch",
+            "tentativa divergente",
+            409,
+        ));
+    }
+    Ok(())
+}
+
 fn row_to_lease(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
@@ -2558,6 +2594,17 @@ impl OrchestratorService {
             }
             let mut assignee: Option<String> =
                 ticket["assignee"].as_str().map(|value| value.to_string());
+            if target != "blocked" && bolt_generation(conn,project_id,ticket_id)?.is_some() {
+                let active: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 AND expires_at>?3)",
+                    params![project_id,ticket_id,now_utc()],|r| r.get(0)).map_err(db_err)?;
+                if !ctx.is_admin() || current != "blocked" || target != "ready" || active {
+                    return Err(reconcile_bolt());
+                }
+                conn.execute("DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
+                    params![project_id,ticket_id]).map_err(db_err)?;
+                self.audit(conn,project_id,&ctx.agent_id,"bolt_reconciled",Some(ticket_id),&json!({}))?;
+            }
             if target == "in_progress" && !ctx.is_admin() {
                 assignee = Some(ctx.agent_id.clone());
             }
@@ -2682,9 +2729,11 @@ impl OrchestratorService {
         let attempt = args.get("expected_attempt").and_then(Value::as_i64);
         let mismatch =
             || OrchestratorError::new("checkpoint_mismatch", "checkpoint local divergente", 409);
-        if checkpoint.is_some() != attempt.is_some() {
+        let bolt = args["bolt_checkpoint"] == true;
+        if checkpoint.is_some() != attempt.is_some() || (bolt && attempt.is_none()) {
             return Err(mismatch());
         }
+        let expected_generation = if bolt { attempt } else { None };
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
         let ticket_id = s(args, "ticket_id").to_string();
@@ -2698,6 +2747,9 @@ impl OrchestratorService {
         let project = self.db.with_conn(|conn| {
             self.project(conn, project_id)?;
             self.ticket(conn, project_id, &ticket_id)?;
+            if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
+                return Err(mismatch());
+            }
             let status: String = conn
                 .query_row(
                     "SELECT status FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
@@ -2797,6 +2849,9 @@ impl OrchestratorService {
 
         let (result, ci_id) = self.db.with_tx(|conn| {
             let project = self.project(conn, project_id)?;
+            if bolt_generation(conn,project_id,&ticket_id)? != expected_generation {
+                return Err(mismatch());
+            }
             if let Some(attempt) = attempt {
                 let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
                 let owned: bool = conn.query_row(
@@ -2807,6 +2862,10 @@ impl OrchestratorService {
                 ).map_err(db_err)?;
                 if ctx.role != "worker" || !owned || !s(&project, "github_repo").is_empty() {
                     return Err(mismatch());
+                }
+                if bolt {
+                    conn.execute("DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
+                        params![project_id,ticket_id]).map_err(db_err)?;
                 }
             }
             let ticket = self.ticket(conn, project_id, &ticket_id)?;
@@ -4232,6 +4291,9 @@ impl OrchestratorService {
             };
 
             let selected = if let Some(ticket_id) = requested_ticket {
+                if bolt_generation(conn,project_id,ticket_id)?.is_some() {
+                    return Err(reconcile_bolt());
+                }
                 let ticket = self.ticket(conn, project_id, ticket_id)?;
                 let status = ticket["status"].as_str().unwrap_or("");
                 if !matches!(status, "ready" | "in_progress" | "changes_requested") {
@@ -4270,6 +4332,7 @@ impl OrchestratorService {
                         .prepare(
                             "SELECT * FROM tickets WHERE project_id = ?1 AND status IN ('ready','in_progress') \
                              AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.project_id = tickets.project_id AND l.ticket_id = tickets.ticket_id) \
+                             AND NOT EXISTS (SELECT 1 FROM bolt_generations b WHERE b.project_id = tickets.project_id AND b.ticket_id = tickets.ticket_id) \
                              ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, ticket_id",
                         )
                         .map_err(db_err)?;
@@ -4511,6 +4574,19 @@ impl OrchestratorService {
                     409,
                 ));
             }
+            match_attempt(args,&lease)?;
+            if args["begin_bolt"] == true {
+                let project = self.project(conn,project_id)?;
+                if args["expected_attempt"] != 1 || !s(&project,"github_repo").is_empty()
+                    || self.ticket(conn,project_id,ticket_id)?["status"] != "in_progress" {
+                    return Err(reconcile_bolt());
+                }
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO bolt_generations(project_id,ticket_id,attempt) VALUES(?1,?2,1)",
+                    params![project_id,ticket_id]).map_err(db_err)?;
+                if inserted != 1 { return Err(reconcile_bolt()); }
+                self.audit(conn,project_id,&ctx.agent_id,"bolt_started",Some(ticket_id),&json!({"attempt":1}))?;
+            }
             let expires_at = now_plus_secs(lease_seconds);
             conn.execute(
                 "UPDATE leases SET renewed_at = ?1, expires_at = ?2 WHERE project_id = ?3 AND ticket_id = ?4",
@@ -4588,6 +4664,10 @@ impl OrchestratorService {
                 ));
             }
             let now = now_utc();
+            match_attempt(args,&lease)?;
+            if bolt_generation(conn,project_id,ticket_id)?.is_some() {
+                return Err(reconcile_bolt());
+            }
             if final_status == "failed" {
                 conn.execute(
                     "UPDATE tickets SET status = 'ready', assignee = NULL, updated_at = ?1 \

@@ -192,6 +192,11 @@ fn migrate_adds_github_columns_to_existing_db() {
 
 #[test]
 fn checkpoint_requires_exact_local_head_before_open_pr() {
+    check_local_head(false);
+    check_local_head(true);
+}
+
+fn check_local_head(bolt: bool) {
     let f = Fixture::new();
     f.register_project("localproj", "");
     let repo = f.tmp.join("localproj");
@@ -200,10 +205,18 @@ fn checkpoint_requires_exact_local_head_before_open_pr() {
     let head = git_in(&repo, &["rev-parse", "HEAD"]);
     let worker = f.token("localproj", "agent-w", "worker");
     let ticket_id = f.ready_ticket(&worker, "localproj");
+    if bolt {
+        f.service.call_tool(&worker,"renew_lease",&json!({
+        "project_id":"localproj","ticket_id":ticket_id,"begin_bolt":true,"expected_attempt":1
+    })).unwrap();
+    }
     let mut args = json!({
         "project_id":"localproj", "ticket_id":ticket_id, "branch":"feat/T-0001",
         "title":"checkpoint", "description":"local", "expected_local_head":"a".repeat(40), "expected_attempt":1
     });
+    if bolt {
+        args["bolt_checkpoint"] = json!(true);
+    }
     let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
     assert_eq!(err.code, "checkpoint_mismatch");
     args["expected_local_head"] = json!(head);
@@ -216,6 +229,15 @@ fn checkpoint_requires_exact_local_head_before_open_pr() {
         .unwrap();
     assert_eq!(prs, json!([]));
     args["expected_attempt"] = json!(1);
+    let mut wrong = args.clone();
+    wrong["bolt_checkpoint"] = json!(!bolt);
+    assert_eq!(
+        f.service
+            .call_tool(&worker, "open_pr", &wrong)
+            .unwrap_err()
+            .code,
+        "checkpoint_mismatch"
+    );
     let pr = f.service.call_tool(&worker, "open_pr", &args).unwrap();
     assert_eq!(pr["head_sha"], head);
 }
