@@ -186,6 +186,34 @@ fn rule_engine_is_deterministic_for_roles_tiers_and_escalation() {
 }
 
 #[test]
+fn unavailable_primary_selects_the_next_available_profile_per_role() {
+    for (role, primary, alternate) in [
+        ("worker", "worker-fast", "worker-standard"),
+        ("reviewer", "reviewer", "reviewer-deep"),
+        ("pm", "planner", "worker-deep"),
+        ("brainstormer", "planner", "worker-deep"),
+        ("validator", "validator", "worker-fast"),
+    ] {
+        let mut input = base_input(role);
+        assert_eq!(select(&input).unwrap().model_alias, primary);
+        input.availability = Some(Availability {
+            aliases: BTreeMap::from([
+                (primary.to_string(), false),
+                (alternate.to_string(), true),
+                ("budget".to_string(), true),
+            ]),
+            budget_exhausted: false,
+            budget_alias: None,
+        });
+        let decision = select(&input).unwrap();
+        assert_eq!(decision.model_alias, alternate, "{role}");
+        assert_eq!(decision.details["availability"]["fallback_from"], primary);
+        input.availability.as_mut().unwrap().aliases.clear();
+        assert_eq!(select(&input).unwrap_err().code, "model_unavailable");
+    }
+}
+
+#[test]
 fn rule_engine_honors_manual_override_budget_and_availability() {
     let mut hard = base_input("worker");
     hard.difficulty = "hard".to_string();

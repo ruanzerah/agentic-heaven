@@ -1,0 +1,146 @@
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { realpathSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { sandboxCommand } from "./sandbox.mjs";
+
+// Use a private HOME and network namespace even when the caller has a configured Pi.
+function launch(runtime, experiment) {
+  const bolt = runtime === "bolt";
+  const dir = process.env[bolt ? "BOLT_DIR" : "PI_NODE_MODULES"];
+  if (!dir) throw new Error("Set BOLT_DIR and PI_NODE_MODULES (see README.md)");
+  const command = bolt ? ["/runtime/pi"] : ["node", "/node_modules/.bin/pi"];
+  const durable = experiment?.label === "checkpoint";
+  const bridge = experiment?.label === "bridge";
+  const extension = durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
+  const mounts = { runtime: realpathSync(dir), trial: experiment?.dir && realpathSync(experiment.dir) };
+  const { file, args, state, cleanup } = sandboxCommand();
+  args.push(
+    "--ro-bind", mounts.runtime, bolt ? "/runtime" : "/node_modules",
+    "--ro-bind", fileURLToPath(new URL(extension, import.meta.url)), "/lab.ts",
+    ...(durable || bridge ? ["--ro-bind", fileURLToPath(new URL("../../worker/node_modules", import.meta.url)), "/node_modules"] : []),
+    ...(durable ? ["--ro-bind", fileURLToPath(new URL("../../worker/src/codemode.js", import.meta.url)), "/codemode.js"] : []),
+    ...(bridge ? ["--ro-bind", fileURLToPath(new URL("./bridge.ts", import.meta.url)), "/bridge.ts"] : []),
+    ...(mounts.trial ? ["--bind", mounts.trial, "/trial"] : []),
+    ...(durable && experiment.id !== undefined ? ["--setenv", "TASK_ID", JSON.stringify(experiment.id)] : []),
+    ...command, "--mode", "rpc", "--offline", "--no-mcp",
+    ...(experiment?.dir && !durable && !bridge ? ["--session", "/trial/session.jsonl"] : ["--no-session"]),
+    ...(experiment && !durable ? ["--model", "fixture/local"] : []),
+    "--no-context-files", "--no-skills", "--no-extensions",
+    "-e", "builtin:codemode", "-e", "builtin:tool-search", "-e", "/lab.ts",
+    ...(bridge ? ["-e", "/bridge.ts"] : []),
+    "--tools", experiment ? "+grep,+find,+ls,+codemode,+tool_search"
+      : "read,write,edit,bash,grep,find,ls,codemode,tool_search",
+  );
+  const child = spawn(file, args, {
+    env: { PATH: "/usr/bin", LAB_PRIVATE: "fixture" },
+    detached: true, stdio: ["pipe", "pipe", "inherit"],
+  });
+  return { child, state, file, cleanup };
+}
+
+async function* rpc(runtime, experiment) {
+  const { child, state, file, cleanup } = launch(runtime, experiment);
+  const closed = once(child, "close");
+  const deadline = setTimeout(() => child.stdout.destroy(new Error(`${runtime}: RPC timeout`)), 20000);
+  const send = request => child.stdin.write(JSON.stringify(request) + "\n");
+  try {
+    const lines = createInterface({ input: child.stdout });
+    send({ id: "lab", type: "get_state" });
+    for await (const line of lines) {
+      const event = JSON.parse(line);
+      if (event.success === false) throw new Error(JSON.stringify(event));
+      yield { event, send };
+    }
+    throw new Error(`${runtime}: RPC ended before experiment finished`);
+  } finally {
+    clearTimeout(deadline);
+    const force = setTimeout(() => {
+      if (!child.pid) return;
+      try { process.kill(-child.pid, "SIGKILL"); }
+      catch (err) { if (err.code !== "ESRCH") throw err; }
+    }, 8000);
+    try {
+      if (state && child.exitCode === null && child.signalCode === null && child.pid) {
+        // Kill the guest, leaving runsc alive to reap its helpers and remove OCI state.
+        const control = (...args) => execFileSync(file, [`--root=${state}`, ...args],
+          { encoding: "utf8", timeout: 3000 });
+        const ids = control("list", "--quiet").trim().split(/\s+/);
+        if (ids.length !== 1 || !/^runsc-bwrap-\d+$/.test(ids[0])) throw new Error("unexpected sandbox ID");
+        control("kill", "--all", ids[0], "KILL");
+      } else child.kill("SIGKILL");
+    } finally {
+      try { await closed; } finally { clearTimeout(force); cleanup(); }
+    }
+  }
+}
+
+export async function runProbe(runtime) {
+  const start = performance.now();
+  let inventory, state;
+  for await (const { event } of rpc(runtime)) {
+    if (event.type === "extension_ui_request" && event.method === "notify") {
+      inventory = JSON.parse(event.message);
+    }
+    if (event.id === "lab" && event.command === "get_state" && event.success) {
+      state = event.data;
+    }
+    if (inventory && state) {
+      return { runtime, ...inventory, messages: state.messageCount,
+        startMs: Math.round(performance.now() - start) };
+    }
+  }
+}
+
+export async function runTurn(runtime, experiment) {
+  const start = performance.now();
+  const tools = [], deltas = [];
+  let cpuMs;
+  for await (const { event, send } of rpc(runtime, experiment)) {
+    if (event.id === "lab") {
+      send(experiment.label === "reopen"
+        ? { type: "get_messages", id: "history" }
+        : { type: "prompt", message: experiment.label });
+    }
+    if (event.id === "history") return event.data;
+    if (event.type === "tool_execution_update" && experiment.label === "crash"
+      && JSON.stringify(event.partialResult).includes("effect-written")) return "interrupted";
+    if (event.type === "tool_execution_end") tools.push(event);
+    if (event.assistantMessageEvent?.type === "text_delta") deltas.push(event.assistantMessageEvent.delta);
+    if (event.type === "message_end" && event.message.stopReason === "error") {
+      throw new Error(event.message.errorMessage);
+    }
+    if (event.method === "notify" && event.message.startsWith("cpu:")) cpuMs = Number(event.message.slice(4));
+    if (event.type === "agent_settled") {
+      return { tools, deltas, cpuMs, elapsedMs: Math.round(performance.now() - start) };
+    }
+  }
+}
+
+export async function runCheckpoint(dir, id) {
+  for await (const { event } of rpc("bolt", { label: "checkpoint", dir, id })) {
+    if (event.method === "notify") {
+      if (event.notifyType === "error") throw new Error(event.message);
+      return JSON.parse(event.message);
+    }
+  }
+}
+
+export async function runBridge(dir, apply, interrupt = false) {
+  let receipt;
+  for await (const { event, send } of rpc("bolt", { label: "bridge", dir })) {
+    if (event.id === "lab") send({ type: "prompt", message: "bridge" });
+    if (event.method === "confirm" && event.title === "lab_effect") {
+      const { call, taskId } = JSON.parse(event.message);
+      const decision = apply(call, taskId);
+      if (interrupt || decision === "denied") return { decision, taskId };
+      receipt = { decision, taskId };
+      send({ type: "extension_ui_response", id: event.id, confirmed: true });
+    }
+    if (event.type === "tool_execution_end") {
+      if (event.isError) throw new Error(JSON.stringify(event.result));
+      return { ...receipt, result: event.result.content[0].text };
+    }
+  }
+}

@@ -4,8 +4,10 @@
 
 Infra de agentes para o **Exodus** com 2 workers, 1 reviewer e 1 PM/Brainstormer,
 harness Pi-Bolt, orquestrador MCP generico (registrando apenas `exodus`),
-validacao deterministica, model-proxy, OpenBot como unica interface de conversa
-e aprovacao, e continuidade duravel para tickets longos.
+validacao deterministica, model-proxy e continuidade duravel para tickets longos.
+O cliente web proprio (nome interno `openbot`) evolui para Exodus Workspace,
+sem dependencia do app Android de terceiros. As fases R–AO descrevem a evolucao
+planejada; a fase Q documenta o runtime entregue.
 
 ## Repositorios
 
@@ -352,3 +354,145 @@ do proxy e OpenBot passaram no Compose.
 Para localizar a consolidacao: `git log -1 --fixed-strings --grep='(phase-q)'`.
 Em caso de rollback, reconstruir a imagem do commit anterior a troca do
 servico e parar a imagem atual antes de reutilizar os volumes.
+
+## Exodus Workspace — fases R a AO (2026-12-20)
+
+### Requisitos permanentes
+
+- **Partes críticas sempre em Rust.** O orquestrador, os supervisores e os
+  serviços Rust controlam autenticação, segredos, permissões, sandbox, execução
+  de processos, leases, persistência das decisões, recuperação de efeitos
+  externos, orçamento, instalação de pacotes, validação, aprovações e merges.
+  Também cabe ao Rust validar arquivos, chamadas de ferramentas e operações de
+  voz. O navegador e o processo Pi isolado podem solicitar ações; o Rust
+  autoriza e aplica os limites, inclusive para chamadas indiretas via Code Mode.
+- Pi-Bolt é o alvo para execução dos agentes. Durable mantém a continuidade.
+  Um único executor por tentativa. Manter o caminho validado na fase Q até
+  provar recuperação, compatibilidade e isolamento no candidato. Preservar
+  contexto novo por papel/tarefa/tentativa e reabrir só a mesma tentativa.
+- Operação local por padrão. **Sem virtualização aninhada** em desenvolvimento,
+  CI ou VPS. Execução remota opcional, sem exigir KVM, Docker Desktop ou VMM.
+  A plataforma deve funcionar com o navegador fechado.
+- Registrar evidências, limitações e revisão independente antes de cada
+  commit/publicação. Concluir uma fase só após validar os critérios abaixo.
+
+### Runtime e ferramentas
+
+- [ ] **R.1 — Laboratório Pi.** [Ensaios e resultados](../e2e/pi-lab/README.md).
+  Comparar Pi, Bolt RPC e integração Durable, incluindo Chord e referências do
+  P4. Avaliar extensão, processo separado e build AOT personalizado. Medir
+  inicialização, RSS, CPU, streaming, ferramentas, duas sessões e recuperação
+  após SIGKILL com provedor local simulado. Documentar a escolha e o rollback.
+- [ ] **R.2 — Sandboxes.** Comparar o isolamento Linux atual (runc, seccomp,
+  namespaces, cgroups e Bubblewrap da CI) com alternativas em espaço de usuário
+  como gVisor/runsc em modo systrap. Descartar opções que exigem VM aninhada.
+  Verificar limites de rede, arquivos, segredos, processos e memória; medir
+  impacto em AOT, compilação, MariaDB, Xvfb e execução de dois workers.
+  [Inventário inicial e cenários](sandbox-r2.md).
+- [ ] **S — Pi-Bolt.** Supervisor Rust, protocolo limitado, cancelamento,
+  seleção por papel e retorno ao runner Q entre tentativas. Validar falha de
+  inicialização, perda de lease e encerramento de toda a árvore de processos.
+- [ ] **T — Durable.** Checkpoints, sinais, espera por CI ou resposta humana
+  com prazo, retomada e reconciliação. Repetir só operações seguras; provar
+  que falhas e reinícios não duplicam PR, cobrança local ou comando destrutivo.
+- [ ] **U — Paridade Pi.** Testar execução de read, write, edit, bash, grep,
+  find, ls, codemode, tool_search, recursos e ferramentas MCP. Documentar
+  PowerShell em Windows. Incluir comandos, hooks, contexto, sessões, modelos,
+  níveis de raciocínio e inventário por versão, plataforma e papel.
+- [ ] **V — Subtarefas.** Grafo ao vivo, filhos supervisionados, cotas herdadas,
+  cancelamento e retomada. Manter dois workers isolados e reviewer independente.
+- [ ] **W — Extensibilidade.** Perfis, skills, templates, temas e plugins com
+  versões fixadas, permissões mínimas e instalação isolada após revisão.
+- [ ] **X — Catálogo Pi e Bolt.** Indexar todo o catálogo público, pacotes
+  OpenSec, npm e fontes Git autorizadas. Separar descoberta, compatibilidade
+  (RPC/web, Durable, JIT/AOT), aprovação, ativação por papel e reversão.
+- [ ] **Y — Ferramentas especializadas.** Pesquisa e leitura web, PDFs,
+  navegador e LSP. Validar fontes, limites de saída e proteção de credenciais.
+
+### Site e comunicação
+
+- [ ] **Z — Web/PWA própria.** Instalar e aplicar a skill `modern-web-guidance`
+  antes do frontend. Testar HTTPS local, autenticação, reconexão, teclado,
+  acessibilidade WCAG 2.2 AA e layouts para celular, tablet e computador.
+- [ ] **AA.1 — Conversas.** Streaming, anexos, histórico paginado, árvore de
+  sessões, compactação, direcionamento durante execução e fila de mensagens.
+- [ ] **AA.2 — STT.** Botão de microfone, permissão explícita, tocar ou
+  segurar, indicador de gravação, silêncio, cancelamento e edição antes de
+  enviar. Descartar áudio por padrão. Manter texto disponível sem permissão.
+- [ ] **AA.3 — TTS do PM/Brainstormer.** Ouvir resposta ou resumo, escolher
+  voz e velocidade, pausar e interromper. Omitir código e logs longos da fala.
+- [ ] **AA.4 — Conversa fluida.** Alternância de turnos, interrupção da fala
+  pelo usuário, controle de eco e retorno ao texto em falha ou desconexão.
+  Exigir confirmação visual autenticada para decisões críticas.
+- [ ] **AB — Acompanhamento.** Eventos, ferramentas, subtarefas, diffs e
+  terminal controlado. Reconectar sem perder progresso nem revelar segredos.
+- [ ] **AC — Gestão.** Tickets, planos, decisões, revisão e fila de merges
+  vinculada ao SHA e diff aprovados.
+- [ ] **AD — Importação pelo site.** Quarentena, ClamAV, limites de extração,
+  anexos por conversa/ticket e bloqueio se a verificação falhar.
+- [ ] **AE — Marketplace visual.** Pesquisa, filtros, perfis, instalação,
+  atualizações, diagnóstico de compatibilidade e rollback.
+
+#### Seleção de voz nas fases AA.2–AA.4
+
+Reavaliar as tecnologias disponíveis no início dessas fases. Priorizar
+execução local gratuita em CPU com licença MIT. Registrar separadamente
+licença, versão e origem do motor, pesos, vozes e dependências; exigir aprovação
+para exceções. Nenhuma API paga obrigatória nem envio externo por padrão.
+Comparar com os mesmos áudios PT-BR autorizados (fala natural, ruído, pausas,
+nomes de arquivos, OTClient, TFS, Lua e Rust). Medir erros de palavras e termos
+técnicos, naturalidade avaliada pelo usuário, cortes indevidos, memória,
+CPU, tamanho, tempo até primeira transcrição e primeiro áudio, latência de
+troca de turno e interrupção (mediana e p95). Medir também com dois workers
+ativos. Documentar a escolha por hardware e o modo de descarregar modelos.
+
+### Administração e entrega
+
+- [ ] **AF — Provedores.** URL e chave no painel; validar destino, autenticação,
+  listar modelos, testar e ativar sem expor chaves aos agentes. Exibir a cadeia
+  de alternativas por perfil de IA e alertar se faltar uma segunda opção
+  compatível e autorizada pelo orçamento. Testar indisponibilidade antes da
+  seleção e falha durante a chamada separadamente. O Validator determinístico
+  independe dos modelos.
+- [ ] **AG — Preços.** Identificar modelo-base e capacidades, registrar fonte
+  oficial, data e confiança. Separar referência, tarifa contratada, custo
+  estimado e preço desconhecido.
+- [ ] **AG.1 — Fallback global em Rust.** Depois dos destinos do perfil e
+  dos perfis alternativos, procurar em todo o catálogo autorizado para o
+  papel. Aplicar permissões, privacidade, protocolo, ferramentas, modalidade,
+  contexto restante e teto de custo antes de ordenar por qualidade medida,
+  saúde, latência, preço e capacidade disponível. Desempate determinístico.
+  Cobrir PM/Brainstormer, workers, reviewer e chamadas opcionais de IA do
+  validator; manter os testes determinísticos independentes de inferência.
+  Limitar tentativas e duração, deduplicar destinos entre perfis e registrar
+  a causa e o custo por tentativa sem conteúdo privado. Respeitar overrides
+  restritivos e orçamento inclusive no último nível.
+- [ ] **AG.2 — Saúde e retomada em Rust.** Circuit breaker por destino e
+  provedor, com espera limitada, `Retry-After` e sondagem controlada antes
+  da readmissão. Distinguir falha transitória de configuração inválida e
+  erro do pedido. Sem opção elegível, persistir a espera, liberar recursos,
+  notificar o operador e revalidar lease e orçamento ao retomar. Testar
+  indisponibilidade total e recuperação, concorrência e reinício. Não repetir
+  automaticamente efeitos ambíguos nem concatenar streams de modelos distintos;
+  exigir reconciliação após saída parcial ou possível cobrança.
+- [ ] **AH — Avaliações.** Comparar qualidade, custo e tempo nas mesmas tarefas
+  do Exodus; alterações de roteamento dependem de decisão do operador.
+- [ ] **AI — Visual.** Comparar screenshots, resultados e artefatos do Validator.
+- [ ] **AJ — Observabilidade.** Correlacionar ticket, tentativa, modelo,
+  ferramentas e consumo sem contabilizar duas vezes.
+- [ ] **AK — Versões.** Monitorar Pi-Bolt, versão-base Pi, Durable e extensões.
+- [ ] **AL — Atualizações.** Verificar assinatura, testar imagem candidata e
+  rollback, preservar tarefas ativas e solicitar aprovação antes da troca.
+- [ ] **AM — Desempenho.** Comparar CPU, RSS, armazenamento, tokens e concorrência.
+- [ ] **AN — E2E real.** Exodus, GitHub, provedores autorizados, dispositivos
+  móveis e voz, incluindo desconexão e recuperação.
+- [ ] **AO — VPS opcional.** Validar migração, HTTPS, backups, restauração e
+  acesso remoto mantendo a implantação local independente.
+
+### Registro de execução R–AO
+
+| Etapa | Evidência local de 2026-12-20 | Estado |
+|---|---|---|
+| R.1 | 8 testes de laboratório, incluindo duas sessões por runtime, Code Mode, sinais, SIGKILL e recibo Rust. Candidato: extensão no Bolt oficial. | Aguardando revisão independente |
+| R.2 | Inventário Docker/Compose e ensaio Bubblewrap sem KVM. | Em avaliação |
+| Roteamento (base da fase C) | Teste Rust de indisponibilidade por papel; 7 testes da fase C e 26 do proxy passaram. A seleção global AG.1 e o circuito AG.2 seguem pendentes. | Aguardando revisão independente |
