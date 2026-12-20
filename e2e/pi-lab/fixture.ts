@@ -1,9 +1,13 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { Type } from "@earendil-works/pi-ai";
 
 // Each bwrap instance has its own loopback and /tmp. No credentials or remote models.
 export default async function fixture(pi) {
+  if (existsSync("/mcp.mjs")) {
+    pi.registerMcpServer("lab", { command: "/usr/bin/node", args: ["/mcp.mjs"], exposure: "direct" });
+  }
   pi.registerTool({
     name: "lab_diagnostic", label: "Diagnostic", description: "Local diagnostic",
     parameters: Type.Object({}), exposure: "deferred",
@@ -17,9 +21,13 @@ export default async function fixture(pi) {
     const { messages, tools } = JSON.parse(body);
     const prompt = messages.find(m => m.role === "user")?.content;
     const label = typeof prompt === "string" ? prompt : prompt?.[0]?.text;
-    if (!["alpha", "beta", "crash", "bridge"].includes(label)) return res.writeHead(400).end();
+    if (!["alpha", "beta", "crash", "bridge", "mcp"].includes(label)) return res.writeHead(400).end();
     const path = "sample.txt";
-    const calls = label === "bridge" ? [["lab_effect", {}]] : label === "crash"
+    const calls = label === "mcp" ? [
+      ["mcp__lab__echo", {}],
+      ["list_mcp_resources", { server: "lab" }],
+      ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
+    ] : label === "bridge" ? [["lab_effect", {}]] : label === "crash"
       ? [["bash", { command: "printf once >> /trial/effect && echo effect-written && sleep 60" }]]
       : [
           ["write", { path, content: "initial\n" }],

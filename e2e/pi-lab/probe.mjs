@@ -13,7 +13,9 @@ function launch(runtime, experiment) {
   const command = bolt ? ["/runtime/pi"] : ["node", "/node_modules/.bin/pi"];
   const durable = experiment?.label === "checkpoint";
   const bridge = experiment?.label === "bridge";
-  const extension = durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
+  const mcp = experiment?.label === "mcp";
+  const extension = experiment?.label === "parity" ? "./parity.ts"
+    : durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
   const mounts = { runtime: realpathSync(dir), trial: experiment?.dir && realpathSync(experiment.dir) };
   const { file, args, state, cleanup } = sandboxCommand();
   args.push(
@@ -24,11 +26,13 @@ function launch(runtime, experiment) {
     ...(bridge ? ["--ro-bind", fileURLToPath(new URL("./bridge.ts", import.meta.url)), "/bridge.ts"] : []),
     ...(mounts.trial ? ["--bind", mounts.trial, "/trial"] : []),
     ...(durable && experiment.id !== undefined ? ["--setenv", "TASK_ID", JSON.stringify(experiment.id)] : []),
-    ...command, "--mode", "rpc", "--offline", "--no-mcp",
+    ...(mcp ? ["--ro-bind", fileURLToPath(new URL("./mcp.mjs", import.meta.url)), "/mcp.mjs"] : []),
+    ...command, "--mode", "rpc", "--offline", ...(mcp ? [] : ["--no-mcp"]),
     ...(experiment?.dir && !durable && !bridge ? ["--session", "/trial/session.jsonl"] : ["--no-session"]),
     ...(experiment && !durable ? ["--model", "fixture/local"] : []),
     "--no-context-files", "--no-skills", "--no-extensions",
     "-e", "builtin:codemode", "-e", "builtin:tool-search", "-e", "/lab.ts",
+    ...(mcp ? ["-e", "builtin:mcp"] : []),
     ...(bridge ? ["-e", "/bridge.ts"] : []),
     "--tools", experiment ? "+grep,+find,+ls,+codemode,+tool_search"
       : "read,write,edit,bash,grep,find,ls,codemode,tool_search",
@@ -73,6 +77,35 @@ async function* rpc(runtime, experiment) {
     } finally {
       try { await closed; } finally { clearTimeout(force); cleanup(); }
     }
+  }
+}
+
+export async function runParity(runtime) {
+  const data = { starts: 0 };
+  const steps = [
+    { id: "lab", type: "get_state" },
+    { id: "commands", type: "get_commands" },
+    { id: "invoke", type: "prompt", message: "/lab-id probe" },
+    { id: "level", type: "set_thinking_level", level: "high" },
+    { id: "configured", type: "get_state" },
+    { id: "reset", type: "new_session" },
+    { id: "fresh", type: "get_state" },
+  ];
+  for await (const { event, send } of rpc(runtime, { label: "parity" })) {
+    if (event.method === "notify") {
+      if (event.message === "started") data.starts++;
+      else data.notice = event.message;
+    }
+    if (event.type !== "response") continue;
+    const expected = steps.shift();
+    if (event.id !== expected.id || event.command !== expected.type || !event.success) {
+      throw new Error(`unexpected response for ${expected.id}`);
+    }
+    if (event.id === "lab") data.initial = event.data;
+    if (event.id === "commands") data.commands = event.data.commands;
+    if (event.id === "configured") data.configured = event.data;
+    if (event.id === "fresh") return { ...data, fresh: event.data };
+    send(steps[0]);
   }
 }
 

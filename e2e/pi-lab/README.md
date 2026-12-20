@@ -141,6 +141,32 @@ com GitHub. O arquivo de dono simula a troca sequencial, sem disputa concorrente
 ou expiração real. A confirmação RPC serve apenas como transporte de teste.
 Nenhum diálogo ou identificador vindo do modelo autoriza operações em produção.
 
+## U.1 — comandos, hooks e sessões
+
+`parity.test.mjs` executa um comando de extensão `/lab-id probe` descoberto
+por `get_commands`. Confere a notificação, o modelo simulado selecionado,
+a mudança de raciocínio para `high`, os dois eventos `session_start` e o
+novo identificador após `new_session`. Nenhum prompt deve chegar ao modelo:
+o endpoint de teste é uma porta fechada no loopback isolado.
+
+O segundo cenário habilita o MCP integrado apenas para a sessão de teste.
+O servidor `mcp.mjs` usa stdio com respostas fixas. Cada runtime chama
+`mcp__lab__echo`, lista e lê `fixture://sample`. O teste verifica os três
+resultados e a resposta final. Os demais cenários mantêm `--no-mcp`.
+
+| Plataforma e perfil | Capacidade verificada | Limite |
+|---|---|---|
+| Linux x86-64, Pi 1.10.0 e Bolt 1.5.0 no laboratório | Comandos, hooks, sessões, modelo local, raciocínio, `read`, `write`, `edit`, `bash`, `find`, `ls`, `grep`, `tool_search`, `codemode`, ferramenta e recurso MCP | Extensões fixas, MCP local com dados sintéticos |
+| Linux x86-64, candidato Bolt do worker | `read`, `write`, `edit`, consulta `list_prs` via Rust, exportação e PR local | Sem shell ou Code Mode no perfil candidato |
+| PM e reviewer | Mantêm o fluxo Q e as permissões existentes | Sem habilitação Bolt |
+| Validator | Verificações determinísticas | Sem dependência de modelo |
+
+No Windows nativo, a execução PowerShell ainda precisa de validação própria:
+registrar versões de `pwsh` e do runtime, testar `-NoProfile -NonInteractive`,
+UTF-8, caminhos com espaços, encerramento dos descendentes e códigos de saída
+com `$LASTEXITCODE`. O supervisor atual depende de Linux, `/proc` e grupos
+de processos. Estes ensaios não qualificam Windows nem habilitam PowerShell.
+
 ## Decisão para o próximo protótipo
 
 Priorizar a extensão no Bolt oficial com um único executor por turno. O
