@@ -20,8 +20,18 @@ O teste pressupõe as dependências de `worker` instaladas. Como root o
 supervisor aceita apenas `/opt/pi-bolt/pi`, com o diretório da distribuição
 montado somente para leitura. O Compose continua com Q. Execute o candidato
 apenas em ambiente descartável com repositório e provedor simulados.
-O isolamento de arquivos depende do container; a seleção de ferramentas
-por si só não restringe caminhos ao checkout.
+O isolamento de arquivos depende do container. Além disso, a extensão
+`worker/bolt/worker.js` filtra `read`, `write` e `edit` pelo caminho real do
+checkout: bloqueia caminhos absolutos externos, `..`, `~`, NUL e symlinks
+(inclusive pendentes) que saiam do checkout, e entrega à ferramenta o caminho
+canônico já validado. O filtro falha fechado e é coberto por teste unitário e
+E2E com o Bolt real; o container segue como segunda camada, especialmente
+contra o que não passe por essas ferramentas. Não há na imagem do worker outro
+processo com escrita no checkout durante o Bolt (o supervisor só faz prepare
+antes e bundle depois), e escrever/editar é sequencial no Bolt; o modelo não
+cria symlinks. Por isso a validação estática cobre o modelo de ameaças atual,
+mas confinamento por SO fica para quando houver escritor concorrente no mesmo
+checkout.
 
 O helper Git prepara o checkout antes do RPC. O Bolt recebe um HOME novo,
 sem token MCP. O helper grava nesse HOME um `.gitconfig` protegido (0600) com

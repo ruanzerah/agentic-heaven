@@ -1,4 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
+import { resolveConfinedPath } from "./paths.js";
+
+const FILE_TOOLS = new Set(["read", "write", "edit"]);
 
 // No MCP credentials or second agent loop. Delivery happens after Bolt exits.
 export default function worker(pi) {
@@ -8,6 +11,29 @@ export default function worker(pi) {
     models: [{ id: alias, name: alias, reasoning: true, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow, maxTokens }],
+  });
+  // A selecao de ferramentas nao confina caminhos: sem este filtro, read/
+  // write/edit aceitam caminhos absolutos, `..` e symlinks fora do checkout.
+  // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
+  // da execucao (fail-safe: erro no filtro tambem bloqueia).
+  pi.on("tool_call", async (event, ctx) => {
+    if (!FILE_TOOLS.has(event.toolName)) return undefined;
+    const target = event.input?.path;
+    try {
+      const resolved = resolveConfinedPath(ctx.cwd, target);
+      if (resolved && event.input && typeof event.input === "object") {
+        // A ferramenta abre exatamente o caminho canonico validado, sem
+        // reatravessar os symlinks/.. que o modelo enviou.
+        event.input.path = resolved;
+        return undefined;
+      }
+    } catch {
+      // Cai no bloqueio abaixo.
+    }
+    return {
+      block: true,
+      reason: `caminho fora do checkout do job: ${String(target).slice(0, 200)}`,
+    };
   });
   pi.registerTool({
     name: "list_prs", label: "List PRs", description: "Lista PRs abertas do projeto.",

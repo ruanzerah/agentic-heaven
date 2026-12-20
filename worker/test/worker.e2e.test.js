@@ -100,6 +100,30 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
       assert.equal(ctx.model.requests.length, 0);
     } finally { await ctx.cleanup(); }
   });
+  test("Bolt: heartbeat renova o lease sem campo lease", async () => {
+    const ctx = await setup();
+    try {
+      const exe = path.join(ctx.tmp, "fake-pi");
+      fs.writeFileSync(exe, `#!/bin/sh
+read -r init
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"messageCount":0}}'
+read -r task
+echo '{"type":"response","command":"prompt","id":"task","success":true}'
+sleep 1
+`, { mode: 0o700 });
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: exe, WORKER_RENEW_INTERVAL_MS: "50" });
+      await waitFor(() => ctx.mcp.calls("renew_lease").length >= 3);
+      const renewals = ctx.mcp.calls("renew_lease");
+      assert.ok(renewals.some(c => c.error === null));
+      for (const call of renewals) {
+        assert.equal(typeof call.args.ticket_id, "string");
+        assert.equal(call.args.lease_seconds, Number(ctx.env.WORKER_LEASE_SECONDS));
+        assert.equal("lease" in call.args, false);
+      }
+      await worker.exited;
+    } finally { await ctx.cleanup(); }
+  });
   test("Bolt: perda de lease elimina inclusive neto em outra sessao", async () => {
     const ctx = await setup();
     try {
@@ -153,6 +177,37 @@ wait
         ["edit", "list_prs", "read", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt: bloqueia caminhos e symlinks fora do checkout", async () => {
+    const ctx = await setup({ handler(body) {
+      const count = body.messages.filter(m => m.role === "tool").length;
+      if (!count) {
+        const checkout = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+        fs.writeFileSync(path.join(ctx.tmp, "secret.txt"), "SEGREDO-EXTERNO");
+        fs.symlinkSync(path.join(ctx.tmp, "secret.txt"), path.join(checkout, "escape"));
+        fs.symlinkSync(ctx.tmp, path.join(checkout, "escape-dir"));
+        return { toolCalls: [
+          { name: "read", arguments: { path: "escape" } },
+          { name: "read", arguments: { path: "../../../../secret.txt" } },
+          { name: "write", arguments: { path: "escape-dir/escape-out.txt", content: "fora" } },
+          { name: "write", arguments: { path: "allowed.txt", content: "ok" } },
+        ] };
+      }
+      return { text: "feito" };
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.equal(ctx.mcp.state.prs.length, 1, worker.stderr);
+      const results = toolResultContents(ctx.model.requests[1].body).join(" ");
+      assert.doesNotMatch(results, /SEGREDO-EXTERNO/);
+      assert.match(results, /fora do checkout/);
+      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/allowed.txt"), "utf8"), "ok");
+      assert.equal(fs.existsSync(path.join(ctx.tmp, "escape-out.txt")), false);
+      assert.equal(fs.readFileSync(path.join(ctx.tmp, "secret.txt"), "utf8"), "SEGREDO-EXTERNO");
     } finally { await ctx.cleanup(); }
   });
 }
