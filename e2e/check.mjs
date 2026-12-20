@@ -100,4 +100,16 @@ if (step === "start") {
     assert.ok(diff.includes(`+:9${pr.author_agent_id.at(-1)}`), diff);
   }
   console.log("PHASE_H_TWO_OK");
+} else if (step === "bolt-start") {
+  await ticket("Bolt RPC");
+} else if (step === "bolt-check") {
+  const tickets = await call("get_tickets");
+  const target = tickets.find(t => t.title === "Bolt RPC");
+  assert.equal(target.attempts, 1);
+  const prs = (await call("list_prs", { status: "open" })).filter(p => p.ticket_id === target.ticket_id);
+  assert.equal(prs.length, 1);
+  assert.equal(prs[0].author_agent_id, "worker-1");
+  const { diff } = await call("get_pr_diff", { pr_id: prs[0].pr_id });
+  assert.match(diff, /^\+BOLT_RPC_OK$/m);
+  console.log("PHASE_S_BOLT_OK");
 } else throw Error("etapa desconhecida");

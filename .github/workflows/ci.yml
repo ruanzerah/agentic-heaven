@@ -48,10 +48,14 @@ jobs:
         run: |
           sudo journalctl -k --no-pager | grep 'apparmor="DENIED"' | grep 'profile="exodus-e2e-bwrap"' \
             | grep -oE '(operation|info|flags|fstype|comm)="[a-zA-Z0-9 ,_-]+"' | tail -20 || true
-      - name: One worker through merge, then two isolated workers
+      - name: Q through merge, two isolated workers, then pinned Bolt RPC
         env:
           E2E_APPARMOR: "1"
-        run: bash e2e/run.sh
+        run: |
+          export BOLT_ARCHIVE="$RUNNER_TEMP/bolt.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 -o "$BOLT_ARCHIVE" \
+            https://github.com/opensec-git/Pi-Bolt/releases/download/bolt-v1.5.0/pi-bolt-linux-x64.tar.xz
+          bash e2e/run.sh
       - name: Verify worker image built by Compose
         run: |
           docker run --rm --network none --entrypoint /bin/sh exodus-infra/worker:local -ec '

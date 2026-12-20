@@ -32,15 +32,19 @@ http.createServer(async (req, res) => {
   if (req.url !== "/v1/chat/completions") return res.writeHead(404).end();
   let raw = "";
   for await (const chunk of req) raw += chunk;
-  const { messages, stream, model } = JSON.parse(raw);
+  const { messages, stream, model, tools } = JSON.parse(raw);
   if (!stream) {
     const content = JSON.stringify(model === "planner"
       ? {reply: "PM_OK", actions: []}
       : { decision: "approve", summary: "ok", comments: [] });
     return res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
   }
+  const bolt = messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("Bolt RPC"));
+  if (bolt && tools?.map(t => t.function.name).sort().join() !== "edit,list_prs,read,write") {
+    return res.writeHead(400).end("unexpected Bolt tool profile");
+  }
   const result = messages.find(m => m.role === "tool");
-  if (result && !JSON.stringify(result).includes("CHECK_OK")) {
+  if (result && !bolt && !JSON.stringify(result).includes("CHECK_OK")) {
     console.error(result.content);
     return res.writeHead(400).end("worker check failed");
   }
@@ -52,6 +56,8 @@ http.createServer(async (req, res) => {
   }
   send({ role: "assistant" });
   if (result) send({ content: "Verificado." });
+  else if (bolt) send({ tool_calls: [{ index: 0, id: "call_1", type: "function",
+    function: { name: "write", arguments: JSON.stringify({path:"bolt.txt", content:"BOLT_RPC_OK\n"}) } }] });
   else send({ tool_calls: [{ index: 0, id: "call_1", type: "function",
     function: { name: "bash", arguments: JSON.stringify({ command }) } }] });
   send({}, result ? "stop" : "tool_calls");

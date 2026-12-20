@@ -17,7 +17,9 @@ cleanup() {
   if (( $? != 0 )); then dc logs model-proxy orchestrator >&2 || true; fi
   dc --profile second down -t 1 -v --remove-orphans
   cg rmdir "/ci/$project"
+  if [[ -n ${bolt_tmp:-} ]]; then rm -rf -- "$bolt_tmp"; fi
 }
+bolt_tmp=
 dc build orchestrator worker-1 reviewer validator pm openbot model-proxy
 cg mkdir "/ci/$project"
 trap cleanup EXIT
@@ -70,3 +72,13 @@ second=$!
 wait "$first"
 wait "$second"
 check pair
+if [[ -n ${BOLT_ARCHIVE:-} ]]; then
+  bolt_tmp=$(mktemp -d)
+  cp -- "$BOLT_ARCHIVE" "$bolt_tmp/bolt.tar.xz"
+  echo "2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
+  tar --no-same-owner -xf "$bolt_tmp/bolt.tar.xz" -C "$bolt_tmp"
+  check bolt-start
+  dc run --rm -T --no-deps -e WORKER_ONCE=1 -e WORKER_EXECUTOR=bolt \
+    -v "$bolt_tmp/pi-bolt-linux-x64:/opt/pi-bolt:ro" worker-1
+  check bolt-check
+fi
