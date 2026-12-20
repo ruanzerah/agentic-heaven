@@ -24,7 +24,12 @@ O isolamento de arquivos depende do container; a seleção de ferramentas
 por si só não restringe caminhos ao checkout.
 
 O helper Git prepara o checkout antes do RPC. O Bolt recebe um HOME novo,
-sem token MCP. A extensão expõe `list_prs` pelo supervisor. O perfil inclui
+sem token MCP. O helper grava nesse HOME um `.gitconfig` protegido (0600) com
+`safe.directory` apontando apenas para o repositório fonte do job e
+`core.sharedRepository = group`: o repositório fonte pertence ao orquestrador
+(outro UID) e o `git-upload-pack` do clone local só aceita `safe.directory`
+vindo de configuração protegida, não de `GIT_CONFIG_*`. Sem isso o Compose
+falha com "detected dubious ownership". A extensão expõe `list_prs` pelo supervisor. O perfil inclui
 `read`, `write` e `edit`. A entrega automática usa o bundle depois de encerrar
 o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
 agente. O supervisor usa grupos de processos e subreaper Linux para limpar
