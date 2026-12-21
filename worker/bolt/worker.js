@@ -19,7 +19,7 @@ export default function worker(pi) {
   // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
   // da execucao (fail-safe: erro no filtro tambem bloqueia).
   pi.on("tool_call", async (event, ctx) => {
-    if (submitted && ["write", "edit"].includes(event.toolName)) {
+    if (submitted && ["write", "edit", "bash"].includes(event.toolName)) {
       return { block: true, reason: "checkout fechado para entrega da PR" };
     }
     const search = SEARCH_TOOLS.has(event.toolName);

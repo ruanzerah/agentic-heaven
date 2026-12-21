@@ -110,11 +110,12 @@ impl Worker {
         let mut process = child("WORKER", "/usr/bin/env")
             .arg("-C").arg(cwd).arg("--").arg(&exe)
             .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
+            .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
             .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--mode","rpc","--offline","--no-session","--no-mcp","--no-context-files",
                 "--no-skills","--no-extensions","-e"]).arg(extension)
-            .args(["--tools","read,write,edit,list_prs,post_chat,open_pr,ls,find,grep","--model",&format!("exodus/{alias}"),
+            .args(["--tools","read,write,edit,bash,list_prs,post_chat,open_pr,ls,find,grep","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
