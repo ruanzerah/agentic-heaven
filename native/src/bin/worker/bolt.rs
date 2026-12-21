@@ -113,7 +113,7 @@ impl Worker {
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
             .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
-            .args(["--approve","--mode","rpc","--offline","--no-session",
+            .args(["--approve","--mode","rpc","--offline","--session-dir",&format!("{home}/sessions"),
                 "--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e","builtin:mcp","-e"]).arg(extension)
             .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;

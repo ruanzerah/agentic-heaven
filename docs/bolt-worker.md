@@ -43,6 +43,13 @@ fonte do job (inclusive quando o Compose o monta em outro caminho, como
 `safe.directory` vindo de configuração protegida, não de `GIT_CONFIG_*`. Sem
 esses dois caminhos o Compose falha com "detected dubious ownership".
 O supervisor entra no checkout com `env -C` após o `setpriv`.
+Cada tentativa começa uma sessão vazia. `--session-dir` fixa o histórico
+JSONL em `$HOME/sessions` no HOME exclusivo da tentativa, fora do checkout,
+mesmo se `.pi/settings.json` indicar outro diretório. O histórico pode conter
+dados do ticket, código e saídas de ferramentas. Permanece no volume até
+limpeza pelo operador e é acessível a processos com o mesmo UID do agente.
+Serve para diagnóstico; o supervisor não o usa como recibo de entrega nem
+reabre a conversa automaticamente após falha.
 A extensão oferece `list_prs` e `post_chat` pelo supervisor. Para o chat,
 o Rust fixa remetente e projeto, renova o lease e identifica cada envio
 pelo run e número sequencial. O orquestrador confere `expected_run_id` e

@@ -235,6 +235,44 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: histórico por tentativa fora do checkout mesmo com sessionDir do projeto", async () => {
+    const ctx = await setup({
+      tickets: [makeTicket(), makeTicket({ ticket_id: "T-2" })],
+      handler: body => messagesHaveToolResult(body) ? { text: "entregue" }
+        : { toolCalls: [{ name: "write", arguments: { path: "resultado", content: "ok" } }] },
+    });
+    try {
+      fs.mkdirSync(path.join(ctx.sourceRepo, ".pi"));
+      fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/settings.json"), '{"sessionDir":"historico"}');
+      git(["add", ".pi"], { cwd: ctx.sourceRepo });
+      git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+        "commit", "-m", "sessionDir"], { cwd: ctx.sourceRepo });
+      const ids = new Set();
+      const agent = path.join(ctx.dataDir, "agent");
+      for (const ticket of ["T-1", "T-2"]) {
+        const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+          WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        const files = fs.readdirSync(agent, { recursive: true })
+          .filter(f => /^bolt-[^/]+\/sessions\/.*\.jsonl$/.test(f));
+        assert.equal(files.length, ids.size + 1);
+        const sessions = files.map(f => fs.readFileSync(path.join(agent, f), "utf8")
+          .trim().split("\n").map(line => JSON.parse(line)));
+        const entries = sessions.find(s => !ids.has(s[0].id));
+        assert.equal(entries[0].type, "session");
+        assert.ok(entries[0].id);
+        ids.add(entries[0].id);
+        const messages = entries.filter(e => e.type === "message").map(e => e.message);
+        assert.deepEqual(messages.map(m => m.role), ["system", "user", "assistant", "toolResult", "assistant"]);
+        assert.ok(JSON.stringify(messages[1]).includes(ticket));
+        assert.equal(messages[3].toolName, "write");
+        assert.match(JSON.stringify(messages.at(-1)), /entregue/);
+        assert.doesNotMatch(JSON.stringify(entries), /wrk_test/);
+        assert.equal(fs.existsSync(path.join(entries[0].cwd, "historico")), false);
+      }
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt RPC: consulta Rust, edita e entrega uma PR", async () => {
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
