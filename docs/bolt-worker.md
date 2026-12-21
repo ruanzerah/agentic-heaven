@@ -66,8 +66,11 @@ inicialização da tentativa; um servidor MCP já em execução não é congelad
 pelo `open_pr` (o bloqueio de escrita do hook vale para as ferramentas do
 agente), portanto o repositório precisa ser confiável. `.pi/SYSTEM.md` e
 `.pi/APPEND_SYSTEM.md` do projeto são neutralizados no hook, e `.pi/settings.json`
-fica restrito ao container e ao estado validado pelo supervisor (modelo e
-perfil de ferramentas). O Code Mode recebe `// @options: {"timeout_ms":
+vale no container. Antes do primeiro prompt o Rust exige que `get_state`
+confirme o provedor `exodus`, o alias, o nível de raciocínio do claim e
+zero mensagens. Uma divergência encerra a tentativa como falha de inicialização.
+Os testes com Bolt verificam `reasoning_effort` no proxy para `low`, `medium`
+e `high`. O Code Mode recebe `// @options: {"timeout_ms":
 60000}` forçado (preservando `max_output_tokens`); o Q usa 64 MiB de memória
 no sandbox, o built-in do Bolt usa 256 MiB — divergência de limite registrada.
 A imagem traz
