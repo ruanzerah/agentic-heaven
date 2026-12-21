@@ -130,7 +130,7 @@ services:
       MARIADB_RANDOM_ROOT_PASSWORD: "1"
       MARIADB_DATABASE: exodus
       MARIADB_USER: exodus
-      MARIADB_PASSWORD: ${WORKER1_DB_PASSWORD:-dev1}
+      MARIADB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
     volumes: [worker-1-db:/var/lib/mysql]
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
@@ -144,7 +144,7 @@ services:
     networks: [db2]
     environment:
       <<: *db-env
-      MARIADB_PASSWORD: ${WORKER2_DB_PASSWORD:-dev2}
+      MARIADB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
     volumes: [worker-2-db:/var/lib/mysql]
 
   # Token proprio escopado ao projeto (WORKER1_TOKEN,
@@ -190,7 +190,7 @@ services:
       WORKER_DB_PORT: "3306"
       WORKER_DB_NAME: exodus
       WORKER_DB_USER: exodus
-      WORKER_DB_PASSWORD: ${WORKER1_DB_PASSWORD:-dev1}
+      WORKER_DB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
       WORKER_DATA_DIR: /data
       # Opcional: caminho do repo fonte quando o cache do workspace nao existe.
       WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}}
@@ -225,7 +225,7 @@ services:
       WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}}
       DISPLAY: ":92"
       WORKER_DB_HOST: worker-2-db
-      WORKER_DB_PASSWORD: ${WORKER2_DB_PASSWORD:-dev2}
+      WORKER_DB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
     depends_on:
       orchestrator:
         condition: service_healthy
@@ -407,7 +407,7 @@ services:
       OPENBOT_PORT: "8080"
       # Opcional: token de acesso da UI/API (o navegador envia Bearer ou
       # X-OpenBot-Token). Vazio desabilita (use apenas em rede confiavel).
-      OPENBOT_ACCESS_TOKEN: ${OPENBOT_ACCESS_TOKEN:-}
+      OPENBOT_ACCESS_TOKEN: ${OPENBOT_ACCESS_TOKEN:?configure OPENBOT_ACCESS_TOKEN}
       OPENBOT_LOG_LEVEL: ${OPENBOT_LOG_LEVEL:-info}
     depends_on:
       orchestrator:

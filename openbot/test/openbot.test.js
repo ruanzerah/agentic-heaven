@@ -11,6 +11,9 @@ const OWNER_TOKEN = "owner_secret_123";
 const ACCESS_TOKEN = "openbot_access_456";
 
 test("config exige OWNER_TOKEN e valida parametros", () => {
+  const local = { ORCHESTRATOR_MCP_URL: "http://mcp", OWNER_TOKEN: "tok" };
+  assert.equal(loadConfig(local).bind, "127.0.0.1");
+  assert.throws(() => loadConfig({ ...local, OPENBOT_BIND: "0.0.0.0" }), /OPENBOT_ACCESS_TOKEN/);
   assert.throws(
     () => loadConfig({ ORCHESTRATOR_MCP_URL: "http://mcp" }),
     /OWNER_TOKEN e obrigatorio/,
@@ -125,6 +128,7 @@ test("HTTP exige token de acesso do OpenBot quando configurado", async () => {
     const body = await html.text();
     assert.match(body, /Exodus OpenBot/);
     assert.match(body, /OPENBOT_ACCESS_TOKEN/);
+    assert.doesNotMatch(body, /(?:localStorage|sessionStorage)\.(?:getItem|setItem)/);
   } finally {
     await openbot.close();
     await mcp.close();

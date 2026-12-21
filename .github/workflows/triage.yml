@@ -1,0 +1,71 @@
+name: Triagem de PR
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+concurrency:
+  group: triage-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    if: github.event.repository.visibility == 'public' && github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      # Contexto privilegiado: nunca fazer checkout, baixar artefatos ou executar código da PR.
+      - name: Comentar sobre escopo, riscos e evidências
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+          const url = `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/pulls/${pr.number}`;
+          async function api(path, body) {
+            const res = await fetch(url + path, {
+              redirect: 'error',
+              method: body ? 'POST' : 'GET',
+              headers: { authorization: `Bearer ${process.env.GH_TOKEN}`, 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            if (!res.ok) throw Error(`GitHub HTTP ${res.status}`);
+            return res.json();
+          }
+          const files = [];
+          for (let page = 1; page <= 30; page++) {
+            const batch = await api(`/files?per_page=100&page=${page}`);
+            files.push(...batch);
+            if (batch.length < 100) break;
+          }
+          const current = await api('');
+          if (current.head.sha !== pr.head.sha || current.draft || current.state !== 'open') process.exit(0);
+          const notes = [];
+          const sections = (current.body || '').replace(/<!--[\s\S]*?-->/g, '').split(/^## /m);
+          for (const heading of ['Objetivo', 'Mudanças', 'Segurança', 'Testes', 'Implantação e reversão']) {
+            if (!sections.some(s => s.split('\n')[0].trim() === heading && s.split('\n').slice(1).join('').trim()))
+              notes.push(`Preencha a seção **${heading}**.`);
+          }
+          const paths = files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean));
+          if (files.length !== current.changed_files) notes.push('Inventário parcial: revise o diff completo.');
+          if (paths.some(p => /^(deploy|\.github)\/|Dockerfile|entrypoint/.test(p)))
+            notes.push('Infraestrutura: confira permissões, credenciais, volumes e o isolamento de forks.');
+          if (paths.some(p => /Cargo\.(toml|lock)$|package(-lock)?\.json$/.test(p)))
+            notes.push('Dependências: valide origem, licenças, scripts de instalação e auditorias.');
+          if (paths.some(p => /^(native|orchestrator|worker|openbot|model-proxy)\//.test(p)))
+            notes.push('Verifique autorização entre projetos e o tratamento de dados de agentes e modelos.');
+          if (paths.some(p => /\/src\//.test(p)) && !paths.some(p => /\/tests?\/|\.test\.|^e2e\//.test(p)))
+            notes.push('Sem arquivo de teste separado identificado. Indique cobertura ou justifique.');
+          if (files.some(f => f.status === 'removed')) notes.push('Verifique consumidores dos arquivos removidos.');
+          notes.push('Confira os checks e revise o código no SHA indicado antes de aprovar.');
+          await api('/reviews', {
+            event: 'COMMENT', commit_id: current.head.sha,
+            body: [`**Triagem automática** · ${current.head.sha} · ${current.changed_files} arquivos (+${current.additions}/−${current.deletions})`,
+              'Análise de metadados e caminhos. Aprovação independente pendente.',
+              ...notes.map(n => `- ${n}`)].join('\n'),
+          });
+          JS
