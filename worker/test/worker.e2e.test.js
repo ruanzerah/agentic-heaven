@@ -336,6 +336,22 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: carrega AGENTS.md do checkout no contexto", async () => {
+    const ctx = await setup({ handler() { return { text: "fim" }; } });
+    try {
+      fs.mkdirSync(path.join(ctx.workspaceRoot, "worktrees/exodus"), { recursive: true });
+      fs.writeFileSync(path.join(ctx.workspaceRoot, "AGENTS.md"), "OUTSIDE_CONTEXT");
+      fs.writeFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/AGENTS.md"), "OUTSIDE_CONTEXT");
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      const system = ctx.model.requests[0].body.messages.find(m => m.role === "system");
+      assert.match(JSON.stringify(system?.content), /Instrucoes/);
+      assert.doesNotMatch(JSON.stringify(system?.content), /OUTSIDE_CONTEXT/);
+      assert.doesNotMatch(JSON.stringify(system?.content), /ORCHESTRATOR_TOKEN|wrk_test/);
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt: bash roda no checkout sem token e com git não interativo", async () => {
     const ctx = await setup({ handler(body) {
       if (body.messages.some(m => m.role === "tool")) return { text: "feito" };
