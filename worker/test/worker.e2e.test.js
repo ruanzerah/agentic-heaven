@@ -351,6 +351,11 @@ wait
         ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
         ["tool_search", { query: "deferred echo diagnostic", limit: 1 }],
         ["mcp__deferred__echo", {}],
+        ["write", { path: "antes", content: "ok" }],
+        ["open_pr", {}],
+        ["mcp__lab__echo", {}],
+        ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
+        ["codemode", { code: "return await tools.mcp__deferred__echo({})" }],
       ];
       const next = calls[body.messages.filter(m => m.role === "tool").length];
       return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
@@ -388,6 +393,10 @@ wait
       const outputs = toolResultContents(ctx.model.requests.at(-1).body).join(" ");
       assert.match(outputs, /echo-ok:lab:unset/);
       assert.match(outputs, /echo-ok:deferred:unset/);
+      assert.equal(ctx.mcp.state.prs.length, 1);
+      const results = toolResultContents(ctx.model.requests.at(-1).body);
+      assert.equal(results.length, 10);
+      for (const result of results.slice(-3)) assert.match(result, /checkout fechado/);
       assert.match(outputs, /fixture:\/\/sample/);
       assert.match(outputs, /resource-ok/);
       assert.match(outputs, /Loaded 1 tool[\s\S]*mcp__deferred__echo/);

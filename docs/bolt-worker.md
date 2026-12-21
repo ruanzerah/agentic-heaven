@@ -26,12 +26,9 @@ checkout: bloqueia caminhos absolutos externos, `..`, `~`, NUL e symlinks
 (inclusive pendentes) que saiam do checkout, e entrega à ferramenta o caminho
 canônico já validado. O filtro falha fechado e é coberto por teste unitário e
 E2E com o Bolt real; o container segue como segunda camada, especialmente
-contra o que não passe por essas ferramentas. Não há na imagem do worker outro
-processo independente com escrita no checkout. As edições e `open_pr`
-são sequenciais no Bolt; o modelo não
-cria symlinks. Por isso a validação estática cobre o modelo de ameaças atual,
-mas confinamento por SO fica para quando houver escritor concorrente no mesmo
-checkout.
+contra o que não passe por essas ferramentas. O shell e processos MCP podem
+criar symlinks e escrever em paralelo. A validação de caminhos não garante
+isolamento contra trocas concorrentes entre a validação e a abertura.
 
 O helper Git prepara o checkout antes do RPC. O Bolt recebe um HOME novo,
 sem token MCP. O helper grava nesse HOME um `.gitconfig` protegido (0600) com
@@ -84,7 +81,10 @@ A imagem traz
 roda no checkout com `TERM=dumb`, `GIT_TERMINAL_PROMPT=0` e
 `GIT_CONFIG_NOSYSTEM=1`; o supervisor limpa o ambiente antes, sem token MCP.
 O container delimita o acesso do shell, como no Q.
-`open_pr` encerra as edições da tentativa. Enquanto a ferramenta aguarda,
+Ao iniciar `open_pr`, a extensão passa a aceitar somente `read`, `ls`, `find`,
+`grep`, `list_prs`, `post_chat`, `open_pr` e `codemode` com o mesmo filtro
+nas chamadas aninhadas. Novas chamadas a ferramentas e recursos MCP são
+bloqueadas. O filtro não suspende processos já iniciados. Enquanto a ferramenta aguarda,
 o supervisor confere o lease, prepara a entrega, publica e persiste o ID
 antes de devolvê-lo à conversa. Chamadas seguintes devolvem esse ID;
 o finalizador confere a PR aberta e não recria uma PR já entregue.
