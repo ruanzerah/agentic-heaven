@@ -5,11 +5,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { createSourceRepo, makeTempDir, WORKER_ROOT } from "./helpers.js";
 
-// Regressao do Compose: o repo fonte pertence ao orchestrator (outro uid) e o
-// clone do Bolt precisa de safe.directory em config protegida (global), nao em
-// GIT_CONFIG_*. O git-upload-pack valida o gitdir (repo/.git), entao a lista
-// protegida inclui o repo fonte e o seu .git. Sem isso o git recusa com
-// "detected dubious ownership".
+// Compose mounts the source under another UID. upload-pack checks both paths.
 const foreign = process.env.BOLT_FOREIGN_UID ?? "65534:65534";
 
 function chown(dir) {
@@ -29,12 +25,12 @@ function remove(dir) {
   }
 }
 
-test("bolt/git.js prepara checkout de repo pertencente a outro uid", async t => {
+test("bolt/git.js prepares a checkout from a repository owned by another UID", async t => {
   const tmp = makeTempDir("bolt-git-uid-");
   t.after(() => remove(tmp));
   const source = createSourceRepo(path.join(tmp, "source"));
   if (!chown(source)) {
-    t.skip("sem permissao para simular outro dono do repo fonte");
+    t.skip("cannot change source repository ownership");
     return;
   }
   const home = path.join(tmp, "home");
@@ -65,9 +61,7 @@ test("bolt/git.js prepara checkout de repo pertencente a outro uid", async t => 
   assert.equal(readConfig(["--get", "core.sharedRepository"]).stdout.trim(), "group");
   assert.equal(fs.statSync(gitconfig).mode & 0o777, 0o600);
 
-  // Simula o git do Compose sem GIT_CONFIG_COUNT/KEY/VALUE (e isolado da
-  // config de sistema do host): so a config protegida do HOME pode autorizar
-  // o clone do repo fonte de outro uid.
+  // Verify the clone using only the protected HOME configuration.
   const cloneDest = path.join(tmp, "clone-protected-only");
   const clone = spawnSync(
     "git",
@@ -86,12 +80,12 @@ test("bolt/git.js prepara checkout de repo pertencente a outro uid", async t => 
   assert.equal(fs.existsSync(path.join(cloneDest, ".git")), true);
 });
 
-test("bolt/git.js usa o caminho montado do repo fonte no safe.directory", async t => {
+test("bolt/git.js uses the mounted source path for safe.directory", async t => {
   const tmp = makeTempDir("bolt-git-mount-");
   t.after(() => remove(tmp));
   const source = createSourceRepo(path.join(tmp, "source"));
   if (!chown(source)) {
-    t.skip("sem permissao para simular outro dono do repo fonte");
+    t.skip("cannot change source repository ownership");
     return;
   }
   const home = path.join(tmp, "home");
@@ -101,8 +95,7 @@ test("bolt/git.js usa o caminho montado do repo fonte no safe.directory", async 
   const job = {
     action: "prepare",
     job: { branch: "feat/T-2-attempt-1" },
-    // O control plane registra o caminho do container dele; o worker acessa o
-    // volume montado em sourceRepo.
+    // The source mount differs from the control plane path.
     project: { project_id: "exodus", repo_path: "/data/workspace/repos/exodus" },
     config: {
       workspaceRoot: workspace,

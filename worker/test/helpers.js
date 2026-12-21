@@ -3,6 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 
 export const WORKER_ROOT = path.resolve(import.meta.dirname, "..");
 export const TMP_ROOT = "/tmp/opencode";
@@ -179,6 +180,10 @@ export async function startMcpServer(options = {}) {
     releaseFailWith: null,
     claimFailWith: null,
     renewHook: null,
+    openPrHook: null,
+    releaseHook: null,
+    mutationRequests: new Map(),
+    dropNextReleaseResponse: false,
     claimRequests: new Map(),
     dropNextClaimResponse: false,
   };
@@ -381,6 +386,19 @@ export async function startMcpServer(options = {}) {
     };
   }
 
+  function checkAttempt(args, lease) {
+    const run = state.runs.find(item => item.ticket_id === args.ticket_id &&
+      item.status === "running" && item.attempt === lease?.attempt &&
+      item.durable_task_id === lease.durable_task_id);
+    if (args.expected_attempt !== undefined && args.expected_attempt !== lease?.attempt) {
+      throw new MockToolFailure("checkpoint_mismatch", "attempt mismatch");
+    }
+    if (args.expected_run_id !== undefined && args.expected_run_id !== run?.run_id) {
+      throw new MockToolFailure("lease_expired", "lease run inactive");
+    }
+    return run;
+  }
+
   function renewLease(args) {
     if (opts.workspaceRoot === "throw-transport") {
       // reserved test hook
@@ -403,6 +421,7 @@ export async function startMcpServer(options = {}) {
     if (lease.expires_at <= now) {
       throw new MockToolFailure("lease_expired", "lease expired; claim again");
     }
+    checkAttempt(args, lease);
     const leaseSeconds = Number(args.lease_seconds ?? 300);
     lease.renewed_at = now;
     lease.expires_at = new Date(Date.now() + leaseSeconds * 1000).toISOString();
@@ -420,6 +439,7 @@ export async function startMcpServer(options = {}) {
   }
 
   function releaseLease(args) {
+    state.releaseHook?.(args);
     if (state.releaseFailWith) {
       throw new MockToolFailure(state.releaseFailWith.code, state.releaseFailWith.message);
     }
@@ -428,6 +448,7 @@ export async function startMcpServer(options = {}) {
     if (lease.worker_id !== opts.workerId || lease.agent_id !== opts.agentId) {
       throw new MockToolFailure("forbidden", "lease belongs to another worker/agent");
     }
+    const run = checkAttempt(args, lease);
     const finalStatus = args.final_status ?? "completed";
     const now = isoNow();
     const ticket = state.tickets.get(args.ticket_id);
@@ -458,6 +479,8 @@ export async function startMcpServer(options = {}) {
       project_id: state.projectId,
       ticket_id: args.ticket_id,
       released: true,
+      run_id: run?.run_id,
+      attempt: lease.attempt,
       final_status: finalStatus,
       ticket_status: ticket?.status ?? null,
       runs_updated: updatedRuns,
@@ -465,6 +488,7 @@ export async function startMcpServer(options = {}) {
   }
 
   function openPr(args) {
+    state.openPrHook?.(args);
     if (state.openPrFailWith) {
       throw new MockToolFailure(state.openPrFailWith.code, state.openPrFailWith.message);
     }
@@ -475,6 +499,11 @@ export async function startMcpServer(options = {}) {
         "invalid_state",
         `ticket ${args.ticket_id} cannot open PR in state ${ticket.status}`,
       );
+    }
+    checkAttempt(args, state.leases.get(args.ticket_id));
+    const head = resolveHead(args.branch);
+    if (args.expected_local_head !== undefined && args.expected_local_head !== head) {
+      throw new MockToolFailure("checkpoint_mismatch", "local checkpoint diverged");
     }
     const existing = state.prs.find(
       (pr) =>
@@ -492,7 +521,8 @@ export async function startMcpServer(options = {}) {
       branch: args.branch,
       title: args.title,
       description: args.description,
-      head_sha: resolveHead(args.branch),
+      head_sha: head,
+      author_agent_id: opts.agentId,
       status: "open",
       github_pr_url: null,
       github_pr_number: null,
@@ -506,7 +536,7 @@ export async function startMcpServer(options = {}) {
   }
 
   function listPrs(args) {
-    if (state.listPrsFailWith) throw new MockToolFailure("internal_error", "consulta indisponivel");
+    if (state.listPrsFailWith) throw new MockToolFailure("internal_error", "query unavailable");
     return state.prs
       .filter((pr) => pr.project_id === state.projectId)
       .filter((pr) => !args.status || pr.status === args.status)
@@ -538,6 +568,22 @@ export async function startMcpServer(options = {}) {
   }
 
   function callTool(name, args = {}) {
+    if (!args.request_id || !["release_lease", "post_chat"].includes(name)) {
+      return dispatch(name, args);
+    }
+    const saved = state.mutationRequests.get(args.request_id);
+    if (saved) {
+      if (saved.name !== name || !isDeepStrictEqual(saved.args, args)) {
+        throw new MockToolFailure("conflict", "request_id reused with different arguments");
+      }
+      return clone(saved.result);
+    }
+    const result = dispatch(name, args);
+    state.mutationRequests.set(args.request_id, clone({ name, args, result }));
+    return result;
+  }
+
+  function dispatch(name, args) {
     switch (name) {
       case "list_projects":
         return [
@@ -638,8 +684,10 @@ export async function startMcpServer(options = {}) {
       state.calls.push(call);
       try {
         const value = callTool(name, args);
-        if (name === "claim_ticket" && state.dropNextClaimResponse) {
-          state.dropNextClaimResponse = false;
+        if ((name === "claim_ticket" && state.dropNextClaimResponse) ||
+            (name === "release_lease" && state.dropNextReleaseResponse)) {
+          if (name === "claim_ticket") state.dropNextClaimResponse = false;
+          else state.dropNextReleaseResponse = false;
           call.error = { code: "dropped_response", message: "response dropped in test" };
           res.destroy();
           return;

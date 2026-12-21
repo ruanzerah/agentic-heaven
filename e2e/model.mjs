@@ -69,7 +69,7 @@ http.createServer(async (req, res) => {
     ["ls", {}, "bolt.txt"],
     ["find", { pattern: "*.txt" }, "bolt.txt"],
     ["grep", { pattern: "BOLT_RPC" }, `BOLT_RPC_OK_${bolt}`],
-    ["bash", { command: "printf BOLT_BASH_OK" }, "BOLT_BASH_OK"],
+    ["bash", { command }, "CHECK_OK"],
     ["codemode", { code: 'return await tools.read({path:"bolt.txt"})' }, `BOLT_RPC_OK_${bolt}`],
     ["open_pr", { title: `Immediate Bolt ${bolt}` }, "pr_id"],
   ];

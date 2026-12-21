@@ -2,8 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { prepareCheckoutForJob, resolveSourceRepo } from "../src/checkout.js";
-import { worktreePath } from "../src/git.js";
-import { commitForPullRequest } from "../src/pr.js";
+import { commitAll, currentBranch, exportBranchBundle, headSha, worktreePath } from "../src/git.js";
 
 process.umask(0o007);
 let input = "";
@@ -11,30 +10,43 @@ for await (const chunk of process.stdin) input += chunk;
 const { config, job, project, action } = JSON.parse(input);
 const home = process.env.HOME;
 fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-// O repo fonte pode pertencer a outro uid (root/orchestrator) e aparecer
-// montado em outro caminho dentro do worker (ex.: /workspace-src/repos/...).
-// O clone local usa git-upload-pack, que so aceita safe.directory vindo de
-// config protegida (global) para o caminho efetivamente acessado; variaveis
-// GIT_CONFIG_* nao valem para essa checagem. O upload-pack valida o gitdir
-// (repo/.git), nao so a raiz do checkout. Restrinja esses caminhos ao repo
-// fonte resolvido para este job: o HOME e exclusivo deste job.
-const sourceRepo = resolveSourceRepo(project, config);
-const sourceGitDir = path.join(sourceRepo, ".git");
-const gitconfig = `${home}/.gitconfig`;
-const gitConfig = args =>
-  execFileSync("git", ["config", "--file", gitconfig, ...args], {
-    env: { PATH: process.env.PATH },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-gitConfig(["--add", "safe.directory", sourceRepo]);
-if (fs.existsSync(sourceGitDir)) gitConfig(["--add", "safe.directory", sourceGitDir]);
-gitConfig(["core.sharedRepository", "group"]);
-fs.chmodSync(gitconfig, 0o600);
+// upload-pack checks the mounted source and gitdir under a different UID.
+// Only preparation needs this protected global configuration.
 if (action === "prepare") {
+  const sourceRepo = resolveSourceRepo(project, config);
+  const sourceGitDir = path.join(sourceRepo, ".git");
+  const gitconfig = `${home}/.gitconfig`;
+  const gitConfig = args =>
+    execFileSync("git", ["config", "--file", gitconfig, ...args], {
+      env: { PATH: process.env.PATH },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+  gitConfig(["--add", "safe.directory", sourceRepo]);
+  if (fs.existsSync(sourceGitDir)) gitConfig(["--add", "safe.directory", sourceGitDir]);
+  gitConfig(["core.sharedRepository", "group"]);
+  fs.chmodSync(gitconfig, 0o600);
   await prepareCheckoutForJob(job, { fresh: true, config, project, home });
-} else if (action === "bundle") {
-  await commitForPullRequest({
-    job, home, sharedRoot: config.sharedRoot,
-    checkoutDir: worktreePath(config.workspaceRoot, config.projectId, config.agentId),
-  });
-} else throw new Error("unknown git action");
+} else {
+  const cwd = worktreePath(config.workspaceRoot, config.projectId, config.agentId);
+  // The agent controls HOME and the disposable clone. Replace local options
+  // (including filters, signing commands and fsmonitor) while writers are stopped.
+  const dir = path.join(cwd, ".git");
+  if (!fs.lstatSync(dir).isDirectory() || fs.existsSync(path.join(dir, "commondir"))) {
+    throw new Error("expected a self-contained checkout");
+  }
+  const clean = fs.mkdtempSync(path.join(dir, "publish-"));
+  const configPath = path.join(clean, "config");
+  fs.writeFileSync(configPath, "[core]\n\thooksPath = /dev/null\n[gc]\n\tauto = 0\n");
+  fs.renameSync(configPath, path.join(dir, "config"));
+  fs.rmdirSync(clean);
+  const home = "/dev/null";
+  if (await currentBranch({ cwd, home }) !== job.branch) throw new Error("branch mismatch");
+  if (action === "commit") {
+    const head = await commitAll({ cwd, home, message: `Implement ${job.ticket_id}: ${job.ticket.title}` });
+    process.stdout.write(head);
+  } else if (action === "bundle") {
+    if (await headSha({ cwd, home }) !== job.bolt_commit.head) throw new Error("HEAD mismatch");
+    await exportBranchBundle({ cwd, home, sharedRoot: config.sharedRoot,
+      projectId: config.projectId, branch: job.branch, expectedHead: job.bolt_commit.head });
+  } else throw new Error("unknown git action");
+}

@@ -36,7 +36,18 @@ jobs:
       - run: PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix model-proxy test
       - run: VALIDATOR_BIN="$PWD/native/target/debug/validator" npm --prefix validator test
       - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
-      - run: WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" npm --prefix worker test
+      - name: Exercise the non-root worker with verified Bolt
+        shell: bash
+        run: |
+          test "$(id -u)" -ne 0
+          BOLT_DIR="$(bash e2e/bolt-runtime.sh)"
+          export BOLT_DIR
+          test -x "$BOLT_DIR/pi"
+          WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" \
+            node --test --test-reporter=tap worker/test/*.test.js | tee "$RUNNER_TEMP/worker.tap"
+          for scenario in history MCP 'Code Mode combines' SIGKILL; do
+            grep -E "^ok [0-9]+ - Bolt: $scenario .*" "$RUNNER_TEMP/worker.tap" | grep -Ev '# (SKIP|TODO)'
+          done
 
   phase-h:
     if: *ready
@@ -66,9 +77,8 @@ jobs:
         env:
           E2E_APPARMOR: "1"
         run: |
-          export BOLT_ARCHIVE="$RUNNER_TEMP/bolt.tar.xz"
-          curl --fail --silent --show-error --location --retry 3 -o "$BOLT_ARCHIVE" \
-            https://github.com/opensec-git/Pi-Bolt/releases/download/bolt-v1.5.0/pi-bolt-linux-x64-jit.tar.xz
+          BOLT_ARCHIVE="$(bash e2e/bolt-runtime.sh --archive)"
+          export BOLT_ARCHIVE
           export BOLT_VARIANT=jit
           bash e2e/run.sh
       - name: Verify worker image built by Compose

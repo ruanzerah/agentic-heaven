@@ -3,7 +3,7 @@ import test from "node:test";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode";
 import { CODEMODE_TIMEOUT_MS, confineCodemodeCode } from "../bolt/budget.js";
 
-test("Code Mode do Bolt recebe o prazo de 60 s e mantem o limite de saida", () => {
+test("Bolt Code Mode enforces a 60 s timeout and preserves the output limit", () => {
   const plain = confineCodemodeCode("return 1");
   assert.equal(plain, `// @options: {"timeout_ms":60000}\nreturn 1`);
   const parsedPlain = parseCodemodeSource(plain);

@@ -253,6 +253,7 @@ export async function exportBranchBundle({
   branch,
   cwd,
   home,
+  expectedHead,
   timeoutMs = 120_000,
 }) {
   if (!sharedRoot) throw new Error("sharedRoot missing to export bundle");
@@ -277,6 +278,12 @@ export async function exportBranchBundle({
       throw new Error(
         `git bundle create failed for ${branch}: ${result.stderr.slice(0, 1000)}`,
       );
+    }
+    if (expectedHead !== undefined) {
+      const heads = await runGit(["bundle", "list-heads", tmp], { cwd, home, timeoutMs });
+      if (!heads.ok || heads.stdout !== `${expectedHead} refs/heads/${branch}`) {
+        throw new Error("bundle checkpoint mismatch");
+      }
     }
     fs.chmodSync(tmp, 0o660);
     fs.renameSync(tmp, target);
