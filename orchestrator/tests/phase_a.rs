@@ -1238,7 +1238,7 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
 
     let t1 = f.ticket(&f.admin, "proj", "t1", "ready", json!({}));
     let t2 = f.ticket(&f.admin, "proj", "t2", "ready", json!({}));
-    let key = "claim-key-1234";
+    let key = "retry-1234";
 
     let first = f
         .service

@@ -247,6 +247,11 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let access = var("OPENBOT_ACCESS_TOKEN", "");
+    let bind = var("OPENBOT_BIND", "127.0.0.1");
+    anyhow::ensure!(
+        !access.is_empty() || matches!(bind.as_str(), "127.0.0.1" | "::1"),
+        "OPENBOT_ACCESS_TOKEN obrigatório fora de loopback"
+    );
     anyhow::ensure!(!access.chars().any(char::is_whitespace), "token invalido");
     let app = Arc::new(App {
         m: tokio::sync::Mutex::new((Mcp::configured("OPENBOT", "OWNER_TOKEN")?, false)),
@@ -270,7 +275,7 @@ async fn main() -> anyhow::Result<()> {
             },
         ))
         .with_state(app);
-    let listener = tokio::net::TcpListener::bind((var("OPENBOT_BIND", "0.0.0.0"), port)).await?;
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     println!("http://{}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())

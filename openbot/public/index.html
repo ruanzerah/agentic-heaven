@@ -149,8 +149,9 @@
 </div>
 <script>
 (() => {
-  const TOKEN_KEY = "openbot_token";
-  let token = localStorage.getItem(TOKEN_KEY) || "";
+  // Remover credenciais persistidas por versões anteriores.
+  try { localStorage.removeItem("openbot_token"); } catch {}
+  let token = "";
   let currentView = "chat";
   let chatMessages = [];
   let chatSince = 0;
@@ -499,20 +500,20 @@
   $("artifact-refresh").addEventListener("click", loadArtifacts);
   $("artifact-filter").addEventListener("change", loadArtifacts);
   $("logout").addEventListener("click", () => {
-    localStorage.removeItem(TOKEN_KEY);
     token = "";
     $("logout").classList.add("hidden");
     showView("login");
   });
   $("login-btn").addEventListener("click", async () => {
     token = $("access-token").value.trim();
+    $("access-token").value = "";
     $("login-error").textContent = "";
     try {
       await api("/api/status");
-      localStorage.setItem(TOKEN_KEY, token);
       $("logout").classList.remove("hidden");
       switchView("chat");
     } catch (error) {
+      token = "";
       $("login-error").textContent = error.message;
     }
   });

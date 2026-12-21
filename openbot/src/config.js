@@ -51,6 +51,10 @@ export function loadConfig(env = process.env) {
     throw new Error(`OPENBOT_OWNER_AGENT_ID invalido: ${agentId}`);
   }
   const accessToken = optional(env, "OPENBOT_ACCESS_TOKEN");
+  const bind = optional(env, "OPENBOT_BIND") ?? "127.0.0.1";
+  if (!accessToken && !["127.0.0.1", "::1"].includes(bind)) {
+    throw new Error("OPENBOT_ACCESS_TOKEN obrigatório fora de loopback");
+  }
   if (accessToken && /\s/.test(accessToken)) {
     throw new Error("OPENBOT_ACCESS_TOKEN invalido");
   }
@@ -60,7 +64,7 @@ export function loadConfig(env = process.env) {
     projectId,
     agentId,
     accessToken,
-    bind: optional(env, "OPENBOT_BIND") ?? "0.0.0.0",
+    bind,
     port: parseIntInRange(
       "OPENBOT_PORT",
       optional(env, "OPENBOT_PORT"),

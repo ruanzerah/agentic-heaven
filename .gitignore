@@ -12,6 +12,16 @@ worker/node_modules/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite*
+.npmrc
+.netrc
+*.credentials.json
+secrets/
+node_modules/
 
 # Local tooling
 .DS_Store
