@@ -17,9 +17,13 @@ export default async function fixture(pi) {
     const { messages, tools } = JSON.parse(body);
     const prompt = messages.find(m => m.role === "user")?.content;
     const label = typeof prompt === "string" ? prompt : prompt?.[0]?.text;
-    if (!["alpha", "beta", "crash", "bridge"].includes(label)) return res.writeHead(400).end();
+    if (!["alpha", "beta", "crash", "bridge", "repeat"].includes(label)) return res.writeHead(400).end();
     const path = "sample.txt";
-    const calls = label === "bridge" ? [["lab_effect", {}]] : label === "crash"
+    const calls = label === "repeat" ? [
+      ["codemode", { code: 'return "constant-ok"' }],
+      ["codemode", { code: 'return "constant-ok"' }],
+      ["codemode", { code: 'await tools.write({path:"sample.txt",content:"read-ok\\n"});return await tools.read({path:"sample.txt"})' }],
+    ] : label === "bridge" ? [["lab_effect", {}]] : label === "crash"
       ? [["bash", { command: "printf once >> /trial/effect && echo effect-written && sleep 60" }]]
       : [
           ["write", { path, content: "initial\n" }],
