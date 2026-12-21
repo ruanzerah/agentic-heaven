@@ -330,9 +330,26 @@ wait
       assert.equal(ctx.mcp.state.chats[0].message, "Progresso: ação 1");
       assert.match(toolResultContents(ctx.model.requests[2].body).join(" "), /MSG-0001/);
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
-        ["edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "write"]);
+        ["bash", "edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt: bash roda no checkout sem token e com git não interativo", async () => {
+    const ctx = await setup({ handler(body) {
+      if (body.messages.some(m => m.role === "tool")) return { text: "feito" };
+      return { toolCalls: [{ name: "bash", arguments: { command:
+        'printf "uid=%s token=%s git=%s pwd=%s\\n" "$(id -u)" "${ORCHESTRATOR_TOKEN:-unset}" "${GIT_TERMINAL_PROMPT:-unset}" "$PWD"' } }] };
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      const output = toolResultContents(ctx.model.requests[1].body).join(" ");
+      if (process.getuid() === 0) assert.match(output, /uid=10001 token=unset git=0/);
+      else assert.match(output, /token=unset git=0/);
+      assert.match(output, /pwd=.*worktrees\/exodus\/agent-agent-1/);
     } finally { await ctx.cleanup(); }
   });
 
@@ -342,6 +359,7 @@ wait
       ["open_pr", {title:"PR explícita", description:"corpo"}],
       ["open_pr", {}],
       ["write", {path:"after", content:"late"}],
+      ["bash", {command:"printf late > after-bash"}],
     ];
     const ctx = await setup({ handler(body) {
       const next = calls[body.messages.filter(m => m.role === "tool").length];
@@ -362,6 +380,8 @@ wait
       }
       const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
       assert.equal(fs.existsSync(path.join(cwd, "after")), false);
+      assert.equal(fs.existsSync(path.join(cwd, "after-bash")), false);
+      assert.match(toolResultContents(ctx.model.requests[5].body).at(-1), /checkout fechado/);
       assert.equal(git(["rev-parse", "HEAD"], {cwd}).trim(), pr.head_sha);
     } finally { await ctx.cleanup(); }
   });
