@@ -52,7 +52,7 @@ export class LeaseKeeper {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.#tick().catch((error) => {
-        this.logger?.error("erro inesperado no lease keeper", {
+        this.logger?.error("unexpected error in lease keeper", {
           ticket_id: this.job.ticket_id,
           error: error?.message ?? String(error),
         });
@@ -77,7 +77,7 @@ export class LeaseKeeper {
   async #tick() {
     if (this.stopped || this.lost || this.inFlight) return;
     if (this.#leaseDeadlinePassed()) {
-      this.#markLost("lease_timeout", "lease local expirou antes da renovacao");
+      this.#markLost("lease_timeout", "local lease expired before renewal");
       return;
     }
     this.inFlight = true;
@@ -91,7 +91,7 @@ export class LeaseKeeper {
       const expiresAtMs = parseLeaseExpiry(lease);
       if (expiresAtMs !== undefined) this.expiresAtMs = expiresAtMs;
       this.onRenewed?.(lease);
-      this.logger?.debug("lease renovado", {
+      this.logger?.debug("lease renewed", {
         ticket_id: this.job.ticket_id,
         expires_at: lease?.expires_at,
       });
@@ -103,17 +103,17 @@ export class LeaseKeeper {
         return;
       }
       if (error instanceof McpToolError) {
-        // Erros de ferramenta fora dos codigos de lease sao tratados como
-        // perda de posse para nao continuar trabalhando sem garantia.
+        // Tool errors outside the lease codes are treated as
+        // loss of ownership so work does not continue without a guarantee.
         this.#markLost(code ?? "lease_error", error?.message ?? String(error));
         return;
       }
-      this.logger?.warn("falha ao renovar lease; tentando novamente", {
+      this.logger?.warn("failed to renew lease; retrying", {
         ticket_id: this.job.ticket_id,
         error: error?.message ?? String(error),
       });
       if (this.#leaseDeadlinePassed()) {
-        this.#markLost("lease_timeout", "lease local expirou durante falhas de rede");
+        this.#markLost("lease_timeout", "local lease expired during network failures");
       }
     } finally {
       this.inFlight = false;

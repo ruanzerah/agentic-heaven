@@ -1,141 +1,140 @@
-# R.1 — Pi e Pi-Bolt em RPC
+# R.1 — Pi and Pi-Bolt in RPC
 
-> **Nota (21/12/2026):** o alvo atual é um único worker com harness Pi-Bolt
-> completo + Pi Durable, fila de tickets e Linux exclusivo; as métricas
-> históricas de dois workers abaixo continuam como evidência da fase S até a
-> simplificação.
+> **Note (2026-12-21):** the current target is a single worker with the full
+> Pi-Bolt harness + Pi Durable, a ticket queue and Linux only; the historical
+> two-worker metrics below remain as phase S evidence until the simplification.
 
-Teste de laboratório Linux x86-64. O script Node inicia os dois executáveis
-em sandboxes descartáveis do Bubblewrap e mede o início de cada sessão.
-O supervisor de produção continua em Rust. Nenhuma imagem da V1 é necessária.
+Linux x86-64 lab test. The Node script starts both executables in disposable
+Bubblewrap sandboxes and measures the start of each session. The production
+supervisor remains in Rust. No V1 image is required.
 
-## S.3 — Duas sessões com extensão dinâmica
+## S.3 — Two sessions with dynamic extension
 
-Com as variáveis da reprodução abaixo, execute cinco vezes
-`node --test --test-reporter=spec e2e/pi-lab/turn.test.mjs`. Cada rodada
-inicia duas sessões simultâneas por runtime, primeiro Pi e depois Bolt.
-Medianas de dez sessões por runtime, Bubblewrap, Intel i5-13420H, Node
-26.15.0, Pi 1.10.0 e Bolt 1.5.0. Sem descarte de aquecimento.
+With the reproduction variables below, run five times
+`node --test --test-reporter=spec e2e/pi-lab/turn.test.mjs`. Each round
+starts two concurrent sessions per runtime, first Pi and then Bolt.
+Medians of ten sessions per runtime, Bubblewrap, Intel i5-13420H, Node
+26.15.0, Pi 1.10.0 and Bolt 1.5.0. No warm-up discard.
 
-| Runtime | Até get_state (ms) | Primeira resposta (ms) | RSS final (MiB) | CPU (ms) | Total (ms) |
+| Runtime | Up to get_state (ms) | First response (ms) | Final RSS (MiB) | CPU (ms) | Total (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Pi | 445,26 | 49,45 | 191,43 | 887 | 659,5 |
-| Bolt | 47,32 | 6,93 | 72,70 | 413,5 | 411,5 |
+| Pi | 445.26 | 49.45 | 191.43 | 887 | 659.5 |
+| Bolt | 47.32 | 6.93 | 72.70 | 413.5 | 411.5 |
 
-`startupMs` inclui a criação do sandbox. `firstResponseMs` mede do envio
-do prompt até o primeiro `message_end` do assistente com provedor local
-simulado. O total termina em `agent_settled`. RSS e CPU são do processo
-em `agent_end`, sem subprocessos.
+`startupMs` includes sandbox creation. `firstResponseMs` measures from prompt
+submission to the assistant's first `message_end` with a simulated local
+provider. The total ends at `agent_settled`. RSS and CPU are for the process
+at `agent_end`, without subprocesses.
 
-`toolMs` segue a ordem de conclusão validada no teste. Intervalos observados
-entre eventos RPC no cliente, em ms:
+`toolMs` follows the completion order validated in the test. Observed intervals
+between RPC events at the client, in ms:
 
-| Runtime | write | edit | read | find | ls | grep | bash | tool_search | diagnóstico | read interno | codemode |
+| Runtime | write | edit | read | find | ls | grep | bash | tool_search | diagnostic | internal read | codemode |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pi | 2,925 | 2,744 | 2,852 | 14,969 | 1,653 | 4,250 | 4,308 | 2,112 | 0,237 | 1,765 | 72,211 |
-| Bolt | 1,330 | 1,187 | 0,004 | 0,955 | 0,004 | 0,783 | 2,569 | 0,004 | 0,003 | 0,072 | 330,876 |
+| Pi | 2.925 | 2.744 | 2.852 | 14.969 | 1.653 | 4.250 | 4.308 | 2.112 | 0.237 | 1.765 | 72.211 |
+| Bolt | 1.330 | 1.187 | 0.004 | 0.955 | 0.004 | 0.783 | 2.569 | 0.004 | 0.003 | 0.072 | 330.876 |
 
-Eventos podem chegar juntos pelo pipe, comprimindo intervalos curtos.
-O `read` interno está incluído em `codemode`. A regressão observada em
-Code Mode exige investigação antes da promoção. Em
-`e2e/pi-lab/codemode.test.mjs`, chamadas repetidas na mesma sessão com
-`return "constant-ok"` mediram, sem medianas, 337–384 ms no Bolt e 55–63 ms
-no Pi na primeira chamada, 322–327 ms e 29–34 ms na segunda. O resultado
-`Script completed` do Bolt reporta `Wall time 0.3 seconds` também para a
-constante, indicando custo por chamada antes de a leitura do arquivo
-participar. Esses números são de execuções locais anteriores à variante JIT;
-o orçamento aprovado para o Bolt JIT está registrado abaixo. A medição com
-inferência externa continua pendente. A comparação com extensão AOT e as
-métricas dos dois workers completos em Compose também estão abaixo.
+Events may arrive together through the pipe, compressing short intervals.
+The internal `read` is included in `codemode`. The regression observed in
+Code Mode requires investigation before promotion. In
+`e2e/pi-lab/codemode.test.mjs`, repeated calls in the same session with
+`return "constant-ok"` measured, without medians, 337–384 ms on Bolt and 55–63 ms
+on Pi for the first call, 322–327 ms and 29–34 ms for the second. Bolt's
+`Script completed` result reports `Wall time 0.3 seconds` even for the
+constant, indicating per-call cost before the file read participates. These
+numbers come from local runs before the JIT variant; the approved budget for
+Bolt JIT is recorded below. Measurement with external inference remains
+pending. The comparison with the AOT extension and the metrics of the two full
+workers in Compose are also below.
 
-### S.1 — Matriz Pi versus Bolt
+### S.1 — Pi versus Bolt matrix
 
-| Ferramenta/recurso | Pi 1.10.0 no laboratório | Bolt 1.5.0 JIT no laboratório | Worker Bolt (produção opt-in) |
+| Tool/feature | Pi 1.10.0 in the lab | Bolt 1.5.0 JIT in the lab | Bolt worker (opt-in production) |
 | --- | --- | --- | --- |
-| `read`, `write`, `edit`, `bash` | Sim (`turn.test.mjs`) | Sim (`turn.test.mjs`) | Sim; caminhos confinados ao checkout, `bash` no UID do agente e sem token MCP (E2E) |
-| `ls`, `find`, `grep`, `tool_search` | Sim (`turn.test.mjs`) | Sim (`turn.test.mjs`) | Sim; raiz confinada, ferramenta `deferred` descoberta após busca (E2E) |
-| `codemode` | Sim (`turn.test.mjs`, `codemode.test.mjs`) | Sim (`turn.test.mjs`, `codemode.test.mjs`) | Sim; chamadas aninhadas passam pelo filtro, prazo forçado de 60 s; heap 256 MiB contra 64 MiB no Q |
-| Ferramentas e recursos MCP | Não medido neste laboratório (fase U) | Não medido neste laboratório (fase U) | Sim; `.pi/mcp.json` do checkout, servidor como UID do agente sem token, ferramenta/recurso bloqueados após `open_pr` (E2E) |
-| Context files e skills | Não medido neste laboratório (fase U) | Não medido neste laboratório (fase U) | Sim; `AGENTS.md` e `.pi/skills` filtrados pelo hook; `SYSTEM.md`, `APPEND_SYSTEM.md` e override neutralizados (E2E) |
-| Hooks | `session_start` e `agent_end` no laboratório | Idem no laboratório | `before_agent_start` e `tool_call` ativos no worker, com falha fechada (testes unitários/E2E) |
-| Sessões | Duas sessões RPC concorrentes (`turn.test.mjs`) | Duas sessões concorrentes e reabertura do JSONL após SIGKILL (`turn.test.mjs`) | Sessão nova por tentativa, histórico em `$HOME/sessions` fora do checkout; retomada Durable fica para a fase T |
-| Modelo e raciocínio | RPC com provedor local simulado | RPC com provedor local simulado | `low`, `medium` e `high` conferidos em `get_state` antes do prompt e no `reasoning_effort` do proxy (E2E) |
-| `open_pr`, `post_chat`, `list_prs` | Não são ferramentas nativas do Pi | Não medido neste laboratório; mediação pelo supervisor Rust no worker | Sim; lease, tentativa, remetente e recibos transacionais testados (E2E) |
-| Comandos de extensão (`/...`) | Não medido neste laboratório (fase U) | Não medido neste laboratório (fase U) | Não expostos no worker: prompt fixo do supervisor, sem canal interativo (como no Q) |
+| `read`, `write`, `edit`, `bash` | Yes (`turn.test.mjs`) | Yes (`turn.test.mjs`) | Yes; paths confined to the checkout, `bash` under the agent UID and without the MCP token (E2E) |
+| `ls`, `find`, `grep`, `tool_search` | Yes (`turn.test.mjs`) | Yes (`turn.test.mjs`) | Yes; confined root, `deferred` tool discovered after search (E2E) |
+| `codemode` | Yes (`turn.test.mjs`, `codemode.test.mjs`) | Yes (`turn.test.mjs`, `codemode.test.mjs`) | Yes; nested calls pass through the filter, enforced 60 s deadline; 256 MiB heap versus 64 MiB in Q |
+| MCP tools and resources | Not measured in this lab (phase U) | Not measured in this lab (phase U) | Yes; checkout `.pi/mcp.json`, server under the agent UID without token, tool/resource blocked after `open_pr` (E2E) |
+| Context files and skills | Not measured in this lab (phase U) | Not measured in this lab (phase U) | Yes; `AGENTS.md` and `.pi/skills` filtered by the hook; `SYSTEM.md`, `APPEND_SYSTEM.md` and override neutralized (E2E) |
+| Hooks | `session_start` and `agent_end` in the lab | Same in the lab | `before_agent_start` and `tool_call` active in the worker, failing closed (unit/E2E tests) |
+| Sessions | Two concurrent RPC sessions (`turn.test.mjs`) | Two concurrent sessions and JSONL reopen after SIGKILL (`turn.test.mjs`) | New session per attempt, history in `$HOME/sessions` outside the checkout; Durable resumption is left for phase T |
+| Model and reasoning | RPC with simulated local provider | RPC with simulated local provider | `low`, `medium` and `high` checked in `get_state` before the prompt and in the proxy `reasoning_effort` (E2E) |
+| `open_pr`, `post_chat`, `list_prs` | Not native Pi tools | Not measured in this lab; mediated by the Rust supervisor in the worker | Yes; lease, attempt, sender and transactional receipts tested (E2E) |
+| Extension commands (`/...`) | Not measured in this lab (phase U) | Not measured in this lab (phase U) | Not exposed in the worker: fixed supervisor prompt, no interactive channel (as in Q) |
 
-Nos itens de MCP, contexto, skills e comandos, o Bolt reutiliza os mesmos
-pacotes Pi 1.10.0; a matriz executável completa em Pi e Bolt é o escopo da
-fase U. O perfil não omite nenhum recurso usado pelo runner Q. O repositório
-precisa ser confiável porque `.pi/mcp.json` executa comandos do projeto na
-inicialização; a extensão do worker continua carregada dinamicamente (JIT) e
-a variante AOT foi medida separadamente no laboratório. Detalhes em
-[docs/bolt-worker.md](../../docs/bolt-worker.md).
+For MCP, context, skills and commands, Bolt reuses the same Pi 1.10.0
+packages; the full executable matrix on Pi and Bolt is phase U scope. The
+profile omits no feature used by the Q runner. The repository must be trusted
+because `.pi/mcp.json` runs project commands at startup; the worker extension
+remains dynamically loaded (JIT) and the AOT variant was measured separately in
+the lab. Details in [docs/bolt-worker.md](../../docs/bolt-worker.md).
 
-### S.3 — Variante JIT para Code Mode (21/12/2026)
+### S.3 — JIT variant for Code Mode (2026-12-21)
 
-Medianas de dez sessões por variante no mesmo host em Bubblewrap, alternando
-a ordem de Pi 1.10.0, Bolt 1.5.0 padrão e Bolt 1.5.0 JIT. Cada sessão executa
-duas chamadas `return "constant-ok"` e uma escrita seguida de leitura em
-Code Mode. Tempos em ms; RSS do processo ao final em MiB, sem medir o pico.
+Medians of ten sessions per variant on the same host under Bubblewrap,
+alternating the order of Pi 1.10.0, standard Bolt 1.5.0 and Bolt 1.5.0 JIT.
+Each session runs two `return "constant-ok"` calls and one write followed by a
+read in Code Mode. Times in ms; final process RSS in MiB, without measuring the
+peak.
 
-| Variante | Início | Constante 1 | Constante 2 | Escrita + leitura | RSS | CPU | Total |
+| Variant | Start | Constant 1 | Constant 2 | Write + read | RSS | CPU | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pi | 484,23 | 65,13 | 32,10 | 35,59 | 200,96 | 990,50 | 693 |
-| Bolt padrão | 57,23 | 346,95 | 343,32 | 348,78 | 108,99 | 1115 | 1117 |
-| Bolt JIT | 55,87 | 61,87 | 23,37 | 25,06 | 172,61 | 562,50 | 183 |
+| Pi | 484.23 | 65.13 | 32.10 | 35.59 | 200.96 | 990.50 | 693 |
+| Standard Bolt | 57.23 | 346.95 | 343.32 | 348.78 | 108.99 | 1115 | 1117 |
+| Bolt JIT | 55.87 | 61.87 | 23.37 | 25.06 | 172.61 | 562.50 | 183 |
 
-O candidato de CI usa a [variante JIT oficial](https://pi-bolt.opensec.in/docs/builds.html).
-A segunda chamada caiu 93% frente ao Bolt padrão, com cerca de 64 MiB a mais
-de RSS por processo nesse ensaio. A comparação isola a variante do runtime;
-não separa o custo da thread, do WASM e da execução do script. O sandbox
-continua criando uma thread e uma VM QuickJS por chamada. O teto de heap
-de 256 MiB por VM não é memória pré-alocada nem limite de RSS do worker.
-Não extrapolar para inferência remota, outras CPUs ou para o runner Q.
+The CI candidate uses the [official JIT variant](https://pi-bolt.opensec.in/docs/builds.html).
+The second call fell 93% compared with standard Bolt, with about 64 MiB more
+RSS per process in this trial. The comparison isolates the runtime variant; it
+does not separate the cost of the thread, WASM and script execution. The sandbox
+still creates one thread and one QuickJS VM per call. The 256 MiB per-VM heap
+cap is neither preallocated memory nor a worker RSS limit. Do not extrapolate
+to remote inference, other CPUs or the Q runner.
 
-Para reproduzir, repita a verificação de assinatura, SHA e antivírus abaixo
-também para `pi-bolt-linux-x64-jit.tar.xz` (mesmo release, SHA-256
+To reproduce, repeat the signature, SHA and antivirus verification below
+also for `pi-bolt-linux-x64-jit.tar.xz` (same release, SHA-256
 `1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c`).
-Com `PI_NODE_MODULES` configurado, execute `node --test e2e/pi-lab/codemode.test.mjs`
-dez vezes com `BOLT_DIR` apontando para cada distribuição. Compare as medianas
-de `codeMs`, `startupMs`, `rssBytes`, `cpuMs` e `elapsedMs`.
+With `PI_NODE_MODULES` set, run `node --test e2e/pi-lab/codemode.test.mjs`
+ten times with `BOLT_DIR` pointing to each distribution. Compare the medians
+of `codeMs`, `startupMs`, `rssBytes`, `cpuMs` and `elapsedMs`.
 
-### S.3 — Extensão AOT (21/12/2026)
+### S.3 — AOT extension (2026-12-21)
 
-Compilamos `e2e/pi-lab/fixture.ts` no Bolt 1.5.0 com
-`pi --agent-dir DIR compile --out OUT`. O comando baixou o runtime e o kit do
-release oficial, gerou um executável com a extensão embutida e o `doctor`
-confirmou `compiled in .../fixture.ts`. O mesmo fluxo compilou também
-`worker/bolt` (com entrada `index.js` reexportando `worker.js`) e o `doctor`
-confirmou a extensão embutida; essa extensão do worker não foi medida em E2E
-neste ensaio.
+We compiled `e2e/pi-lab/fixture.ts` on Bolt 1.5.0 with
+`pi --agent-dir DIR compile --out OUT`. The command downloaded the runtime and
+kit from the official release, generated an executable with the embedded
+extension and `doctor` confirmed `compiled in .../fixture.ts`. The same flow
+also compiled `worker/bolt` (with an `index.js` entry re-exporting `worker.js`)
+and `doctor` confirmed the embedded extension; that worker extension was not
+measured in E2E in this trial.
 
-Medianas de dez rodadas alternando Bolt dinâmico e AOT, sem descarte de
-aquecimento, Bubblewrap, Intel i5-13420H, Node 26.15.0, Pi 1.10.0 e Bolt 1.5.0.
-Em `turn.test.mjs`, cada rodada inicia duas sessões concorrentes: n=20 sessões
-Bolt por variante e n=40 para Pi, repetido nas duas metades. Em
-`codemode.test.mjs`, uma sessão por rodada: n=10 para cada variante Bolt e
-n=20 para Pi. Tempos em ms; RSS do processo ao final em MiB.
+Medians of ten rounds alternating dynamic Bolt and AOT, with no warm-up
+discard, Bubblewrap, Intel i5-13420H, Node 26.15.0, Pi 1.10.0 and Bolt 1.5.0.
+In `turn.test.mjs`, each round starts two concurrent sessions: n=20 Bolt
+sessions per variant and n=40 for Pi, repeated in both halves. In
+`codemode.test.mjs`, one session per round: n=10 for each Bolt variant and
+n=20 for Pi. Times in ms; final process RSS in MiB.
 
-| Runtime | Até `get_state` | Primeira resposta | RSS | CPU | Total |
+| Runtime | Up to `get_state` | First response | RSS | CPU | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Pi | 482,40 | 52,55 | 196,73 | 934,0 | 705 |
-| Bolt dinâmico | 53,45 | 7,02 | 121,50 | 348,5 | 151 |
-| Bolt AOT | 25,01 | 7,08 | 127,41 | 330,5 | 133 |
+| Pi | 482.40 | 52.55 | 196.73 | 934.0 | 705 |
+| Dynamic Bolt | 53.45 | 7.02 | 121.50 | 348.5 | 151 |
+| Bolt AOT | 25.01 | 7.08 | 127.41 | 330.5 | 133 |
 
-| Runtime | Início | Constante 1 | Constante 2 | Escrita + leitura | RSS | CPU | Total |
+| Runtime | Start | Constant 1 | Constant 2 | Write + read | RSS | CPU | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pi | 497,81 | 70,47 | 32,05 | 37,36 | 188,48 | 1002,0 | 718,5 |
-| Bolt dinâmico | 62,51 | 60,28 | 21,96 | 22,81 | 146,74 | 567,5 | 191,5 |
-| Bolt AOT | 29,48 | 57,38 | 23,21 | 25,95 | 151,31 | 498,5 | 151,0 |
+| Pi | 497.81 | 70.47 | 32.05 | 37.36 | 188.48 | 1002.0 | 718.5 |
+| Dynamic Bolt | 62.51 | 60.28 | 21.96 | 22.81 | 146.74 | 567.5 | 191.5 |
+| Bolt AOT | 29.48 | 57.38 | 23.21 | 25.95 | 151.31 | 498.5 | 151.0 |
 
-AOT reduziu o início do Bolt em cerca de 28 ms e o total do turno em 12%,
-sem diferença relevante nas chamadas Code Mode nem na primeira resposta. O
-RSS final ficou 5–6 MiB maior. O ganho é menor que o da variante JIT, exige
-baixar o kit e recompilar a cada versão do Bolt e não altera o isolamento.
-Por decisão do dono, a imagem e o worker opt-in continuam usando o Bolt JIT
-com extensão dinâmica; o AOT permanece como alternativa de laboratório.
+AOT reduced Bolt startup by about 28 ms and total turn time by 12%, with no
+relevant difference in Code Mode calls or the first response. Final RSS was
+5–6 MiB higher. The gain is smaller than the JIT variant's, requires
+downloading the kit and recompiling for every Bolt version and does not change
+isolation. By owner decision, the image and opt-in worker continue to use Bolt
+JIT with a dynamic extension; AOT remains a lab alternative.
 
-Para reproduzir, no diretório extraído do Bolt JIT verificado:
+To reproduce, in the extracted directory of the verified Bolt JIT:
 
 ```bash
 mkdir -p "$LAB/aot-agent/extensions"
@@ -147,91 +146,90 @@ node --test --test-reporter=spec e2e/pi-lab/turn.test.mjs
 node --test --test-reporter=spec e2e/pi-lab/codemode.test.mjs
 ```
 
-O `probe.mjs` monta o agent-dir com escrita para os locks de confiança do
-Bolt. `PI_LAB_AOT=1` cobre os ensaios com `fixture.ts` (`turn` e `codemode`),
-não `checkpoint.ts`, `bridge.ts` nem o probe padrão de inventário/RPC sem
-`experiment`. O `doctor` confirma a compilação, mas o teste acima é a
-verificação funcional.
+`probe.mjs` mounts the agent-dir writable for Bolt's trust locks. `PI_LAB_AOT=1`
+covers the trials with `fixture.ts` (`turn` and `codemode`), not
+`checkpoint.ts`, `bridge.ts` or the standard inventory/RPC probe without
+`experiment`. `doctor` confirms compilation, but the test above is the
+functional verification.
 
-### S.3 — Dois workers completos em Compose
+### S.3 — Two full workers in Compose
 
-Em 21/12/2026 executamos o E2E completo com dois workers Q e depois dois
-workers Bolt JIT simultâneos, provedor simulado e repositório sintético:
-`BOLT_ARCHIVE=/caminho/pi-bolt-linux-x64-jit.tar.xz BOLT_VARIANT=jit bash e2e/run.sh`.
-O retorno foi 0 em 64,371 s, incluindo build das imagens e todas as fases Q.
-Os marcadores `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK` e
-`PHASE_S_BOLT_OK` foram confirmados.
+On 2026-12-21 we ran the full E2E with two Q workers and then two concurrent
+Bolt JIT workers, a simulated provider and a synthetic repository:
+`BOLT_ARCHIVE=/path/to/pi-bolt-linux-x64-jit.tar.xz BOLT_VARIANT=jit bash e2e/run.sh`.
+It returned 0 in 64.371 s, including image builds and all Q phases.
+The markers `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK` and
+`PHASE_S_BOLT_OK` were confirmed.
 
-Pico de memória do cgroup (`memory.peak`), CPU (`cpu.stat`) e vida do
-container de cada execução do worker durante o ensaio:
+Cgroup memory peak (`memory.peak`), CPU (`cpu.stat`) and container lifetime for
+each worker run during the trial:
 
-| Worker | Executor | Memória pico | CPU | Vida |
+| Worker | Executor | Peak memory | CPU | Lifetime |
 | --- | --- | ---: | ---: | ---: |
-| worker-1 | Q (par concorrente) | 102,75 MiB | 1,24 s | 7,26 s |
-| worker-2 | Q (par concorrente) | 100,71 MiB | 1,29 s | 7,26 s |
-| worker-1 | Bolt JIT (par concorrente) | 100,94 MiB | 0,87 s | 0,37 s |
-| worker-2 | Bolt JIT (par concorrente) | 102,14 MiB | 0,80 s | 0,37 s |
+| worker-1 | Q (concurrent pair) | 102.75 MiB | 1.24 s | 7.26 s |
+| worker-2 | Q (concurrent pair) | 100.71 MiB | 1.29 s | 7.26 s |
+| worker-1 | Bolt JIT (concurrent pair) | 100.94 MiB | 0.87 s | 0.37 s |
+| worker-2 | Bolt JIT (concurrent pair) | 102.14 MiB | 0.80 s | 0.37 s |
 
-Serviços de apoio no mesmo ensaio, sem somar porque compartilham páginas e
-têm tempos de vida diferentes:
+Supporting services in the same trial, not summed because they share pages and
+have different lifetimes:
 
-| Container | Memória pico | CPU | Vida |
+| Container | Peak memory | CPU | Lifetime |
 | --- | ---: | ---: | ---: |
-| worker-1-db | 169,10 MiB | 2,95 s | 56,62 s |
-| worker-2-db | 169,74 MiB | 2,11 s | 20,47 s |
-| validator | 60,97 MiB | 1,15 s | 1,51 s |
-| provider simulado | 30,36 MiB | 6,04 s | 59,93 s |
-| orchestrator | 11,13 MiB | 2,68 s | 50,72 s |
-| model-proxy | 10,50 MiB | 2,78 s | 56,97 s |
-| openbot | 9,41 MiB | 0,19 s | 7,08 s |
+| worker-1-db | 169.10 MiB | 2.95 s | 56.62 s |
+| worker-2-db | 169.74 MiB | 2.11 s | 20.47 s |
+| validator | 60.97 MiB | 1.15 s | 1.51 s |
+| simulated provider | 30.36 MiB | 6.04 s | 59.93 s |
+| orchestrator | 11.13 MiB | 2.68 s | 50.72 s |
+| model-proxy | 10.50 MiB | 2.78 s | 56.97 s |
+| openbot | 9.41 MiB | 0.19 s | 7.08 s |
 
-Os valores incluem overhead do container e são de um host, uma execução e um
-provedor simulado; não extrapolam para carga real. O worker Bolt JIT não usou
-mais memória em pico que o Q neste ensaio e terminou antes.
+The values include container overhead and come from one host, one run and a
+simulated provider; they do not extrapolate to real load. The Bolt JIT worker
+did not use more peak memory than Q in this trial and finished earlier.
 
-### Orçamento aprovado para o Bolt JIT (S.3)
+### Approved budget for Bolt JIT (S.3)
 
-O dono aprovou em 21/12/2026 este orçamento de referência para o Bolt JIT
-opt-in, no mesmo host e benchmark com provedor simulado:
+The owner approved on 2026-12-21 this reference budget for the opt-in Bolt
+JIT, on the same host and benchmark with a simulated provider:
 
-| Métrica | Teto | Medido |
+| Metric | Ceiling | Measured |
 | --- | ---: | ---: |
-| Startup mediano do Bolt (duas sessões RPC) | 80 ms | 53–56 ms |
-| Primeira resposta mediana | 20 ms | 6,93–7,02 ms |
-| Code Mode, mediana de chamada constante | 100 ms | 61,87 ms |
-| Pico de memória do container worker em Compose | 120 MiB | 102,14 MiB |
-| CPU do container worker em Compose | 1,5 s | 0,80–0,87 s |
+| Median Bolt startup (two RPC sessions) | 80 ms | 53–56 ms |
+| Median first response | 20 ms | 6.93–7.02 ms |
+| Code Mode, constant-call median | 100 ms | 61.87 ms |
+| Worker container memory peak in Compose | 120 MiB | 102.14 MiB |
+| Worker container CPU in Compose | 1.5 s | 0.80–0.87 s |
 
-Qualquer mediana mais de 10% acima da mediana registrada no mesmo ensaio ou
-qualquer violação de teto bloqueia a promoção e exige investigação e nova
-aprovação do dono. A latência de inferência externa fica fora deste orçamento
-por depender do provedor; o provedor simulado mede apenas a resposta local.
-Os testes de laboratório e o E2E não reprovam automaticamente por esses
-limites: a conferência é feita antes de promover o candidato.
+Any median more than 10% above the median recorded in the same trial or any
+ceiling violation blocks promotion and requires investigation and a new owner
+approval. External inference latency is outside this budget because it depends
+on the provider; the simulated provider measures only the local response.
+The lab tests and E2E do not fail automatically on these limits: they are
+checked before promoting the candidate.
 
-Decisões do dono em 21/12/2026, registradas também em
-[docs/bolt-worker.md](../../docs/bolt-worker.md): comandos de extensão
-`/...` continuam não expostos no worker, igual ao Q; a imagem e o worker
-opt-in usam Bolt JIT com extensão dinâmica e o build AOT permanece como
-alternativa de laboratório.
+Owner decisions on 2026-12-21, also recorded in
+[docs/bolt-worker.md](../../docs/bolt-worker.md): extension commands
+`/...` remain unexposed in the worker, as in Q; the image and opt-in worker use
+Bolt JIT with a dynamic extension and the AOT build remains a lab alternative.
 
-## Reprodução
+## Reproduction
 
-Linux com namespaces de usuário, `bwrap`, `rustc` ≥ 1.77 no PATH, `rg`, `fd`,
-`/usr/bin/node` ≥ 22.19.0 (mínimo do Pi), npm, Bash, g++, sqlite3, Xvfb,
-xdpyinfo, scrot, awk, grep, curl, OpenSSL 3, ClamAV atualizado, tar e xz.
-O teste usa o layout do CachyOS (`/usr/lib` contém o carregador ELF),
-Mesa por software e `/usr/share/glvnd/egl_vendor.d/50_mesa.json`.
-O laboratório fica fora da CI Ubuntu por depender desse layout, de namespaces
-locais e de binários externos verificados. Executar manualmente antes de
-promover qualquer candidato; para o segundo backend e a referência Docker ver
-[R.2](../../docs/sandbox-r2.md). Opcionalmente, `LAB_DB_ROOT=<usr extraído do
-pacote mariadb>` acrescenta MariaDB ao ensaio de sandbox; `measure.mjs` mede
-tempo, CPU, memória e tarefas dos três backends com um cgroup v2 delegado
-(ver R.2).
+Linux with user namespaces, `bwrap`, `rustc` ≥ 1.77 in PATH, `rg`, `fd`,
+`/usr/bin/node` ≥ 22.19.0 (Pi minimum), npm, Bash, g++, sqlite3, Xvfb,
+xdpyinfo, scrot, awk, grep, curl, OpenSSL 3, an up-to-date ClamAV, tar and xz.
+The test uses the CachyOS layout (`/usr/lib` contains the ELF loader),
+software Mesa and `/usr/share/glvnd/egl_vendor.d/50_mesa.json`.
+The lab stays out of Ubuntu CI because it depends on that layout, on local
+namespaces and on verified external binaries. Run it manually before promoting
+any candidate; for the second backend and the Docker reference see
+[R.2](../../docs/sandbox-r2.md). Optionally, `LAB_DB_ROOT=<usr extracted from the
+mariadb package>` adds MariaDB to the sandbox trial; `measure.mjs` measures
+time, CPU, memory and tasks of the three backends with a delegated cgroup v2
+(see R.2).
 
 ```bash
-# Na raiz do infra-exodus, em filesystem com execução permitida.
+# At the root of infra-exodus, on a filesystem that allows execution.
 set -euo pipefail
 LAB=$(mktemp -d "$HOME/pi-lab-XXXXXXXX")
 (
@@ -247,127 +245,134 @@ LAB=$(mktemp -d "$HOME/pi-lab-XXXXXXXX")
   tar -xf pi-bolt-linux-x64.tar.xz
   clamscan -ri --max-filesize=500M pi-bolt-linux-x64
 )
-# Exigir Signature Verified Successfully, hashes OK e Infected files: 0.
+# Require Signature Verified Successfully, hashes OK and Infected files: 0.
 npm install --prefix "$LAB/stock" --ignore-scripts --no-audit --no-fund \
   @earendil-works/pi-coding-agent@1.10.0
 export PI_NODE_MODULES="$LAB/stock/node_modules"
-export BOLT_DIR="$LAB/pi-bolt-linux-x64"  # diretório extraído contendo pi
+export BOLT_DIR="$LAB/pi-bolt-linux-x64"  # extracted directory containing pi
 "$BOLT_DIR/pi" --version
 PI_LAB_ROUNDS=10 node --test e2e/pi-lab/rpc.test.mjs
-# Para os ensaios com Durable, instalar as dependências fixadas do worker:
+# For the trials with Durable, install the worker's pinned dependencies:
 npm ci --prefix worker --ignore-scripts --no-audit --no-fund
 node --test --test-concurrency=1 e2e/pi-lab/*.test.mjs
 ```
 
 Release [bolt-v1.5.0](https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v1.5.0),
-arquivo `pi-bolt-linux-x64.tar.xz`, SHA-256
+file `pi-bolt-linux-x64.tar.xz`, SHA-256
 `2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51`.
-Na primeira execução foram conferidos a assinatura Ed25519, o hash e os
-arquivos extraídos com ClamAV. O aviso `No models available` é esperado no
-inventário e na extensão que abre o Durable. Os demais ensaios registram
-um provedor HTTP simulado, acessível somente no loopback de cada sandbox.
+On the first run the Ed25519 signature, the hash and the extracted files were
+checked with ClamAV. The `No models available` warning is expected in the
+inventory and in the extension that opens Durable. The other trials register
+a simulated HTTP provider, reachable only on each sandbox's loopback.
 
-## Primeiro ensaio — 2026-12-20
+## First trial — 2026-12-20
 
-CachyOS x86-64, Node 26.15.0, Bubblewrap 0.13.1. Dez rodadas com ordem
-alternada e processos novos. Medianas, sem limpar o cache de páginas do SO:
+CachyOS x86-64, Node 26.15.0, Bubblewrap 0.13.1. Ten rounds with alternating
+order and fresh processes. Medians, without clearing the OS page cache:
 
-| Executável | Até `get_state` + inventário | RSS em `session_start` |
+| Executable | Up to `get_state` + inventory | RSS at `session_start` |
 |---|---:|---:|
-| Pi 1.10.0 em Node | 457,5 ms | 151.226 KiB |
-| Pi-Bolt 1.5.0 (Pi 1.10.0, JIT off) | 48,5 ms | 81.960 KiB |
+| Pi 1.10.0 on Node | 457.5 ms | 151,226 KiB |
+| Pi-Bolt 1.5.0 (Pi 1.10.0, JIT off) | 48.5 ms | 81,960 KiB |
 
-O tempo inclui iniciar `bwrap` e carregar a extensão TypeScript. RSS inclui
-páginas compartilhadas. Os números medem o início do RPC, sem inferência,
-execução das ferramentas ou Durable integrado. O teste exige a mesma lista
-ativa nos dois processos: `bash`, `codemode`, `edit`, `find`, `grep`, `ls`,
-`read`, `tool_search` e `write`. `--no-extensions` também desliga as extensões
-embutidas: ativar explicitamente `builtin:codemode` e `builtin:tool-search`.
+The time includes starting `bwrap` and loading the TypeScript extension. RSS
+includes shared pages. The numbers measure RPC startup, without inference, tool
+execution or integrated Durable. The test requires the same active list in
+both processes: `bash`, `codemode`, `edit`, `find`, `grep`, `ls`, `read`,
+`tool_search` and `write`. `--no-extensions` also disables the built-in
+extensions: explicitly enable `builtin:codemode` and `builtin:tool-search`.
 
-O teste confere sessão vazia, ausência de uma variável sentinela, zero
-capabilities efetivas, somente loopback e ausência de `/dev/kvm` e do socket
-Docker padrão. A extensão de diagnóstico é confiável. Essas observações
-não certificam a segurança de extensões de terceiros. O ensaio não depende de
-virtualização aninhada. A análise de isolamento de produção pertence à R.2.
+The test checks for an empty session, absence of a sentinel variable, zero
+effective capabilities, loopback only and no `/dev/kvm` or default Docker
+socket. The diagnostic extension is trusted. These observations
+do not certify the security of third-party extensions. The trial does not rely
+on nested virtualization. Production isolation analysis belongs to R.2.
 
-Separadamente, `npm test` em `worker/` passou nos 26 testes da referência JS
-e nos 27 com `WORKER_BIN` apontando para o supervisor Rust da fase Q.
-Esses testes exercitam o runner atual com Node. O candidato segue no laboratório.
+Separately, `npm test` in `worker/` passed the 26 tests of the JS reference
+and the 27 with `WORKER_BIN` pointing to the phase Q Rust supervisor.
+Those tests exercise the current runner on Node. The candidate remains in the
+lab.
 
-## Ferramentas, sessões concorrentes e recuperação
+## Tools, concurrent sessions and recovery
 
-`turn.test.mjs` inicia duas sessões por runtime. Cada uma grava e altera
-`sample.txt` com conteúdo próprio. O servidor SSE local devolve a mesma
-sequência de chamadas a ambas. O teste exige os resultados das nove ferramentas,
-a leitura aninhada em Code Mode, dois fragmentos de resposta e a descoberta de
-`lab_diagnostic` apenas após `tool_search`. Para preservar ferramentas diferidas,
-usamos seleção aditiva (`+grep,+find,+ls,+codemode,+tool_search`); a lista
-fechada do inventário deixou o diagnóstico fora da pesquisa no primeiro ensaio.
+`turn.test.mjs` starts two sessions per runtime. Each writes and edits
+`sample.txt` with its own content. The local SSE server returns the same
+sequence of calls to both. The test requires the results of the nine tools,
+the nested read in Code Mode, two response fragments and the discovery of
+`lab_diagnostic` only after `tool_search`. To preserve deferred tools,
+we use additive selection (`+grep,+find,+ls,+codemode,+tool_search`); the
+inventory's closed list left the diagnostic out of the search in the first
+trial.
 
-Uma execução com dois processos simultâneos em cada grupo:
+A run with two simultaneous processes in each group:
 
-| Runtime | Tempo até `agent_settled` (ms) | CPU do processo (ms) |
+| Runtime | Time to `agent_settled` (ms) | Process CPU (ms) |
 |---|---:|---:|
 | Pi | 685 / 679 | 915 / 915 |
 | Bolt | 424 / 419 | 422 / 422 |
 
-São observações de uma rodada, sem garantia de ganho em produção. A CPU soma
-modo usuário e sistema do processo até `agent_end`, incluindo o provedor
-simulado e as threads do runtime, excluindo processos filhos.
+These are observations from one round, with no guarantee of a production gain.
+CPU sums the process's user and system time up to `agent_end`, including the
+simulated provider and the runtime threads, excluding child processes.
 
-O teste de interrupção encerra a sandbox com SIGKILL depois da gravação e
-antes de Bash terminar. O arquivo de sessão do Bolt reabre com a chamada,
-sem o resultado da ferramenta. Consultar o histórico não repetiu a gravação.
+The interruption test kills the sandbox with SIGKILL after the write and
+before Bash finishes. Bolt's session file reopens with the call,
+without the tool result. Inspecting the history did not repeat the write.
 
-`durable.test.mjs` testa uma extensão TypeScript carregada pelo Bolt 1.5.0
-(JIT desligado), com os pacotes npm do worker, Durable 1.10.0 e SQLite via
-Chord. Só o diretório temporário do teste em `/trial` persiste entre processos.
+`durable.test.mjs` tests a TypeScript extension loaded by Bolt 1.5.0
+(JIT off), with the worker's npm packages, Durable 1.10.0 and SQLite via
+Chord. Only the test's temporary directory at `/trial` persists between
+processes.
 
-- A tarefa adormecida sobreviveu ao encerramento, recebeu um sinal ao reabrir
-  e manteve o resultado após um segundo encerramento.
-- Um modelo simulado do Durable acionou Bash. Após o primeiro append e antes
-  do fim do comando, o teste encerrou o processo. Ao reabrir, Durable registrou
-  `interrupted`, o modelo concluiu o turno e o arquivo continha uma única cópia.
-- No Code Mode, o script concluiu um append e iniciou outro antes da interrupção.
-  O script retomado leu o diário, tratou a interrupção da chamada aninhada e
-  gravou um terceiro arquivo. Cada efeito ocorreu uma vez. O teste usa o
-  `BoundedSandbox` do worker, limite de 64 MiB e `models: false`.
+- The sleeping task survived shutdown, received a signal on reopen
+  and kept the result after a second shutdown.
+- A simulated Durable model triggered Bash. After the first append and before
+  the command finished, the test shut down the process. On reopen, Durable
+  recorded `interrupted`, the model completed the turn and the file contained a
+  single copy.
+- In Code Mode, the script completed one append and started another before the
+  interruption. The resumed script read the journal, handled the interruption
+  of the nested call and wrote a third file. Each effect occurred once. The
+  test uses the worker's `BoundedSandbox`, a 64 MiB limit and `models: false`.
 
-### Ponte entre o loop do Bolt e a persistência do Durable
+### Bridge between the Bolt loop and Durable persistence
 
-`bridge.test.mjs` registra `lab_effect` como ferramenta do próprio Bolt.
-A extensão grava um identificador de intenção em um documento Durable no
-SQLite antes de pedir confirmação via RPC. Um programa Rust de teste, fora
-da sandbox, aceita uma única operação fixa por diretório privado. Ele verifica
-o dono simulado, o identificador da chamada e o recibo da operação.
+`bridge.test.mjs` registers `lab_effect` as a tool of Bolt itself.
+The extension writes an intent identifier to a Durable document in
+SQLite before asking for confirmation via RPC. A Rust test program, outside
+the sandbox, accepts a single fixed operation per private directory. It checks
+the simulated owner, the call identifier and the operation receipt.
 
-O teste encerra a sandbox após criar o recibo e antes de confirmar ao Bolt.
-Ao reenviar a mesma chamada, o dono antigo é recusado durante uma transferência
-simulada. Quando o dono volta a ser autorizado, o recibo já existente permite
-confirmar a intenção original. Um identificador diferente é recusado.
+The test shuts down the sandbox after creating the receipt and before confirming
+to Bolt. When the same call is resent, the old owner is refused during a
+simulated transfer. When the owner becomes authorized again, the existing
+receipt allows confirming the original intent. A different identifier is
+refused.
 
-Limites: o provedor simulado reenvia deliberadamente o mesmo `call_0` em uma
-nova sessão. O recibo é o próprio efeito de teste; não há transação distribuída
-com GitHub. O arquivo de dono simula a troca sequencial, sem disputa concorrente
-ou expiração real. A confirmação RPC serve apenas como transporte de teste.
-Nenhum diálogo ou identificador vindo do modelo autoriza operações em produção.
+Limits: the simulated provider deliberately resends the same `call_0` in a
+new session. The receipt is the test effect itself; there is no distributed
+transaction with GitHub. The owner file simulates sequential transfer, without
+a concurrent race or real expiration. The RPC confirmation serves only as test
+transport. No dialogue or identifier coming from the model authorizes
+production operations.
 
-## Decisão para o próximo protótipo
+## Decision for the next prototype
 
-Priorizar a extensão no Bolt oficial com um único executor por turno. O
+Prioritize the extension in official Bolt with a single executor per turn. The
 [Coding Agent](https://github.com/opensec-git/Pi-Bolt/tree/bolt-v1.5.0/packages/coding-agent)
-usa `pi-agent-core`. Abrir um [Harness Durable](https://github.com/opensec-git/Pi-Bolt/tree/bolt-v1.5.0/packages/durable)
-dentro da extensão provou interoperabilidade; a persistência só cobriu as ações
-iniciadas pelo próprio Durable. O ensaio não converte o loop RPC do Bolt em
-um loop durável. A extensão carregada dinamicamente também não foi compilada AOT.
+uses `pi-agent-core`. Opening a [Durable Harness](https://github.com/opensec-git/Pi-Bolt/tree/bolt-v1.5.0/packages/durable)
+inside the extension proved interoperability; persistence only covered actions
+started by Durable itself. The trial does not turn Bolt's RPC loop into
+a durable loop. The dynamically loaded extension was also not compiled AOT.
 
-Na fase S, o supervisor Rust precisa gerar a identidade a partir da tentativa,
-da operação e dos argumentos validados, verificar o lease real no ponto de
-execução e reconciliar recibos sem depender de IDs repetidos pelo modelo.
-Testar reconexão do cliente e disputa real por lease antes de ativar o novo
-runner. Usar os exemplos 19, 20, 38–44 e o
-[P4](https://github.com/opensec-git/Pi-Bolt/tree/bolt-v1.5.0/apps/p4) como referências.
-O processo separado mantém a compatibilidade com o Node da fase Q, ao custo
-de mais IPC e memória. O build AOT próprio exige manter a entrada e o kit a
-cada versão. Manter ambos como alternativas a medir. Se faltar uma garantia,
-manter o runner Q e reverter entre tentativas, sem trocar o executor em curso.
+In phase S, the Rust supervisor must generate the identity from the attempt,
+the operation and the validated arguments, verify the real lease at execution
+time and reconcile receipts without relying on IDs repeated by the model.
+Test client reconnection and a real lease race before enabling the new
+runner. Use examples 19, 20, 38–44 and
+[P4](https://github.com/opensec-git/Pi-Bolt/tree/bolt-v1.5.0/apps/p4) as references.
+The separate process keeps compatibility with the phase Q Node runtime, at the
+cost of more IPC and memory. The custom AOT build requires maintaining the
+entry point and kit on every version. Keep both as alternatives to measure.
+If a guarantee is missing, keep the Q runner and fall back between attempts,
+without switching the executor in progress.

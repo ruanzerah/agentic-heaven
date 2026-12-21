@@ -2,16 +2,16 @@
 'use strict';
 
 /*
- * model-proxy: gateway unico de modelos/providers para os agentes.
+ * model-proxy: single models/providers gateway for agents.
  *
- * - Os agentes recebem apenas MODEL_PROXY_URL (ex.: http://model-proxy:4000/v1)
- *   e nunca chaves de provider.
- * - Providers (inclusive adicionados pelo operador via API admin) ficam neste
- *   container, com chaves somente no ambiente/estado 0600 do proxy.
- * - Suporta rotas OpenAI-compatible /v1/chat/completions e /v1/responses,
- *   adaptando providers "responses-only" (chat<->responses), headers/UA,
- *   rate-limit serializado, retry/fallback por alias, catalogo sincronizado,
- *   uso/budget e aliases usados pelo rule engine deterministico.
+ * - Agents receive only MODEL_PROXY_URL (e.g. http://model-proxy:4000/v1)
+ *   and never provider keys.
+ * - Providers (including those added by the operator via admin API) live in this
+ *   container, with keys only in the proxy environment/0600 state.
+ * - Supports OpenAI-compatible routes /v1/chat/completions and /v1/responses,
+ *   adapting "responses-only" providers (chat<->responses), headers/UA,
+ *   serialized rate limiting, retry/fallback per alias, synchronized catalog,
+ *   usage/budget and aliases used by the deterministic rule engine.
  */
 
 const crypto = require('node:crypto');
@@ -100,18 +100,18 @@ function isPlainObject(value) {
 
 function asNonEmptyString(value, field, max = 256) {
   if (typeof value !== 'string') {
-    throw new Error(`${field} deve ser string`);
+    throw new Error(`${field} must be a string`);
   }
   const trimmed = value.trim();
-  if (!trimmed) throw new Error(`${field} e obrigatorio`);
-  if (trimmed.length > max) throw new Error(`${field} excede ${max} caracteres`);
+  if (!trimmed) throw new Error(`${field} is required`);
+  if (trimmed.length > max) throw new Error(`${field} exceeds ${max} characters`);
   return trimmed;
 }
 
 function validateIdentifier(value, field) {
   const text = asNonEmptyString(value, field, 64);
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(text)) {
-    throw new Error(`${field} invalido (use [a-z0-9][a-z0-9._-]*)`);
+    throw new Error(`${field} is invalid (use [a-z0-9][a-z0-9._-]*)`);
   }
   return text;
 }
@@ -121,19 +121,19 @@ function validateBaseUrl(raw, allowInsecure) {
   try {
     url = new URL(String(raw));
   } catch {
-    throw new Error('base_url invalido');
+    throw new Error('invalid base_url');
   }
   if (url.username || url.password) {
-    throw new Error('base_url nao pode conter credenciais');
+    throw new Error('base_url cannot contain credentials');
   }
   if (url.protocol === 'https:') {
     // ok
   } else if (url.protocol === 'http:' && allowInsecure) {
-    // permitido apenas em testes locais explicitamente
+    // allowed only in explicitly enabled local tests
   } else {
-    throw new Error('base_url deve usar https (http somente com MODEL_PROXY_ALLOW_INSECURE_HTTP=1)');
+    throw new Error('base_url must use https (http only with MODEL_PROXY_ALLOW_INSECURE_HTTP=1)');
   }
-  if (!url.hostname) throw new Error('base_url sem host');
+  if (!url.hostname) throw new Error('base_url has no host');
   url.search = '';
   url.hash = '';
   return url.toString().replace(/\/+$/, '');
@@ -141,18 +141,18 @@ function validateBaseUrl(raw, allowInsecure) {
 
 function validateHeaders(raw) {
   if (raw === undefined || raw === null) return {};
-  if (!isPlainObject(raw)) throw new Error('headers deve ser objeto');
+  if (!isPlainObject(raw)) throw new Error('headers must be an object');
   const out = {};
   for (const [rawName, rawValue] of Object.entries(raw)) {
     const name = String(rawName).trim().toLowerCase();
     if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(name)) {
-      throw new Error(`header invalido: ${rawName}`);
+      throw new Error(`invalid header: ${rawName}`);
     }
     if (FORBIDDEN_PROVIDER_HEADERS.has(name)) {
-      throw new Error(`header nao permitido no provider: ${name}`);
+      throw new Error(`header not allowed for provider: ${name}`);
     }
     if (typeof rawValue !== 'string' || /[\r\n]/.test(rawValue)) {
-      throw new Error(`valor invalido para header ${name}`);
+      throw new Error(`invalid value for header ${name}`);
     }
     out[name] = rawValue;
   }
@@ -162,7 +162,7 @@ function validateHeaders(raw) {
 function normalizeWire(value) {
   const wire = value === undefined || value === null ? 'chat' : String(value).trim().toLowerCase();
   if (!['chat', 'responses', 'auto'].includes(wire)) {
-    throw new Error('wire deve ser chat, responses ou auto');
+    throw new Error('wire must be chat, responses or auto');
   }
   return wire;
 }
@@ -190,19 +190,19 @@ function isPricingComplete(pricing) {
 
 function normalizePricing(raw, field = 'pricing') {
   if (raw === undefined || raw === null) return null;
-  if (!isPlainObject(raw)) throw new Error(`${field} deve ser objeto`);
+  if (!isPlainObject(raw)) throw new Error(`${field} must be an object`);
   if (raw.input_per_million === undefined || raw.input_per_million === null || raw.input_per_million === '') {
-    throw new Error(`${field}.input_per_million e obrigatorio`);
+    throw new Error(`${field}.input_per_million is required`);
   }
   if (raw.output_per_million === undefined || raw.output_per_million === null || raw.output_per_million === '') {
-    throw new Error(`${field}.output_per_million e obrigatorio`);
+    throw new Error(`${field}.output_per_million is required`);
   }
   const pricing = {};
   for (const key of PRICING_FIELDS) {
     if (raw[key] === undefined || raw[key] === null || raw[key] === '') continue;
     const value = Number(raw[key]);
     if (!Number.isFinite(value) || value < 0) {
-      throw new Error(`${field}.${key} deve ser numero >= 0`);
+      throw new Error(`${field}.${key} must be a number >= 0`);
     }
     pricing[key] = value;
   }
@@ -210,9 +210,9 @@ function normalizePricing(raw, field = 'pricing') {
 }
 
 function normalizeProvider(raw, { allowInsecure, partial = null, existing = null } = {}) {
-  if (!isPlainObject(raw)) throw new Error('provider deve ser objeto');
+  if (!isPlainObject(raw)) throw new Error('provider must be an object');
   const base = existing ? { ...existing } : {};
-  // Chaves nao sao mescladas por padrao; atualizacoes so trocam quando enviadas.
+  // Keys are not merged by default; updates only replace them when sent.
   if (existing) {
     delete base.api_key;
     base.api_key = existing.api_key || '';
@@ -224,13 +224,13 @@ function normalizeProvider(raw, { allowInsecure, partial = null, existing = null
   }
   const id = existing ? existing.id : validateIdentifier(merged.id, 'id');
   if (existing && raw.id !== undefined && String(raw.id) !== existing.id) {
-    throw new Error('id do provider nao pode mudar');
+    throw new Error('provider id cannot change');
   }
   let maxConcurrent = null;
   if (merged.max_concurrent !== undefined && merged.max_concurrent !== null && merged.max_concurrent !== '') {
     const parsed = Number(merged.max_concurrent);
     if (!Number.isInteger(parsed) || parsed < 1) {
-      throw new Error('max_concurrent deve ser inteiro >= 1');
+      throw new Error('max_concurrent must be an integer >= 1');
     }
     maxConcurrent = parsed;
   }
@@ -254,12 +254,12 @@ function normalizeProvider(raw, { allowInsecure, partial = null, existing = null
     enabled: merged.enabled !== false,
   };
   if (provider.api_key_env && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(provider.api_key_env)) {
-    throw new Error('api_key_env invalido');
+    throw new Error('invalid api_key_env');
   }
-  // Se api_key explicitamente enviada na atualizacao, usa; se '' limpa.
+  // If api_key is explicitly sent in the update, use it; if '' clears it.
   if (raw && Object.prototype.hasOwnProperty.call(raw, 'api_key')) {
     if (raw.api_key !== null && typeof raw.api_key !== 'string') {
-      throw new Error('api_key deve ser string');
+      throw new Error('api_key must be a string');
     }
     provider.api_key = typeof raw.api_key === 'string' ? raw.api_key.trim() : '';
   } else if (existing && existing.api_key && !('api_key_env' in raw && raw.api_key_env)) {
@@ -273,21 +273,21 @@ function normalizeAliasTarget(raw) {
   if (typeof raw === 'string') {
     const idx = raw.indexOf('/');
     if (idx <= 0 || idx === raw.length - 1) {
-      throw new Error(`target de alias invalido: ${raw} (use provider/model)`);
+      throw new Error(`invalid alias target: ${raw} (use provider/model)`);
     }
     return {
       provider: validateIdentifier(raw.slice(0, idx), 'target.provider'),
       model: raw.slice(idx + 1).trim(),
     };
   }
-  if (!isPlainObject(raw)) throw new Error('target de alias deve ser string ou objeto');
+  if (!isPlainObject(raw)) throw new Error('alias target must be a string or object');
   const target = {
     provider: validateIdentifier(raw.provider, 'target.provider'),
     model: asNonEmptyString(raw.model, 'target.model', 256),
   };
   if (raw.wire !== undefined) {
     const wire = normalizeWire(raw.wire);
-    if (wire === 'auto') throw new Error('target.wire deve ser chat ou responses');
+    if (wire === 'auto') throw new Error('target.wire must be chat or responses');
     target.wire = wire;
   }
   if (raw.effort !== undefined && raw.effort !== '') {
@@ -302,9 +302,9 @@ function normalizeAliasTarget(raw) {
 function normalizeAlias(raw) {
   const rawTargets = Array.isArray(raw) ? raw : raw && raw.targets;
   if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
-    throw new Error('alias exige targets nao vazio');
+    throw new Error('alias requires non-empty targets');
   }
-  if (rawTargets.length > 32) throw new Error('alias excede 32 targets');
+  if (rawTargets.length > 32) throw new Error('alias exceeds 32 targets');
   return { targets: rawTargets.map(normalizeAliasTarget) };
 }
 
@@ -321,7 +321,7 @@ class Store {
     const seed = config || (configFile ? readJsonFile(configFile, null) : null);
     if (!isPlainObject(seed)) {
       if (!isPlainObject(stored) || !isPlainObject(storedAliases)) {
-        throw new Error('estado de providers/aliases ausente e config inicial invalida');
+        throw new Error('providers/aliases state is missing and initial config is invalid');
       }
     }
     const providers = new Map();
@@ -341,7 +341,7 @@ class Store {
       aliases[aliasName] = normalizeAlias(raw);
       for (const target of aliases[aliasName].targets) {
         if (!providers.has(target.provider)) {
-          throw new Error(`alias ${aliasName} referencia provider inexistente: ${target.provider}`);
+          throw new Error(`alias ${aliasName} references nonexistent provider: ${target.provider}`);
         }
       }
     }
@@ -393,7 +393,7 @@ class Store {
 
   upsertProvider(raw, id) {
     const existing = id ? this.providers.get(id) : null;
-    if (id && !existing) throw Object.assign(new Error(`provider ${id} nao existe`), { status: 404 });
+    if (id && !existing) throw Object.assign(new Error(`provider ${id} does not exist`), { status: 404 });
     const provider = normalizeProvider(raw, { allowInsecure: this.allowInsecure, existing });
     this.providers.set(provider.id, provider);
     this.version += 1;
@@ -402,13 +402,13 @@ class Store {
   }
 
   deleteProvider(id) {
-    if (!this.providers.has(id)) throw Object.assign(new Error(`provider ${id} nao existe`), { status: 404 });
+    if (!this.providers.has(id)) throw Object.assign(new Error(`provider ${id} does not exist`), { status: 404 });
     const usedBy = Object.entries(this.aliases)
       .filter(([, alias]) => alias.targets.some((t) => t.provider === id))
       .map(([name]) => name);
     if (usedBy.length) {
       throw Object.assign(
-        new Error(`provider ${id} em uso pelos aliases: ${usedBy.join(', ')}`),
+        new Error(`provider ${id} is used by aliases: ${usedBy.join(', ')}`),
         { status: 409 },
       );
     }
@@ -422,7 +422,7 @@ class Store {
     const alias = normalizeAlias(raw);
     for (const target of alias.targets) {
       if (!this.providers.has(target.provider)) {
-        throw new Error(`target referencia provider inexistente: ${target.provider}`);
+        throw new Error(`target references nonexistent provider: ${target.provider}`);
       }
     }
     this.aliases[aliasName] = alias;
@@ -432,7 +432,7 @@ class Store {
   }
 
   deleteAlias(name) {
-    if (!this.aliases[name]) throw Object.assign(new Error(`alias ${name} nao existe`), { status: 404 });
+    if (!this.aliases[name]) throw Object.assign(new Error(`alias ${name} does not exist`), { status: 404 });
     delete this.aliases[name];
     this.version += 1;
     this.persist();
@@ -552,7 +552,7 @@ class Catalog {
   async fetchProviderModels(provider) {
     const key = this.store.keyFor(provider);
     if (!key) {
-      return { ok: false, error: `chave ausente${provider.api_key_env ? ` (${provider.api_key_env})` : ''}`, models: [] };
+      return { ok: false, error: `missing key${provider.api_key_env ? ` (${provider.api_key_env})` : ''}`, models: [] };
     }
     const headers = {
       accept: 'application/json',
@@ -581,7 +581,7 @@ class Catalog {
         try {
           data = JSON.parse(text);
         } catch {
-          return { ok: false, error: `resposta /models nao-JSON (${text.slice(0, 80)})`, models: [] };
+          return { ok: false, error: `non-JSON /models response (${text.slice(0, 80)})`, models: [] };
         }
         const candidates = [];
         if (Array.isArray(data)) candidates.push(...data);
@@ -607,7 +607,7 @@ class Catalog {
         }
       }
     }
-    return { ok: false, error: lastError || 'falha desconhecida', models: [] };
+    return { ok: false, error: lastError || 'unknown failure', models: [] };
   }
 
   async sync() {
@@ -649,7 +649,7 @@ class Catalog {
       try {
         writeJsonFile(this.file, this.data, 0o644);
       } catch (error) {
-        log(`aviso: nao consegui persistir catalogo: ${error.message || error}`);
+        log(`warning: failed to persist catalog: ${error.message || error}`);
       }
       return summary;
     })();
@@ -691,9 +691,9 @@ const PRE_CONNECT_ERROR_CODES = new Set([
   'ENETUNREACH',
 ]);
 
-// Erros que comprovadamente acontecem antes de o corpo da requisicao chegar
-// ao provider; qualquer outro erro de transporte e ambiguo (pode ter sido
-// processado/cobrado) e deve ser contabilizado conservadoramente.
+// Errors that provably happen before the request body reaches the
+// provider; any other transport error is ambiguous (it may have been
+// processed/charged) and must be accounted for conservatively.
 function isPreConnectError(error) {
   const code = error && error.code ? String(error.code) : '';
   if (!code) return false;
@@ -735,7 +735,7 @@ function createSseUsageParser() {
           output = Math.max(output, usage.output);
         }
       } catch {
-        // evento SSE parcial/nao-JSON; ignora
+        // partial/non-JSON SSE event; ignore
       }
     }
   };
@@ -831,9 +831,9 @@ class UsageTracker {
       return {
         ok: false,
         message:
-          `budget do model-proxy insuficiente (gasto ${spent.toFixed(4)} + reservado ` +
-          `${reserved.toFixed(4)} + estimado ${amount.toFixed(4)} > limite ${this.limitUsd.toFixed(4)} USD); ` +
-          `use o alias de downgrade`,
+          `insufficient model-proxy budget (spent ${spent.toFixed(4)} + reserved ` +
+          `${reserved.toFixed(4)} + estimated ${amount.toFixed(4)} > limit ${this.limitUsd.toFixed(4)} USD); ` +
+          `use the downgrade alias`,
       };
     }
     const id = ++this.nextReservation;
@@ -902,7 +902,7 @@ class UsageTracker {
     try {
       writeJsonFile(this.file, this.data, 0o644);
     } catch (error) {
-      log(`aviso: nao consegui persistir uso: ${error.message || error}`);
+      log(`warning: failed to persist usage: ${error.message || error}`);
     }
   }
 
@@ -939,10 +939,10 @@ class UsageTracker {
   }
 }
 
-// Fila FIFO com limite de RPM e concorrencia (serializa providers com limite).
-// A fila e limitada por quantidade e bytes para evitar consumo ilimitado de
-// memoria por requisicoes aguardando o rate limit; clientes desconectados sao
-// removidos da fila via AbortSignal.
+// FIFO queue with RPM and concurrency limits (serializes rate-limited providers).
+// The queue is bounded by count and bytes to avoid unbounded memory use
+// from requests waiting for the rate limit; disconnected clients are
+// removed from the queue via AbortSignal.
 function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
   const value = Number(rpm);
   const minInterval = Number.isFinite(value) && value > 0 ? 60000 / value : 0;
@@ -1008,15 +1008,15 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
     };
     item.grant(release);
   };
-  // acquire() ocupa um slot de concorrencia/RPM e devolve { release }; o slot
-  // fica retido ate o chamador terminar de consumir a resposta upstream
-  // (streaming incluso) e chamar release().
+  // acquire() takes a concurrency/RPM slot and returns { release }; the slot
+  // is held until the caller finishes consuming the upstream response
+  // (including streaming) and calls release().
   const acquire = (options = {}) =>
     new Promise((resolve, reject) => {
       const signal = options.signal || null;
       const bytes = Math.max(0, Number(options.bytes) || 0);
       if (signal && signal.aborted) {
-        const error = new Error('requisicao cancelada antes da fila');
+        const error = new Error('request cancelled before queue');
         error.clientDisconnected = true;
         reject(error);
         return;
@@ -1024,7 +1024,7 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
       const canRunImmediately = queue.length === 0 && active < concurrency && Date.now() >= nextAt;
       if (!canRunImmediately && (queue.length >= maxQueue || queuedBytes + bytes > maxQueueBytes)) {
         const error = new Error(
-          `fila cheia (${queue.length}/${maxQueue} requisicoes, ${queuedBytes + bytes}/${maxQueueBytes} bytes)`,
+          `queue full (${queue.length}/${maxQueue} requests, ${queuedBytes + bytes}/${maxQueueBytes} bytes)`,
         );
         error.queueFull = true;
         reject(error);
@@ -1041,7 +1041,7 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
       if (signal) {
         item.onAbort = () => {
           removeQueued(item);
-          const error = new Error('cliente desconectou enquanto aguardava a fila');
+          const error = new Error('client disconnected while waiting in queue');
           error.clientDisconnected = true;
           reject(error);
         };
@@ -1093,7 +1093,7 @@ function upstreamRequest({ provider, key, endpoint, bodyBuffer, wantStream, time
     );
     if (abortSignal) {
       const onAbort = () => {
-        const error = new Error('cliente desconectou');
+        const error = new Error('client disconnected');
         error.clientDisconnected = true;
         req.destroy(error);
       };
@@ -1116,7 +1116,7 @@ async function readResponseBody(res, maxBytes = MAX_COLLECT_BYTES) {
     total += chunk.length;
     if (total > maxBytes) {
       res.destroy();
-      throw new Error('resposta do upstream excede o limite de buffer');
+      throw new Error('upstream response exceeds the buffer limit');
     }
     chunks.push(chunk);
   }
@@ -1260,18 +1260,18 @@ function createModelProxy(options = {}) {
 
   const triggerSync = () => {
     setImmediate(() => {
-      catalog.sync().catch((error) => log(`sync de catalogo falhou: ${error.message || error}`));
+      catalog.sync().catch((error) => log(`catalog sync failed: ${error.message || error}`));
     });
   };
 
   const handleAdmin = async (req, res, pathname, body) => {
     if (!adminToken) {
-      apiError(res, 503, 'MODEL_PROXY_ADMIN_TOKEN nao configurado; API admin desabilitada');
+      apiError(res, 503, 'MODEL_PROXY_ADMIN_TOKEN not configured; admin API disabled');
       return;
     }
     const presented = req.headers.authorization || '';
     if (!safeEqual(presented, `Bearer ${adminToken}`)) {
-      apiError(res, 401, 'token admin invalido');
+      apiError(res, 401, 'invalid admin token');
       return;
     }
     const method = req.method || 'GET';
@@ -1319,7 +1319,7 @@ function createModelProxy(options = {}) {
     }
     if (pathname === '/admin/aliases' && method === 'POST') {
       try {
-        if (!isPlainObject(body)) throw new Error('corpo deve ser objeto {name, targets}');
+        if (!isPlainObject(body)) throw new Error('body must be an object {name, targets}');
         const alias = store.setAlias(body.name, body);
         sendJson(res, 201, { alias });
       } catch (error) {
@@ -1351,7 +1351,7 @@ function createModelProxy(options = {}) {
         const summary = await catalog.sync();
         sendJson(res, 200, { status: 'synced', ...summary });
       } catch (error) {
-        apiError(res, 502, `falha ao sincronizar catalogo: ${error.message || error}`);
+        apiError(res, 502, `failed to sync catalog: ${error.message || error}`);
       }
       return;
     }
@@ -1363,7 +1363,7 @@ function createModelProxy(options = {}) {
       sendJson(res, 200, usage.snapshot());
       return;
     }
-    apiError(res, 404, `endpoint admin nao encontrado: ${method} ${pathname}`);
+    apiError(res, 404, `admin endpoint not found: ${method} ${pathname}`);
   };
 
   const handleProxy = async (req, res, pathname, rawBody) => {
@@ -1371,40 +1371,40 @@ function createModelProxy(options = {}) {
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
     } catch {
-      apiError(res, 400, 'JSON invalido no corpo');
+      apiError(res, 400, 'invalid JSON in body');
       return;
     }
     if (!isPlainObject(body)) {
-      apiError(res, 400, 'corpo deve ser objeto JSON');
+      apiError(res, 400, 'body must be a JSON object');
       return;
     }
     const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
     if (!requestedModel) {
-      apiError(res, 400, 'campo model e obrigatorio');
+      apiError(res, 400, 'model field is required');
       return;
     }
     const resolved = resolveTargets(store, catalog, requestedModel);
     if (!resolved.targets.length) {
-      apiError(res, 404, `modelo/alias nao encontrado: ${requestedModel}`);
+      apiError(res, 404, `model/alias not found: ${requestedModel}`);
       return;
     }
-    // Budget esgotado: bloqueia aliases caros e permite apenas o alias de
-    // downgrade configurado (o rule engine escolhe esse alias ao detectar
-    // budget_exhausted; clientes manuais recebem 402 explicando o motivo).
+    // Exhausted budget: blocks expensive aliases and allows only the configured
+    // downgrade alias (the rule engine chooses that alias when it detects
+    // budget_exhausted; manual clients receive 402 explaining the reason).
     const budgetState = usage.budget();
     const enforceBudget = budgetState.limit_usd > 0 && requestedModel !== budgetAlias;
     if (enforceBudget && budgetState.exhausted) {
       apiError(
         res,
         402,
-        `budget do model-proxy esgotado (${budgetState.spent_usd.toFixed(4)}/${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
+        `model-proxy budget exhausted (${budgetState.spent_usd.toFixed(4)}/${budgetState.limit_usd.toFixed(4)} USD); use the alias ${budgetAlias}`,
         'budget_exhausted',
       );
       return;
     }
-    const endpoint = pathname; // /v1/chat/completions ou /v1/responses
+    const endpoint = pathname; // /v1/chat/completions or /v1/responses
     const started = Date.now();
-    let lastError = 'nenhum target disponivel';
+    let lastError = 'no target available';
     let lastErrorType = 'proxy_error';
     const clientAbort = new AbortController();
     let clientDisconnected = false;
@@ -1433,19 +1433,19 @@ function createModelProxy(options = {}) {
       const target = resolved.targets[targetIndex];
       const provider = store.providers.get(target.provider);
       if (!provider || !provider.enabled) {
-        lastError = `provider indisponivel: ${target.provider}`;
+        lastError = `provider unavailable: ${target.provider}`;
         continue;
       }
       const key = store.keyFor(provider);
       if (!key) {
-        lastError = `provider ${provider.id} sem chave configurada`;
+        lastError = `provider ${provider.id} has no key configured`;
         continue;
       }
       const pricing = usage.pricingFor(provider, target);
       if (enforceBudget && !pricing) {
         lastError =
-          `target ${provider.id}/${target.model} sem pricing configurado ` +
-          `(obrigatorio com budget ativo; configure provider.pricing, target.pricing ou pricing no catalogo)`;
+          `target ${provider.id}/${target.model} has no pricing configured ` +
+          `(required with active budget; configure provider.pricing, target.pricing or catalog pricing)`;
         lastErrorType = 'pricing_missing';
         continue;
       }
@@ -1455,7 +1455,7 @@ function createModelProxy(options = {}) {
       const clientModel = requestedModel;
       const hasNext = targetIndex < resolved.targets.length - 1;
 
-      // Monta a requisicao upstream conforme endpoint do cliente x wire do target.
+      // Builds the upstream request according to client endpoint x target wire.
       let upstreamEndpoint;
       let upstreamBody;
       let mode;
@@ -1465,15 +1465,15 @@ function createModelProxy(options = {}) {
           const chat = { ...body, model: target.model };
           if (target.effort && !chat.reasoning_effort) chat.reasoning_effort = target.effort;
           upstreamBody = translate.chatToResponses(chat);
-          upstreamBody.stream = true; // providers responses-only costumam exigir streaming
+          upstreamBody.stream = true; // responses-only providers usually require streaming
           mode = body.stream === true ? 'translate-chat-stream' : 'translate-chat-collect';
         } else {
           upstreamEndpoint = '/chat/completions';
           const chat = { ...body, model: target.model };
           if (target.effort && !chat.reasoning_effort) chat.reasoning_effort = target.effort;
           if (enforceBudget && chat.stream === true) {
-            // Providers OpenAI-compatible normalmente so enviam usage no
-            // streaming quando include_usage esta habilitado.
+            // OpenAI-compatible providers usually only send usage in
+            // streaming when include_usage is enabled.
             chat.stream_options = isPlainObject(chat.stream_options)
               ? { ...chat.stream_options, include_usage: true }
               : { include_usage: true };
@@ -1527,12 +1527,12 @@ function createModelProxy(options = {}) {
           usage.release(reservationId);
           if ((error && error.clientDisconnected) || clientDisconnected) return;
           if (error && error.queueFull) {
-            lastError = `fila do provider ${provider.id} cheia: ${error.message}`;
+            lastError = `provider ${provider.id} queue full: ${error.message}`;
             lastErrorType = 'queue_full';
             attempted = true;
             break;
           }
-          lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
+          lastError = `network failure at ${provider.id}: ${error.message || error}`;
           lastErrorType = 'proxy_error';
           attempted = true;
           if (attempt < maxAttempts) {
@@ -1543,15 +1543,15 @@ function createModelProxy(options = {}) {
         }
         try {
           if (clientDisconnected) return;
-          // Revalida o budget depois da fila do rate limiter: reservas de
-          // chamadas concorrentes/anteriores podem ter esgotado o limite
-          // enquanto esta chamada esperava.
+          // Revalidates the budget after the rate limiter queue: reservations from
+          // concurrent/previous calls may have exhausted the limit
+          // while this call was waiting.
           if (enforceBudget && !usage.canSendWithinBudget()) {
             usage.release(reservationId);
             apiError(
               res,
               402,
-              `budget do model-proxy esgotado durante a fila (limite ${budgetState.limit_usd.toFixed(4)} USD); use o alias ${budgetAlias}`,
+              `model-proxy budget exhausted while queued (limit ${budgetState.limit_usd.toFixed(4)} USD); use the alias ${budgetAlias}`,
               'budget_exhausted',
             );
             return;
@@ -1571,19 +1571,19 @@ function createModelProxy(options = {}) {
             const clientGone = (error && error.clientDisconnected) || clientDisconnected;
             if (clientGone) {
               usage.release(reservationId);
-              // O cliente sumiu: a requisicao chegou a ser iniciada no
-              // provider; contabiliza a estimativa conservadora da reserva.
+              // The client disappeared: the request had already started at the
+              // provider; account for the conservative reservation estimate.
               recordEstimate(provider, target, 499, pricing, budgetEstimate);
               return;
             }
             if (!isPreConnectError(error)) {
-              // Falha ambigua de transporte (timeout/reset apos o envio do
-              // corpo): o provider pode ter processado e cobrado. Contabiliza
-              // a estimativa conservadora e encerra a requisicao sem retry e
-              // sem fallback para evitar cobranca/execucao duplicada.
+              // Ambiguous transport failure (timeout/reset after sending the
+              // body): the provider may have processed and charged it. Accounts
+              // for the conservative estimate and ends the request without retry or
+              // fallback to avoid duplicate charge/execution.
               usage.release(reservationId);
               recordEstimate(provider, target, 502, pricing, budgetEstimate);
-              lastError = `falha de transporte ambigua em ${provider.id}: ${error.message || error}`;
+              lastError = `ambiguous transport failure at ${provider.id}: ${error.message || error}`;
               lastErrorType = 'proxy_error';
               attempted = true;
               log(lastError);
@@ -1591,7 +1591,7 @@ function createModelProxy(options = {}) {
               return;
             }
             usage.release(reservationId);
-            lastError = `falha de rede em ${provider.id}: ${error.message || error}`;
+            lastError = `network failure at ${provider.id}: ${error.message || error}`;
             lastErrorType = 'proxy_error';
             attempted = true;
             if (attempt < maxAttempts) {
@@ -1610,8 +1610,8 @@ function createModelProxy(options = {}) {
               let inTokens = Number(input) || 0;
               let outTokens = Number(output) || 0;
               if (enforceBudget) {
-                // Sem dados de uso do provider, cobra a estimativa reservada
-                // para nao liberar budget de uma chamada que pode ter custado.
+                // Without provider usage data, charge the reserved estimate
+                // so as not to free budget for a call that may have cost money.
                 if (inTokens <= 0) inTokens = budgetEstimate.inputTokens;
                 if (outTokens <= 0) outTokens = budgetEstimate.outputTokens;
               }
@@ -1736,10 +1736,10 @@ function createModelProxy(options = {}) {
                 }
               }
             } catch (error) {
-              // Qualquer falha apos receber 2xx do upstream (inclusive antes
-              // dos headers do cliente, ex. translate-chat-collect) pode ter
-              // consumo cobrado pelo provider; contabiliza uso parcial ou a
-              // estimativa conservadora da reserva.
+              // Any failure after receiving 2xx from upstream (including before
+              // client headers, e.g. translate-chat-collect) may have been
+              // charged by the provider; account for partial usage or the
+              // conservative reservation estimate.
               const partial = usageParser.result();
               if (partial.input > 0 || partial.output > 0) {
                 recordAndFinish(partial.input, partial.output);
@@ -1749,12 +1749,12 @@ function createModelProxy(options = {}) {
               usage.release(reservationId);
               if (clientDisconnected) return;
               if (!res.headersSent) {
-                lastError = `erro ao processar resposta de ${provider.id}: ${error.message || error}`;
+                lastError = `error processing response from ${provider.id}: ${error.message || error}`;
               } else {
                 try {
                   res.destroy();
                 } catch {}
-                lastError = `stream interrompido de ${provider.id}: ${error.message || error}`;
+                lastError = `stream interrupted from ${provider.id}: ${error.message || error}`;
               }
               if (hasNext && !res.headersSent) continue targetLoop;
               if (!res.headersSent) apiError(res, 502, lastError, 'upstream_error');
@@ -1764,7 +1764,7 @@ function createModelProxy(options = {}) {
             return;
           }
 
-          // Resposta de erro do upstream: retry no mesmo target ou fallback.
+          // Upstream error response: retry on the same target or fall back.
           attempted = true;
           let errorBuf;
           try {
@@ -1774,7 +1774,7 @@ function createModelProxy(options = {}) {
           }
           usage.release(reservationId);
           const errorText = errorBuf.toString('utf8');
-          lastError = `HTTP ${statusCode} de ${provider.id}: ${errorText.slice(0, 300)}`;
+          lastError = `HTTP ${statusCode} from ${provider.id}: ${errorText.slice(0, 300)}`;
           lastErrorType = 'proxy_error';
           if (RETRYABLE_SAME_TARGET.has(statusCode) && attempt < maxAttempts) {
             const retryAfter = Number(upstreamRes.headers['retry-after']);
@@ -1789,7 +1789,7 @@ function createModelProxy(options = {}) {
           if (FALLBACK_STATUSES.has(statusCode) && hasNext) {
             break;
           }
-          // Erro final para o cliente (sem expor chave; corpo do upstream e seguro).
+          // Final error to the client (without exposing the key; upstream body is safe).
           usage.record({
             alias: resolved.alias,
             provider: provider.id,
@@ -1813,7 +1813,7 @@ function createModelProxy(options = {}) {
                 JSON.parse(errorText);
               } catch {
                 payload = JSON.stringify({
-                  error: { message: `upstream ${provider.id} retornou HTTP ${statusCode}`, type: 'upstream_error' },
+                  error: { message: `upstream ${provider.id} returned HTTP ${statusCode}`, type: 'upstream_error' },
                 });
               }
               res.end(payload);
@@ -1833,7 +1833,7 @@ function createModelProxy(options = {}) {
       apiError(
         res,
         402,
-        `${lastError} (budget do model-proxy esgotado)`,
+        `${lastError} (model-proxy budget exhausted)`,
         'budget_exhausted',
       );
       return;
@@ -1855,7 +1855,7 @@ function createModelProxy(options = {}) {
     try {
       parsed = new URL(req.url || '/', 'http://localhost');
     } catch {
-      apiError(res, 400, 'URL invalida');
+      apiError(res, 400, 'invalid URL');
       return;
     }
     const pathname = parsed.pathname;
@@ -1909,7 +1909,7 @@ function createModelProxy(options = {}) {
           const raw = await readBody(req);
           body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
         } catch (error) {
-          apiError(res, 400, `corpo invalido: ${error.message || error}`);
+          apiError(res, 400, `invalid body: ${error.message || error}`);
           return;
         }
       }
@@ -1924,19 +1924,19 @@ function createModelProxy(options = {}) {
       try {
         raw = await readBody(req);
       } catch (error) {
-        apiError(res, 413, error.message || 'corpo muito grande');
+        apiError(res, 413, error.message || 'body too large');
         return;
       }
       await handleProxy(req, res, pathname, raw);
       return;
     }
-    apiError(res, 404, `endpoint nao encontrado: ${method} ${pathname}`);
+    apiError(res, 404, `endpoint not found: ${method} ${pathname}`);
   });
 
   let timer = null;
   if (syncSecs > 0) {
     timer = setInterval(() => {
-      catalog.sync().catch((error) => log(`sync periodico falhou: ${error.message || error}`));
+      catalog.sync().catch((error) => log(`periodic sync failed: ${error.message || error}`));
     }, Math.max(1, syncSecs) * 1000);
     timer.unref?.();
   }
@@ -1963,7 +1963,7 @@ function readBody(req, limit = MAX_BODY_BYTES) {
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > limit) {
-        reject(new Error('corpo excede o limite permitido'));
+        reject(new Error('body exceeds allowed limit'));
         req.destroy();
         return;
       }
@@ -1979,14 +1979,14 @@ function start() {
   const port = Number(env.MODEL_PROXY_PORT || DEFAULT_PORT);
   const bind = env.MODEL_PROXY_BIND || DEFAULT_BIND;
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-    log('MODEL_PROXY_PORT invalido');
+    log('invalid MODEL_PROXY_PORT');
     process.exit(2);
   }
   let proxy;
   try {
     proxy = createModelProxy({ env });
   } catch (error) {
-    log(`falha ao iniciar: ${error.message || error}`);
+    log(`failed to start: ${error.message || error}`);
     process.exit(2);
   }
   proxy.server.on('clientError', (_error, socket) => {
@@ -1995,7 +1995,7 @@ function start() {
     } catch {}
   });
   proxy.server.listen(port, bind, () => {
-    log(`escutando em ${bind}:${port} (providers=${proxy.store.providers.size} aliases=${Object.keys(proxy.store.aliases).length})`);
+    log(`listening on ${bind}:${port} (providers=${proxy.store.providers.size} aliases=${Object.keys(proxy.store.aliases).length})`);
   });
   const shutdown = () => {
     proxy.close().finally(() => process.exit(0));

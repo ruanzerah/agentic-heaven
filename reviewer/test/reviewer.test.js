@@ -51,10 +51,10 @@ async function setup(options = {}) {
   };
 }
 
-test("config exige REVIEWER_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e normaliza proxy", () => {
+test("config requires REVIEWER_TOKEN (no fallback to ORCHESTRATOR_TOKEN) and normalizes proxy", () => {
   assert.throws(
     () => loadConfig({ ORCHESTRATOR_MCP_URL: "http://mcp" }),
-    /REVIEWER_TOKEN e obrigatorio/,
+    /REVIEWER_TOKEN is required/,
   );
   assert.throws(
     () =>
@@ -63,7 +63,7 @@ test("config exige REVIEWER_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e norma
         REVIEWER_TOKEN: "tok",
         REVIEWER_AGENT_ID: "bad agent",
       }),
-    /REVIEWER_AGENT_ID invalido/,
+    /REVIEWER_AGENT_ID invalid/,
   );
   assert.throws(
     () =>
@@ -72,13 +72,13 @@ test("config exige REVIEWER_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e norma
         REVIEWER_TOKEN: "tok",
         REVIEWER_PROJECT_ID: "../etc",
       }),
-    /REVIEWER_PROJECT_ID invalido/,
+    /REVIEWER_PROJECT_ID invalid/,
   );
   assert.equal(normalizeModelProxyUrl("http://model-proxy:4000"), "http://model-proxy:4000/v1");
   assert.equal(normalizeModelProxyUrl("http://model-proxy:4000/v1/"), "http://model-proxy:4000/v1");
   assert.throws(
     () => normalizeModelProxyUrl("http://user:pass@model-proxy:4000/v1"),
-    /credenciais/,
+    /credentials/,
   );
   const config = loadConfig({
     ORCHESTRATOR_MCP_URL: "http://mcp",
@@ -93,7 +93,7 @@ test("config exige REVIEWER_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e norma
   assert.equal(config.modelMaxTokens, 4096);
 });
 
-test("ambiente do filho e lista fechada sem token/credenciais", () => {
+test("child environment is a closed list without tokens/credentials", () => {
   const env = buildChildEnv({
     workDir: "/work",
     modelProxyUrl: "http://model-proxy:4000/v1",
@@ -106,9 +106,9 @@ test("ambiente do filho e lista fechada sem token/credenciais", () => {
   assert.ok(!JSON.stringify(env).includes(TOKEN));
 });
 
-test("parse estrito da decisao do modelo", () => {
+test("strict parsing of the model decision", () => {
   const ok = parseDecisionContent(
-    '```json\n{"decision":"request_changes","summary":"falta teste","comments":[{"file":"a.cpp","line":3,"issue":"sem validacao"}]}\n```',
+    '```json\n{"decision":"request_changes","summary":"missing test","comments":[{"file":"a.cpp","line":3,"issue":"no validation"}]}\n```',
   );
   assert.equal(ok.decision, "request_changes");
   assert.equal(ok.comments.length, 1);
@@ -116,44 +116,44 @@ test("parse estrito da decisao do modelo", () => {
 
   assert.throws(
     () => parseDecisionContent('{"decision":"request_changes","comments":[]}'),
-    /exige ao menos um comment/,
+    /requires at least one comment/,
   );
   assert.throws(
     () =>
       parseDecisionContent(
         '{"decision":"approve","comments":[],"extra":"x"}',
       ),
-    /campos desconhecidos/,
+    /unknown fields/,
   );
   assert.throws(
     () =>
       parseDecisionContent(
         '{"decision":"approve","comments":[{"file":"a.cpp","line":1,"issue":"x","severity":"high"}]}',
       ),
-    /campos desconhecidos/,
+    /unknown fields/,
   );
   assert.throws(
     () =>
       parseDecisionContent(
         '{"decision":"approve","comments":[{"file":"","line":1,"issue":"x"}]}',
       ),
-    /file invalido/,
+    /invalid file/,
   );
   assert.throws(
     () =>
       parseDecisionContent(
         '{"decision":"approve","comments":[{"file":"a.cpp","line":0,"issue":"x"}]}',
       ),
-    /line invalida/,
+    /invalid line/,
   );
-  assert.throws(() => parseDecisionContent("nao e json"), /JSON valido/);
+  assert.throws(() => parseDecisionContent("not json"), /valid JSON/);
   assert.throws(
     () => parseDecisionContent('{"decision":"merge","comments":[]}'),
-    /decision deve ser/,
+    /decision must be/,
   );
 });
 
-test("revisao approve completa com contexto, decisao de modelo e sem vazar token", async () => {
+test("complete approve review with context, model decision, and no token leak", async () => {
   const ctx = await setup({
     mcp: { claims: [makeClaim()] },
     proxy: { content: approvalContent() },
@@ -185,26 +185,26 @@ test("revisao approve completa com contexto, decisao de modelo e sem vazar token
     assert.equal(body.reasoning_effort, "high");
     assert.ok(Array.isArray(body.messages) && body.messages.length === 2);
     const prompt = body.messages.map((m) => m.content).join("\n");
-    assert.ok(prompt.includes("server/src/app.cpp"), "diff ausente no prompt");
-    assert.ok(prompt.includes("responde 42"), "criterio de aceite ausente");
-    assert.ok(prompt.includes("validacao ok"), "validacao ausente");
-    assert.ok(prompt.includes("/artifacts/build.log"), "artefato ausente");
-    assert.ok(prompt.includes("build ok"), "log de CI ausente");
-    assert.ok(!JSON.stringify(body).includes(TOKEN), "token vazou para o model-proxy");
+    assert.ok(prompt.includes("server/src/app.cpp"), "diff missing from prompt");
+    assert.ok(prompt.includes("responds 42"), "acceptance criterion missing");
+    assert.ok(prompt.includes("validation ok"), "validation missing");
+    assert.ok(prompt.includes("/artifacts/build.log"), "artifact missing");
+    assert.ok(prompt.includes("build ok"), "CI log missing");
+    assert.ok(!JSON.stringify(body).includes(TOKEN), "token leaked to model-proxy");
     assert.ok(!ctx.proxy.state.authHeaders.some((h) => h && h.includes(TOKEN)));
     assert.ok(!run.stderr.includes(TOKEN));
     assert.ok(!run.stdout.includes(TOKEN));
-    assert.ok(run.stderr.includes("revisao processada"));
+    assert.ok(run.stderr.includes("review processed"));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("revisao request_changes devolve comments validados", async () => {
+test("request_changes review returns validated comments", async () => {
   const content = JSON.stringify({
     decision: "request_changes",
-    summary: "falta validacao",
-    comments: [{ file: "server/src/app.cpp", line: 2, issue: "sem teste unitario" }],
+    summary: "missing validation",
+    comments: [{ file: "server/src/app.cpp", line: 2, issue: "no unit test" }],
   });
   const ctx = await setup({
     mcp: { claims: [makeClaim({ attempt: 1 })] },
@@ -217,7 +217,7 @@ test("revisao request_changes devolve comments validados", async () => {
     assert.equal(ctx.mcp.state.reviewArgs.length, 1);
     assert.equal(ctx.mcp.state.reviewArgs[0].decision, "request_changes");
     assert.deepEqual(ctx.mcp.state.reviewArgs[0].comments, [
-      { file: "server/src/app.cpp", line: 2, issue: "sem teste unitario" },
+      { file: "server/src/app.cpp", line: 2, issue: "no unit test" },
     ]);
     assert.equal(ctx.mcp.state.reviewArgs[0].review_task_id, "RT-0001");
   } finally {
@@ -225,7 +225,7 @@ test("revisao request_changes devolve comments validados", async () => {
   }
 });
 
-test("modelo emite JSON invalido: libera pending sem chamar review_pr", async () => {
+test("model emits invalid JSON: releases pending without calling review_pr", async () => {
   const ctx = await setup({
     mcp: { claims: [makeClaim({ attempt: 1 })] },
     proxy: { content: '{"decision":"approve"' },
@@ -238,17 +238,17 @@ test("modelo emite JSON invalido: libera pending sem chamar review_pr", async ()
     assert.equal(ctx.mcp.state.releaseArgs.length, 1);
     assert.equal(ctx.mcp.state.releaseArgs[0].status, "pending");
     assert.equal(ctx.mcp.state.releaseArgs[0].review_task_id, "RT-0001");
-    assert.match(ctx.mcp.state.releaseArgs[0].reason, /JSON valido/);
+    assert.match(ctx.mcp.state.releaseArgs[0].reason, /valid JSON/);
     assert.ok(!run.stderr.includes(TOKEN));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("maximo de tentativas encerra task como failed", async () => {
+test("maximum attempts ends task as failed", async () => {
   const ctx = await setup({
     mcp: { claims: [makeClaim({ attempt: 3 })] },
-    proxy: { content: "sem json" },
+    proxy: { content: "no json" },
   });
   try {
     const run = spawnReviewer(baseEnv(ctx, { REVIEWER_MAX_ATTEMPTS: "3" }));
@@ -261,10 +261,10 @@ test("maximo de tentativas encerra task como failed", async () => {
   }
 });
 
-test("erro HTTP do model-proxy libera pending e nao vaza token", async () => {
+test("model-proxy HTTP error releases pending and does not leak token", async () => {
   const ctx = await setup({
     mcp: { claims: [makeClaim({ attempt: 1 })] },
-    proxy: { responses: [{ httpStatus: 502, error: "upstream caiu" }] },
+    proxy: { responses: [{ httpStatus: 502, error: "upstream down" }] },
   });
   try {
     const run = spawnReviewer(baseEnv(ctx));
@@ -281,7 +281,7 @@ test("erro HTTP do model-proxy libera pending e nao vaza token", async () => {
   }
 });
 
-test("filho roda com ambiente sanitizado e sem segredos do supervisor", async () => {
+test("child runs with sanitized environment and without supervisor secrets", async () => {
   const ctx = await setup({ mcp: { claims: [makeClaim()] } });
   try {
     const reportPath = path.join(ctx.workDir, "child-report.json");
@@ -329,14 +329,14 @@ process.stdout.write(JSON.stringify({ ok: true, content: ${JSON.stringify(approv
       "TMPDIR",
     ]);
     const root = process.getuid?.() === 0;
-    assert.equal(report.uid, root ? 10001 : process.getuid(), "uid do filho");
-    assert.equal(report.gid, root ? 10001 : process.getgid(), "gid do filho");
+    assert.equal(report.uid, root ? 10001 : process.getuid(), "child uid");
+    assert.equal(report.gid, root ? 10001 : process.getgid(), "child gid");
     assert.equal(report.env.MODEL_PROXY_URL, ctx.proxyUrl);
     assert.equal(report.env.HOME, ctx.workDir);
     for (const secret of [TOKEN, ...Object.values(otherSecrets)]) {
-      assert.ok(!JSON.stringify(report.env).includes(secret), "segredo vazou no env do filho");
-      assert.ok(!JSON.stringify(report.request).includes(secret), "segredo vazou na requisicao do filho");
-      assert.ok(!run.stderr.includes(secret), "segredo vazou no log");
+      assert.ok(!JSON.stringify(report.env).includes(secret), "secret leaked in child env");
+      assert.ok(!JSON.stringify(report.request).includes(secret), "secret leaked in child request");
+      assert.ok(!run.stderr.includes(secret), "secret leaked in log");
     }
     assert.equal(ctx.mcp.state.reviewArgs.length, 1);
     assert.equal(ctx.mcp.state.reviewArgs[0].decision, "approve");
@@ -345,11 +345,11 @@ process.stdout.write(JSON.stringify({ ok: true, content: ${JSON.stringify(approv
   }
 });
 
-test("review_pr stale/obsoleto e ignorado sem liberar nem falhar", async () => {
+test("stale/obsolete review_pr is ignored without releasing or failing", async () => {
   const ctx = await setup({
     mcp: {
       claims: [makeClaim()],
-      reviewError: { code: "stale", message: "head_sha mudou" },
+      reviewError: { code: "stale", message: "head_sha changed" },
     },
     proxy: { content: approvalContent() },
   });
@@ -359,13 +359,13 @@ test("review_pr stale/obsoleto e ignorado sem liberar nem falhar", async () => {
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.reviewArgs.length, 1);
     assert.equal(ctx.mcp.state.releaseArgs.length, 0);
-    assert.ok(run.stderr.includes("review_pr nao aplicavel"));
+    assert.ok(run.stderr.includes("review_pr not applicable"));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("sem tarefa pendente once encerra sem chamar modelo nem review_pr", async () => {
+test("no pending task with once exits without calling model or review_pr", async () => {
   const ctx = await setup({ mcp: { claims: [] } });
   try {
     const run = spawnReviewer(baseEnv(ctx));
@@ -380,14 +380,14 @@ test("sem tarefa pendente once encerra sem chamar modelo nem review_pr", async (
   }
 });
 
-test("token invalido (401) falha rapido com exit != 0", async () => {
+test("invalid token (401) fails fast with exit != 0", async () => {
   const ctx = await setup({ mcp: { claims: [] } });
   try {
     const run = spawnReviewer(baseEnv(ctx, { REVIEWER_TOKEN: "token_errado" }));
     const { code } = await run.exited;
     assert.notEqual(code, 0);
     assert.equal(ctx.mcp.state.unauthorized, true);
-    assert.ok(run.stderr.includes("reviewer falhou"));
+    assert.ok(run.stderr.includes("reviewer failed"));
     assert.ok(!run.stderr.includes("token_errado"));
   } finally {
     await ctx.cleanup();

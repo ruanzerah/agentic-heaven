@@ -78,7 +78,7 @@ impl Fixture {
             "type": "feature",
             "title": title,
             "description": "desc",
-            "acceptance_criteria": ["funciona"],
+            "acceptance_criteria": ["works"],
             "depends_on": [],
             "status": "ready"
         });
@@ -226,13 +226,13 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.rule_applied, "manual_override");
     assert_eq!(d.details["base"]["alias"], "worker-standard");
 
-    // Override sem effort usa o effort canonico do alias escolhido.
+    // Override without effort uses the chosen alias's canonical effort.
     hard.manual_override = Some(parse_manual_override("worker-fast", "request", false).unwrap());
     let d = select(&hard).unwrap();
     assert_eq!(d.model_alias, "worker-fast");
     assert_eq!(d.effort, "low");
 
-    // Override de alias desconhecido sem effort mantem o effort base (medium).
+    // Unknown-alias override without effort keeps the base effort (medium).
     hard.manual_override =
         Some(parse_manual_override("my-custom-model", "project_policy", false).unwrap());
     let d = select(&hard).unwrap();
@@ -260,7 +260,7 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     input.areas.push("database".to_string());
     input.diff_lines = 700;
     input.availability = Some(availability.clone());
-    // score: hard 3 + diff 2 + risky 1 = 6 -> deep, indisponivel -> standard.
+    // score: hard 3 + diff 2 + risky 1 = 6 -> deep, unavailable -> standard.
     let d = select(&input).unwrap();
     assert_eq!(d.model_alias, "worker-standard");
     assert_eq!(d.effort, "medium");
@@ -269,7 +269,7 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.details["availability"]["fallback_from"], "worker-deep");
     assert_eq!(d.details["availability"]["checked"], true);
 
-    // Budget esgotado forca o alias de downgrade.
+    // Exhausted budget forces the downgrade alias.
     let exhausted = Availability {
         aliases: aliases.clone(),
         budget_exhausted: true,
@@ -282,7 +282,7 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.rule_applied, "budget_downgrade");
     assert_eq!(d.details["budget"]["downgraded"], true);
 
-    // Override manual sem ignore_budget tambem e rebaixado.
+    // Manual override without ignore_budget is also downgraded.
     input.manual_override = Some(ManualOverride {
         alias: "worker-deep".to_string(),
         effort: Some("high".to_string()),
@@ -293,8 +293,8 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.model_alias, "budget");
     assert_eq!(d.rule_applied, "budget_downgrade_after_override");
 
-    // Override explicito com ignore_budget=true prevalece sobre o budget
-    // (e com o alias disponivel de volta no proxy, nao cai em fallback).
+    // Explicit override with ignore_budget=true takes precedence over the budget
+    // (and with the alias available again in the proxy, it does not fall back).
     let mut override_aliases = aliases.clone();
     override_aliases.insert("worker-deep".to_string(), true);
     input.availability = Some(Availability {
@@ -313,7 +313,7 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.rule_applied, "manual_override");
     assert_eq!(d.details["budget"]["override_ignored_budget"], true);
 
-    // Nenhum alias disponivel -> erro fail-closed.
+    // No alias available -> fail-closed error.
     let mut none = BTreeMap::new();
     none.insert("worker-standard".to_string(), false);
     none.insert("worker-fast".to_string(), false);
@@ -349,7 +349,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
     let reviewer = f.token("proj", "r-1", "reviewer-1", "reviewer");
     let pm = f.token("proj", "pm-1", "pm-1", "pm");
 
-    let easy = f.ticket(&pm, "proj", "ajuste simples", json!({"difficulty": "easy"}));
+    let easy = f.ticket(&pm, "proj", "simple fix", json!({"difficulty": "easy"}));
     let easy_id = easy["ticket_id"].as_str().unwrap();
     let decision = f
         .service
@@ -368,10 +368,10 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
     let hard = f.ticket(
         &pm,
         "proj",
-        "protocolo visual",
+        "visual protocol",
         json!({
             "difficulty": "hard",
-            "description": "mudar render e validar screenshot",
+            "description": "change render and validate screenshot",
             "target_files": ["server/src/protocol.lua", "client/src/ui.lua"]
         }),
     );
@@ -392,7 +392,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
     assert!(areas.iter().any(|a| a == "server"));
     assert!(areas.iter().any(|a| a == "client"));
 
-    // Cada papel so seleciona para o proprio papel; override exige admin.
+    // Each role only selects for its own role; override requires admin.
     let err = f
         .service
         .call_tool(
@@ -424,7 +424,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
 
-    // Politica do projeto vale para o reviewer.
+    // Project policy applies to the reviewer.
     let decision = f
         .service
         .call_tool(
@@ -441,7 +441,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
         "project_policy"
     );
 
-    // Override explicito do admin tem precedencia sobre a politica.
+    // Explicit admin override takes precedence over the policy.
     let decision = f
         .service
         .call_tool(
@@ -458,7 +458,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
     assert_eq!(decision["rule_applied"], "manual_override");
     assert_eq!(decision["agent_id"], "admin");
 
-    // Override invalido falha na validacao do engine.
+    // Invalid override fails engine validation.
     let err = f
         .service
         .call_tool(
@@ -466,7 +466,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
             "select_model",
             &json!({
                 "project_id": "proj", "role": "worker", "ticket_id": easy_id,
-                "manual_override": "Invalido!"
+                "manual_override": "Invalid!"
             }),
         )
         .unwrap_err();
@@ -480,7 +480,7 @@ fn select_model_persists_decisions_and_enforces_role_permissions() {
     assert_eq!(decisions[0]["model_alias"], "worker-fast");
     assert_eq!(decisions[2]["model_alias"], "custom-review");
 
-    // update_project tambem persiste model_policy e devolve no projeto.
+    // update_project also persists model_policy and returns it on the project.
     let updated = f
         .service
         .call_tool(
@@ -522,7 +522,7 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
     let reviewer = f.token("proj", "r-1", "reviewer-1", "reviewer");
     let pm = f.token("proj", "pm-1", "pm-1", "pm");
 
-    let ticket = f.ticket(&pm, "proj", "facil", json!({"difficulty": "easy"}));
+    let ticket = f.ticket(&pm, "proj", "easy", json!({"difficulty": "easy"}));
     let ticket_id = ticket["ticket_id"].as_str().unwrap();
     let claimed = f
         .service
@@ -550,7 +550,7 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
     assert_eq!(decisions[0]["ticket_id"], ticket_id);
     assert_eq!(decisions[0]["role"], "worker");
 
-    // Abre PR e observa diff grande: select_model do reviewer deriva diff do PR.
+    // Opens a PR and observes a large diff: reviewer's select_model derives diff from the PR.
     let pr = f
         .service
         .call_tool(
@@ -571,7 +571,7 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
         if i % 100 == 0 {
             diff.push_str(&format!("diff --git a/f{i}.rs b/f{i}.rs\n"));
         }
-        diff.push_str(&format!("+linha {i}\n"));
+        diff.push_str(&format!("+line {i}\n"));
     }
     f.service
         .push_observed(&f.admin, "proj", pr_id, "sha-2", &diff, false)
@@ -591,7 +591,7 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
     assert_eq!(decision["details"]["inputs"]["diff_files"], 7);
     assert_eq!(decision["details"]["inputs"]["attempts"], 1);
 
-    // Override de politica do projeto tambem vale no claim.
+    // Project policy override also applies on claim.
     f.service
         .call_tool(
             &f.admin,
@@ -606,7 +606,7 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
             }),
         )
         .unwrap();
-    let second = f.ticket(&pm, "proj", "outro", json!({"difficulty": "easy"}));
+    let second = f.ticket(&pm, "proj", "other", json!({"difficulty": "easy"}));
     let claimed = f
         .service
         .call_tool(
@@ -752,7 +752,7 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
     let ticket = f.ticket(
         &pm,
         "prox",
-        "protocolo dificil",
+        "hard protocol",
         json!({
             "difficulty": "hard",
             "target_files": ["server/src/protocol.lua"],
@@ -784,7 +784,7 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
         "worker-deep"
     );
 
-    // Budget esgotado no proxy: downgrade para o alias budget.
+    // Budget exhausted in the proxy: downgrade to the budget alias.
     proxy.set(json!({
         "status": "ok",
         "aliases": {
@@ -808,7 +808,7 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
     assert_eq!(decision["rule_applied"], "budget_downgrade");
     assert_eq!(decision["details"]["proxy"]["budget_exhausted"], true);
 
-    // Nenhum alias disponivel -> falha fechado sem registrar decisao nova.
+    // No alias available -> fails closed without recording a new decision.
     proxy.set(json!({
         "status": "ok",
         "aliases": {
@@ -842,9 +842,9 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
         after.as_array().unwrap().len()
     );
 
-    // Proxy responde 401 (token errado) -> engine segue com regra base,
-    // registrando que a checagem de disponibilidade falhou.
-    let _bad_env = EnvGuard::set(&[("MODEL_PROXY_ADMIN_TOKEN", "token-errado")]);
+    // Proxy responds 401 (wrong token) -> engine continues with the base rule,
+    // recording that the availability check failed.
+    let _bad_env = EnvGuard::set(&[("MODEL_PROXY_ADMIN_TOKEN", "wrong-token")]);
     proxy.set(json!({
         "status": "ok",
         "aliases": {"worker-fast": {"available": false}},

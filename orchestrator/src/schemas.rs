@@ -46,58 +46,58 @@ pub const TOOL_NAMES: [&str; 39] = [
     "process_merge_queue",
 ];
 
-/// Ferramentas extras de leitura do repo, expostas apenas para o papel `pm`
-/// (read-only, restritas ao repo_path do proprio projeto).
+/// Extra repo read tools, exposed only to the `pm` role
+/// (read-only, restricted to the project's own repo_path).
 pub const PM_TOOL_NAMES: [&str; 3] = ["list_files", "read_file", "search_code"];
 
 pub fn tool_description(name: &str) -> &'static str {
     match name {
-        "register_project" => "Registra um projeto multi-tenant no workspace global (admin).",
+        "register_project" => "Registers a multi-tenant project in the global workspace (admin).",
         "list_projects" => {
-            "Lista projetos visiveis para o token (admin: todos; worker: o proprio)."
+            "Lists projects visible to the token (admin: all; worker: its own)."
         }
-        "update_project" => "Atualiza configuracao do projeto (admin): ready mode, aprovacao humana, CI, repo GitHub.",
-        "create_ticket" => "Cria ticket estruturado; status ready exige modo auto (PM) ou admin.",
-        "get_tickets" => "Lista tickets do projeto com filtro opcional.",
-        "update_ticket" => "Edita conteudo de ticket ainda nao iniciado (backlog/ready/blocked; admin ou PM).",
+        "update_project" => "Updates project configuration (admin): ready mode, human approval, CI, GitHub repo.",
+        "create_ticket" => "Creates a structured ticket; ready status requires auto mode (PM) or admin.",
+        "get_tickets" => "Lists the project's tickets with an optional filter.",
+        "update_ticket" => "Edits the content of a ticket not yet started (backlog/ready/blocked; admin or PM).",
         "update_ticket_status" => {
-            "Aplica transicao de estado validada; backlog->ready exige admin ou PM em modo auto."
+            "Applies a validated state transition; backlog->ready requires admin or PM in auto mode."
         }
-        "read_chat" => "Le mensagens do canal do projeto desde since_id.",
-        "post_chat" => "Publica mensagem no canal do projeto.",
-        "open_pr" => "Abre PR interna ligada a ticket e dispara CI pendente.",
-        "list_prs" => "Lista PRs do projeto filtradas por status.",
-        "get_pr_diff" => "Retorna diff da PR contra main.",
-        "wait_for_ci" => "Retorna status/logs da CI do head_sha atual.",
-        "review_pr" => "Registra approve/request_changes; autor nao revisa o proprio PR.",
-        "log_private_note" => "Registra nota privada write-only para auditoria do operador.",
-        "claim_ticket" => "Worker reivindica ticket elegivel atomicamente e cria lease + run duravel.",
-        "renew_lease" => "Worker renova o lease do ticket que possui.",
-        "release_lease" => "Worker encerra lease/run (completed/failed); falha devolve ticket para ready.",
-        "list_agent_runs" => "Lista runs duraveis do projeto (admin), com filtro opcional por ticket/status.",
-        "request_approval" => "Enfileira pedido de aprovacao humana para o head_sha atual de uma PR (admin).",
-        "list_approvals" => "Lista a fila de aprovacoes do projeto (filtros status/pr_id).",
-        "decide_approval" => "Operador aprova/rejeita em lote pedidos pendentes; validade e por head_sha.",
-        "request_validation" => "Cria validacao pendente para o head_sha atual de uma PR (admin).",
-        "claim_validation" => "Reivindica atomicamente a proxima validacao pendente (ou retoma a propria em running) e devolve checkout/config (admin/validator).",
-        "record_validation" => "Registra andamento/resultado de validacao e fases (admin/validator).",
-        "list_validations" => "Lista validacoes do projeto (filtros pr_id/status).",
-        "register_artifact" => "Registra artefato (log, print, relatorio) ligado a ticket/PR/validacao.",
-        "list_artifacts" => "Lista artefatos do projeto com filtros ticket/pr/validation/kind.",
-        "read_artifact" => "Le o conteudo de um artefato registrado (texto ou base64) dentro do diretorio de artefatos configurado.",
-        "record_decision" => "Registra decisao determinista de modelo/effort (admin).",
-        "list_decisions" => "Lista decisoes de modelo registradas no projeto.",
-        "select_model" => "Executa o rule engine deterministico (alias/effort) e registra a decisao (admin/operador ou papel para o proprio papel).",
-        "request_review" => "Enfileira tarefa de revisao para o head_sha atual de uma PR aberta (admin); idempotente enquanto pendente.",
-        "claim_review" => "Reviewer reivindica atomicamente a proxima tarefa de revisao (ou retoma a propria) com decisao de modelo registrada e contexto completo.",
-        "release_review" => "Reviewer devolve a tarefa reivindicada para a fila (pending) ou a encerra como failed (reviewer/admin).",
-        "list_review_tasks" => "Lista tarefas da fila de revisao do projeto com filtros pr_id/status.",
-        "enqueue_merge" => "Enfileira PR aprovada para a merge queue sequencial somente se o merge gate atual passar (admin).",
-        "list_merge_queue" => "Lista a merge queue do projeto com filtros status/pr_id.",
-        "process_merge_queue" => "Processa a merge queue sequencialmente revalidando gate/head/head_sha de cada entrada (admin).",
-        "list_files" => "PM (read-only): lista arquivos do repo do projeto.",
-        "read_file" => "PM (read-only): le um arquivo do repo do projeto.",
-        "search_code" => "PM (read-only): busca texto no repo do projeto.",
+        "read_chat" => "Reads messages from the project channel since since_id.",
+        "post_chat" => "Posts a message to the project channel.",
+        "open_pr" => "Opens an internal PR linked to a ticket and triggers pending CI.",
+        "list_prs" => "Lists the project's PRs filtered by status.",
+        "get_pr_diff" => "Returns the PR diff against main.",
+        "wait_for_ci" => "Returns the CI status/logs for the current head_sha.",
+        "review_pr" => "Records approve/request_changes; the author cannot review their own PR.",
+        "log_private_note" => "Records a private write-only note for operator auditing.",
+        "claim_ticket" => "Worker atomically claims an eligible ticket and creates a lease + durable run.",
+        "renew_lease" => "Worker renews the lease for the ticket it owns.",
+        "release_lease" => "Worker ends the lease/run (completed/failed); failure returns the ticket to ready.",
+        "list_agent_runs" => "Lists the project's durable runs (admin), with optional filtering by ticket/status.",
+        "request_approval" => "Queues a human approval request for the current head_sha of a PR (admin).",
+        "list_approvals" => "Lists the project's approval queue (filters status/pr_id).",
+        "decide_approval" => "Operator approves/rejects pending requests in batches; validity is per head_sha.",
+        "request_validation" => "Creates a pending validation for the current head_sha of a PR (admin).",
+        "claim_validation" => "Atomically claims the next pending validation (or resumes its own in running) and returns checkout/config (admin/validator).",
+        "record_validation" => "Records validation and phase progress/results (admin/validator).",
+        "list_validations" => "Lists the project's validations (filters pr_id/status).",
+        "register_artifact" => "Registers an artifact (log, screenshot, report) linked to a ticket/PR/validation.",
+        "list_artifacts" => "Lists the project's artifacts with ticket/pr/validation/kind filters.",
+        "read_artifact" => "Reads the content of a registered artifact (text or base64) inside the configured artifacts directory.",
+        "record_decision" => "Records a deterministic model/effort decision (admin).",
+        "list_decisions" => "Lists model decisions recorded in the project.",
+        "select_model" => "Runs the deterministic rule engine (alias/effort) and records the decision (admin/operator or a role for itself).",
+        "request_review" => "Queues a review task for the current head_sha of an open PR (admin); idempotent while pending.",
+        "claim_review" => "Reviewer atomically claims the next review task (or resumes its own) with a recorded model decision and full context.",
+        "release_review" => "Reviewer returns a claimed task to the queue (pending) or ends it as failed (reviewer/admin).",
+        "list_review_tasks" => "Lists the project's review queue tasks with pr_id/status filters.",
+        "enqueue_merge" => "Queues an approved PR for the sequential merge queue only if the current merge gate passes (admin).",
+        "list_merge_queue" => "Lists the project's merge queue with status/pr_id filters.",
+        "process_merge_queue" => "Processes the merge queue sequentially, revalidating gate/head/head_sha for each entry (admin).",
+        "list_files" => "PM (read-only): lists files in the project's repo.",
+        "read_file" => "PM (read-only): reads a file from the project's repo.",
+        "search_code" => "PM (read-only): searches text in the project's repo.",
         _ => "",
     }
 }
@@ -112,16 +112,16 @@ fn model_override_schema() -> Value {
             "effort": {"type": "string", "minLength": 1, "maxLength": 32},
             "ignore_budget": {
                 "type": "boolean",
-                "description": "Evita apenas o downgrade do rule engine para o alias budget; o model-proxy continua autoritativo e bloqueia aliases diferentes do alias budget com HTTP 402 budget_exhausted enquanto o budget estiver esgotado."
+                "description": "Only prevents the rule engine from downgrading to the budget alias; the model-proxy remains authoritative and blocks aliases different from the budget alias with HTTP 402 budget_exhausted while the budget is exhausted."
             }
         }
     })
 }
 
-/// Politica de override manual de modelo (por papel); o engine deterministico
-/// aplica esse override antes das regras de budget/disponibilidade. O
-/// ignore_budget controla somente a selecao local (evita o downgrade do rule
-/// engine); o bloqueio efetivo de gastos e sempre aplicado pelo model-proxy.
+/// Manual model override policy (per role); the deterministic engine
+/// applies this override before budget/availability rules. The
+/// ignore_budget only controls local selection (prevents the rule engine
+/// downgrade); the actual spending block is always enforced by the model-proxy.
 pub fn model_policy_schema() -> Value {
     json!({
         "type": "object",
@@ -172,8 +172,8 @@ fn validation_phase_schema() -> Value {
     })
 }
 
-/// Configuracao deterministica do validator por projeto; as fases sao
-/// executadas na ordem declarada (build/lua/server/visual/smoke).
+/// Deterministic validator configuration per project; phases are
+/// executed in the declared order (build/lua/server/visual/smoke).
 pub fn validation_config_schema() -> Value {
     json!({
         "type": "object",
@@ -189,7 +189,7 @@ pub fn validation_config_schema() -> Value {
     })
 }
 
-/// JSON schema estrito (additionalProperties: false) de cada tool MCP.
+/// Strict JSON schema (additionalProperties: false) for each MCP tool.
 pub fn schema_for(name: &str) -> Option<Value> {
     let schema = match name {
         "register_project" => json!({
@@ -825,17 +825,17 @@ fn check_string_lengths(
     let len = value.chars().count() as i64;
     if let Some(min) = schema.get("minLength").and_then(Value::as_i64) {
         if len < min {
-            return Err(ValidationError(format!("{path}: minimo {min} caracteres")));
+            return Err(ValidationError(format!("{path}: minimum {min} characters")));
         }
     }
     if let Some(max) = schema.get("maxLength").and_then(Value::as_i64) {
         if len > max {
-            return Err(ValidationError(format!("{path}: maximo {max} caracteres")));
+            return Err(ValidationError(format!("{path}: maximum {max} characters")));
         }
     }
     if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
         if !pattern_matches(pattern, value) {
-            return Err(ValidationError(format!("{path}: formato invalido")));
+            return Err(ValidationError(format!("{path}: invalid format")));
         }
     }
     Ok(())
@@ -851,12 +851,12 @@ fn check_number_bounds(
     };
     if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
         if num < min {
-            return Err(ValidationError(format!("{path}: minimo {min}")));
+            return Err(ValidationError(format!("{path}: minimum {min}")));
         }
     }
     if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
         if num > max {
-            return Err(ValidationError(format!("{path}: maximo {max}")));
+            return Err(ValidationError(format!("{path}: maximum {max}")));
         }
     }
     Ok(())
@@ -868,22 +868,20 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
     };
     if let Some(expected_const) = schema_obj.get("const") {
         if value != expected_const {
-            return Err(ValidationError(format!(
-                "{path}: deve ser {expected_const}"
-            )));
+            return Err(ValidationError(format!("{path}: must be {expected_const}")));
         }
     }
     if let Some(Value::Array(options)) = schema_obj.get("enum") {
         if !options.iter().any(|opt| opt == value) {
             return Err(ValidationError(format!(
-                "{path}: valor deve estar em {}",
+                "{path}: value must be one of {}",
                 serde_json::to_string(options).unwrap_or_default()
             )));
         }
     }
     if let Some(expected) = schema_obj.get("type").and_then(Value::as_str) {
         if !type_ok(value, expected) {
-            return Err(ValidationError(format!("{path}: esperado {expected}")));
+            return Err(ValidationError(format!("{path}: expected {expected}")));
         }
     }
     if let Some(text) = value.as_str() {
@@ -896,12 +894,12 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
         let len = items.len() as i64;
         if let Some(min) = schema_obj.get("minItems").and_then(Value::as_i64) {
             if len < min {
-                return Err(ValidationError(format!("{path}: minimo {min} itens")));
+                return Err(ValidationError(format!("{path}: minimum {min} items")));
             }
         }
         if let Some(max) = schema_obj.get("maxItems").and_then(Value::as_i64) {
             if len > max {
-                return Err(ValidationError(format!("{path}: maximo {max} itens")));
+                return Err(ValidationError(format!("{path}: maximum {max} items")));
             }
         }
         if let Some(item_schema) = schema_obj.get("items") {
@@ -917,7 +915,7 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
                 if let Some(key) = req.as_str() {
                     if !map.contains_key(key) {
                         return Err(ValidationError(format!(
-                            "{path}: campo obrigatorio ausente: {key}"
+                            "{path}: missing required field: {key}"
                         )));
                     }
                 }
@@ -937,7 +935,7 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(ValidationError(format!(
-                    "{path}: campos nao permitidos: {names}"
+                    "{path}: disallowed fields: {names}"
                 )));
             }
         }
@@ -952,7 +950,7 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
     Ok(())
 }
 
-/// Valida os argumentos de uma tool pelo nome; devolve None se a tool nao existir.
+/// Validates a tool's arguments by name; returns None if the tool does not exist.
 pub fn validate_tool(name: &str, arguments: &Value) -> Result<bool, ValidationError> {
     match schema_for(name) {
         Some(schema) => {

@@ -1,15 +1,15 @@
 'use strict';
 
 /*
- * Ponte OpenAI Chat Completions <-> Responses API.
+ * OpenAI Chat Completions <-> Responses API bridge.
  *
- * Alguns providers (xingchi, jarvis, omnicc, freegg, turbo/openai-auto)
- * servem SOMENTE /v1/responses; o OpenCode (via @ai-sdk/openai-compatible)
- * fala /v1/chat/completions. A proxy traduz nos dois sentidos, incluindo
- * function calling (tools) e streaming SSE.
+ * Some providers (xingchi, jarvis, omnicc, freegg, turbo/openai-auto)
+ * serve ONLY /v1/responses; OpenCode (via @ai-sdk/openai-compatible)
+ * speaks /v1/chat/completions. The proxy translates in both directions,
+ * including function calling (tools) and SSE streaming.
  *
- * O upstream e SEMPRE chamado com stream:true (jarvis exige streaming);
- * para clientes non-stream, o SSE e acumulado num chat.completion completo.
+ * The upstream is ALWAYS called with stream:true (jarvis requires streaming);
+ * for non-stream clients, the SSE is accumulated into a full chat.completion.
  */
 
 function textOf(content) {
@@ -117,8 +117,8 @@ function finishOf(hasToolCalls) {
   return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
-// Acumulador para clientes non-stream: consome eventos do Responses e no fim
-// entrega um chat.completion fechado.
+// Accumulator for non-stream clients: consumes Responses events and at the end
+// delivers a complete chat.completion.
 function makeCollector(model) {
   const state = { text: '', toolCalls: new Map(), tcOrder: [], usage: null, id: completionId(), created: Math.floor(Date.now() / 1000) };
   return {
@@ -162,8 +162,8 @@ function makeCollector(model) {
   };
 }
 
-// Transformador SSE Responses -> SSE Chat (streaming).
-// Retorna um manipulador: feed(dataLine) -> string de saida chat SSE ou ''.
+// Responses SSE -> Chat SSE transformer (streaming).
+// Returns a handler: feed(dataLine) -> chat SSE output string or ''.
 function makeSseTransformer(model) {
   const tcByItemId = new Map();
   let nextIndex = 0;
@@ -351,8 +351,8 @@ function chatCompletionToResponse(chat, model) {
   };
 }
 
-// Emite SSE de Responses a partir de uma resposta completa (clientes que pedem stream
-// para providers chat-only recebem o resultado completo em eventos validos).
+// Emits Responses SSE from a complete response (clients requesting stream
+// from chat-only providers receive the full result in valid events).
 function responseToSse(response) {
   const lines = [];
   const emit = (obj) => lines.push(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`);

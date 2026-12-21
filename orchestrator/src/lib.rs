@@ -1,4 +1,4 @@
-//! Biblioteca do orchestrator SDLC multi-tenant (Rust).
+//! Library for the multi-tenant SDLC orchestrator (Rust).
 pub mod cgroup;
 pub mod ci;
 pub mod cleanup;

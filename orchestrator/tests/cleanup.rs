@@ -36,7 +36,7 @@ fn git(cwd: &Path, args: &[&str]) {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {args:?} falhou: {}",
+        "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -59,11 +59,11 @@ fn make_repo(base: &Path) -> (PathBuf, PathBuf) {
     let repo = base.join("exodus");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::create_dir_all(repo.join("world")).unwrap();
-    // __pycache__ versionado nunca pode ser removido.
+    // Tracked __pycache__ must never be removed.
     fs::create_dir_all(repo.join("tracked/__pycache__")).unwrap();
     fs::write(repo.join("src/main.c"), "int main(){}\n").unwrap();
-    fs::write(repo.join("world/map.otbm"), "mapa\n").unwrap();
-    fs::write(repo.join("tracked/__pycache__/keep.pyc"), "versionado\n").unwrap();
+    fs::write(repo.join("world/map.otbm"), "map\n").unwrap();
+    fs::write(repo.join("tracked/__pycache__/keep.pyc"), "tracked\n").unwrap();
     fs::write(
         repo.join(".gitignore"),
         "build/\nclient-exodus/\ngenerated/\n__pycache__/\n*.pyc\ncompile_commands.json\n",
@@ -76,24 +76,24 @@ fn make_repo(base: &Path) -> (PathBuf, PathBuf) {
     git(&repo, &["add", "-f", "tracked/__pycache__/keep.pyc"]);
     git(&repo, &["commit", "-m", "init"]);
 
-    // Caches e artefatos ignorados, criados depois do commit.
+    // Ignored caches and artifacts, created after the commit.
     fs::create_dir_all(repo.join("build")).unwrap();
     fs::create_dir_all(repo.join("client-exodus")).unwrap();
     fs::create_dir_all(repo.join("generated")).unwrap();
     fs::create_dir_all(repo.join("tools/__pycache__")).unwrap();
     fs::create_dir_all(repo.join("server/build")).unwrap();
-    fs::write(repo.join("build/server"), "binario\n").unwrap();
-    fs::write(repo.join("client-exodus/otclient_linux"), "binario\n").unwrap();
+    fs::write(repo.join("build/server"), "binary\n").unwrap();
+    fs::write(repo.join("client-exodus/otclient_linux"), "binary\n").unwrap();
     fs::write(repo.join("generated/assets.bin"), "cache\n").unwrap();
     fs::write(repo.join("tools/__pycache__/mod.pyc"), "pyc\n").unwrap();
     fs::write(repo.join("tools/mod.pyc"), "pyc\n").unwrap();
     fs::write(repo.join("compile_commands.json"), "{}\n").unwrap();
     fs::write(repo.join("server/build/CMakeCache.txt"), "cmake\n").unwrap();
 
-    // Symlink para fora nunca e seguido nem removido.
+    // Symlink outside is never followed or removed.
     let external = base.join("external");
     fs::create_dir_all(&external).unwrap();
-    fs::write(external.join("sentinela.txt"), "nao apagar\n").unwrap();
+    fs::write(external.join("sentinel.txt"), "do not delete\n").unwrap();
     std::os::unix::fs::symlink(&external, repo.join("client-local")).unwrap();
     (repo, external)
 }
@@ -134,10 +134,7 @@ fn cleanup_repo_caches_is_allowlisted_and_preserves_tracked_files() {
         "compile_commands.json",
         "server/build",
     ] {
-        assert!(
-            !repo.join(gone).exists(),
-            "{gone} deveria ter sido removido"
-        );
+        assert!(!repo.join(gone).exists(), "{gone} should have been removed");
     }
     for kept in [
         "src/main.c",
@@ -147,15 +144,15 @@ fn cleanup_repo_caches_is_allowlisted_and_preserves_tracked_files() {
     ] {
         assert!(
             repo.join(kept).exists(),
-            "{kept} deveria ter sido preservado"
+            "{kept} should have been preserved"
         );
     }
-    // Symlink e o alvo externo continuam intactos.
+    // Symlink and external target remain intact.
     assert!(fs::symlink_metadata(repo.join("client-local"))
         .unwrap()
         .file_type()
         .is_symlink());
-    assert!(external.join("sentinela.txt").exists());
+    assert!(external.join("sentinel.txt").exists());
 }
 
 #[test]
@@ -164,28 +161,28 @@ fn cleanup_handles_temp_logs_cgroups_and_infra_caches() {
     let temp = fx.base.join("tmp-system");
     fs::create_dir_all(temp.join("orchestrator-ci-old")).unwrap();
     fs::write(temp.join("orchestrator-ci-old/file"), "x").unwrap();
-    fs::write(temp.join("nao-mexer.txt"), "x").unwrap();
+    fs::write(temp.join("do-not-touch.txt"), "x").unwrap();
     let workspace = fx.base.join("workspace");
     fs::create_dir_all(workspace.join("ci-logs/sub")).unwrap();
     fs::write(workspace.join("ci-logs/sub/old.log"), "log").unwrap();
     let cgroups = fx.base.join("cgroups");
-    fs::create_dir_all(cgroups.join("orchestrator-ci-esquecido")).unwrap();
-    fs::create_dir_all(cgroups.join("orchestrator-ci-ativo")).unwrap();
+    fs::create_dir_all(cgroups.join("orchestrator-ci-forgotten")).unwrap();
+    fs::create_dir_all(cgroups.join("orchestrator-ci-active")).unwrap();
     fs::write(
-        cgroups.join("orchestrator-ci-ativo/cgroup.procs"),
+        cgroups.join("orchestrator-ci-active/cgroup.procs"),
         "12345\n",
     )
     .unwrap();
-    fs::create_dir_all(cgroups.join("outro")).unwrap();
+    fs::create_dir_all(cgroups.join("other")).unwrap();
     let infra = fx.base.join("infra");
     fs::create_dir_all(infra.join("orchestrator/target/tmp")).unwrap();
-    fs::write(infra.join("orchestrator/target/tmp/lixo"), "x").unwrap();
+    fs::write(infra.join("orchestrator/target/tmp/trash"), "x").unwrap();
     fs::create_dir_all(infra.join("orchestrator/target/debug/incremental")).unwrap();
     fs::write(infra.join("orchestrator/target/debug/incremental/x"), "x").unwrap();
     fs::create_dir_all(infra.join("orchestrator/target/release")).unwrap();
     fs::write(
         infra.join("orchestrator/target/release/orchestrator"),
-        "binario",
+        "binary",
     )
     .unwrap();
 
@@ -203,26 +200,26 @@ fn cleanup_handles_temp_logs_cgroups_and_infra_caches() {
     let result = run_cleanup(&opts);
     assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
     assert!(!temp.join("orchestrator-ci-old").exists());
-    assert!(temp.join("nao-mexer.txt").exists());
+    assert!(temp.join("do-not-touch.txt").exists());
     assert!(!workspace.join("ci-logs/sub/old.log").exists());
-    assert!(!cgroups.join("orchestrator-ci-esquecido").exists());
-    assert!(cgroups.join("orchestrator-ci-ativo").exists());
+    assert!(!cgroups.join("orchestrator-ci-forgotten").exists());
+    assert!(cgroups.join("orchestrator-ci-active").exists());
     assert!(result["items"].as_array().unwrap().iter().any(|item| {
         item["category"] == "cgroup"
             && item["action"] == "skipped"
             && item["path"]
                 .as_str()
                 .unwrap()
-                .ends_with("orchestrator-ci-ativo")
+                .ends_with("orchestrator-ci-active")
     }));
-    assert!(cgroups.join("outro").exists());
+    assert!(cgroups.join("other").exists());
     assert!(!infra.join("orchestrator/target/tmp").exists());
     assert!(!infra.join("orchestrator/target/debug/incremental").exists());
     assert!(infra
         .join("orchestrator/target/release/orchestrator")
         .exists());
 
-    // Sem --include-infra-target o target e preservado; com a flag some tudo.
+    // Without --include-infra-target the target is preserved; with the flag it all goes away.
     let full = CleanupOptions {
         include_infra_target: true,
         ..opts
@@ -231,7 +228,7 @@ fn cleanup_handles_temp_logs_cgroups_and_infra_caches() {
     assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
     assert!(!infra.join("orchestrator/target").exists());
 
-    // Min-age maior que a idade dos temporarios preserva o que e recente.
+    // Min-age greater than the temporaries' age preserves recent ones.
     let recent = fx.base.join("recent-temp");
     fs::create_dir_all(recent.join("orchestrator-ci-active")).unwrap();
     let recent_opts = CleanupOptions {
@@ -282,12 +279,12 @@ fn cleanup_cli_defaults_to_dry_run_and_does_not_create_db() {
     let out = Command::new(bin).args(base_args).output().expect("bin");
     assert!(
         out.status.success(),
-        "cleanup dry-run falhou: {}",
+        "cleanup dry-run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let dry: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(dry["dry_run"], true);
-    assert!(!db.exists(), "cleanup nao deve criar banco");
+    assert!(!db.exists(), "cleanup must not create a database");
     assert!(repo.join("build").exists());
 
     let mut apply_args = base_args.to_vec();
@@ -295,7 +292,7 @@ fn cleanup_cli_defaults_to_dry_run_and_does_not_create_db() {
     let out = Command::new(bin).args(&apply_args).output().expect("bin");
     assert!(
         out.status.success(),
-        "cleanup --apply falhou: {}",
+        "cleanup --apply failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let applied: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -306,6 +303,6 @@ fn cleanup_cli_defaults_to_dry_run_and_does_not_create_db() {
     );
     assert!(!repo.join("build").exists());
     assert!(repo.join("src/main.c").exists());
-    assert!(external.join("sentinela.txt").exists());
-    assert!(!db.exists(), "cleanup nao deve criar banco");
+    assert!(external.join("sentinel.txt").exists());
+    assert!(!db.exists(), "cleanup must not create a database");
 }

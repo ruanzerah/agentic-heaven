@@ -35,13 +35,13 @@ export function loadState(config) {
   try {
     parsed = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (error) {
-    throw new PmError(`estado do PM invalido em ${file}: ${error?.message ?? error}`, {
+    throw new PmError(`invalid PM state in ${file}: ${error?.message ?? error}`, {
       code: "invalid_state",
     });
   }
   const last = Number(parsed?.last_message_id ?? 0);
   if (!Number.isInteger(last) || last < 0) {
-    throw new PmError("last_message_id invalido no estado do PM", { code: "invalid_state" });
+    throw new PmError("invalid last_message_id in PM state", { code: "invalid_state" });
   }
   return {
     version: 1,
@@ -106,7 +106,7 @@ export async function runPm({ config, logger, mcp, isStopped = () => false }) {
               logger,
             });
             persist();
-            logger.info("mensagem do dono recebida", {
+            logger.info("owner message received", {
               message_id: owner.message_id,
               chars: String(owner.message ?? "").length,
             });
@@ -115,7 +115,7 @@ export async function runPm({ config, logger, mcp, isStopped = () => false }) {
       }
 
       if (state.pending) {
-        logger.info("executando turno do PM", {
+        logger.info("running PM turn", {
           message_id: state.pending.message_id,
           attempt: Number(state.pending.attempts ?? 0) + 1,
           resumed:
@@ -131,7 +131,7 @@ export async function runPm({ config, logger, mcp, isStopped = () => false }) {
         state.pending = null;
         persist();
         failedRounds = 0;
-        logger.info("turno do PM processado", {
+        logger.info("PM turn processed", {
           message_id: lastOutcome.message_id,
           status: lastOutcome.status,
           actions_executed: lastOutcome.actions_executed,
@@ -142,7 +142,7 @@ export async function runPm({ config, logger, mcp, isStopped = () => false }) {
     } catch (error) {
       if (isAuthError(error)) throw error;
       failedRounds += 1;
-      logger.error("erro no ciclo do PM", {
+      logger.error("error in PM loop", {
         error: String(error?.message ?? error).slice(0, 600),
         code: error?.code,
         failed_rounds: failedRounds,
@@ -206,7 +206,7 @@ async function main() {
     mcp,
     isStopped: () => stopped,
   });
-  logger.info("pm encerrado", { processed: outcome.processed });
+  logger.info("pm stopped", { processed: outcome.processed });
 }
 
 const isEntry =
@@ -218,7 +218,7 @@ if (isEntry) {
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "pm falhou",
+        msg: "pm failed",
         error: error?.message ?? String(error),
         code: error?.code,
       })}\n`,

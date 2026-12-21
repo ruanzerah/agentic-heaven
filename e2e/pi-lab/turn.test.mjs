@@ -26,7 +26,7 @@ for (const runtime of ["pi", "bolt"]) {
         if (["find", "ls"].includes(t.toolName)) assert.match(text, /sample\.txt/);
         if (t.toolName === "lab_diagnostic") assert.match(text, /discovered-ok/);
       }
-      assert.deepEqual(result.deltas, ["Concluído: ", label]);
+      assert.deepEqual(result.deltas, ["Done: ", label]);
       assert.ok(result.cpuMs > 0);
       const { startupMs, rssBytes, toolMs, firstResponseMs, cpuMs, elapsedMs } = result;
       assert.ok(startupMs > 0 && startupMs <= elapsedMs + 1);

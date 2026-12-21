@@ -55,10 +55,10 @@ async function setup({ tickets, handler, modelDecision, splitRoot = true } = {})
   };
 }
 
-test("Code Mode combina ferramentas dentro da conversa duravel", async () => {
+test("Code Mode combines tools inside the durable conversation", async () => {
   const ctx = await setup({
     handler(body) {
-      if (messagesHaveToolResult(body)) return { text: "feito" };
+      if (messagesHaveToolResult(body)) return { text: "done" };
       return { toolCalls: [{name: "codemode", arguments: {
         code: `await tools.write({path:"mode.txt",content:"durable-ok"}); return await tools.read({path:"mode.txt"})`,
       }}] };
@@ -612,7 +612,7 @@ wait
   });
 }
 
-test("e2e: implementa com write, abre PR automaticamente e libera completed", async () => {
+test("e2e: implements with write, opens PR automatically and releases completed", async () => {
   const ctx = await setup({
     handler(body) {
       if (!messagesHaveToolResult(body)) {
@@ -620,12 +620,12 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
           toolCalls: [
             {
               name: "write",
-              arguments: { path: "hello.txt", content: "Ola do worker\n" },
+              arguments: { path: "hello.txt", content: "Hello from worker\n" },
             },
           ],
         };
       }
-      return { text: "Implementei hello.txt e validei o conteudo." };
+      return { text: "Implemented hello.txt and validated the content." };
     },
   });
   try {
@@ -644,8 +644,8 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
     const pr = ctx.mcp.state.prs[0];
     assert.equal(pr.branch, "feat/T-1-attempt-1");
     assert.equal(pr.title, ticket.title);
-    assert.match(pr.description, /Resultado do worker:/);
-    assert.match(pr.description, /Implementei hello\.txt/);
+    assert.match(pr.description, /Worker result:/);
+    assert.match(pr.description, /Implemented hello\.txt/);
     assert.match(pr.head_sha, /^[0-9a-f]{40}$/);
 
     const checkout = path.join(
@@ -656,10 +656,10 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
     );
     assert.equal(
       fs.readFileSync(path.join(checkout, "hello.txt"), "utf8"),
-      "Ola do worker\n",
+      "Hello from worker\n",
     );
-    // Fase H: worktree fica no volume privado do worker; bundle e cache
-    // compartilhado vivem em sharedRoot, nunca na workspaceRoot privada.
+    // Phase H: worktree stays on the worker's private volume; bundle and shared
+    // cache live in sharedRoot, never in the private workspaceRoot.
     assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "incoming")), false);
     const sharedBundle = path.join(
       ctx.sharedRoot,
@@ -707,23 +707,23 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
       .filter((message) => message.role === "system")
       .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
       .join("\n");
-    assert.match(systemText, /worker de implementacao/);
+    assert.match(systemText, /implementation worker/);
     assert.match(systemText, /T-1/);
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer nao duplica PR", async () => {
+test("e2e: explicit open_pr commits, post_chat uses agent sender and finalizer does not duplicate PR", async () => {
   const ctx = await setup({
-    tickets: [makeTicket({ ticket_id: "T-2", title: "Ticket dois" })],
+    tickets: [makeTicket({ ticket_id: "T-2", title: "Ticket two" })],
     modelDecision: () => ({
       decision_id: "DEC-2",
       role: "worker",
       stage: "implement",
       model_alias: "worker-deep",
       effort: "medium",
-      rationale: "teste",
+      rationale: "test",
     }),
     handler(body) {
       const toolCount = (body.messages ?? []).filter((message) => message.role === "tool").length;
@@ -737,7 +737,7 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
       if (toolCount === 1) {
         return {
           toolCalls: [
-            { name: "post_chat", arguments: { message: "implementando src.txt" } },
+            { name: "post_chat", arguments: { message: "implementing src.txt" } },
           ],
         };
       }
@@ -747,14 +747,14 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
             {
               name: "open_pr",
               arguments: {
-                title: "Titulo custom",
-                description: "Descricao custom",
+                title: "Custom title",
+                description: "Custom description",
               },
             },
           ],
         };
       }
-      return { text: "Trabalho concluido." };
+      return { text: "Work completed." };
     },
   });
   try {
@@ -768,15 +768,15 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
 
     assert.equal(ctx.mcp.state.prs.length, 1);
     const pr = ctx.mcp.state.prs[0];
-    assert.equal(pr.title, "Titulo custom");
-    assert.equal(pr.description, "Descricao custom");
+    assert.equal(pr.title, "Custom title");
+    assert.equal(pr.description, "Custom description");
     assert.equal(pr.branch, "feat/T-2-attempt-1");
     assert.match(pr.head_sha, /^[0-9a-f]{40}$/);
     assert.equal(ctx.mcp.calls("open_pr").length, 1);
 
     assert.equal(ctx.mcp.state.chats.length, 1);
     assert.equal(ctx.mcp.state.chats[0].sender, "agent-1");
-    assert.equal(ctx.mcp.state.chats[0].message, "implementando src.txt");
+    assert.equal(ctx.mcp.state.chats[0].message, "implementing src.txt");
     assert.equal(ctx.mcp.calls("post_chat")[0].args.sender, "agent-1");
 
     const checkout = path.join(
@@ -788,7 +788,7 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
     assert.equal(fs.readFileSync(path.join(checkout, "src.txt"), "utf8"), "abc\n");
     assert.equal(
       git(["log", "-1", "--pretty=%s"], { cwd: checkout }),
-      "Implement T-2: Ticket dois",
+      "Implement T-2: Ticket two",
     );
     assert.equal(ctx.mcp.state.tickets.get("T-2").status, "in_review");
     assert.equal(ctx.mcp.state.runs.at(-1).status, "completed");
@@ -797,7 +797,7 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
   }
 });
 
-test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
+test("e2e: turn_limit releases failed and returns ticket to ready", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-3" })],
     modelDecision: () => ({
@@ -806,7 +806,7 @@ test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
       stage: "implement",
       model_alias: "worker-fast",
       effort: "low",
-      rationale: "teste",
+      rationale: "test",
     }),
     handler() {
       return {
@@ -833,7 +833,7 @@ test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
     const releases = ctx.mcp.calls("release_lease");
     assert.equal(releases.length, 1);
     assert.equal(releases[0].args.final_status, "failed");
-    assert.match(releases[0].args.note, /resultado=turn_limit/);
+    assert.match(releases[0].args.note, /result=turn_limit/);
 
     assert.equal(ctx.model.requests.length, 1);
     assert.equal(ctx.model.requests[0].body.reasoning_effort, "low");
@@ -843,11 +843,11 @@ test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
   }
 });
 
-test("e2e: sem ticket pronto em WORKER_ONCE sai 0 sem estado", async () => {
+test("e2e: no ready ticket in WORKER_ONCE exits 0 without state", async () => {
   const ctx = await setup({
     tickets: [],
     handler() {
-      return { text: "nao deveria chamar modelo" };
+      return { text: "should not call model" };
     },
   });
   try {
@@ -864,13 +864,13 @@ test("e2e: sem ticket pronto em WORKER_ONCE sai 0 sem estado", async () => {
     const statePath = path.join(ctx.dataDir, "state.json");
     assert.equal(fs.existsSync(statePath), false);
     const logs = worker.logs();
-    assert.ok(logs.some((entry) => /nenhum ticket pronto/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /no ready ticket/.test(entry.msg ?? "")));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("e2e: renova lease durante execucao longa", async () => {
+test("e2e: renews lease during long execution", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-4" })],
     handler(body) {
@@ -887,7 +887,7 @@ test("e2e: renova lease durante execucao longa", async () => {
           ],
         };
       }
-      return { text: "Feito apos sleep." };
+      return { text: "Done after sleep." };
     },
   });
   try {
@@ -897,7 +897,7 @@ test("e2e: renova lease durante execucao longa", async () => {
     assert.equal(exit.code, 0, worker.stderr);
 
     const renews = ctx.mcp.calls("renew_lease");
-    assert.ok(renews.length >= 1, `esperava renovacoes, recebeu ${renews.length}`);
+    assert.ok(renews.length >= 1, `expected renewals, got ${renews.length}`);
     for (const call of renews) {
       assert.equal(call.error, null);
     }
@@ -910,7 +910,7 @@ test("e2e: renova lease durante execucao longa", async () => {
   }
 });
 
-test("e2e: perda de lease aborta execucao e preserva estado local", async () => {
+test("e2e: lease loss aborts execution and preserves local state", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-5" })],
     handler(body) {
@@ -920,21 +920,21 @@ test("e2e: perda de lease aborta execucao e preserva estado local", async () => 
             {
               name: "bash",
               arguments: {
-                command: "sleep 5; echo nunca > nao.txt",
+                command: "sleep 5; echo never > no.txt",
                 timeout: 20,
               },
             },
           ],
         };
       }
-      return { text: "nao deveria completar" };
+      return { text: "should not complete" };
     },
   });
   try {
     ctx.env.WORKER_RENEW_INTERVAL_MS = "100";
     ctx.mcp.state.renewFailWith = {
       code: "forbidden",
-      message: "lease pertence a outro worker/agente",
+      message: "lease belongs to another worker/agent",
     };
     const worker = spawnWorker(ctx.env);
     const exit = await worker.exited;
@@ -948,25 +948,25 @@ test("e2e: perda de lease aborta execucao e preserva estado local", async () => 
     assert.equal(state.job.ticket_id, "T-5");
     assert.ok(state.job.conversation_id !== null);
     const logs = worker.logs();
-    assert.ok(logs.some((entry) => /lease perdido/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /lease lost/.test(entry.msg ?? "")));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("e2e: configuracao invalida sai com codigo 2", async () => {
+test("e2e: invalid configuration exits with code 2", async () => {
   const worker = spawnWorker({
-    PROJECT_ID: "Invalido",
+    PROJECT_ID: "Invalid",
     WORKER_ID: "worker-1",
     AGENT_ID: "agent-1",
     ORCHESTRATOR_TOKEN: "wrk_test",
   });
   const exit = await worker.exited;
   assert.equal(exit.code, 2);
-  assert.match(worker.stderr, /configuracao invalida/);
+  assert.match(worker.stderr, /invalid configuration/);
 });
 
-test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do supervisor", async () => {
+test("e2e: model commands do not inherit orchestrator token or supervisor secrets", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-8" })],
     handler(body) {
@@ -984,7 +984,7 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
           ],
         };
       }
-      return { text: "Ambiente conferido." };
+      return { text: "Environment checked." };
     },
   });
   try {
@@ -1017,7 +1017,7 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
   }
 });
 
-test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplicar ticket", async () => {
+test("e2e: claim with lost response reuses persisted claim_key without duplicating ticket", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({ ticket_id: "T-6" }),
@@ -1031,7 +1031,7 @@ test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplica
           ],
         };
       }
-      return { text: "Trabalho concluido apos retry de claim." };
+      return { text: "Work completed after claim retry." };
     },
   });
   try {
@@ -1071,7 +1071,7 @@ test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplica
     );
     assert.equal(finalState.job, null);
     assert.equal(finalState.pending_claim, null);
-    assert.ok(second.logs().some((entry) => /claim pendente/.test(entry.msg ?? "")));
+    assert.ok(second.logs().some((entry) => /pending claim/.test(entry.msg ?? "")));
   } finally {
     await ctx.cleanup();
   }

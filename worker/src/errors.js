@@ -75,7 +75,7 @@ export function isRetryableTransport(error) {
 }
 
 export function serializeError(error) {
-  if (!error) return { name: "Error", message: "erro desconhecido" };
+  if (!error) return { name: "Error", message: "unknown error" };
   return {
     name: error.name ?? "Error",
     message: error.message ?? String(error),
@@ -89,9 +89,9 @@ export function serializeError(error) {
 
 export function deserializeError(payload) {
   if (!payload || typeof payload !== "object") {
-    return new Error("erro remoto sem detalhes");
+    return new Error("remote error without details");
   }
-  const message = typeof payload.message === "string" ? payload.message : "erro remoto";
+  const message = typeof payload.message === "string" ? payload.message : "remote error";
   if (payload.name === "McpToolError") {
     return new McpToolError(payload.code ?? "tool_error", message, { data: payload.data });
   }

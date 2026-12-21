@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -75,14 +75,14 @@
 <body>
 <header>
   <h1>Exodus OpenBot</h1>
-  <button id="logout" class="hidden">sair</button>
+  <button id="logout" class="hidden">logout</button>
 </header>
 <nav id="tabs">
   <button data-view="chat" class="active">Chat</button>
   <button data-view="status">Status</button>
-  <button data-view="approvals">Aprovações</button>
+  <button data-view="approvals">Approvals</button>
   <button data-view="tickets">Tickets</button>
-  <button data-view="artifacts">Artefatos</button>
+  <button data-view="artifacts">Artifacts</button>
 </nav>
 <main>
   <section id="view-chat" class="view active">
@@ -103,12 +103,12 @@
     <div class="card">
       <div class="row">
         <select id="ticket-filter" style="flex:1">
-          <option value="">Todos os status</option>
+          <option value="">All statuses</option>
           <option>backlog</option><option>ready</option><option>in_progress</option>
           <option>in_review</option><option>changes_requested</option>
           <option>blocked</option><option>done</option>
         </select>
-        <button id="ticket-refresh" class="ghost">Atualizar</button>
+        <button id="ticket-refresh" class="ghost">Refresh</button>
       </div>
     </div>
     <div id="tickets-list"></div>
@@ -118,11 +118,11 @@
     <div class="card">
       <div class="row">
         <select id="artifact-filter" style="flex:1">
-          <option value="">Todos os tipos</option>
+          <option value="">All types</option>
           <option>screenshot</option><option>log</option><option>report</option>
           <option>diff</option><option>other</option>
         </select>
-        <button id="artifact-refresh" class="ghost">Atualizar</button>
+        <button id="artifact-refresh" class="ghost">Refresh</button>
       </div>
     </div>
     <div id="artifacts-list"></div>
@@ -131,12 +131,12 @@
   <section id="view-login" class="view">
     <div class="login">
       <div class="card">
-        <h3>Acesso do operador</h3>
-        <p class="muted">Informe o token de acesso do OpenBot (se configurado). Ele fica apenas neste navegador.</p>
+        <h3>Operator access</h3>
+        <p class="muted">Enter the OpenBot access token (if configured). It stays only in this browser.</p>
         <label for="access-token">Token</label>
         <input id="access-token" type="password" autocomplete="off" placeholder="OPENBOT_ACCESS_TOKEN">
         <div class="row" style="margin-top:12px">
-          <button id="login-btn" class="primary">Entrar</button>
+          <button id="login-btn" class="primary">Sign in</button>
         </div>
         <div id="login-error" class="error"></div>
       </div>
@@ -144,12 +144,12 @@
   </section>
 </main>
 <div id="composer" class="composer hidden">
-  <textarea id="chat-input" placeholder="Mensagem para o PM..."></textarea>
-  <button id="chat-send" class="primary">Enviar</button>
+  <textarea id="chat-input" placeholder="Message to the PM..."></textarea>
+  <button id="chat-send" class="primary">Send</button>
 </div>
 <script>
 (() => {
-  // Remover credenciais persistidas por versões anteriores.
+  // Remove credentials persisted by previous versions.
   try { localStorage.removeItem("openbot_token"); } catch {}
   let token = "";
   let currentView = "chat";
@@ -179,7 +179,7 @@
     try {
       response = await fetch(path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
     } catch (error) {
-      throw new Error("Falha de rede: control plane/OpenBot inacessivel");
+      throw new Error("Network failure: control plane/OpenBot unreachable");
     }
     const text = await response.text();
     let data = null;
@@ -217,20 +217,20 @@
     if (!value) return "";
     const d = new Date(value);
     if (Number.isNaN(d.getTime())) return String(value);
-    return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    return d.toLocaleString("en-US", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   }
 
   function renderChat() {
     const list = $("chat-list");
     list.textContent = "";
     if (chatMessages.length === 0) {
-      list.append(el("div", { class: "empty", text: "Nenhuma mensagem ainda. Fale com o PM/Brainstormer." }));
+      list.append(el("div", { class: "empty", text: "No messages yet. Talk to the PM/Brainstormer." }));
       return;
     }
     for (const m of chatMessages) {
       const cls = m.sender === "owner" ? "owner" : "pm";
       list.append(el("div", { class: `msg ${cls}` }, [
-        el("div", { class: "meta", text: `${m.sender === "owner" ? "Você" : m.sender} · ${shortTime(m.created_at)}` }),
+        el("div", { class: "meta", text: `${m.sender === "owner" ? "You" : m.sender} · ${shortTime(m.created_at)}` }),
         el("div", { text: m.message }),
       ]));
     }
@@ -265,7 +265,7 @@
       input.value = "";
       await refreshChat({ incremental: true });
     } catch (error) {
-      alert(`Falha ao enviar: ${error.message}`);
+      alert(`Failed to send: ${error.message}`);
     } finally {
       button.disabled = false;
       input.focus();
@@ -280,9 +280,9 @@
       const data = await api("/api/status");
       grid.textContent = "";
       const counts = [
-        ["tickets", "Tickets"], ["open_prs", "PRs abertas"],
-        ["pending_approvals", "Aprovações"], ["validations", "Validações"],
-        ["review_tasks", "Revisões"], ["merge_queue", "Merge queue"],
+        ["tickets", "Tickets"], ["open_prs", "Open PRs"],
+        ["pending_approvals", "Approvals"], ["validations", "Validations"],
+        ["review_tasks", "Reviews"], ["merge_queue", "Merge queue"],
       ];
       for (const [key, label] of counts) {
         grid.append(el("div", { class: "stat" }, [
@@ -293,12 +293,12 @@
       ticketsBox.textContent = "";
       const active = (data.tickets || []).filter((t) => t.status !== "done").slice(0, 20);
       ticketsBox.append(el("div", { class: "card" }, [
-        el("h3", { text: `Tickets ativos (${active.length})` }),
+        el("h3", { text: `Active tickets (${active.length})` }),
         ...(active.length ? active.map((t) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
           el("span", { class: "mono", text: t.ticket_id }),
           el("span", { class: "badge", text: t.status }),
           el("span", { text: t.title }),
-        ])) : [el("div", { class: "muted", text: "Nenhum ticket ativo." })]),
+        ])) : [el("div", { class: "muted", text: "No active tickets." })]),
       ]));
       prsBox.textContent = "";
       const prs = (data.prs || []).slice(0, 20);
@@ -308,12 +308,12 @@
           el("span", { class: "mono", text: `#${pr.pr_number ?? pr.pr_id}` }),
           el("span", { class: "badge", text: pr.status }),
           el("span", { text: pr.title || pr.head_branch || "" }),
-        ])) : [el("div", { class: "muted", text: "Nenhuma PR." })]),
+        ])) : [el("div", { class: "muted", text: "No PRs." })]),
       ]));
     } catch (error) {
       grid.textContent = "";
       grid.append(el("div", { class: "card", style: "grid-column:1/-1" }, [
-        el("div", { class: "error", text: `Erro ao carregar status: ${error.message}` }),
+        el("div", { class: "error", text: `Error loading status: ${error.message}` }),
       ]));
     }
   }
@@ -324,7 +324,7 @@
       const approvals = await api("/api/approvals?status=pending");
       box.textContent = "";
       if (!approvals.length) {
-        box.append(el("div", { class: "empty", text: "Nenhuma aprovação pendente." }));
+        box.append(el("div", { class: "empty", text: "No pending approvals." }));
         return;
       }
       const selected = new Set();
@@ -339,12 +339,12 @@
         } catch (error) { alert(error.message); }
       }
       const batchBar = el("div", { class: "row", style: "margin-bottom:10px" }, [
-        el("button", { class: "ok", text: "Aprovar selecionados", onclick: () => decideSelected("approve") }),
-        el("button", { class: "danger", text: "Rejeitar selecionados", onclick: () => decideSelected("reject") }),
+        el("button", { class: "ok", text: "Approve selected", onclick: () => decideSelected("approve") }),
+        el("button", { class: "danger", text: "Reject selected", onclick: () => decideSelected("reject") }),
       ]);
       box.append(batchBar);
       for (const a of approvals) {
-        const note = el("input", { type: "text", placeholder: "Nota opcional" });
+        const note = el("input", { type: "text", placeholder: "Optional note" });
         box.append(el("div", { class: "card" }, [
           el("div", { class: "row" }, [
             el("input", { type: "checkbox", style: "width:18px;height:18px;flex:0 0 auto", onchange: (event) => {
@@ -356,16 +356,16 @@
           ]),
           el("div", { class: "muted", style: "margin:6px 0", text: `head ${String(a.head_sha || "").slice(0, 12)} · ${shortTime(a.created_at)}` }),
           a.summary ? el("div", { class: "mono", text: a.summary }) : null,
-          el("label", { text: "Nota para o decision log" }),
+          el("label", { text: "Note for the decision log" }),
           note,
           el("div", { class: "row", style: "margin-top:10px" }, [
-            el("button", { class: "ok", text: "Aprovar", onclick: async () => {
+            el("button", { class: "ok", text: "Approve", onclick: async () => {
               try {
                 await api("/api/approvals/decide", { method: "POST", body: { approval_ids: [a.approval_id], decision: "approve", note: note.value } });
                 await loadApprovals();
               } catch (error) { alert(error.message); }
             } }),
-            el("button", { class: "danger", text: "Rejeitar", onclick: async () => {
+            el("button", { class: "danger", text: "Reject", onclick: async () => {
               try {
                 await api("/api/approvals/decide", { method: "POST", body: { approval_ids: [a.approval_id], decision: "reject", note: note.value } });
                 await loadApprovals();
@@ -387,15 +387,15 @@
       const tickets = await api(`/api/tickets${status ? `?status=${encodeURIComponent(status)}` : ""}`);
       box.textContent = "";
       if (!tickets.length) {
-        box.append(el("div", { class: "empty", text: "Nenhum ticket." }));
+        box.append(el("div", { class: "empty", text: "No tickets." }));
         return;
       }
       for (const t of tickets) {
         const actions = [];
         if (t.status === "backlog") {
-          actions.push(el("button", { class: "primary", text: "Promover para ready", onclick: async () => {
+          actions.push(el("button", { class: "primary", text: "Promote to ready", onclick: async () => {
             try {
-              await api(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`, { method: "POST", body: { reason: "promovido pelo operador via OpenBot" } });
+              await api(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`, { method: "POST", body: { reason: "promoted by the operator via OpenBot" } });
               await loadTickets();
             } catch (error) { alert(error.message); }
           } }));
@@ -408,7 +408,7 @@
           ]),
           el("h3", { style: "margin-top:8px", text: t.title }),
           el("div", { class: "muted art", text: (t.description || "").slice(0, 500) }),
-          el("div", { class: "muted", style: "margin-top:6px", text: `depends_on: ${(t.depends_on || []).join(", ") || "nenhum"} · tentativas: ${t.attempts ?? 0}` }),
+          el("div", { class: "muted", style: "margin-top:6px", text: `depends_on: ${(t.depends_on || []).join(", ") || "none"} · attempts: ${t.attempts ?? 0}` }),
           actions.length ? el("div", { class: "row", style: "margin-top:10px" }, actions) : null,
         ]));
       }
@@ -425,7 +425,7 @@
       const artifacts = await api(`/api/artifacts${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`);
       box.textContent = "";
       if (!artifacts.length) {
-        box.append(el("div", { class: "empty", text: "Nenhum artefato registrado." }));
+        box.append(el("div", { class: "empty", text: "No artifacts recorded." }));
         return;
       }
       for (const a of artifacts) {
@@ -442,22 +442,22 @@
         if (isImage) {
           const img = el("img", { class: "thumb", alt: a.kind || "screenshot", loading: "lazy" });
           children.push(img);
-          // Busca com Authorization (sem token na URL) e exibe via blob local.
+          // Fetch with Authorization (no token in URL) and display via local blob.
           fetch(`/api/artifacts/${encodeURIComponent(a.artifact_id)}/content`, {
             headers: token ? { authorization: `Bearer ${token}` } : {},
           })
             .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`HTTP ${response.status}`))))
             .then((blob) => { img.src = URL.createObjectURL(blob); })
-            .catch(() => { img.alt = "falha ao carregar print"; });
+            .catch(() => { img.alt = "failed to load screenshot"; });
         } else {
           children.push(el("div", { class: "row", style: "margin-top:8px" }, [
-            el("button", { class: "ghost", text: "Ver conteudo", onclick: async (event) => {
+            el("button", { class: "ghost", text: "View content", onclick: async (event) => {
               const target = event.target;
               try {
                 if (target.dataset.open === "1") {
                   target._pre?.remove();
                   target.dataset.open = "0";
-                  target.textContent = "Ver conteudo";
+                  target.textContent = "View content";
                   return;
                 }
                 const detail = await api(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`);
@@ -465,7 +465,7 @@
                 target.closest(".card").append(pre);
                 target._pre = pre;
                 target.dataset.open = "1";
-                target.textContent = "Ocultar conteudo";
+                target.textContent = "Hide content";
               } catch (error) { alert(error.message); }
             } }),
           ]));

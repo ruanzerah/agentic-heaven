@@ -10,21 +10,21 @@ import { startMockMcp, startOpenBot, getJson } from "./helpers.js";
 const OWNER_TOKEN = "owner_secret_123";
 const ACCESS_TOKEN = "openbot_access_456";
 
-test("config exige OWNER_TOKEN e valida parametros", () => {
+test("config requires OWNER_TOKEN and validates parameters", () => {
   const local = { ORCHESTRATOR_MCP_URL: "http://mcp", OWNER_TOKEN: "tok" };
   assert.equal(loadConfig(local).bind, "127.0.0.1");
   assert.throws(() => loadConfig({ ...local, OPENBOT_BIND: "0.0.0.0" }), /OPENBOT_ACCESS_TOKEN/);
   assert.throws(
     () => loadConfig({ ORCHESTRATOR_MCP_URL: "http://mcp" }),
-    /OWNER_TOKEN e obrigatorio/,
+    /OWNER_TOKEN is required/,
   );
   assert.throws(
     () => loadConfig({ ORCHESTRATOR_MCP_URL: "http://mcp", OWNER_TOKEN: "tok", OPENBOT_PROJECT_ID: "../x" }),
-    /OPENBOT_PROJECT_ID invalido/,
+    /OPENBOT_PROJECT_ID invalid/,
   );
   assert.throws(
     () => loadConfig({ ORCHESTRATOR_MCP_URL: "not-a-url", OWNER_TOKEN: "tok" }),
-    /ORCHESTRATOR_MCP_URL invalido/,
+    /ORCHESTRATOR_MCP_URL invalid/,
   );
   const config = loadConfig({
     ORCHESTRATOR_MCP_URL: "http://mcp",
@@ -38,7 +38,7 @@ test("config exige OWNER_TOKEN e valida parametros", () => {
   assert.equal(config.port, 9090);
 });
 
-test("superficie MCP owner e fechada e nao inclui tools de worker/admin", async () => {
+test("owner MCP surface is closed and does not include worker/admin tools", async () => {
   const client = new OwnerMcpClient({
     client: { callTool: async () => ({}) },
   });
@@ -52,7 +52,7 @@ test("superficie MCP owner e fechada e nao inclui tools de worker/admin", async 
     "update_ticket",
     "select_model",
   ]) {
-    assert.equal(OWNER_MCP_TOOLS.has(forbidden), false, `${forbidden} nao deveria estar no owner`);
+    assert.equal(OWNER_MCP_TOOLS.has(forbidden), false, `${forbidden} should not be in owner`);
     await assert.rejects(
       () => client.callTool(forbidden, {}),
       (error) => error instanceof OpenBotError && error.code === "forbidden_tool",
@@ -63,7 +63,7 @@ test("superficie MCP owner e fechada e nao inclui tools de worker/admin", async 
   assert.equal(OWNER_MCP_TOOLS.has("read_artifact"), true);
 });
 
-test("validacao de decideApproval e de argumentos invalidos", () => {
+test("decideApproval validation and invalid arguments", () => {
   assert.deepEqual(
     validateDecideArgs({ approval_ids: ["AP-1", " AP-2 "], decision: "approve", note: " ok " }),
     { approvalIds: ["AP-1", "AP-2"], decision: "approve", note: "ok" },
@@ -83,7 +83,7 @@ test("validacao de decideApproval e de argumentos invalidos", () => {
   );
 });
 
-test("HTTP exige token de acesso do OpenBot quando configurado", async () => {
+test("HTTP requires the OpenBot access token when configured", async () => {
   const mcp = await startMockMcp({ token: OWNER_TOKEN });
   const openbot = await startOpenBot({
     mcpUrl: mcp.url,
@@ -117,7 +117,7 @@ test("HTTP exige token de acesso do OpenBot quando configurado", async () => {
     const bytes = Buffer.from(await viaHeader.arrayBuffer());
     assert.deepEqual([...bytes], [0x89, 0x50, 0x4e, 0x47]);
 
-    // Token nao e aceito em query string (evita vazamento em logs/historico).
+    // Token is not accepted in the query string (avoids leaking into logs/history).
     const viaQuery = await fetch(
       `${openbot.baseUrl}/api/artifacts/ART-1/content?token=${ACCESS_TOKEN}`,
     );
@@ -135,7 +135,7 @@ test("HTTP exige token de acesso do OpenBot quando configurado", async () => {
   }
 });
 
-test("chat do operador envia como owner e le mensagens incrementais", async () => {
+test("operator chat posts as owner and reads incremental messages", async () => {
   const mcp = await startMockMcp({ token: OWNER_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: OWNER_TOKEN });
   try {
@@ -145,11 +145,11 @@ test("chat do operador envia como owner e le mensagens incrementais", async () =
 
     const sent = await getJson(openbot.baseUrl, "/api/chat", {
       method: "POST",
-      body: { message: "Crie um ticket de teste", request_id: "openbot:req:1" },
+      body: { message: "Create a test ticket", request_id: "openbot:req:1" },
     });
     assert.equal(sent.status, 200);
     assert.equal(sent.data.sender, "owner");
-    assert.equal(sent.data.message, "Crie um ticket de teste");
+    assert.equal(sent.data.message, "Create a test ticket");
     const postCall = mcp.calls("post_chat")[0];
     assert.equal(postCall.args.sender, "owner");
     assert.equal(postCall.args.project_id, "exodus");
@@ -178,7 +178,7 @@ test("chat do operador envia como owner e le mensagens incrementais", async () =
   }
 });
 
-test("aprovacoes: lista, aprova/rejeita em lote e propaga estado invalido", async () => {
+test("approvals: lists, approves/rejects in batch, and propagates invalid state", async () => {
   const mcp = await startMockMcp({
     token: OWNER_TOKEN,
     approvals: [
@@ -212,16 +212,16 @@ test("aprovacoes: lista, aprova/rejeita em lote e propaga estado invalido", asyn
 
     const decided = await getJson(openbot.baseUrl, "/api/approvals/decide", {
       method: "POST",
-      body: { approval_ids: ["AP-1"], decision: "approve", note: "ok pelo celular" },
+      body: { approval_ids: ["AP-1"], decision: "approve", note: "ok from phone" },
     });
     assert.equal(decided.status, 200);
     assert.equal(decided.data.decided.length, 1);
     assert.equal(mcp.state.approvals[0].status, "approved");
-    assert.equal(mcp.state.approvals[0].note, "ok pelo celular");
+    assert.equal(mcp.state.approvals[0].note, "ok from phone");
 
     const rejected = await getJson(openbot.baseUrl, "/api/approvals/decide", {
       method: "POST",
-      body: { approval_ids: ["AP-2"], decision: "reject", note: "falta teste" },
+      body: { approval_ids: ["AP-2"], decision: "reject", note: "missing test" },
     });
     assert.equal(rejected.status, 200);
     assert.equal(mcp.state.approvals[1].status, "rejected");
@@ -244,7 +244,7 @@ test("aprovacoes: lista, aprova/rejeita em lote e propaga estado invalido", asyn
   }
 });
 
-test("gate manual: operador promove backlog para ready e rejeita outro status", async () => {
+test("manual gate: operator promotes backlog to ready and rejects another status", async () => {
   const mcp = await startMockMcp({ token: OWNER_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: OWNER_TOKEN });
   try {
@@ -255,7 +255,7 @@ test("gate manual: operador promove backlog para ready e rejeita outro status", 
 
     const promoted = await getJson(openbot.baseUrl, "/api/tickets/T-0001/ready", {
       method: "POST",
-      body: { reason: "pronto para worker" },
+      body: { reason: "ready for worker" },
     });
     assert.equal(promoted.status, 200);
     assert.equal(promoted.data.status, "ready");
@@ -276,7 +276,7 @@ test("gate manual: operador promove backlog para ready e rejeita outro status", 
   }
 });
 
-test("artefatos servem prints (base64) e logs (utf8) com mime correto", async () => {
+test("artifacts serve screenshots (base64) and logs (utf8) with correct mime", async () => {
   const mcp = await startMockMcp({ token: OWNER_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: OWNER_TOKEN });
   try {
@@ -290,7 +290,7 @@ test("artefatos servem prints (base64) e logs (utf8) com mime correto", async ()
 
     const detail = await getJson(openbot.baseUrl, "/api/artifacts/ART-2");
     assert.equal(detail.status, 200);
-    assert.equal(detail.data.content, "linha 01\n");
+    assert.equal(detail.data.content, "line 01\n");
 
     const image = await fetch(`${openbot.baseUrl}/api/artifacts/ART-1/content`);
     assert.equal(image.status, 200);
@@ -300,7 +300,7 @@ test("artefatos servem prints (base64) e logs (utf8) com mime correto", async ()
 
     const log = await fetch(`${openbot.baseUrl}/api/artifacts/ART-2/content`);
     assert.equal(log.status, 200);
-    assert.equal(await log.text(), "linha 01\n");
+    assert.equal(await log.text(), "line 01\n");
 
     const missing = await getJson(openbot.baseUrl, "/api/artifacts/ART-9");
     assert.equal(missing.status, 404);
@@ -310,7 +310,7 @@ test("artefatos servem prints (base64) e logs (utf8) com mime correto", async ()
   }
 });
 
-test("control plane indisponivel vira 502 sem derrubar o OpenBot", async () => {
+test("unavailable control plane becomes 502 without crashing OpenBot", async () => {
   const mcp = await startMockMcp({ token: OWNER_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: OWNER_TOKEN });
   try {
@@ -325,14 +325,14 @@ test("control plane indisponivel vira 502 sem derrubar o OpenBot", async () => {
     const health = await getJson(openbot.baseUrl, "/health");
     assert.equal(health.status, 200);
 
-    const unknown = await getJson(openbot.baseUrl, "/api/nao-existe");
+    const unknown = await getJson(openbot.baseUrl, "/api/does-not-exist");
     assert.equal(unknown.status, 404);
   } finally {
     await openbot.close();
   }
 });
 
-test("OpenBot sobe sem control plane no boot e conecta quando disponivel", async () => {
+test("OpenBot starts without control plane at boot and connects when available", async () => {
   const net = await import("node:net");
   const probe = net.createServer();
   await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
@@ -362,7 +362,7 @@ test("OpenBot sobe sem control plane no boot e conecta quando disponivel", async
   }
 });
 
-test("token owner invalido no control plane vira 401 e nao vaza credencial", async () => {
+test("invalid owner token in control plane becomes 401 and does not leak credentials", async () => {
   const mcp = await startMockMcp({ token: null });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: "token_errado_123" });
   try {
@@ -377,7 +377,7 @@ test("token owner invalido no control plane vira 401 e nao vaza credencial", asy
   }
 });
 
-test("token owner invalido via JSON-RPC -32001 vira 401", async () => {
+test("invalid owner token via JSON-RPC -32001 becomes 401", async () => {
   const mcp = await startMockMcp({ token: null, rpcAuthError: true });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, token: "token_errado_rpc" });
   try {
@@ -393,7 +393,7 @@ test("token owner invalido via JSON-RPC -32001 vira 401", async () => {
   }
 });
 
-test("McpClient prefere content text para listas embrulhadas em structuredContent", async () => {
+test("McpClient prefers content text for lists wrapped in structuredContent", async () => {
   const client = new McpClient({
     url: "http://mock/mcp",
     token: "tok",
@@ -418,13 +418,13 @@ test("McpClient prefere content text para listas embrulhadas em structuredConten
   assert.equal(tickets[0].ticket_id, "T-1");
 });
 
-test("isAuthError reconhece RPC -32001 e nao trata forbidden de tool como auth", () => {
+test("isAuthError recognizes RPC -32001 and does not treat tool forbidden as auth", () => {
   assert.equal(
-    isAuthError(new McpRpcError(-32001, "token invalido", { data: { code: "unauthorized" } })),
+    isAuthError(new McpRpcError(-32001, "invalid token", { data: { code: "unauthorized" } })),
     true,
   );
-  assert.equal(isAuthError(new McpRpcError(-32603, "erro interno")), false);
+  assert.equal(isAuthError(new McpRpcError(-32603, "internal error")), false);
   assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
-  assert.equal(isAuthError(new McpToolError("forbidden", "gate manual")), false);
+  assert.equal(isAuthError(new McpToolError("forbidden", "manual gate")), false);
   assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });

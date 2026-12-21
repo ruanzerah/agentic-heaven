@@ -8,14 +8,14 @@ const SAFE_SHA = /^[0-9a-f]{40,64}$/;
 
 export function validateValidationId(value) {
   if (typeof value !== "string" || !SAFE_VALIDATION_ID.test(value)) {
-    throw new Error(`validation_id invalido: ${value}`);
+    throw new Error(`invalid validation_id: ${value}`);
   }
   return value;
 }
 
 export function resolveCheckoutSource(config, claim) {
   if (!SAFE_PROJECT_ID.test(config.projectId)) {
-    throw new Error(`project_id invalido: ${config.projectId}`);
+    throw new Error(`invalid project_id: ${config.projectId}`);
   }
   if (claim.checkout_source_relative === true) {
     const relative = String(claim.checkout_source ?? "");
@@ -24,18 +24,18 @@ export function resolveCheckoutSource(config, claim) {
       path.isAbsolute(relative) ||
       relative.split(/[\\/]/).some((part) => part === ".." || part === ".")
     ) {
-      throw new Error(`checkout_source relativo invalido: ${relative}`);
+      throw new Error(`invalid relative checkout_source: ${relative}`);
     }
     const base = path.resolve(config.sourceRoot);
     const resolved = path.resolve(base, relative);
     if (resolved !== base && !resolved.startsWith(`${base}${path.sep}`)) {
-      throw new Error(`checkout_source escapou sourceRoot: ${relative}`);
+      throw new Error(`checkout_source escaped sourceRoot: ${relative}`);
     }
     return resolved;
   }
   const raw = claim.checkout_source ?? claim.repo_path;
   if (typeof raw !== "string" || raw === "" || !path.isAbsolute(raw)) {
-    throw new Error(`checkout_source absoluto invalido: ${raw}`);
+    throw new Error(`invalid absolute checkout_source: ${raw}`);
   }
   return path.resolve(raw);
 }
@@ -49,8 +49,8 @@ export function gitEnv(config, homeDir, tmpDir, gitConfigPath) {
     LC_ALL: "C",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
-    // safe.directory precisa vir da config global para valer no
-    // upload-pack/clone de repos do cache confiavel (root:root).
+    // safe.directory must come from global config to apply to
+    // upload-pack/clone of trusted cache repos (root:root).
     GIT_CONFIG_GLOBAL: gitConfigPath,
     GIT_CONFIG_SYSTEM: "/dev/null",
   };
@@ -60,14 +60,14 @@ function gitFailure(label, result) {
   const detail = (result.stderr || result.stdout || "").trim().slice(0, 1500);
   const suffix = result.timedOut ? " (timeout)" : "";
   return new Error(
-    `${label}${suffix}: ${detail || (result.code === null ? `sinal ${result.signal}` : `exit ${result.code}`)}`,
+    `${label}${suffix}: ${detail || (result.code === null ? `signal ${result.signal}` : `exit ${result.code}`)}`,
   );
 }
 
 /**
- * Clona o repo confiavel do control plane (cache do orchestrator) para o
- * volume privado do validator e faz checkout exato do head_sha da validacao.
- * O git roda como uid de fase, com config isolada e sem credenciais/rede.
+ * Clones the trusted control plane repo (orchestrator cache) into the
+ * validator's private volume and checks out the validation head_sha exactly.
+ * Git runs as the phase uid, with isolated config and no credentials/network.
  */
 export async function prepareCheckout({ config, claim, logger }) {
   const validationId = validateValidationId(
@@ -77,21 +77,21 @@ export async function prepareCheckout({ config, claim, logger }) {
     claim.head_sha ?? claim.validation?.head_sha ?? "",
   ).toLowerCase();
   if (!SAFE_SHA.test(expected)) {
-    throw new Error(`head_sha invalido para checkout: ${claim.head_sha}`);
+    throw new Error(`invalid head_sha for checkout: ${claim.head_sha}`);
   }
   const branch = String(claim.branch ?? "");
   if (branch === "" || branch.includes("..") || branch.startsWith("/")) {
-    throw new Error(`branch invalida para checkout: ${branch}`);
+    throw new Error(`invalid branch for checkout: ${branch}`);
   }
   const sourceRepo = resolveCheckoutSource(config, claim);
   let stat;
   try {
     stat = fs.statSync(sourceRepo);
   } catch (error) {
-    throw new Error(`repo confiavel ausente: ${sourceRepo} (${error?.message ?? error})`);
+    throw new Error(`trusted repo missing: ${sourceRepo} (${error?.message ?? error})`);
   }
   if (!stat.isDirectory()) {
-    throw new Error(`repo confiavel nao e diretorio: ${sourceRepo}`);
+    throw new Error(`trusted repo is not a directory: ${sourceRepo}`);
   }
 
   const baseDir = path.join(
@@ -99,7 +99,7 @@ export async function prepareCheckout({ config, claim, logger }) {
     config.projectId,
     validationId,
   );
-  // Recomeca limpo (retomada pos-crash nao reaproveita checkout pela metade).
+  // Starts clean (post-crash resume does not reuse a half-done checkout).
   await childRemove(config, baseDir, { root: config.workDir, logger });
   await childMkdir(config, baseDir, logger);
   const homeDir = path.join(baseDir, "home");
@@ -140,7 +140,7 @@ export async function prepareCheckout({ config, claim, logger }) {
     logger,
   });
   if (clone.code !== 0 || clone.timedOut) {
-    throw gitFailure("falha ao clonar repo confiavel", clone);
+    throw gitFailure("failed to clone trusted repo", clone);
   }
 
   const co = await runChild({
@@ -165,7 +165,7 @@ export async function prepareCheckout({ config, claim, logger }) {
     logger,
   });
   if (co.code !== 0 || co.timedOut) {
-    throw gitFailure("falha ao fazer checkout do head_sha da validacao", co);
+    throw gitFailure("failed to check out validation head_sha", co);
   }
 
   const head = await runChild({
@@ -178,16 +178,16 @@ export async function prepareCheckout({ config, claim, logger }) {
     logger,
   });
   if (head.code !== 0 || head.timedOut) {
-    throw gitFailure("falha ao verificar HEAD do checkout", head);
+    throw gitFailure("failed to verify checkout HEAD", head);
   }
   const actual = head.stdout.trim().toLowerCase();
   if (actual !== expected) {
     throw new Error(
-      `checkout de validacao nao corresponde ao head_sha observado (${expected}); HEAD=${actual}`,
+      `validation checkout does not match observed head_sha (${expected}); HEAD=${actual}`,
     );
   }
 
-  // Remove o remote local: fases nao precisam (nem devem) buscar do cache.
+  // Remove local remote: phases do not need (nor should) fetch from cache.
   await runChild({
     argv: ["git", "-C", checkoutDir, "remote", "remove", "origin"],
     cwd: baseDir,
@@ -218,8 +218,8 @@ export async function cleanupCheckout({ config, checkout, logger }) {
       root: config.workDir,
       logger,
     });
-    // Remove o diretorio do projeto apenas se ficou vazio (rmdir falha se
-    // outra validacao do mesmo projeto estiver rodando em paralelo).
+    // Remove the project directory only if it is empty (rmdir fails if
+    // another validation for the same project is running in parallel).
     const projectDir = path.dirname(checkout.baseDir);
     const workRoot = path.resolve(config.workDir);
     if (
@@ -240,7 +240,7 @@ export async function cleanupCheckout({ config, checkout, logger }) {
       });
     }
   } catch (error) {
-    logger?.warn?.("falha ao limpar checkout de validacao", {
+    logger?.warn?.("failed to clean validation checkout", {
       error: error?.message ?? String(error),
       base_dir: checkout.baseDir,
     });

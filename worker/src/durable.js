@@ -90,12 +90,12 @@ export class DurableWorkerSession {
       const existing = await this.harness.conversation(job.conversation_id, CONTEXT);
       if (existing) {
         this.conversation = existing;
-        this.logger?.info("conversa duravel reaberta", {
+        this.logger?.info("durable conversation reopened", {
           ticket_id: job.ticket_id,
           conversation_id: job.conversation_id,
         });
-        // Estado antigo pode ter sido persistido antes da submissao inicial
-        // existir; garante os campos usados para retomar a submissao ativa.
+        // Old state may have been persisted before the initial submission
+        // existed; ensure the fields used to resume the active submission.
         if (!job.active_kind || !job.active_request_id) {
           this.updateJob({
             active_kind: "input",
@@ -104,7 +104,7 @@ export class DurableWorkerSession {
         }
         return;
       }
-      this.logger?.warn("conversa duravel persistida nao existe mais; criando nova", {
+      this.logger?.warn("persisted durable conversation no longer exists; creating a new one", {
         ticket_id: job.ticket_id,
         conversation_id: job.conversation_id,
       });
@@ -130,7 +130,7 @@ export class DurableWorkerSession {
       continues: 0,
       last_submission_id: null,
     });
-    this.logger?.info("conversa duravel criada", {
+    this.logger?.info("durable conversation created", {
       ticket_id: job.ticket_id,
       conversation_id: conversation.id,
     });
@@ -164,8 +164,8 @@ export class DurableWorkerSession {
   }
 
   /**
-   * Executa (ou retoma) a submissao ativa da conversa duravel ate ficar
-   * assentada. Retorna `{ status, settled, answer, continues }`.
+   * Runs (or resumes) the durable conversation's active submission until it
+   * settles. Returns `{ status, settled, answer, continues }`.
    */
   async run() {
     let job = this.getJob();
@@ -194,7 +194,7 @@ export class DurableWorkerSession {
       if (settled.reason === "aborted" && (job.continues ?? 0) < MAX_CONTINUES) {
         const continues = (job.continues ?? 0) + 1;
         const requestId = `${job.request_id}:continue:${continues}`;
-        this.logger?.info("retomando conversa apos abort/interrupcao", {
+        this.logger?.info("resuming conversation after abort/interruption", {
           ticket_id: job.ticket_id,
           continues,
         });
@@ -215,7 +215,7 @@ export class DurableWorkerSession {
     try {
       await this.conversation?.abort(CONTEXT, { background: true });
     } catch (error) {
-      this.logger?.warn("falha ao abortar conversa duravel", {
+      this.logger?.warn("failed to abort durable conversation", {
         error: error?.message ?? String(error),
       });
     }
@@ -225,7 +225,7 @@ export class DurableWorkerSession {
     try {
       await this.harness?.close(CONTEXT);
     } catch (error) {
-      this.logger?.warn("falha ao fechar harness duravel", {
+      this.logger?.warn("failed to close durable harness", {
         error: error?.message ?? String(error),
       });
     } finally {

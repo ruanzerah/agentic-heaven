@@ -1,145 +1,144 @@
-# Fase S — candidato experimental do worker Linux
+# Phase S — experimental candidate for the Linux worker
 
-> **Alvo atual do dono (21/12/2026):** um único worker com o harness Pi-Bolt
-> completo + Pi Durable e fila de tickets; alvo exclusivo Linux. O par
-> `WORKER_EXECUTOR=q`/`bolt`, o perfil `worker-2` e o fallback descritos
-> abaixo são o runtime validado/temporário até a fase T. Ver
-> [`arquitetura-desejada.md`](arquitetura-desejada.md).
+> **Owner's current target (2026-12-21):** a single worker with the full Pi-Bolt
+> harness + Pi Durable and a ticket queue; Linux-only target. The pair
+> `WORKER_EXECUTOR=q`/`bolt`, profile `worker-2` and the fallback described
+> below are the validated/temporary runtime until phase T. See
+> [`desired-architecture.md`](desired-architecture.md).
 
-O supervisor lê `WORKER_EXECUTOR=q` (padrão) ou `bolt` apenas no papel
-worker. PM, reviewer e validator continuam no fluxo Q. O worker grava a
-escolha no claim pendente e no job. Somente a tentativa 1 pode usar Bolt.
-Se a inicialização falhar, o worker encerra a tentativa como `failed`;
-o próximo claim do ticket usa Q. Jobs antigos sem executor usam Q.
-Para rollback, configure `q` antes de novos claims.
+The supervisor reads `WORKER_EXECUTOR=q` (default) or `bolt` only in the worker
+role. PM, reviewer and validator remain in the Q flow. The worker records the
+choice in the pending claim and in the job. Only attempt 1 can use Bolt.
+If initialization fails, the worker ends the attempt as `failed`;
+the next claim of the ticket uses Q. Old jobs without an executor use Q.
+For rollback, set `q` before new claims.
 
-O binário Bolt não faz parte da imagem. Para o teste local com usuário
-sem privilégios, use o diretório do binário verificado no laboratório R.1:
+The Bolt binary is not part of the image. For local testing with an unprivileged
+user, use the directory of the binary verified in lab R.1:
 
 ```sh
 cargo build --locked --manifest-path native/Cargo.toml --bin worker
 WORKER_BIN="$PWD/native/target/debug/worker" WORKER_NODE="$(command -v node)" \
-  BOLT_DIR=/caminho/pi-bolt-linux-x64-jit node --test worker/test/*.test.js
+  BOLT_DIR=/path/pi-bolt-linux-x64-jit node --test worker/test/*.test.js
 ```
 
-A CI testa a variante oficial JIT de Bolt 1.5.0 para Linux x64. Para repetir
-no Compose, passe `BOLT_VARIANT=jit` e `BOLT_ARCHIVE` com o `.tar.xz`
-correspondente a `bash e2e/run.sh`. A variante `default` mantém o binário
-sem JIT para comparação. Cada variante exige seu próprio SHA-256 fixado.
-Veja [latência e custo de memória](../e2e/pi-lab/README.md).
+CI tests the official JIT variant of Bolt 1.5.0 for Linux x64. To repeat
+in Compose, pass `BOLT_VARIANT=jit` and `BOLT_ARCHIVE` with the corresponding `.tar.xz`
+to `bash e2e/run.sh`. The `default` variant keeps the binary
+without JIT for comparison. Each variant requires its own pinned SHA-256.
+See [latency and memory cost](../e2e/pi-lab/README.md).
 
-O teste pressupõe as dependências de `worker` instaladas. Como root o
-supervisor aceita apenas `/opt/pi-bolt/pi`, com o diretório da distribuição
-montado somente para leitura. O Compose continua com Q. Execute o candidato
-apenas em ambiente descartável com repositório e provedor simulados.
-O isolamento de arquivos depende do container. Além disso, a extensão
-`worker/bolt/worker.js` filtra `read`, `write` e `edit` pelo caminho real do
-checkout: bloqueia caminhos absolutos externos, `..`, `~`, NUL e symlinks
-(inclusive pendentes) que saiam do checkout, e entrega à ferramenta o caminho
-canônico já validado. O filtro falha fechado e é coberto por teste unitário e
-E2E com o Bolt real; o container segue como segunda camada, especialmente
-contra o que não passe por essas ferramentas. O shell e processos MCP podem
-criar symlinks e escrever em paralelo. A validação de caminhos não garante
-isolamento contra trocas concorrentes entre a validação e a abertura.
+The test assumes `worker` dependencies are installed. As root, the
+supervisor accepts only `/opt/pi-bolt/pi`, with the distribution directory
+mounted read-only. Compose remains with Q. Run the candidate
+only in a disposable environment with a synthetic repository and provider.
+File isolation depends on the container. In addition, extension
+`worker/bolt/worker.js` filters `read`, `write` and `edit` by the real path of the
+checkout: it blocks external absolute paths, `..`, `~`, NUL and symlinks
+(including pending ones) that leave the checkout, and passes the already validated
+canonical path to the tool. The filter fails closed and is covered by unit and
+E2E tests with real Bolt; the container remains a second layer, especially
+against what does not go through these tools. The shell and MCP processes can
+create symlinks and write in parallel. Path validation does not guarantee
+isolation against concurrent swaps between validation and opening.
 
-O helper Git prepara o checkout antes do RPC. O Bolt recebe um HOME novo,
-sem token MCP. O helper grava nesse HOME um `.gitconfig` protegido (0600) com
-`safe.directory` apontando apenas para o caminho resolvido do repositório
-fonte do job (inclusive quando o Compose o monta em outro caminho, como
-`/workspace-src/repos/...`) e para o `.git` desse repositório, mais
-`core.sharedRepository = group`: o repositório fonte pertence ao orquestrador
-(outro UID) e o `git-upload-pack` do clone local valida o gitdir e só aceita
-`safe.directory` vindo de configuração protegida, não de `GIT_CONFIG_*`. Sem
-esses dois caminhos o Compose falha com "detected dubious ownership".
-O supervisor entra no checkout com `env -C` após o `setpriv`.
-Cada tentativa começa uma sessão vazia. `--session-dir` fixa o histórico
-JSONL em `$HOME/sessions` no HOME exclusivo da tentativa, fora do checkout,
-mesmo se `.pi/settings.json` indicar outro diretório. O histórico pode conter
-dados do ticket, código e saídas de ferramentas. Permanece no volume até
-limpeza pelo operador e é acessível a processos com o mesmo UID do agente.
-Serve para diagnóstico; o supervisor não o usa como recibo de entrega nem
-reabre a conversa automaticamente após falha.
-A extensão oferece `list_prs` e `post_chat` pelo supervisor. Para o chat,
-o Rust fixa remetente e projeto, renova o lease e identifica cada envio
-pelo run e número sequencial. O orquestrador confere `expected_run_id` e
-lease na transação da mensagem. Um reenvio com o mesmo `request_id` e
-conteúdo recupera o recibo. Uma nova chamada do modelo é um novo envio.
-O perfil inclui `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`,
-`codemode` e `tool_search`. O filtro valida também a raiz de cada busca (por
-padrão, o checkout), inclusive nas chamadas aninhadas do Code Mode, que
-herdam o bloqueio de edição após `open_pr`. Context files (`AGENTS.md`) e skills entram no system prompt somente quando
-pertencem ao checkout; o hook remove instruções lidas de diretórios
-ancestrais ou globais antes do envio. O projeto é confiado explicitamente
-(`--approve`) para carregar `.pi/skills` e `.pi/mcp.json`; `--no-extensions`
-continua fechando extensões de terceiros. Servidores MCP do projeto rodam como
-o UID do agente, sem `ORCHESTRATOR_TOKEN`; ferramentas e recursos MCP ficam
-disponíveis na conversa, além do perfil fixo de `--tools`; `tool_search`
-descobre e declara ferramentas MCP com exposição `deferred` para a chamada
-seguinte. `.pi/mcp.json` é
-código do projeto e seus comandos são executados automaticamente na
-inicialização da tentativa, portanto o repositório precisa ser confiável. `.pi/SYSTEM.md` e
-`.pi/APPEND_SYSTEM.md` do projeto são neutralizados no hook, e `.pi/settings.json`
-vale no container. Antes do primeiro prompt o Rust exige que `get_state`
-confirme o provedor `exodus`, o alias, o nível de raciocínio do claim e
-zero mensagens. Uma divergência encerra a tentativa como falha de inicialização.
-Os testes com Bolt verificam `reasoning_effort` no proxy para `low`, `medium`
-e `high`. O Code Mode recebe `// @options: {"timeout_ms":
-60000}` forçado (preservando `max_output_tokens`); o Q usa 64 MiB de memória
-no sandbox, o built-in do Bolt usa 256 MiB — divergência de limite registrada.
-A imagem traz
-`fd-find` e `ripgrep` para o agente pesquisar sem baixar executáveis. O shell
-roda no checkout com `TERM=dumb`, `GIT_TERMINAL_PROMPT=0` e
-`GIT_CONFIG_NOSYSTEM=1`; o supervisor limpa o ambiente antes, sem token MCP.
-O container delimita o acesso do shell, como no Q.
-Ao iniciar `open_pr`, a extensão passa a aceitar somente `read`, `ls`, `find`,
-`grep`, `list_prs`, `post_chat`, `open_pr` e `codemode` com o mesmo filtro
-nas chamadas aninhadas. Novas chamadas a ferramentas e recursos MCP são
-bloqueadas. Antes de executar Git, o Rust suspende o Bolt e os descendentes
-da tentativa com `SIGSTOP`, incluindo servidores MCP, processos em outra
-sessão e órfãos adotados. Inspeciona as threads em `/proc`, usa `pidfd` para
-sinalizar e encerra os descendentes com `SIGKILL` antes do commit, confirmando
-a saída pelos descritores. O prazo é de dois segundos. Falha de inspeção ou
-sinalização interrompe a entrega. Serviços anteriores à tentativa ficam de fora.
-O supervisor confere o lease, prepara a entrega, publica e persiste o ID.
-Só o Bolt recebe `SIGCONT` para concluir a conversa. Isso pressupõe o volume privado do worker,
-sem escritores externos ou terceiros enviando `SIGCONT`. Chamadas seguintes devolvem esse ID;
-o finalizador confere a PR aberta e não recria uma PR já entregue.
-Sem pedido explícito, a entrega automática usa o bundle depois de encerrar
-o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
-agente. O supervisor usa grupos de processos e subreaper Linux para limpar
-descendentes; requer `/proc` e permissão de sinalizar o UID do agente.
+The Git helper prepares the checkout before RPC. Bolt receives a new HOME,
+without MCP token. The helper writes into that HOME a protected `.gitconfig` (0600) with
+`safe.directory` pointing only to the resolved path of the job's source repository
+(including when Compose mounts it at another path, such as
+`/workspace-src/repos/...`) and to that repository's `.git`, plus
+`core.sharedRepository = group`: the source repository belongs to the orchestrator
+(another UID) and the `git-upload-pack` of the local clone validates the gitdir and only accepts
+`safe.directory` coming from protected configuration, not from `GIT_CONFIG_*`. Without
+these two paths Compose fails with "detected dubious ownership".
+The supervisor enters the checkout with `env -C` after `setpriv`.
+Each attempt starts an empty session. `--session-dir` pins the JSONL history
+at `$HOME/sessions` in the attempt's exclusive HOME, outside the checkout,
+even if `.pi/settings.json` points to another directory. The history may contain
+ticket data, code and tool outputs. It remains in the volume until
+cleanup by the operator and is accessible to processes with the agent's UID.
+It is for diagnostics; the supervisor does not use it as a delivery receipt nor
+reopens the conversation automatically after failure.
+The extension offers `list_prs` and `post_chat` through the supervisor. For chat,
+Rust fixes the sender and project, renews the lease and identifies each send
+by run and sequential number. The orchestrator checks `expected_run_id` and
+lease in the message transaction. A resend with the same `request_id` and
+content recovers the receipt. A new model call is a new send.
+The profile includes `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`,
+`codemode` and `tool_search`. The filter also validates the root of each search (by
+default, the checkout), including in nested Code Mode calls, which
+inherit the edit block after `open_pr`. Context files (`AGENTS.md`) and skills enter the system prompt only when
+they belong to the checkout; the hook removes instructions read from ancestor or global
+directories before sending. The project is explicitly trusted
+(`--approve`) to load `.pi/skills` and `.pi/mcp.json`; `--no-extensions`
+continues closing third-party extensions. Project MCP servers run as
+the agent's UID, without `ORCHESTRATOR_TOKEN`; MCP tools and resources remain
+available in the conversation, in addition to the fixed `--tools` profile; `tool_search`
+discovers and declares MCP tools with `deferred` exposure for the next
+call. `.pi/mcp.json` is project code and its commands are executed automatically on
+attempt startup, so the repository must be trusted. `.pi/SYSTEM.md` and
+`.pi/APPEND_SYSTEM.md` of the project are neutralized in the hook, and `.pi/settings.json`
+applies in the container. Before the first prompt Rust requires that `get_state`
+confirms the `exodus` provider, the alias, the claim reasoning level and
+zero messages. A divergence ends the attempt as an initialization failure.
+Tests with Bolt verify `reasoning_effort` in the proxy for `low`, `medium`
+and `high`. Code Mode receives `// @options: {"timeout_ms":
+60000}` forced (preserving `max_output_tokens`); Q uses 64 MiB of memory
+in the sandbox, Bolt's built-in uses 256 MiB — recorded limit divergence.
+The image ships
+`fd-find` and `ripgrep` for the agent to search without downloading executables. The shell
+runs in the checkout with `TERM=dumb`, `GIT_TERMINAL_PROMPT=0` and
+`GIT_CONFIG_NOSYSTEM=1`; the supervisor clears the environment first, without MCP token.
+The container bounds shell access, as in Q.
+When starting `open_pr`, the extension starts accepting only `read`, `ls`, `find`,
+`grep`, `list_prs`, `post_chat`, `open_pr` and `codemode` with the same filter
+in nested calls. New calls to MCP tools and resources are
+blocked. Before executing Git, Rust suspends Bolt and the attempt's
+descendants with `SIGSTOP`, including MCP servers, processes in another
+session and adopted orphans. It inspects threads in `/proc`, uses `pidfd` to
+signal and terminates descendants with `SIGKILL` before the commit, confirming
+the exit through file descriptors. The deadline is two seconds. Inspection or
+signaling failure interrupts delivery. Services predating the attempt are left out.
+The supervisor checks the lease, prepares delivery, publishes and persists the ID.
+Only Bolt receives `SIGCONT` to finish the conversation. This assumes the worker's private volume,
+without external writers or third parties sending `SIGCONT`. Subsequent calls return that ID;
+the finalizer checks the open PR and does not recreate an already delivered PR.
+Without an explicit request, automatic delivery uses the bundle after ending
+Bolt. The `WORKER_TIMEOUT_SECONDS` limit (default 7200) applies per agent
+run. The supervisor uses process groups and a Linux subreaper to clean up
+descendants; it requires `/proc` and permission to signal the agent's UID.
 
-## Paridade com o runner Q (S.1)
+## Parity with the Q runner (S.1)
 
-A matriz abaixo liga cada recurso ao comportamento do perfil de produção
-(opt-in) e à evidência correspondente. O Q continua sendo o padrão e o
-fallback da tentativa seguinte.
+The matrix below links each feature to the production profile behavior
+(opt-in) and the corresponding evidence. Q remains the default and the
+fallback for the next attempt.
 
-| Recurso | Perfil Bolt | Evidência e limite |
+| Feature | Bolt profile | Evidence and limit |
 | --- | --- | --- |
-| `read`, `write`, `edit` | Habilitados, confinados ao checkout | `bolt-paths.test.js` e E2E com Bolt real bloqueiam absolutos externos, `..`, `~`, NUL e symlinks; a ferramenta recebe o caminho canônico validado. |
-| `bash` | Habilitado no checkout, como o UID do agente | Ambiente sem token MCP, `TERM=dumb`, Git não interativo; bloqueado após `open_pr`. O container segue como limite de acesso. |
-| `ls`, `find`, `grep` | Habilitados com raiz confinada | E2E cobre busca recursiva ignorando links externos; imagem traz `fd-find` e `ripgrep`. |
-| `codemode`, `tool_search` | Built-ins habilitados | Chamadas aninhadas passam pelo mesmo filtro e bloqueio pós-entrega; `timeout_ms` forçado a 60 s. Heap do built-in é 256 MiB contra 64 MiB no Q (divergência registrada). |
-| Ferramentas e recursos MCP | `.pi/mcp.json` do projeto via `builtin:mcp` | Servidor real local cobre ferramenta, lista/leitura de recurso e descoberta `deferred`; MCP roda como o UID do agente, sem `ORCHESTRATOR_TOKEN`, e é bloqueado após `open_pr`. Config é código do projeto, executado na confiança de `--approve`. |
-| Hooks | `before_agent_start` e `tool_call` ativos | Filtram contexto, skills e caminhos com falha fechada; `SYSTEM.md`, `APPEND_SYSTEM.md` e `forceSystemPrompt` são neutralizados. |
-| Context files e skills | `AGENTS.md` e `.pi/skills` do checkout | Testes cobrem instrução/skill externa ou global removida e neutralização de override de prompt. |
-| Sessões | Uma sessão nova por tentativa; histórico JSONL fora do checkout | `--session-dir` fixa `$HOME/sessions` mesmo com `.pi/settings.json`; histórico é diagnóstico e não é usado como recibo nem retomado (fase T). |
-| Raciocínio | `low`, `medium`, `high` | O Rust exige `get_state` com provedor `exodus`, alias, nível e zero mensagens antes do prompt; testes conferem `reasoning_effort` no proxy. |
-| `open_pr`, `post_chat`, `list_prs` | Mediados pelo supervisor Rust | Lease/tentativa, remetente e projeto fixados pelo Rust; recibos transacionais e recuperação após queda testados. |
-| Comandos de extensão (`/...`) | Não expostos no worker | O supervisor envia um prompt fixo; não há canal interativo de comandos e o Q também não expõe comandos. O dono decidiu em 21/12/2026 manter a omissão igual ao Q; o laboratório da fase U valida comandos do runtime. |
+| `read`, `write`, `edit` | Enabled, confined to the checkout | `bolt-paths.test.js` and E2E with real Bolt block external absolutes, `..`, `~`, NUL and symlinks; the tool receives the validated canonical path. |
+| `bash` | Enabled in the checkout, as the agent's UID | Environment without MCP token, `TERM=dumb`, non-interactive Git; blocked after `open_pr`. The container remains the access limit. |
+| `ls`, `find`, `grep` | Enabled with confined root | E2E covers recursive search ignoring external links; image ships `fd-find` and `ripgrep`. |
+| `codemode`, `tool_search` | Built-ins enabled | Nested calls pass through the same filter and post-delivery block; `timeout_ms` forced to 60 s. Built-in heap is 256 MiB vs. 64 MiB in Q (recorded divergence). |
+| MCP tools and resources | Project `.pi/mcp.json` via `builtin:mcp` | Real local server covers tool, resource list/read and `deferred` discovery; MCP runs as the agent's UID, without `ORCHESTRATOR_TOKEN`, and is blocked after `open_pr`. Config is project code, executed under `--approve` trust. |
+| Hooks | `before_agent_start` and `tool_call` active | They filter context, skills and paths with fail-closed behavior; `SYSTEM.md`, `APPEND_SYSTEM.md` and `forceSystemPrompt` are neutralized. |
+| Context files and skills | `AGENTS.md` and `.pi/skills` from the checkout | Tests cover removed external or global instruction/skill and neutralization of prompt override. |
+| Sessions | One new session per attempt; JSONL history outside the checkout | `--session-dir` pins `$HOME/sessions` even with `.pi/settings.json`; history is diagnostic and is not used as a receipt nor resumed (phase T). |
+| Reasoning | `low`, `medium`, `high` | Rust requires `get_state` with `exodus` provider, alias, level and zero messages before the prompt; tests check `reasoning_effort` in the proxy. |
+| `open_pr`, `post_chat`, `list_prs` | Mediated by the Rust supervisor | Lease/attempt, sender and project fixed by Rust; transactional receipts and recovery after crash tested. |
+| Extension commands (`/...`) | Not exposed in the worker | The supervisor sends a fixed prompt; there is no interactive command channel and Q also does not expose commands. The owner decided on 2026-12-21 to keep the omission equal to Q; the phase U lab validates runtime commands. |
 
-Decisões do dono em 21/12/2026: o orçamento de referência do Bolt JIT está em
+Owner decisions on 2026-12-21: the Bolt JIT reference budget is in
 [e2e/pi-lab/README.md](../e2e/pi-lab/README.md)
-(startup mediano ≤ 80 ms, primeira resposta ≤ 20 ms, Code Mode constante
-≤ 100 ms, pico do container worker ≤ 120 MiB, CPU ≤ 1,5 s; regressão maior
-que 10% sobre a mediana registrada ou violação de teto bloqueia a promoção;
-inferência externa fora do orçamento). A imagem e o worker opt-in continuam
-com Bolt JIT e extensão dinâmica; o build AOT fica como alternativa de
-laboratório.
+(median startup ≤ 80 ms, first response ≤ 20 ms, Code Mode constant
+≤ 100 ms, worker container peak ≤ 120 MiB, CPU ≤ 1.5 s; regression greater
+than 10% over the recorded median or ceiling violation blocks promotion;
+external inference outside the budget). The image and the opt-in worker continue
+with Bolt JIT and dynamic extension; the AOT build remains a lab
+alternative.
 
-Se o supervisor gravou `bolt_started` e não persistiu `delivery`, ele para
-antes de renovar ou executar novamente. Preserve o volume e confira o run,
-o checkout, os custos e as PRs antes de autorizar nova tentativa. A expiração
-do lease pode tornar o ticket elegível em outro worker. Falta reconciliação
-global e retomada Durable (fase T). Não habilitar em produção.
+If the supervisor recorded `bolt_started` and did not persist `delivery`, it stops
+before renewing or executing again. Preserve the volume and check the run,
+the checkout, costs and PRs before authorizing a new attempt. Lease expiration
+may make the ticket eligible in another worker. Global reconciliation and
+Durable resumption are missing (phase T). Do not enable in production.

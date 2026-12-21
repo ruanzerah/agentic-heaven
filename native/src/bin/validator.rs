@@ -35,8 +35,8 @@ fn validate_every_phase_before_checkout() {
     }
 }
 fn phases(raw: &Value) -> Result<Vec<Value>> {
-    let items = raw.as_array().context("phases ausente")?;
-    ensure!((1..=20).contains(&items.len()), "numero de fases invalido");
+    let items = raw.as_array().context("missing phases")?;
+    ensure!((1..=20).contains(&items.len()), "invalid number of phases");
     for p in items {
         ensure!(
             (1..=128).contains(&text(p, "name").len())
@@ -44,42 +44,42 @@ fn phases(raw: &Value) -> Result<Vec<Value>> {
                     text(p, "kind"),
                     "build" | "lua" | "server" | "visual" | "smoke"
                 ),
-            "fase invalida"
+            "invalid phase"
         );
         ensure!(
             p.get("cwd")
                 .is_none_or(|s| s.as_str().is_some_and(|s| s.len() <= 512 && relative(s))),
-            "cwd invalido"
+            "invalid cwd"
         );
         ensure!(
             p.get("timeout_secs")
                 .is_none_or(|s| s.as_u64().is_some_and(|n| (1..=7200).contains(&n))),
-            "timeout invalido"
+            "invalid timeout"
         );
         ensure!(
             p.get("screenshots").is_none_or(Value::is_boolean),
-            "screenshots invalido"
+            "invalid screenshots"
         );
         match &p["cmd"] {
-            Value::String(s) => ensure!(!s.trim().is_empty() && s.len() <= 8192, "cmd invalido"),
+            Value::String(s) => ensure!(!s.trim().is_empty() && s.len() <= 8192, "invalid cmd"),
             Value::Array(a) => ensure!(
                 (1..=64).contains(&a.len())
                     && a.iter()
                         .all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 2048)),
-                "argv invalido"
+                "invalid argv"
             ),
-            _ => anyhow::bail!("cmd invalido"),
+            _ => anyhow::bail!("invalid cmd"),
         }
         if let Some(env) = p.get("env") {
-            let vars = env.as_object().context("env invalido")?;
-            ensure!(vars.len() <= 32, "env grande");
+            let vars = env.as_object().context("invalid env")?;
+            ensure!(vars.len() <= 32, "env too large");
             for (k, v) in vars {
                 ensure!(
                     !k.is_empty()
                         && !k.as_bytes()[0].is_ascii_digit()
                         && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                         && v.as_str().is_some_and(|s| s.len() <= 4096),
-                    "env invalido"
+                    "invalid env"
                 );
             }
         }
@@ -92,13 +92,13 @@ fn phases(raw: &Value) -> Result<Vec<Value>> {
 async fn phase() -> Result<()> {
     ensure!(
         std::env::var_os("ORCHESTRATOR_TOKEN").is_none(),
-        "ambiente invalido"
+        "invalid environment"
     );
     let req: Value = serde_json::from_slice(&read_cap(tokio::io::stdin(), 2 << 20).await?)?;
     let p = &req["phase"];
     let root = fs::canonicalize(text(&req, "checkout"))?;
     let cwd = root.join(p["cwd"].as_str().unwrap_or(".")).canonicalize()?;
-    ensure!(cwd.starts_with(&root), "cwd invalido");
+    ensure!(cwd.starts_with(&root), "invalid cwd");
     let out = PathBuf::from(text(&req, "dir"));
     fs::create_dir_all(&out)?;
     let mut argv: Vec<String> = if let Some(s) = p["cmd"].as_str() {
@@ -213,7 +213,7 @@ async fn phase() -> Result<()> {
     let ok =
         !timed_out && exit == 0 && (!visual || p["screenshots"] == false || !images.is_empty());
     let summary = if timed_out {
-        format!("timeout apos {secs}s")
+        format!("timeout after {secs}s")
     } else {
         format!("exit={exit}, {} screenshot(s)", images.len())
     };
@@ -253,7 +253,7 @@ struct Validation<'a> {
 impl Validation<'_> {
     async fn artifact(&self, path: &str, kind: &str, mime: &str, meta: Value) -> Result<Value> {
         let a=self.m.call("register_artifact",json!({"validation_id":self.v["validation_id"],"ticket_id":self.v["ticket_id"],"pr_id":self.v["pr_id"],"kind":kind,"path":path,"mime":mime,"metadata":meta})).await?;
-        ensure!(a["artifact_id"].is_string(), "artefato invalido");
+        ensure!(a["artifact_id"].is_string(), "invalid artifact");
         Ok(a["artifact_id"].clone())
     }
     async fn record(&self, status: &str, entries: &[Value], summary: &str) -> Result<()> {
@@ -281,25 +281,25 @@ impl Validation<'_> {
     async fn checkout(&self, c: &Value) -> Result<()> {
         ensure!(
             [40, 64].contains(&self.sha.len()) && self.sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "head_sha invalido"
+            "invalid head_sha"
         );
         let raw = c["checkout_source"]
             .as_str()
             .or(c["repo_path"].as_str())
             .context("checkout_source")?;
         let source = if c["checkout_source_relative"] == true {
-            ensure!(relative(raw), "checkout_source relativo invalido");
+            ensure!(relative(raw), "invalid relative checkout_source");
             let root = fs::canonicalize(var(
                 "VALIDATOR_SOURCE_ROOT",
                 &var("VALIDATOR_WORKSPACE_ROOT", "/workspace-src"),
             ))?;
             let src = root.join(raw).canonicalize()?;
-            ensure!(src.starts_with(root), "checkout_source relativo invalido");
+            ensure!(src.starts_with(root), "invalid relative checkout_source");
             src
         } else {
             ensure!(
                 Path::new(raw).is_absolute(),
-                "checkout_source absoluto invalido"
+                "invalid absolute checkout_source"
             );
             PathBuf::from(raw)
         };
@@ -335,7 +335,7 @@ impl Validation<'_> {
         let head = command("/usr/bin/git", &["-C", &checkout, "rev-parse", "HEAD"], &[]).await?;
         ensure!(
             std::str::from_utf8(&head)?.trim() == self.sha,
-            "head divergente"
+            "head mismatch"
         );
         command(
             "/usr/bin/git",
@@ -382,7 +382,7 @@ impl Validation<'_> {
             let name = text(image, "filename");
             ensure!(
                 !name.contains('/') && name.ends_with(".png"),
-                "imagem invalida"
+                "invalid image"
             );
             ids.push(
                 self.artifact(
@@ -419,7 +419,7 @@ impl Validation<'_> {
             .map(|p| json!({"name":p["name"],"status":"pending"}))
             .collect();
         if let Err(e) = self.checkout(c).await {
-            let summary = format!("falha no checkout confiavel: {e}");
+            let summary = format!("trusted checkout failed: {e}");
             let path = format!("{}/checkout.log", self.root);
             command("/usr/bin/tee", &[&path], summary.as_bytes()).await?;
             let artifact = self
@@ -438,7 +438,7 @@ impl Validation<'_> {
             entries[i] = match self.execute(p, i).await {
                 Ok(v) => v,
                 Err(e) if e.is::<Failure>() => return Err(e),
-                Err(_) => json!({"name":p["name"],"status":"fail","summary":"falha na execucao"}),
+                Err(_) => json!({"name":p["name"],"status":"fail","summary":"execution failed"}),
             };
             if entries[i]["status"] != "pass" {
                 for entry in &mut entries[i + 1..] {
@@ -449,7 +449,7 @@ impl Validation<'_> {
                         "fail",
                         &entries,
                         &format!(
-                            "falha na fase {}: {}",
+                            "phase {} failed: {}",
                             text(p, "name"),
                             text(&entries[i], "summary")
                         ),
@@ -457,13 +457,13 @@ impl Validation<'_> {
                     .await;
             }
             if i + 1 < defs.len() {
-                self.record("running", &entries, "fase concluida").await?
+                self.record("running", &entries, "phase completed").await?
             }
         }
         self.record(
             "pass",
             &entries,
-            &format!("{0}/{0} fases pass", entries.len()),
+            &format!("{0}/{0} phases passed", entries.len()),
         )
         .await
     }
@@ -478,7 +478,7 @@ async fn main() -> Result<()> {
         let c = m.call("claim_validation", json!({})).await?;
         if c["claimed"] == true {
             let v = &c["validation"];
-            ensure!(v["project_id"] == m.project, "projeto invalido");
+            ensure!(v["project_id"] == m.project, "invalid project");
             let key = id(text(v, "validation_id").into())?;
             let job = Validation {
                 m: &m,

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project="phase-h-$$-$RANDOM"
-# Isolar os testes também de valores exportados no shell do operador.
+# Isolate the tests also from values exported in the operator's shell.
 WORKER1_DB_PASSWORD="$(openssl rand -hex 24)"
 WORKER2_DB_PASSWORD="$(openssl rand -hex 24)"
 export WORKER1_DB_PASSWORD WORKER2_DB_PASSWORD
