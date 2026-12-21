@@ -1,17 +1,16 @@
 name: Triagem de PR
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: [infra-ci]
+    types: [completed]
 
 permissions: {}
 concurrency:
-  group: triage-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: triage-${{ github.event.workflow_run.id }}
 
 jobs:
   triage:
-    if: github.event.repository.visibility == 'public' && github.event.pull_request.draft == false
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -24,8 +23,10 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { readFileSync } from 'node:fs';
-          const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
-          const url = `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/pulls/${pr.number}`;
+          const { workflow_run: run } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+          if (!/^[a-f0-9]{40}$/.test(run.head_sha) || run.path !== '.github/workflows/ci.yml') process.exit(0);
+          const repo = `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}`;
+          let url = repo;
           async function api(path, body) {
             const res = await fetch(url + path, {
               redirect: 'error',
@@ -36,6 +37,11 @@ jobs:
             if (!res.ok) throw Error(`GitHub HTTP ${res.status}`);
             return res.json();
           }
+          const candidates = run.pull_requests?.length ? run.pull_requests : await api(`/commits/${run.head_sha}/pulls`);
+          const matches = candidates.filter(p => p.base.ref === 'main' && p.head.sha === run.head_sha &&
+            p.base.repo.id === run.repository.id && p.head.repo?.id === run.head_repository?.id);
+          if (matches.length !== 1 || !Number.isSafeInteger(matches[0].number)) process.exit(0);
+          url = `${repo}/pulls/${matches[0].number}`;
           const files = [];
           for (let page = 1; page <= 30; page++) {
             const batch = await api(`/files?per_page=100&page=${page}`);
@@ -43,8 +49,9 @@ jobs:
             if (batch.length < 100) break;
           }
           const current = await api('');
-          if (current.head.sha !== pr.head.sha || current.draft || current.state !== 'open') process.exit(0);
+          if (current.head.sha !== run.head_sha || current.base.ref !== 'main' || current.draft || current.state !== 'open') process.exit(0);
           const notes = [];
+          if (run.conclusion !== 'success') notes.push('A CI funcional não passou. Confira os jobs antes da revisão.');
           const sections = (current.body || '').replace(/<!--[\s\S]*?-->/g, '').split(/^## /m);
           for (const heading of ['Objetivo', 'Mudanças', 'Segurança', 'Testes', 'Implantação e reversão']) {
             if (!sections.some(s => s.split('\n')[0].trim() === heading && s.split('\n').slice(1).join('').trim()))
