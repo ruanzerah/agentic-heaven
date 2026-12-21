@@ -60,3 +60,64 @@ baseadas apenas em nomes de arquivos ou títulos da descrição.
 Use `REQUEST_CHANGES` para falhas bloqueantes, `COMMENT` quando faltar evidência
 para decidir e `APPROVE` somente com parecer favorável e checks confirmados.
 Se a base ou a ponta mudar, revalide o diff antes de publicar pelo GitHub App.
+
+## Revisão do Dependabot
+
+O GitHub verifica versões às segundas (08h–10h de São Paulo) e trata alertas
+de segurança separadamente. O workflow **Revisão de dependências** roda na
+`main` a cada três horas ou via **Actions → Run workflow**, sem OpenCode.
+Processa no máximo uma PR elegível por execução. O provedor pode cobrar por
+chamada. Desative o workflow para interromper novas chamadas.
+
+Em **Settings → Environments → dependency-review**, limite o ambiente à branch
+`main` com deployment branch policy e cadastre como **Environment secrets**:
+
+| Nome | Conteúdo |
+| --- | --- |
+| `REVIEW_BASE_URL` | URL HTTPS acessível pelo runner, incluindo o prefixo da API, por exemplo `https://api.example.org/v1`. O cliente acrescenta `/chat/completions`. |
+| `REVIEW_API_KEY` | Chave exclusiva do modelo, com limite de gastos. |
+| `REVIEW_MODEL` | ID do modelo no provedor compatível com OpenAI Chat Completions. |
+| `REVIEW_APP_CLIENT_ID` | Client ID do `app-exodus-bot`. |
+| `REVIEW_APP_PRIVATE_KEY` | Chave PEM do App. Revogue e substitua em caso de exposição. |
+
+Não cadastre esses valores como secrets de repositório: secrets de repositório
+ficam disponíveis a todos os jobs. O ambiente não deve exigir aprovadores
+manuais, pois o workflow roda no agendamento; basta a restrição de branch.
+
+A análise roda no job `prepare` com o ambiente `dependency-review`, sem o secret
+do App no passo que chama o modelo e sem credencial de escrita. Apenas os três
+secrets do modelo são mapeados no passo de análise, e somente o diff público é
+enviado ao provedor. O job de publicação roda em outro runner, no mesmo
+ambiente, e não recebe os secrets do modelo no passo de publicação: mapeia
+apenas as credenciais do App. Ele baixa o parecer, refaz a leitura da PR e do
+diff, confere o digest, revalida o formato e só então publica pelo App. Um
+parecer adulterado ou preso a outro SHA é recusado.
+
+Como os dois jobs usam o mesmo ambiente, alterações no workflow podem mudar o
+mapeamento de secrets. Por isso qualquer mudança em `.github/workflows/` exige
+revisão manual e o App não recebe escrita em workflows.
+
+Não salve valores no Git, na descrição de PRs ou em logs. A chave do App
+permite criar tokens para suas instalações: revise com atenção qualquer
+workflow com acesso ao ambiente.
+
+A revisão exige PR do Dependabot na origem, commits com autor `dependabot[bot]`
+e verificação válida (o GitHub pode usar `web-flow` como committer), dez checks
+verdes, base atual e que a CI e a auditoria tenham sido disparadas pelo próprio
+Dependabot (`triggering_actor`). A auditoria precisa comprovar o checkout do
+merge de teste atual. Antes de aprovar, o workflow consulta a decisão agregada
+e as discussões: com alterações solicitadas ou discussão pendente, um APPROVE
+vira COMMENT. Após publicar e revalidar tudo, ele integra imediatamente com o
+SHA conferido; não agenda merge para depois. Se a proteção exigir aprovação
+extra para a alteração, o merge é recusado e a PR fica para o proprietário.
+Um parecer já publicado para o mesmo SHA evita nova chamada ao modelo: se for
+APPROVE, o workflow apenas revalida e tenta integrar novamente; se for COMMENT
+ou REQUEST_CHANGES, aguarda um novo commit ou intervenção manual. Nenhum
+resultado de IA substitui as proteções do GitHub.
+
+Use revisão manual para diffs grandes (mais de 60 mil caracteres serializados),
+incompletos, arquivos novos ou fora da lista permitida e qualquer mudança em
+`.github/workflows/`. Atualizações do Dependabot para Actions exigem revisão e
+integração pelo proprietário; o token usado neste workflow não recebe escrita
+em workflows. Se o provedor falhar, confira os secrets do ambiente
+`dependency-review` e o suporte a `finish_reason: stop` e rode novamente.

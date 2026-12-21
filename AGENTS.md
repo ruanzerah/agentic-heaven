@@ -145,13 +145,37 @@ parecer, os links dos bloqueios e o estado do merge.
 
 ## CI e integração
 
+### PRs do Dependabot
+
+Confirme pela API que o autor é `dependabot[bot]` (ID `49699333`), a origem
+é o próprio repositório e a base é `main`. O nome da branch não comprova autoria.
+Revise alterações diretas e transitivas, origem, lockfiles, scripts, requisitos
+de runtime, mudanças incompatíveis e preservação dos SHAs de Actions. Confira
+se a CI exercita a dependência atualizada. Se faltar evidência, publique
+`COMMENT` e aguarde. Não habilite auto-merge só porque a PR é do Dependabot.
+Exija que a execução da CI e da auditoria tenha sido disparada pelo próprio
+Dependabot (`triggering_actor`) e que os commits tenham autor `dependabot[bot]`
+e verificação válida; o committer do GitHub pode ser `web-flow`. Consulte a
+decisão agregada e as discussões antes de aprovar ou integrar. O
+[workflow de revisão](docs/ci.md#revisão-do-dependabot) chama um modelo
+independente pelo GitHub Actions e separa análise e publicação em jobs e
+runners distintos. Secrets do modelo e do App ficam no ambiente
+`dependency-review`, mas cada passo mapeia apenas os secrets necessários: o
+passo de análise recebe só os secrets do modelo e o de publicação só os do App.
+Para essas PRs, ele cumpre o papel do revisor sem exigir OpenCode. Se houver parecer
+para a ponta atual, não o duplique; mudanças em `.github/workflows/` exigem
+revisão manual.
+
+### Requisitos para todas as PRs
+
 - Para PR pronta contra `main`, execute da cópia confiável
   `node e2e/verify-pr-ci.mjs NUMERO`. Exija saída zero e o SHA revisado.
   Confira também `gh pr checks NUMERO --required`: nove jobs funcionais e
   `security`, todos com sucesso. Rascunho, job pulado ou execução de outra
   base não servem. Use runners padrão hospedados pelo GitHub, sem serviços pagos.
 - Para toda PR autorizada do próprio repositório pronta contra `main`, agende
-  pelo App o auto-merge nativo do GitHub. Confira a proteção efetiva: uma
+  o auto-merge nativo do GitHub ou integre imediatamente após revalidar as
+  mesmas condições. Confira a proteção efetiva: uma
   aprovação independente do último push, descarte de aprovações antigas,
   discussões resolvidas, base atualizada e dez checks obrigatórios. Se faltar
   alguma regra, pare. Não agende em rascunhos, forks ou PRs com correções

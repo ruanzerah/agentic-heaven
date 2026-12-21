@@ -1,0 +1,89 @@
+name: Revisão de dependências
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependency-review
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'ruanzerah/agentic-heaven' && github.ref == 'refs/heads/main'
+    environment: dependency-review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+    steps:
+      - name: Verificar configuração privada
+        id: config
+        env:
+          ENABLED: ${{ secrets.REVIEW_BASE_URL != '' && secrets.REVIEW_API_KEY != '' && secrets.REVIEW_MODEL != '' }}
+        run: |
+          echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+          if [ "$ENABLED" != true ]; then
+            echo "::notice::Revisão inativa até configurar os secrets do modelo no environment dependency-review."
+          fi
+      - name: Obter somente o código confiável da main
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Analisar uma PR elegível sem credencial de escrita
+        if: steps.config.outputs.enabled == 'true'
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPORT_PATH: ${{ runner.temp }}/report.json
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_MODEL: ${{ secrets.REVIEW_MODEL }}
+        run: node e2e/dependency-review.mjs prepare
+      - name: Guardar o parecer para o publicador
+        if: steps.prepare.outputs.ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-review-${{ github.run_id }}
+          path: ${{ runner.temp }}/report.json
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    environment: dependency-review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Obter somente o código confiável da main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Baixar o parecer preparado
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dependency-review-${{ github.run_id }}
+          path: ${{ runner.temp }}
+      - name: Autorizar publicação no repositório atual
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Revalidar e publicar parecer pelo App
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPORT_PATH: ${{ runner.temp }}/report.json
+        run: node e2e/dependency-review.mjs publish
