@@ -33,7 +33,30 @@ Nenhum runner local, registro na API ou token de administração é necessário.
 O verificador local confere os nove jobs funcionais; confira também `security`
 e a aprovação independente nas regras de `main`.
 
-A triagem usa os metadados da PR e publica um comentário sem baixar código.
 Para abrir um rascunho a partir de uma branch publicada, use
 `node e2e/open-draft.mjs ruanzerah/agentic-heaven feat/exemplo "Título"`.
 Preencha o template antes de liberar a revisão. Veja [publicação](publicacao.md).
+
+## Parecer técnico
+
+O operador solicita a revisão independente do diff entre a base e a ponta
+da PR. O GitHub Actions executa os checks; a revisão por agente é iniciada
+separadamente. Registre os dois SHAs e indique quais testes foram executados,
+com links para a execução correspondente. Separe evidências históricas de
+resultados obtidos na versão revisada.
+
+Para cada problema, comente na linha alterada ou inclua um link permanente
+para `arquivo:linha` no SHA revisado. Descreva:
+
+- a entrada ou sequência de eventos que dispara o problema;
+- o comportamento observado no código, o resultado esperado e o impacto;
+- a gravidade, se bloqueia o merge e por quê;
+- a correção proposta e um teste que falharia antes dela.
+
+Identifique hipóteses e limitações da análise. Se não houver achados, registre
+os comportamentos verificados e as lacunas de cobertura. Evite recomendações
+baseadas apenas em nomes de arquivos ou títulos da descrição.
+
+Use `REQUEST_CHANGES` para falhas bloqueantes, `COMMENT` quando faltar evidência
+para decidir e `APPROVE` somente com parecer favorável e checks confirmados.
+Se a base ou a ponta mudar, revalide o diff antes de publicar pelo GitHub App.
