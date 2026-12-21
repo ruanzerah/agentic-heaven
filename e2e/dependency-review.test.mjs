@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { eligible, checkFiles, parseReview, ask, protectedMain, trustedPush, aggregate, digest } from "./dependency-review.mjs";
+import { eligible, checkFiles, parseReview, ask, protectedMain, trustedPush, trustedCommits, botReview, alreadyMerged, aggregate, digest } from "./dependency-review.mjs";
 import { readFileSync } from "node:fs";
 
 const head = "a".repeat(40);
@@ -50,6 +50,38 @@ test("exige push do Dependabot e decisão agregada sem bloqueios", () => {
   ] }), "ok");
 });
 
+test("aceita commits do Dependabot assinados pelo GitHub e recusa committer estranho", () => {
+  const commit = { sha: head, author: { id: 49699333, login: "dependabot[bot]" },
+    committer: { id: 19864447, login: "web-flow" },
+    commit: { verification: { verified: true, reason: "valid" } } };
+  assert.equal(trustedCommits([commit], 1, head), true);
+  assert.equal(trustedCommits([{ ...commit, committer: { id: 49699333, login: "dependabot[bot]" } }], 1, head), true);
+  for (const change of [{ author: { id: 1 } }, { committer: { id: 1 } },
+    { commit: { verification: { verified: false, reason: "valid" } } },
+    { commit: { verification: { verified: true, reason: "unsigned" } } },
+    { sha: "b".repeat(40) }])
+    assert.equal(trustedCommits([{ ...commit, ...change }], 1, head), false);
+  assert.equal(trustedCommits([], 0, head), false);
+  assert.equal(trustedCommits([commit], 2, head), false);
+});
+
+test("não repete revisão já publicada para o mesmo SHA", () => {
+  const approved = { id: 1, commit_id: head, state: "APPROVED", user: { login: "app-exodus-bot[bot]" } };
+  const commented = { id: 2, commit_id: head, state: "COMMENTED", user: { login: "app-exodus-bot[bot]" } };
+  assert.equal(botReview({ reviews: [approved] }, head).id, 1);
+  assert.equal(botReview({ reviews: [commented] }, head).id, 2);
+  assert.equal(botReview({ reviews: [approved, commented] }, head).id, 2);
+  assert.equal(botReview({ reviews: [{ ...approved, commit_id: "b".repeat(40) }] }, head), undefined);
+  assert.equal(botReview({ reviews: [{ ...approved, state: "DISMISSED" }] }, head), undefined);
+  assert.equal(botReview({ reviews: [{ ...approved, user: { login: "ruanzerah" } }] }, head), undefined);
+});
+
+test("merge já concluído só é aceito para o head revisado", () => {
+  assert.equal(alreadyMerged({ merged: true, head: { sha: head } }, head), true);
+  assert.equal(alreadyMerged({ merged: true, head: { sha: "b".repeat(40) } }, head), false);
+  assert.equal(alreadyMerged({ merged: false, head: { sha: head } }, head), false);
+});
+
 test("digest acompanha exatamente o diff revisado", () => {
   const copy = structuredClone(files);
   assert.equal(digest(files), digest(copy));
@@ -63,11 +95,19 @@ test("recusa inventário parcial, patches truncados e mudanças fora do escopo",
   for (const change of [{ patch: null }, { additions: 3 }, { filename: ".github/workflows/dependency-review.yml" },
     { filename: "e2e/dependency-review.mjs" }, { status: "renamed" }])
     assert.throws(() => checkFiles(pr, [{ ...files[0], ...change }]));
+  assert.throws(() => checkFiles(pr, [{
+    filename: ".github/workflows/security.yml", status: "modified", additions: 1, deletions: 1,
+    patch: "@@ -1 +1 @@\n-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n+      - uses: actions/checkout@0000000000000000000000000000000000000000"
+  }]));
 });
 
 test("parecer fica preso ao commit e à linha; não aceita instruções ao bot", () => {
   const parse = data => parseReview(JSON.stringify(data), head, files);
-  assert.equal(parse(verdict).commit_id, head);
+  const parsed = parse(verdict);
+  assert.equal(parsed.commit_id, head);
+  assert.deepEqual(parsed.comments, []);
+  const stored = { event: parsed.event, body: parsed.body, comments: parsed.comments };
+  assert.equal(parseReview(JSON.stringify(stored), head, files).commit_id, head);
   const comment = { path: files[0].filename, line: 9, side: "RIGHT", body: "Mudança incompatível: restaure a versão e teste a instalação." };
   const reject = { ...verdict, event: "REQUEST_CHANGES", comments: [comment] };
   assert.equal(parse(reject).comments.length, 1);

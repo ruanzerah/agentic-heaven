@@ -16,6 +16,7 @@ concurrency:
 jobs:
   prepare:
     if: github.repository == 'ruanzerah/agentic-heaven' && github.ref == 'refs/heads/main'
+    environment: dependency-review
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
@@ -28,7 +29,7 @@ jobs:
         run: |
           echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
           if [ "$ENABLED" != true ]; then
-            echo "::notice::Revisão inativa até configurar os secrets do modelo."
+            echo "::notice::Revisão inativa até configurar os secrets do modelo no environment dependency-review."
           fi
       - name: Obter somente o código confiável da main
         if: steps.config.outputs.enabled == 'true'

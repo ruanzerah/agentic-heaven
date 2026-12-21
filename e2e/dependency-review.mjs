@@ -6,8 +6,9 @@ import { verify } from "./verify-pr-ci.mjs";
 const repo = "ruanzerah/agentic-heaven";
 const bot = "app-exodus-bot[bot]";
 const dependabot = { id: 49699333, login: "dependabot[bot]" };
+const webFlowId = 19864447;
 const repositoryId = 1506064801;
-const allowed = /^(?:(?:native|orchestrator)\/Cargo\.(?:toml|lock)|(?:model-proxy|openbot|pm|reviewer|validator|worker)\/package(?:-lock)?\.json|(?:native|orchestrator|validator|worker)\/Dockerfile|deploy\/docker-compose\.yml|\.github\/workflows\/(?:ci|security)\.yml)$/;
+const allowed = /^(?:(?:native|orchestrator)\/Cargo\.(?:toml|lock)|(?:model-proxy|openbot|pm|reviewer|validator|worker)\/package(?:-lock)?\.json|(?:native|orchestrator|validator|worker)\/Dockerfile|deploy\/docker-compose\.yml)$/;
 
 export function eligible(p) {
   return p.user?.id === dependabot.id && p.user.login === dependabot.login &&
@@ -20,6 +21,24 @@ export function trustedPush(run) {
   return run?.event === "pull_request" && run.conclusion === "success" &&
     run.head_repository?.id === repositoryId &&
     run.triggering_actor?.id === dependabot.id && run.triggering_actor.login === dependabot.login;
+}
+
+export function trustedCommits(commits, count, head) {
+  return Boolean(Array.isArray(commits) && commits.length && commits.length === count &&
+    commits.at(-1)?.sha === head &&
+    commits.every(c => c.author?.id === dependabot.id &&
+      (c.committer?.id === dependabot.id || c.committer?.id === webFlowId) &&
+      c.commit?.verification?.verified === true && c.commit.verification.reason === "valid"));
+}
+
+export function botReview(state, sha) {
+  return (state?.reviews ?? [])
+    .filter(r => r.commit_id === sha && r.user?.login === bot && r.state !== "DISMISSED")
+    .at(-1);
+}
+
+export function alreadyMerged(pr, sha) {
+  return pr?.merged === true && pr.head?.sha === sha;
 }
 
 export function aggregate(state) {
@@ -59,13 +78,6 @@ export function checkFiles(p, files) {
   for (const f of files) {
     if (!allowed.test(f.filename) || f.status !== "modified" || !f.patch ||
         lines(f).size !== f.additions + f.deletions) throw Error("Revisão manual necessária");
-    if (f.filename.startsWith(".github/")) {
-      const refs = side => f.patch.split("\n").filter(s => s.startsWith(side))
-        .map(s => s.match(/^[+-]\s+(?:- )?uses: ([\w./-]+)@[a-f0-9]{40}(?:\s+#.*)?$/)?.[1]);
-      const old = refs("-"), next = refs("+");
-      if (!old.length || old.includes(undefined) || JSON.stringify(old) !== JSON.stringify(next))
-        throw Error("Mudança de workflow requer revisão manual");
-    }
   }
 }
 
@@ -107,7 +119,7 @@ export function parseReview(raw, sha, files) {
       !Array.isArray(comments) || comments.length > 12 ||
       (event === "APPROVE" && comments.length) || (event === "REQUEST_CHANGES" && !comments.length))
     throw Error("Parecer inválido");
-  const result = { event, body, commit_id: sha };
+  const result = { event, body, commit_id: sha, comments: [] };
   if (comments.length) result.comments = comments.map(({ path, line, side, body }) => {
     const file = files.find(f => f.filename === path);
     if (!file || !["LEFT", "RIGHT"].includes(side) || !Number.isSafeInteger(line) || !lines(file).has(`${side}:${line}`) || !valid(body))
@@ -187,9 +199,7 @@ async function inspect(number, accessToken) {
   if (!eligible(p) || p.base.sha !== process.env.GITHUB_SHA || !p.merge_commit_sha ||
       p.mergeable !== true || ["behind", "dirty"].includes(p.mergeable_state) || p.commits > 100) return;
   const commits = await pages(`pulls/${number}/commits`, accessToken);
-  if (!commits.length || commits.length !== p.commits || commits.at(-1).sha !== p.head.sha ||
-      commits.some(c => c.author?.id !== dependabot.id || c.committer?.id !== dependabot.id ||
-        c.commit.verification?.verified !== true || c.commit.verification?.reason !== "valid")) return;
+  if (!trustedCommits(commits, p.commits, p.head.sha)) return;
   if (!protectedMain(await call("rules/branches/main", {}, accessToken))) throw Error("Proteções incompletas");
   const latest = async workflow => {
     const runs = await call(`actions/workflows/${workflow}.yml/runs?event=pull_request&head_sha=${p.head.sha}`, {}, accessToken);
@@ -218,6 +228,11 @@ async function prepare(reportPath) {
   for (const p of open.filter(eligible)) {
     const snapshot = await inspect(p.number, read);
     if (!snapshot) continue;
+    const prior = botReview(await prState(p.number, read), snapshot.sha);
+    if (prior && prior.state !== "APPROVED") {
+      console.log(`PR #${p.number}: parecer ${prior.state} já publicado para ${snapshot.sha}; aguardando novo commit.`);
+      continue;
+    }
     const files = await fetchFiles(p.number, read);
     try {
       checkFiles({ changed_files: snapshot.count }, files);
@@ -226,9 +241,14 @@ async function prepare(reportPath) {
       continue;
     }
     if ((await call(`pulls/${p.number}`, {}, read)).head.sha !== snapshot.sha) continue;
-    const review = parseReview(await ask(files, process.env), snapshot.sha, files);
-    writeFileSync(reportPath, JSON.stringify({ number: p.number, snapshot, filesDigest: digest(files), review }),
-      { flag: "wx", mode: 0o600 });
+    let report;
+    if (prior) {
+      report = { number: p.number, snapshot, filesDigest: digest(files), existingReview: prior.id };
+    } else {
+      const { event, body, comments } = parseReview(await ask(files, process.env), snapshot.sha, files);
+      report = { number: p.number, snapshot, filesDigest: digest(files), review: { event, body, comments } };
+    }
+    writeFileSync(reportPath, JSON.stringify(report), { flag: "wx", mode: 0o600 });
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "ready=true\n");
     return;
   }
@@ -236,7 +256,10 @@ async function prepare(reportPath) {
 
 async function merge(number, sha, write) {
   const current = await call(`pulls/${number}`, {}, write);
-  if (current.merged) return console.log(`PR #${number}: já integrada em ${current.merge_commit_sha}`);
+  if (current.merged) {
+    if (!alreadyMerged(current, sha)) throw Error("PR integrada com commit diferente do revisado");
+    return console.log(`PR #${number}: já integrada em ${current.merge_commit_sha}`);
+  }
   const result = await call(`pulls/${number}/merge`,
     { method: "PUT", body: JSON.stringify({ sha, merge_method: "merge" }) }, write);
   if (result?.merged !== true) throw Error(`Merge recusado: ${result?.message ?? "proteções não satisfeitas"}`);
@@ -252,8 +275,16 @@ async function publish(reportPath) {
   const files = await fetchFiles(report.number, read);
   checkFiles({ changed_files: report.snapshot.count }, files);
   if (digest(files) !== report.filesDigest) throw Error("Diff divergente");
-  const review = parseReview(JSON.stringify(report.review), report.snapshot.sha, files);
   const state = await prState(report.number, read);
+  if ("existingReview" in report) {
+    if (!Number.isSafeInteger(report.existingReview)) throw Error("Parecer existente inválido");
+    const existing = state.reviews.find(r => r.id === report.existingReview &&
+      r.commit_id === report.snapshot.sha && r.user?.login === bot && r.state === "APPROVED");
+    if (!existing) throw Error("Parecer aprovado não encontrado");
+    if (aggregate(state) !== "ok") throw Error("PR bloqueada por revisão ou discussão");
+    return merge(report.number, report.snapshot.sha, write);
+  }
+  const review = parseReview(JSON.stringify(report.review), report.snapshot.sha, files);
   const prior = state.reviews.filter(r => r.commit_id === report.snapshot.sha && r.user?.login === bot);
   if (prior.length) {
     if (prior.some(r => r.state === "CHANGES_REQUESTED")) throw Error("Parecer anterior solicita alterações");

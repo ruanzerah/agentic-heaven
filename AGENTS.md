@@ -154,12 +154,17 @@ de runtime, mudanças incompatíveis e preservação dos SHAs de Actions. Confir
 se a CI exercita a dependência atualizada. Se faltar evidência, publique
 `COMMENT` e aguarde. Não habilite auto-merge só porque a PR é do Dependabot.
 Exija que a execução da CI e da auditoria tenha sido disparada pelo próprio
-Dependabot (`triggering_actor`), não apenas commits assinados. Consulte a
+Dependabot (`triggering_actor`) e que os commits tenham autor `dependabot[bot]`
+e verificação válida; o committer do GitHub pode ser `web-flow`. Consulte a
 decisão agregada e as discussões antes de aprovar ou integrar. O
 [workflow de revisão](docs/ci.md#revisão-do-dependabot) chama um modelo
 independente pelo GitHub Actions e separa análise e publicação em jobs e
-runners distintos. Para essas PRs, ele cumpre o papel do revisor sem exigir
-OpenCode. Se houver parecer para a ponta atual, não o duplique.
+runners distintos. Secrets do modelo e do App ficam no ambiente
+`dependency-review`, mas cada passo mapeia apenas os secrets necessários: o
+passo de análise recebe só os secrets do modelo e o de publicação só os do App.
+Para essas PRs, ele cumpre o papel do revisor sem exigir OpenCode. Se houver parecer
+para a ponta atual, não o duplique; mudanças em `.github/workflows/` exigem
+revisão manual.
 
 ### Requisitos para todas as PRs
 
