@@ -60,7 +60,8 @@ de redistribuição antes de publicar imagens ou empacotar Pi-Bolt.
    aprovar o último push e resolver discussões. Com bot autor, o dono pode
    revisar. Se o dono também for o único revisor e autor, a regra bloqueará
    o merge. Para enfileirar o merge condicionado às regras, use
-   `gh pr merge NUMERO --auto --squash --match-head-commit SHA_REVISADO`.
+   `gh pr merge NUMERO --auto --merge --match-head-commit SHA_REVISADO`
+   conforme o [procedimento do App](../AGENTS.md#ci-e-integração).
 
 Referências: [cobrança de Actions](https://docs.github.com/en/billing/concepts/product-billing/github-actions),
 [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets),
