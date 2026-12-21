@@ -438,30 +438,30 @@ servico e parar a imagem atual antes de reutilizar os volumes.
   Linux (sem Windows/PowerShell). Incluir comandos, hooks, contexto, sessões,
   modelos, níveis de raciocínio e inventário por versão, plataforma e papel.
 
-#### Fase U.1 — Generalização e múltiplos projetos
+#### Fase U.4 — Generalização e múltiplos projetos
 
 Depois da paridade U, antes das subtarefas V. Preservar os identificadores
 das fases e as referências das PRs existentes. Entregar em etapas verificáveis:
 
-- [ ] **U.1a — Perfis.** Extrair nomes, prompts, comandos de build, testes,
+- [ ] **U.4a — Perfis.** Extrair nomes, prompts, comandos de build, testes,
   requisitos de banco, servidor, Lua e validação visual para perfis versionados.
   O núcleo funciona com um repositório Linux vazio de configurações do jogo;
   o perfil Exodus continua passando nos testes atuais. Comandos e permissões
   exigem aprovação do operador, sem confiar na configuração de uma PR.
-- [ ] **U.1b — Cadastro.** Implementar criação, edição, seleção e arquivamento
+- [ ] **U.4b — Cadastro.** Implementar criação, edição, seleção e arquivamento
   por `project_id` no Workspace e MCP. Mostrar o projeto ativo antes de criar
   tickets, aprovar, revisar ou fazer merge. Migrar bancos e volumes legados
   com backup, simulação e restauração documentados.
-- [ ] **U.1c — Isolamento.** Validar no Rust cada combinação de projeto,
+- [ ] **U.4c — Isolamento.** Validar no Rust cada combinação de projeto,
   identidade, papel e recurso. Separar tokens, redes, cache de fontes,
   checkouts, bancos, logs, artefatos, configurações MCP, pacotes e sessões
   Durable. Restringir cada instalação GitHub ao repo autorizado. Aplicar
   orçamento e limites por projeto no proxy.
-- [ ] **U.1d — Fila única.** Um worker processa um ticket por vez, com
+- [ ] **U.4d — Fila única.** Um worker processa um ticket por vez, com
   prioridade, desempate FIFO e proteção contra espera indefinida. Encerrar
   processos e limpar contexto antes da troca de projeto. Ao recuperar um
   lease, validar projeto e tentativa e reconciliar efeitos externos.
-- [ ] **U.1e — Aceite.** Executar dois projetos independentes, um deles
+- [ ] **U.4e — Aceite.** Executar dois projetos independentes, um deles
   sem Exodus, com IDs de tickets iguais. Testar negação de acesso cruzado
   em MCP, Git, arquivos, ferramentas, custos e UI. Alternar tickets, matar
   e retomar o worker, comprovar ausência de PR e cobrança duplicadas,

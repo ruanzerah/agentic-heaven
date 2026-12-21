@@ -4,7 +4,7 @@ Plataforma local para organizar tickets, executar agentes de desenvolvimento,
 validar alterações e revisar PRs. O orquestrador Rust mantém o estado em
 SQLite e expõe ferramentas via MCP. O primeiro perfil é o Exodus; a
 generalização e o suporte a múltiplos projetos estão planejados na
-[fase U.1](docs/blueprint.md#fase-u1--generalização-e-múltiplos-projetos).
+[fase U.4](docs/blueprint.md#fase-u4--generalização-e-múltiplos-projetos).
 
 [Arquitetura](docs/arquitetura-desejada.md) · [Roteiro](docs/blueprint.md) ·
 [CI](docs/ci.md) · [Segurança](SECURITY.md) · [Licença MIT](LICENSE)
