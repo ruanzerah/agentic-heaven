@@ -54,8 +54,8 @@ de redistribuição antes de publicar imagens ou empacotar Pi-Bolt.
 5. Para uma branch já publicada no destino, execute de uma cópia confiável
    `node e2e/open-draft.mjs dono/agentic-heaven feat/exemplo "Título da PR"`.
    Com `gh` autenticado, ele retorna a PR aberta ou cria um rascunho com o
-   template da `main`. Preencha a descrição. Depois de `gh pr ready`, a triagem comenta escopo,
-   lacunas e áreas de risco. Ela não analisa o conteúdo do diff. Um revisor
+   template da `main`. Preencha a descrição. Depois de `gh pr ready`, confira
+   os checks e siga o [procedimento de revisão](ci.md#parecer-técnico). Um revisor
    independente com permissão de escrita deve conferir o diff e os testes,
    aprovar o último push e resolver discussões. Com bot autor, o dono pode
    revisar. Se o dono também for o único revisor e autor, a regra bloqueará
