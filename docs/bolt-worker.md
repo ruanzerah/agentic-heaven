@@ -53,7 +53,10 @@ O perfil inclui `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`,
 padrão, o checkout), inclusive nas chamadas aninhadas do Code Mode, que
 herdam o bloqueio de edição após `open_pr`. Context files (`AGENTS.md`) entram no system prompt somente quando pertencem
 ao checkout; o hook remove instruções lidas de diretórios ancestrais ou
-globais antes do envio. A imagem traz
+globais antes do envio. O Code Mode recebe `// @options: {"timeout_ms":
+60000}` forçado (preservando `max_output_tokens`); o Q usa 64 MiB de memória
+no sandbox, o built-in do Bolt usa 256 MiB — divergência de limite registrada.
+A imagem traz
 `fd-find` e `ripgrep` para o agente pesquisar sem baixar executáveis. O shell
 roda no checkout com `TERM=dumb`, `GIT_TERMINAL_PROMPT=0` e
 `GIT_CONFIG_NOSYSTEM=1`; o supervisor limpa o ambiente antes, sem token MCP.

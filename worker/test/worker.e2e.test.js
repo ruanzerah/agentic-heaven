@@ -266,6 +266,7 @@ wait
     const calls = [
       ["write", { path: "code.txt", content: "codemode-ok\n" }],
       ["codemode", { code: 'await tools.edit({path:"code.txt",edits:[{oldText:"ok",newText:"done"}]});return await tools.read({path:"code.txt"})' }],
+      ["codemode", { code: '// @options: {"timeout_ms": 999999, "max_output_tokens": 500}\nreturn await tools.read({path:"code.txt"})' }],
     ];
     const ctx = await setup({ handler(body) {
       const next = calls[body.messages.filter(m => m.role === "tool").length];
@@ -276,6 +277,7 @@ wait
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.match(toolResultContents(ctx.model.requests[2].body).at(-1), /codemode-done/);
+      assert.match(toolResultContents(ctx.model.requests[3].body).at(-1), /codemode-done/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot,
         "worktrees/exodus/agent-agent-1/code.txt"), "utf8"), "codemode-done\n");
     } finally { await ctx.cleanup(); }
