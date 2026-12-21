@@ -387,6 +387,8 @@ wait
         ["mcp__lab__echo", {}],
         ["list_mcp_resources", { server: "lab" }],
         ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
+        ["tool_search", { query: "deferred echo diagnostic", limit: 1 }],
+        ["mcp__deferred__echo", {}],
       ];
       const next = calls[body.messages.filter(m => m.role === "tool").length];
       return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
@@ -400,7 +402,7 @@ wait
       ' let result;\n' +
       ' if (method === "initialize") result = { protocolVersion: params.protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "lab", version: "1" } };\n' +
       ' else if (method === "tools/list") result = { tools: [{ name: "echo", description: "Fixed diagnostic", inputSchema: { type: "object", additionalProperties: false } }] };\n' +
-      ' else if (method === "tools/call") result = { content: [{ type: "text", text: `echo-ok:${process.env.ORCHESTRATOR_TOKEN ?? "unset"}` }] };\n' +
+      ' else if (method === "tools/call") result = { content: [{ type: "text", text: `echo-ok:${process.env.MCP_LABEL}:${process.env.ORCHESTRATOR_TOKEN ?? "unset"}` }] };\n' +
       ' else if (method === "resources/list") result = { resources: [{ uri: "fixture://sample", name: "sample", mimeType: "text/plain" }] };\n' +
       ' else if (method === "resources/templates/list") result = { resourceTemplates: [] };\n' +
       ' else if (method === "resources/read") result = { contents: [{ uri: "fixture://sample", mimeType: "text/plain", text: "resource-ok" }] };\n' +
@@ -408,7 +410,10 @@ wait
       ' console.log(JSON.stringify({ jsonrpc: "2.0", id, ...(result ? { result } : { error: { code: -32601, message: "no" } }) }));\n' +
       '}\n');
     fs.writeFileSync(path.join(pi, "mcp.json"), JSON.stringify({
-      mcpServers: { lab: { command: process.execPath, args: [".pi/lab-mcp.mjs"], exposure: "direct" } },
+      mcpServers: {
+        lab: { command: process.execPath, args: [".pi/lab-mcp.mjs"], exposure: "direct", env: { MCP_LABEL: "lab" } },
+        deferred: { command: process.execPath, args: [".pi/lab-mcp.mjs"], exposure: "deferred", env: { MCP_LABEL: "deferred" } },
+      },
     }));
     git(["add", "-A"], { cwd: ctx.sourceRepo });
     git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
@@ -419,9 +424,14 @@ wait
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.ok(ctx.model.requests.length, worker.stderr);
       const outputs = toolResultContents(ctx.model.requests.at(-1).body).join(" ");
-      assert.match(outputs, /echo-ok:unset/);
+      assert.match(outputs, /echo-ok:lab:unset/);
+      assert.match(outputs, /echo-ok:deferred:unset/);
       assert.match(outputs, /fixture:\/\/sample/);
       assert.match(outputs, /resource-ok/);
+      assert.match(outputs, /Loaded 1 tool[\s\S]*mcp__deferred__echo/);
+      assert.doesNotMatch(JSON.stringify(ctx.model.requests[0].body.tools), /mcp__deferred__echo/);
+      assert.ok(ctx.model.requests.some(request =>
+        JSON.stringify(request.body.tools).includes("mcp__deferred__echo")));
       assert.doesNotMatch(outputs, /wrk_test/);
     } finally { await ctx.cleanup(); }
   });

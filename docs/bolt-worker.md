@@ -58,7 +58,9 @@ ancestrais ou globais antes do envio. O projeto é confiado explicitamente
 (`--approve`) para carregar `.pi/skills` e `.pi/mcp.json`; `--no-extensions`
 continua fechando extensões de terceiros. Servidores MCP do projeto rodam como
 o UID do agente, sem `ORCHESTRATOR_TOKEN`; ferramentas e recursos MCP ficam
-disponíveis na conversa, além do perfil fixo de `--tools`. `.pi/mcp.json` é
+disponíveis na conversa, além do perfil fixo de `--tools`; `tool_search`
+descobre e declara ferramentas MCP com exposição `deferred` para a chamada
+seguinte. `.pi/mcp.json` é
 código do projeto e seus comandos são executados automaticamente na
 inicialização da tentativa; um servidor MCP já em execução não é congelado
 pelo `open_pr` (o bloqueio de escrita do hook vale para as ferramentas do
