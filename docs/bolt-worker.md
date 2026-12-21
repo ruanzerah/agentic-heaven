@@ -55,8 +55,14 @@ padrão, o checkout), inclusive nas chamadas aninhadas do Code Mode, que
 herdam o bloqueio de edição após `open_pr`. Context files (`AGENTS.md`) e skills entram no system prompt somente quando
 pertencem ao checkout; o hook remove instruções lidas de diretórios
 ancestrais ou globais antes do envio. O projeto é confiado explicitamente
-(`--approve`) para carregar `.pi/skills`; `--no-extensions` e `--no-mcp`
-continuam fechando extensões e servidores de terceiros. `.pi/SYSTEM.md` e
+(`--approve`) para carregar `.pi/skills` e `.pi/mcp.json`; `--no-extensions`
+continua fechando extensões de terceiros. Servidores MCP do projeto rodam como
+o UID do agente, sem `ORCHESTRATOR_TOKEN`; ferramentas e recursos MCP ficam
+disponíveis na conversa, além do perfil fixo de `--tools`. `.pi/mcp.json` é
+código do projeto e seus comandos são executados automaticamente na
+inicialização da tentativa; um servidor MCP já em execução não é congelado
+pelo `open_pr` (o bloqueio de escrita do hook vale para as ferramentas do
+agente), portanto o repositório precisa ser confiável. `.pi/SYSTEM.md` e
 `.pi/APPEND_SYSTEM.md` do projeto são neutralizados no hook, e `.pi/settings.json`
 fica restrito ao container e ao estado validado pelo supervisor (modelo e
 perfil de ferramentas). O Code Mode recebe `// @options: {"timeout_ms":
