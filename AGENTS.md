@@ -145,6 +145,19 @@ parecer, os links dos bloqueios e o estado do merge.
 
 ## CI e integração
 
+### PRs do Dependabot
+
+Confirme pela API que o autor é `dependabot[bot]` (ID `49699333`), a origem
+é o próprio repositório e a base é `main`. O nome da branch não comprova autoria.
+Revise alterações diretas e transitivas, origem, lockfiles, scripts, requisitos
+de runtime, mudanças incompatíveis e preservação dos SHAs de Actions. Confira
+se a CI exercita a dependência atualizada. Se faltar evidência, publique
+`COMMENT` e aguarde. Não habilite auto-merge só porque a PR é do Dependabot.
+O agendamento do GitHub cria PRs. A revisão depende de um operador ou de uma
+automação do OpenCode com acesso autorizado e segue as mesmas regras abaixo.
+
+### Requisitos para todas as PRs
+
 - Para PR pronta contra `main`, execute da cópia confiável
   `node e2e/verify-pr-ci.mjs NUMERO`. Exija saída zero e o SHA revisado.
   Confira também `gh pr checks NUMERO --required`: nove jobs funcionais e
