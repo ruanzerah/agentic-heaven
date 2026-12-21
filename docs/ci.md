@@ -26,7 +26,10 @@ dependem das regras de proteção configuradas no servidor.
 
 ## Executor local
 
-Os nove jobs usam a etiqueta `exodus-kvm` em PRs internas e na `main`.
+Em repositório privado, os nove jobs usam `exodus-kvm` em PRs internas
+e na `main`. O controlador local solicita o código de registro pela API
+com um GitHub App autorizado (`Administration: write`). Um erro de emissão
+pausa a fila. Não cole tokens em logs, PRs ou chats.
 O controlador local inicia uma VM Ubuntu 24.04 descartável para cada job;
 dentro dela, um runner oficial efêmero é cadastrado com nome único,
 executa um único job e a VM é destruída. A VM tem Docker próprio e requer
@@ -45,7 +48,10 @@ código não autorizado não dispute a VM. Mantenha o repositório privado
 com o dono como único colaborador; desativar **Allow forking** é
 recomendado.
 
-PRs de forks usam `ubuntu-24.04` hospedado pelo GitHub. Para voltar a
+Repositórios públicos e PRs de forks usam `ubuntu-24.04` hospedado pelo
+GitHub. O workflow público `security` é um décimo check independente
+do verificador dos nove jobs. Veja [publicação](publicacao.md).
+Para voltar a
 esse executor também nas PRs internas e na `main`, defina a variável
 de repositório `EXODUS_HOSTED_CI=true` antes da execução. Esse caminho
 usa a franquia do GitHub. A etiqueta serve para roteamento: restrinja

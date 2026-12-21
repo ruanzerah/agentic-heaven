@@ -23,9 +23,16 @@ export function verify(pr, run, jobs) {
   return pr.head.sha;
 }
 
+export function repository(env = process.env) {
+  const slug = env.GITHUB_REPOSITORY || env.GH_REPO;
+  if (slug && !/^[A-Za-z0-9-]+\/[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(slug))
+    throw new Error("Repositório inválido; use dono/projeto");
+  return slug || "{owner}/{repo}";
+}
+
 function api(path) {
   return JSON.parse(execFileSync("gh", ["api", "--hostname", "github.com",
-    `repos/ruanzerah/infra-exodus/${path}`], { encoding: "utf8", timeout: 30000, maxBuffer: 8 << 20 }));
+    `repos/${repository()}/${path}`], { encoding: "utf8", timeout: 30000, maxBuffer: 8 << 20 }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

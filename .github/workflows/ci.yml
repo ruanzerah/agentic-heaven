@@ -17,16 +17,18 @@ permissions:
 jobs:
   native:
     if: &ready github.event_name == 'push' || github.event.pull_request.draft == false
-    # Only same-repository PRs and main use the private Linux 24.04 VM.
-    runs-on: &runner ${{ (vars.EXODUS_HOSTED_CI == 'true' || github.event.pull_request.head.repo.fork == true) && 'ubuntu-24.04' || 'exodus-kvm' }}
+    # Only explicitly private repositories may use the local VM.
+    runs-on: &runner ${{ (github.event.repository.visibility == 'private' && vars.EXODUS_HOSTED_CI != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && 'exodus-kvm' || 'ubuntu-24.04' }}
     steps:
       - name: Checkout ${{ github.sha }}
-        uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: native
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - run: node --test e2e/verify-pr-ci.test.mjs
@@ -46,7 +48,9 @@ jobs:
     runs-on: *runner
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Prepare delegated cgroup and user namespaces
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -89,7 +93,9 @@ jobs:
       run:
         working-directory: orchestrator
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install bubblewrap for CI sandbox tests
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: Verify bubblewrap sandbox prerequisites
@@ -113,8 +119,8 @@ jobs:
         run: |
           sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/exodus-infra-ci
           echo "ORCHESTRATOR_CI_CGROUP_ROOT=/sys/fs/cgroup/exodus-infra-ci" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: orchestrator
       - name: Run tests inside the delegated cgroup
@@ -135,8 +141,10 @@ jobs:
       run:
         working-directory: model-proxy
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - run: node --check server.js && node --check translate.js
@@ -149,11 +157,13 @@ jobs:
       run:
         working-directory: worker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
-      - run: npm ci --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --check src/main.js
       - run: npm test
 
@@ -164,8 +174,10 @@ jobs:
       run:
         working-directory: validator
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - run: node --check src/main.js
@@ -178,8 +190,10 @@ jobs:
       run:
         working-directory: reviewer
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - run: node --check src/main.js && node --check src/child.js
@@ -192,8 +206,10 @@ jobs:
       run:
         working-directory: pm
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - run: node --check src/main.js && node --check src/child.js
@@ -206,8 +222,10 @@ jobs:
       run:
         working-directory: openbot
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - run: node --check src/main.js

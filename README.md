@@ -1,5 +1,7 @@
 # infra-exodus
 
+[Segurança](SECURITY.md) · [Avaliação para publicação como Agentic Heaven](docs/publicacao.md)
+
 Infraestrutura local-first de agentes para o projeto **Exodus** (MMORPG 2D, protocolo 772).
 Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
@@ -31,6 +33,12 @@ O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do pr
 
 ## Estrutura
 
+Antes de usar Compose, copie `deploy/.env.example` para `deploy/.env` se ainda
+não existir, use `chmod 600 deploy/.env` e preencha `WORKER1_DB_PASSWORD`,
+`WORKER2_DB_PASSWORD` e `OPENBOT_ACCESS_TOKEN` com valores distintos
+(`openssl rand -hex 32` para cada um). Compose interpola os dois perfis
+mesmo com o segundo desligado. Para volumes existentes, atualize a senha
+no MariaDB antes de trocar a configuração; preserve os dados.
 Use `docker compose -f deploy/docker-compose.yml build` na raiz do repo.
 O build usa contextos adicionais para a UI do OpenBot e os supervisores.
 Em producao apenas a imagem do worker precisa de Node. O JavaScript do
@@ -592,7 +600,8 @@ em [docs/bolt-worker.md](docs/bolt-worker.md) e
 - Container proprio, apenas UI/adaptador mobile do operador; se cair,
   tickets/git/control plane continuam funcionando. Env: `ORCHESTRATOR_MCP_URL`,
   `OWNER_TOKEN` (obrigatorio, papel `owner`), `OPENBOT_PROJECT_ID`,
-  `OPENBOT_ACCESS_TOKEN` opcional (somente header `Authorization: Bearer` ou
+  `OPENBOT_ACCESS_TOKEN` obrigatório fora de loopback (por padrão `127.0.0.1`).
+  A UI mantém o token em memória até recarregar a página ou sair (somente header `Authorization: Bearer` ou
   `x-openbot-token`; nunca em query string), `OPENBOT_BIND`, `OPENBOT_PORT` (default `8080`), `OPENBOT_LOG_LEVEL`.
 - O backend Rust valida entradas, restringe as ferramentas do token owner
   e expoe UI mobile (`public/index.html`) e API:
@@ -783,7 +792,7 @@ em loop (use `WORKER_ONCE=1` para uma unica rodada).
 Fase G adiciona `pm` e `openbot` ao compose: o `pm` usa `PM_TOKEN` (papel
 `pm`), estado em `pm-state` (`/state`, root 0700) e volume `pm-work`; o
 `openbot` usa `OWNER_TOKEN` (papel `owner`), escuta em `127.0.0.1:8089:8080`
-(ajuste `OPENBOT_HOST_PORT`), aceita `OPENBOT_ACCESS_TOKEN` opcional e e
+(ajuste `OPENBOT_HOST_PORT`), exige `OPENBOT_ACCESS_TOKEN` no Compose e e
 apenas UI/adaptador (nao guarda estado; pode parar sem afetar o control
 plane). O compose monta `validator-artifacts` read-only em `/artifacts` no
 `orchestrator` e define `ORCHESTRATOR_ARTIFACTS_ROOT=/artifacts` para
@@ -875,7 +884,7 @@ container (montando o volume e o cgroup delegado). Exemplo de cron diario no
 host:
 
 ```cron
-15 4 * * * cd /home/ruanzerah/infra-exodus && ./orchestrator/target/release/orchestrator --db .runtime/orchestrator.db cleanup --apply --workspace-root .runtime --repo-root /caminho/para/exodus >> .runtime/cleanup.log 2>&1
+15 4 * * * cd /caminho/para/infra && ./orchestrator/target/release/orchestrator --db .runtime/orchestrator.db cleanup --apply --workspace-root .runtime --repo-root /caminho/para/exodus >> .runtime/cleanup.log 2>&1
 ```
 
 ## Fluxo operacional resumido
