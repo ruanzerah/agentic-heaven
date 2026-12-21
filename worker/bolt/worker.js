@@ -14,6 +14,20 @@ export default function worker(pi) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow, maxTokens }],
   });
+  // Context files do Pi sobem a arvore de diretorios (e o diretorio global).
+  // O agente so pode ver o proprio checkout; remove instrucoes de fora.
+  pi.on("before_agent_start", (event, ctx) => {
+    const options = event.systemPromptOptions;
+    if (!Array.isArray(options?.contextFiles)) return;
+    try {
+      options.contextFiles = options.contextFiles.filter(
+        (file) => resolveConfinedPath(ctx.cwd, file?.path) !== null,
+      );
+    } catch {
+      // Fail-safe: em erro inesperado, nenhuma instrucao externa e enviada.
+      options.contextFiles = [];
+    }
+  });
   // A selecao de ferramentas nao confina caminhos: sem este filtro, read/
   // write/edit aceitam caminhos absolutos, `..` e symlinks fora do checkout.
   // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
