@@ -60,3 +60,66 @@ based only on file names or description titles.
 Use `REQUEST_CHANGES` for blocking failures, `COMMENT` when evidence is missing
 to decide and `APPROVE` only with a favorable review and confirmed checks.
 If the base or head changes, revalidate the diff before publishing through the GitHub App.
+
+## Dependabot review
+
+GitHub checks versions on Mondays (08:00–10:00 UTC-3) and handles
+security alerts separately. The **Dependency review** workflow runs on `main`
+every three hours or via **Actions → Run workflow**, without OpenCode. It
+processes at most one eligible PR per run. The provider may bill per call.
+Disable the workflow to stop new calls.
+
+In **Settings → Environments → dependency-review**, restrict the environment to
+the `main` branch with a deployment branch policy and register as
+**Environment secrets**:
+
+| Name | Content |
+| --- | --- |
+| `REVIEW_BASE_URL` | HTTPS URL reachable by the runner, including the API prefix, for example `https://api.example.org/v1`. The client appends `/chat/completions`. |
+| `REVIEW_API_KEY` | Dedicated model key, with a spending limit. |
+| `REVIEW_MODEL` | Model ID at the OpenAI Chat Completions-compatible provider. |
+| `REVIEW_APP_CLIENT_ID` | Client ID of `app-exodus-bot`. |
+| `REVIEW_APP_PRIVATE_KEY` | App PEM key. Revoke and replace if exposed. |
+
+Do not register these values as repository secrets: repository secrets are
+available to all jobs. The environment must not require manual approvers,
+because the workflow runs on schedule; the branch restriction is enough.
+
+Analysis runs in the `prepare` job with the `dependency-review` environment,
+without the App secret in the step that calls the model and without a write
+credential. Only the three model secrets are mapped into the analysis step, and
+only the public diff is sent to the provider. The publication job runs on another
+runner, in the same environment, and does not receive the model secrets in the
+publication step: it maps only the App credentials. It downloads the review,
+re-reads the PR and diff, checks the digest, revalidates the format and only
+then publishes through the App. A tampered review or one pinned to another SHA
+is rejected.
+
+Because both jobs use the same environment, workflow changes can alter secret
+mapping. Therefore any change under `.github/workflows/` requires manual review
+and the App does not receive workflow write permission.
+
+Do not save values in Git, PR descriptions or logs. The App key allows creating
+tokens for its installations: carefully review any workflow with access to the
+environment.
+
+The review requires a Dependabot PR from the origin, commits with author
+`dependabot[bot]` and valid verification (GitHub may use `web-flow` as
+committer), ten green checks, an up-to-date base and that CI and audit were
+triggered by Dependabot itself (`triggering_actor`). The audit must prove
+checkout of the current test merge. Before approving, the workflow checks the
+aggregate decision and discussions: with requested changes or a pending
+discussion, an APPROVE becomes a COMMENT. After publishing and revalidating
+everything, it merges immediately with the verified SHA; it does not schedule a
+later merge. If protection requires extra approval for the change, the merge is
+rejected and the PR is left to the owner. A review already published for the same
+SHA avoids a new model call: if it is APPROVE, the workflow only revalidates and
+retries the merge; if it is COMMENT or REQUEST_CHANGES, it waits for a new commit
+or manual intervention. No AI result replaces GitHub protections.
+
+Use manual review for large diffs (more than 60 thousand serialized characters),
+incomplete diffs, new files or files outside the allowlist and any change under
+`.github/workflows/`. Dependabot updates to Actions require review and merging
+by the owner; the token used in this workflow does not receive workflow write
+permission. If the provider fails, check the secrets of the `dependency-review`
+environment and support for `finish_reason: stop`, then run again.

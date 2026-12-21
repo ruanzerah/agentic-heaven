@@ -1,7 +1,7 @@
 # Agentic Heaven — working with GitHub
 
 These instructions apply to `ruanzerah/agentic-heaven`. Communicate decisions,
-findings and results in Portuguese. See [CI](docs/ci.md),
+findings and results with the owner in Portuguese; write all project content in English. See [CI](docs/ci.md),
 [security](SECURITY.md) and the [template](.github/pull_request_template.md).
 When available, use `git-workflow-and-versioning` for Git and
 `code-review-and-quality` for review. The procedure below also applies without
@@ -146,24 +146,48 @@ review, the links to blockers and the merge state.
 
 ## CI and integration
 
+### Dependabot PRs
+
+Confirm through the API that the author is `dependabot[bot]` (ID `49699333`), the
+origin is this repository and the base is `main`. The branch name does not prove
+authorship. Review direct and transitive changes, provenance, lockfiles, scripts,
+runtime requirements, incompatible changes and preservation of Action SHAs. Check
+that CI exercises the updated dependency. If evidence is missing, publish
+`COMMENT` and wait. Do not enable auto-merge just because the PR is from Dependabot.
+Require that the CI and audit runs were triggered by Dependabot itself
+(`triggering_actor`) and that commits have author `dependabot[bot]` and valid
+verification; the GitHub committer may be `web-flow`. Check the aggregate
+decision and discussions before approving or merging. The
+[review workflow](docs/ci.md#dependabot-review) calls an independent model
+through GitHub Actions and separates analysis and publication into distinct jobs
+and runners. Model and App secrets live in the `dependency-review` environment,
+but each step maps only the necessary secrets: the analysis step receives only
+the model secrets and the publication step only the App secrets. For these PRs,
+it fulfills the reviewer role without requiring OpenCode. If there is already a
+review for the current head, do not duplicate it; changes under
+`.github/workflows/` require manual review.
+
+### Requirements for all PRs
+
 - For a ready PR targeting `main`, run from the trusted copy
   `node e2e/verify-pr-ci.mjs NUMBER`. Require zero exit status and the reviewed SHA.
   Also check `gh pr checks NUMBER --required`: nine functional jobs and
   `security`, all successful. Draft, skipped job or a run from another
   base do not count. Use standard GitHub-hosted runners, with no paid services.
 - For every authorized PR in this repository that is ready against `main`, schedule
-  native GitHub auto-merge through the App. Check the effective protection: one
-  independent approval of the last push, dismissal of stale approvals,
-  resolved discussions, up-to-date base and ten required checks. If any rule is
-  missing, stop. Do not schedule on drafts, forks or PRs with pending fixes.
-  Wait for a new review if there is `CHANGES_REQUESTED`.
+  native GitHub auto-merge through the App or merge immediately after revalidating
+  the same conditions. Check the effective protection: one independent approval
+  of the last push, dismissal of stale approvals, resolved discussions,
+  up-to-date base and ten required checks. If any rule is missing, stop. Do not
+  schedule on drafts, forks or PRs with pending fixes. Wait for a new review if
+  there is `CHANGES_REQUESTED`.
 - With the base and head verified, use
   `gh pr merge NUMBER --auto --merge --match-head-commit VERIFIED_SHA`
   authenticated as the App. The command may merge immediately when all
   conditions are already satisfied. In that case, verify the approval and
   CI before running it. If the merge is scheduled, do the same validation
-  before publishing the final approval. The SHA protects the call; it does not freeze the
-  branch. On every push or base change, check review, CI and
+  before publishing the final approval. The SHA protects the call; it does not
+  freeze the branch. On every push or base change, check review, CI and
   `autoMergeRequest` again. Scheduling is per PR; this file does not start services.
 - Confirm `MERGED`, commit on `main` and post-merge CI. Check the base of
   dependent PRs before deleting branches, update the chain without force push and
