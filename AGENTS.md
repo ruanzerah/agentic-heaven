@@ -153,8 +153,9 @@ Revise alterações diretas e transitivas, origem, lockfiles, scripts, requisito
 de runtime, mudanças incompatíveis e preservação dos SHAs de Actions. Confira
 se a CI exercita a dependência atualizada. Se faltar evidência, publique
 `COMMENT` e aguarde. Não habilite auto-merge só porque a PR é do Dependabot.
-O agendamento do GitHub cria PRs. A revisão depende de um operador ou de uma
-automação do OpenCode com acesso autorizado e segue as mesmas regras abaixo.
+O [workflow de revisão](docs/ci.md#revisão-do-dependabot) chama um modelo
+independente pelo GitHub Actions. Para essas PRs, ele cumpre o papel do revisor
+sem exigir OpenCode. Se houver parecer para a ponta atual, não o duplique.
 
 ### Requisitos para todas as PRs
 

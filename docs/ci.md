@@ -60,3 +60,40 @@ baseadas apenas em nomes de arquivos ou títulos da descrição.
 Use `REQUEST_CHANGES` para falhas bloqueantes, `COMMENT` quando faltar evidência
 para decidir e `APPROVE` somente com parecer favorável e checks confirmados.
 Se a base ou a ponta mudar, revalide o diff antes de publicar pelo GitHub App.
+
+## Revisão do Dependabot
+
+O GitHub verifica versões às segundas (08h–10h de São Paulo) e trata alertas
+de segurança separadamente. O workflow **Revisão de dependências** roda na
+`main` a cada três horas ou via **Actions → Run workflow**, sem OpenCode.
+Processa no máximo uma PR elegível por execução. O provedor pode cobrar por
+chamada. Desative o workflow para interromper novas chamadas.
+
+Em **Settings → Environments → dependency-review**, limite o ambiente à
+branch `main` e cadastre como **Environment secrets**:
+
+| Nome | Conteúdo |
+| --- | --- |
+| `REVIEW_BASE_URL` | URL HTTPS acessível pelo runner, incluindo o prefixo da API, por exemplo `https://api.example.org/v1`. O cliente acrescenta `/chat/completions`. |
+| `REVIEW_API_KEY` | Chave exclusiva do modelo, com limite de gastos. |
+| `REVIEW_MODEL` | ID do modelo no provedor compatível com OpenAI Chat Completions. |
+| `REVIEW_APP_CLIENT_ID` | Client ID do `app-exodus-bot`. |
+| `REVIEW_APP_PRIVATE_KEY` | Chave PEM do App. Revogue e substitua em caso de exposição. |
+
+Não salve valores no Git, na descrição de PRs ou em logs. A chave do App
+permite criar tokens para suas instalações: revise com atenção qualquer
+workflow com acesso ao ambiente. Só o diff público é enviado ao provedor.
+Sem configuração, a execução registra um aviso e termina sem publicar.
+
+A revisão exige PR do Dependabot na origem, dez checks verdes e base atual.
+O runner lê o diff pela API sem executar a contribuição. A IA deve devolver
+JSON com decisão, justificativa e achados por linha. O App revalida a PR antes
+de publicar e solicita auto-merge apenas após `APPROVE`. Nenhum resultado de
+IA substitui as proteções do GitHub. Use revisão manual para diffs grandes
+(mais de 60 mil caracteres serializados), incompletos, arquivos novos ou fora
+da lista permitida e mudanças no próprio workflow privilegiado. O token do
+App não recebe escrita em workflows; atualizações de Actions podem exigir
+integração pelo proprietário. Se o provedor falhar, confira os secrets e o
+suporte a `finish_reason: stop` e rode novamente. Um parecer publicado para
+o mesmo SHA impede outra chamada automática; verifique o merge separadamente
+se a publicação tiver sido concluída e o agendamento falhar.

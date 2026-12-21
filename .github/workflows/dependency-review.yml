@@ -1,0 +1,62 @@
+name: Revisão de dependências
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependency-review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.repository == 'ruanzerah/agentic-heaven' && github.ref == 'refs/heads/main'
+    environment: dependency-review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verificar configuração privada
+        id: config
+        env:
+          ENABLED: ${{ secrets.REVIEW_BASE_URL != '' && secrets.REVIEW_API_KEY != '' && secrets.REVIEW_MODEL != '' && secrets.REVIEW_APP_CLIENT_ID != '' && secrets.REVIEW_APP_PRIVATE_KEY != '' }}
+        run: |
+          echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+          if [ "$ENABLED" != true ]; then
+            echo "::notice::Revisão inativa até configurar os secrets do ambiente dependency-review."
+          fi
+      - name: Obter somente o código confiável da main
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Revisar uma PR elegível sem credencial de escrita
+        if: steps.config.outputs.enabled == 'true'
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_BASE_URL: ${{ secrets.REVIEW_BASE_URL }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_MODEL: ${{ secrets.REVIEW_MODEL }}
+        run: node e2e/dependency-review.mjs prepare
+      - name: Autorizar publicação no repositório atual
+        if: steps.prepare.outputs.ready == 'true'
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_APP_PRIVATE_KEY }}
+          permission-actions: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+      - name: Revalidar e publicar parecer pelo App
+        if: steps.prepare.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: node e2e/dependency-review.mjs publish
