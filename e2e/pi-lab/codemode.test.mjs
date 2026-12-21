@@ -4,7 +4,8 @@ import { runTurn } from "./probe.mjs";
 
 for (const runtime of ["pi", "bolt"]) {
   test(`${runtime}: repeated Code Mode calls in one RPC session`, async () => {
-    const { tools, toolMs, deltas } = await runTurn(runtime, { label: "repeat" });
+    const { tools, toolMs, deltas, startupMs, rssBytes, cpuMs, elapsedMs } =
+      await runTurn(runtime, { label: "repeat" });
     assert.deepEqual(deltas, ["Concluído: ", "repeat"]);
     assert.deepEqual(tools.map(t => t.toolName), [
       "codemode", "codemode", "write", "read", "codemode",
@@ -22,6 +23,6 @@ for (const runtime of ["pi", "bolt"]) {
     assert.match(JSON.stringify(tools[0].result.content), /constant-ok/);
     assert.match(JSON.stringify(tools[1].result.content), /constant-ok/);
     assert.match(JSON.stringify(tools[4].result.content), /read-ok/);
-    console.log(JSON.stringify({ runtime, codeMs }));
+    console.log(JSON.stringify({ runtime, codeMs, startupMs, rssBytes, cpuMs, elapsedMs }));
   });
 }

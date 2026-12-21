@@ -13,8 +13,14 @@ sem privilégios, use o diretório do binário verificado no laboratório R.1:
 ```sh
 cargo build --locked --manifest-path native/Cargo.toml --bin worker
 WORKER_BIN="$PWD/native/target/debug/worker" WORKER_NODE="$(command -v node)" \
-  BOLT_DIR=/caminho/pi-bolt-linux-x64 node --test worker/test/*.test.js
+  BOLT_DIR=/caminho/pi-bolt-linux-x64-jit node --test worker/test/*.test.js
 ```
+
+A CI testa a variante oficial JIT de Bolt 1.5.0 para Linux x64. Para repetir
+no Compose, passe `BOLT_VARIANT=jit` e `BOLT_ARCHIVE` com o `.tar.xz`
+correspondente a `bash e2e/run.sh`. A variante `default` mantém o binário
+sem JIT para comparação. Cada variante exige seu próprio SHA-256 fixado.
+Veja [latência e custo de memória](../e2e/pi-lab/README.md).
 
 O teste pressupõe as dependências de `worker` instaladas. Como root o
 supervisor aceita apenas `/opt/pi-bolt/pi`, com o diretório da distribuição

@@ -42,6 +42,34 @@ participar. Esses números são de execuções locais e não definem orçamento.
 Continuam pendentes o orçamento aprovado, inferência externa, comparação
 com extensão AOT própria e métricas dos dois workers completos em Compose.
 
+### S.3 — Variante JIT para Code Mode (21/12/2026)
+
+Medianas de dez sessões por variante no mesmo host em Bubblewrap, alternando
+a ordem de Pi 1.10.0, Bolt 1.5.0 padrão e Bolt 1.5.0 JIT. Cada sessão executa
+duas chamadas `return "constant-ok"` e uma escrita seguida de leitura em
+Code Mode. Tempos em ms; RSS do processo ao final em MiB, sem medir o pico.
+
+| Variante | Início | Constante 1 | Constante 2 | Escrita + leitura | RSS | CPU | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pi | 484,23 | 65,13 | 32,10 | 35,59 | 200,96 | 990,50 | 693 |
+| Bolt padrão | 57,23 | 346,95 | 343,32 | 348,78 | 108,99 | 1115 | 1117 |
+| Bolt JIT | 55,87 | 61,87 | 23,37 | 25,06 | 172,61 | 562,50 | 183 |
+
+O candidato de CI usa a [variante JIT oficial](https://pi-bolt.opensec.in/docs/builds.html).
+A segunda chamada caiu 93% frente ao Bolt padrão, com cerca de 64 MiB a mais
+de RSS por processo nesse ensaio. A comparação isola a variante do runtime;
+não separa o custo da thread, do WASM e da execução do script. O sandbox
+continua criando uma thread e uma VM QuickJS por chamada. O teto de heap
+de 256 MiB por VM não é memória pré-alocada nem limite de RSS do worker.
+Não extrapolar para inferência remota, outras CPUs ou para o runner Q.
+
+Para reproduzir, repita a verificação de assinatura, SHA e antivírus abaixo
+também para `pi-bolt-linux-x64-jit.tar.xz` (mesmo release, SHA-256
+`1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c`).
+Com `PI_NODE_MODULES` configurado, execute `node --test e2e/pi-lab/codemode.test.mjs`
+dez vezes com `BOLT_DIR` apontando para cada distribuição. Compare as medianas
+de `codeMs`, `startupMs`, `rssBytes`, `cpuMs` e `elapsedMs`.
+
 ## Reprodução
 
 Linux com namespaces de usuário, `bwrap`, `rustc` ≥ 1.77 no PATH, `rg`, `fd`,

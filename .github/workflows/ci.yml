@@ -54,7 +54,8 @@ jobs:
         run: |
           export BOLT_ARCHIVE="$RUNNER_TEMP/bolt.tar.xz"
           curl --fail --silent --show-error --location --retry 3 -o "$BOLT_ARCHIVE" \
-            https://github.com/opensec-git/Pi-Bolt/releases/download/bolt-v1.5.0/pi-bolt-linux-x64.tar.xz
+            https://github.com/opensec-git/Pi-Bolt/releases/download/bolt-v1.5.0/pi-bolt-linux-x64-jit.tar.xz
+          export BOLT_VARIANT=jit
           bash e2e/run.sh
       - name: Verify worker image built by Compose
         run: |
