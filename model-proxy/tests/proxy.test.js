@@ -1358,13 +1358,22 @@ test('rate limiter queue is bounded and rejects excess with 429 queue_full', asy
 });
 
 test('disconnected client is removed from queue and frees space', async () => {
+  let releaseFirst;
+  let firstArrived;
+  const arrived = new Promise((resolve) => { firstArrived = resolve; });
+  const held = new Promise((resolve) => { releaseFirst = resolve; });
+  let chats = 0;
   const upstream = await startServer(async (req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [] }));
       return;
     }
-    await new Promise((r) => setTimeout(r, 120));
+    chats += 1;
+    if (chats === 1) {
+      firstArrived();
+      await held;
+    }
     sendChatOk(res, 'ok');
   });
   const proxy = await startProxy({
@@ -1385,13 +1394,29 @@ test('disconnected client is removed from queue and frees space', async () => {
       aliases: { a: ['p/m'] },
     },
   });
+  const probe = async (content) => {
+    const controller = new AbortController();
+    const response = fetch(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({ model: 'a', messages: [{ role: 'user', content }] }),
+    }).then(async (res) => ({ status: res.status, json: await res.json() }))
+      .catch(() => null);
+    const early = await Promise.race([
+      response,
+      new Promise((resolve) => setTimeout(() => resolve(null), 200)),
+    ]);
+    if (early) {
+      controller.abort();
+      return early;
+    }
+    return { pending: true, response, abort: () => controller.abort() };
+  };
   try {
     const body = { model: 'a', messages: [{ role: 'user', content: 'x' }] };
     const first = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
-    for (let i = 0; i < 50; i += 1) {
-      if (upstream.calls.some((c) => c.url === '/v1/chat/completions')) break;
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    await arrived;
     const controller = new AbortController();
     const queued = fetch(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
@@ -1399,17 +1424,38 @@ test('disconnected client is removed from queue and frees space', async () => {
       signal: controller.signal,
       body: JSON.stringify({ ...body, messages: [{ role: 'user', content: 'cancelled' }] }),
     }).catch(() => null);
-    await new Promise((r) => setTimeout(r, 20));
+    let full = false;
+    for (let i = 0; i < 50 && !full; i += 1) {
+      const attempt = await probe(`probe-${i}`);
+      if (attempt.pending) {
+        attempt.abort();
+        await attempt.response;
+      } else if (attempt.status === 429) {
+        full = true;
+      } else {
+        assert.fail(`unexpected probe status: ${attempt.status}`);
+      }
+    }
+    assert.ok(full, 'the queued request must occupy the only queue slot');
     controller.abort();
     await queued;
-    await new Promise((r) => setTimeout(r, 20));
-    const third = await jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
-    assert.equal(third.status, 200);
+    let third;
+    for (let i = 0; i < 50 && !third; i += 1) {
+      const attempt = await probe('third');
+      if (attempt.pending) third = attempt.response;
+      else if (attempt.status !== 429) assert.fail(`unexpected probe status: ${attempt.status}`);
+    }
+    assert.ok(third, 'the queue slot was not released after the disconnect');
+    releaseFirst();
     const firstRes = await first;
+    const thirdRes = await third;
     assert.equal(firstRes.status, 200);
+    assert.equal(thirdRes.status, 200);
     assert.ok(!upstream.calls.some(c => c.raw.includes('cancelled')));
+    assert.ok(!upstream.calls.some(c => c.raw.includes('probe-')));
     assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 2);
   } finally {
+    releaseFirst?.();
     await proxy.close();
     await upstream.close();
   }
