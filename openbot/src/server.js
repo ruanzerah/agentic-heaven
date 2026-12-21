@@ -24,7 +24,7 @@ function readJsonBody(req) {
     req.on("data", (chunk) => {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        reject(new OpenBotError("body muito grande", { code: "too_large", status: 413 }));
+        reject(new OpenBotError("body too large", { code: "too_large", status: 413 }));
         req.destroy();
         return;
       }
@@ -39,12 +39,12 @@ function readJsonBody(req) {
       try {
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          reject(new OpenBotError("body deve ser objeto JSON", { code: "validation_error", status: 400 }));
+          reject(new OpenBotError("body must be a JSON object", { code: "validation_error", status: 400 }));
           return;
         }
         resolve(parsed);
       } catch {
-        reject(new OpenBotError("JSON invalido", { code: "validation_error", status: 400 }));
+        reject(new OpenBotError("invalid JSON", { code: "validation_error", status: 400 }));
       }
     });
     req.on("error", reject);
@@ -66,7 +66,7 @@ function mapError(error) {
   if (isAuthError(error)) {
     const code =
       typeof error.code === "string" ? error.code : error.data?.code ?? "unauthorized";
-    return { status: 401, code, message: "nao autorizado no control plane" };
+    return { status: 401, code, message: "not authorized in control plane" };
   }
   if (error?.name === "McpToolError") {
     const status =
@@ -77,13 +77,13 @@ function mapError(error) {
     return { status, code: error.code ?? "tool_error", message: error.message };
   }
   if (error?.name === "McpTransportError" || error?.name === "McpRpcError") {
-    return { status: 502, code: "control_plane_unavailable", message: "control plane indisponivel" };
+    return { status: 502, code: "control_plane_unavailable", message: "control plane unavailable" };
   }
-  return { status: 500, code: "internal_error", message: "erro interno do OpenBot" };
+  return { status: 500, code: "internal_error", message: "OpenBot internal error" };
 }
 
 export function createOpenBotServer({ adapter, accessToken = undefined, logger = null }) {
-  if (!adapter) throw new Error("createOpenBotServer exige adapter");
+  if (!adapter) throw new Error("createOpenBotServer requires adapter");
   return http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const method = req.method ?? "GET";
@@ -103,11 +103,11 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         return;
       }
       if (!url.pathname.startsWith("/api/")) {
-        sendJson(res, 404, { error: { code: "not_found", message: "rota nao encontrada" } });
+        sendJson(res, 404, { error: { code: "not_found", message: "route not found" } });
         return;
       }
       if (!authorized(req, accessToken)) {
-        sendJson(res, 401, { error: { code: "unauthorized", message: "token do OpenBot exigido" } });
+        sendJson(res, 401, { error: { code: "unauthorized", message: "OpenBot token required" } });
         return;
       }
       const path = url.pathname;
@@ -187,8 +187,8 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         const artifact = await adapter.readArtifact(artifactId);
         const rawMime = String(artifact?.mime ?? "").toLowerCase();
         const encoding = artifact?.encoding;
-        // Nunca ecoa mime arbitrario do artefato: apenas imagens seguras
-        // inline; restante vira texto/octeto com nosniff + CSP sandbox.
+        // Never echoes arbitrary artifact mime: only safe images inline;
+        // everything else becomes text/octet with nosniff + CSP sandbox.
         const mime = SAFE_IMAGE_MIME.has(rawMime)
           ? rawMime
           : rawMime.startsWith("text/")
@@ -217,10 +217,10 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         sendJson(res, 200, await adapter.readArtifact(artifactId));
         return;
       }
-      sendJson(res, 404, { error: { code: "not_found", message: "rota nao encontrada" } });
+      sendJson(res, 404, { error: { code: "not_found", message: "route not found" } });
     } catch (error) {
       const mapped = mapError(error);
-      logger?.warn?.("erro HTTP no OpenBot", {
+      logger?.warn?.("HTTP error in OpenBot", {
         method,
         path: url.pathname,
         status: mapped.status,

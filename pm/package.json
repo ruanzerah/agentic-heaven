@@ -2,7 +2,7 @@
   "name": "@infra-exodus/pm",
   "version": "0.1.0",
   "private": true,
-  "description": "PM/Brainstormer com contexto limpo, chat via MCP, tools de ticket/repo read-only e decisao de modelo registrada",
+  "description": "PM/Brainstormer with clean context, chat via MCP, read-only ticket/repo tools and recorded model decision",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"

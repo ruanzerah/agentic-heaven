@@ -38,7 +38,7 @@ function send(message) {
   try {
     process.stdout.write(`${JSON.stringify(message)}\n`);
   } catch {
-    // parent desapareceu; o encerramento e tratado no fim de stdin/stdout
+    // parent disappeared; shutdown is handled at the end of stdin/stdout
   }
 }
 
@@ -88,7 +88,7 @@ function loadLocalContext(durableTaskId) {
     const parsed = JSON.parse(fs.readFileSync(contextPath, "utf8"));
     if (parsed && parsed.durable_task_id === durableTaskId) return parsed;
   } catch {
-    // contexto local corrompido e ignorado; a conversa e recriada
+    // corrupted local context is ignored; the conversation is recreated
   }
   return null;
 }
@@ -97,7 +97,7 @@ function persistContext(job) {
   try {
     atomicWriteJson(contextPath, contextPayload(job));
   } catch (error) {
-    logger?.warn("falha ao persistir contexto local do agente", {
+    logger?.warn("failed to persist local agent context", {
       ticket_id: job?.ticket_id,
       error: error?.message ?? String(error),
     });
@@ -118,11 +118,11 @@ const childMcp = {
     if (!ALLOWED_CHILD_TOOLS.has(name)) {
       throw new McpToolError(
         "forbidden",
-        `ferramenta ${name} nao permitida no processo do agente`,
+        `tool ${name} is not allowed in the agent process`,
       );
     }
     if (!currentJob) {
-      throw new McpToolError("invalid_state", "agente sem job ativo para chamar MCP");
+      throw new McpToolError("invalid_state", "agent has no active job to call MCP");
     }
     const id = mcpSeq++;
     return await new Promise((resolve, reject) => {
@@ -149,10 +149,10 @@ async function handleOpen(message) {
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
     process.env.HOME = home;
-    // Config global do git do agente: o repo fonte pode pertencer a outro uid
-    // (root/orchestrator) e o clone local usa git-upload-pack, que so respeita
-    // safe.directory vindo de config protegida (global); sharedRepository
-    // mantem o checkout legivel pelo grupo infra (orchestrator).
+    // Agent's global git config: the source repo may belong to another uid
+    // (root/orchestrator) and the local clone uses git-upload-pack, which only honors
+    // safe.directory from protected (global) config; sharedRepository
+    // keeps the checkout readable by the infra group (orchestrator).
     const gitconfigPath = path.join(home, ".gitconfig");
     fs.writeFileSync(
       gitconfigPath,
@@ -162,7 +162,7 @@ async function handleOpen(message) {
     try {
       fs.chmodSync(gitconfigPath, 0o600);
     } catch {
-      // arquivo ja pertence ao agente
+      // file already belongs to the agent
     }
 
     logger = createLogger({
@@ -191,7 +191,7 @@ async function handleOpen(message) {
       logger,
     });
     checkoutDir = prepared.checkoutDir;
-    logger.info("checkout pronto", {
+    logger.info("checkout ready", {
       ticket_id: currentJob.ticket_id,
       branch: currentJob.branch,
       checkout_dir: checkoutDir,
@@ -214,8 +214,8 @@ async function handleOpen(message) {
     });
 
     session = new DurableWorkerSession({
-      // O filho so pode escrever em /data/agent (0700 uid/gid 10001); o
-      // state.json do supervisor continua em /data (root 0600).
+      // The child can only write to /data/agent (0700 uid/gid 10001); the
+      // supervisor's state.json remains in /data (root 0600).
       config: { ...config, dataDir: agentDir },
       job: currentJob,
       checkoutDir,
@@ -242,7 +242,7 @@ async function handleRun() {
     if (!session) {
       send({
         type: "result_error",
-        error: serializeError(new Error("run recebido antes de open")),
+        error: serializeError(new Error("run received before open")),
       });
       return;
     }
@@ -310,7 +310,7 @@ async function handleAbort() {
   try {
     await session?.abort();
   } catch (error) {
-    logger?.warn("falha ao abortar conversa duravel", {
+    logger?.warn("failed to abort durable conversation", {
       error: error?.message ?? String(error),
     });
   }
@@ -356,8 +356,8 @@ async function shutdownOnParentLoss() {
   if (closing) return;
   closing = true;
   abortRequested = true;
-  // Nao deixa tool/submissao pendurada segurar um processo orfao se o
-  // supervisor sumir (SIGKILL): aborta e forca saida apos alguns segundos.
+  // Do not let a pending tool/submission hold an orphan process if the
+  // supervisor disappears (SIGKILL): abort and force exit after a few seconds.
   const forceExit = setTimeout(() => process.exit(1), 3000);
   forceExit.unref?.();
   try {

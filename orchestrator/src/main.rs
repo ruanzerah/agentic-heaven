@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const USAGE: &str = "uso: orchestrator [--db PATH] <comando> [opcoes]\n\
-Comandos: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
+const USAGE: &str = "usage: orchestrator [--db PATH] <command> [options]\n\
+Commands: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
           call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |
           request-review | claim-review | release-review | list-review-tasks |
           enqueue-merge | list-merge-queue | process-merge-queue |\n\
@@ -34,7 +34,7 @@ fn parse_opts(
     while idx < args.len() {
         let arg = &args[idx];
         let Some(raw) = arg.strip_prefix("--") else {
-            return Err(format!("argumento inesperado: {arg}"));
+            return Err(format!("unexpected argument: {arg}"));
         };
         let (name, inline) = match raw.split_once('=') {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
@@ -42,7 +42,7 @@ fn parse_opts(
         };
         if flags.contains(&name.as_str()) {
             if inline.is_some() {
-                return Err(format!("--{name} nao aceita valor"));
+                return Err(format!("--{name} does not accept a value"));
             }
             present.insert(name);
             idx += 1;
@@ -52,7 +52,7 @@ fn parse_opts(
                 value
             } else {
                 if idx + 1 >= args.len() {
-                    return Err(format!("--{name} exige um valor"));
+                    return Err(format!("--{name} requires a value"));
                 }
                 let value = args[idx + 1].clone();
                 idx += 2;
@@ -68,7 +68,7 @@ fn req(opts: &HashMap<String, String>, key: &str) -> Result<String, Orchestrator
     opts.get(key)
         .cloned()
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| usage_err(format!("--{key} e obrigatorio")))
+        .ok_or_else(|| usage_err(format!("--{key} is required")))
 }
 
 fn token_opt(opts: &HashMap<String, String>) -> Result<String, OrchestratorError> {
@@ -76,7 +76,7 @@ fn token_opt(opts: &HashMap<String, String>) -> Result<String, OrchestratorError
         .cloned()
         .or_else(|| std::env::var("ORCHESTRATOR_TOKEN").ok())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| usage_err("token obrigatorio (--token ou ORCHESTRATOR_TOKEN)"))
+        .ok_or_else(|| usage_err("token required (--token or ORCHESTRATOR_TOKEN)"))
 }
 
 fn load_text(opts: &HashMap<String, String>, key: &str, file_key: &str) -> String {
@@ -107,7 +107,7 @@ fn cleanup_value(
         return Ok(value);
     }
     if *idx + 1 >= args.len() {
-        return Err(usage_err(format!("--{name} exige um valor")));
+        return Err(usage_err(format!("--{name} requires a value")));
     }
     let value = args[*idx + 1].clone();
     *idx += 2;
@@ -193,14 +193,14 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
         let arg = &args[idx];
         let raw = arg
             .strip_prefix("--")
-            .ok_or_else(|| usage_err(format!("argumento inesperado em cleanup: {arg}")))?;
+            .ok_or_else(|| usage_err(format!("unexpected argument in cleanup: {arg}")))?;
         let (name, inline) = match raw.split_once('=') {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
             None => (raw.to_string(), None),
         };
         let no_value = |inline: &Option<String>| -> Result<(), OrchestratorError> {
             if inline.is_some() {
-                Err(usage_err(format!("--{name} nao aceita valor")))
+                Err(usage_err(format!("--{name} does not accept a value")))
             } else {
                 Ok(())
             }
@@ -245,23 +245,19 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
                 let value = cleanup_value(args, &mut idx, inline, &name)?;
                 min_age_secs = value
                     .parse()
-                    .map_err(|_| usage_err(format!("--min-age-secs invalido: {value}")))?;
+                    .map_err(|_| usage_err(format!("invalid --min-age-secs: {value}")))?;
             }
             "log-max-age-secs" => {
                 let value = cleanup_value(args, &mut idx, inline, &name)?;
                 log_max_age_secs = value
                     .parse()
-                    .map_err(|_| usage_err(format!("--log-max-age-secs invalido: {value}")))?;
+                    .map_err(|_| usage_err(format!("invalid --log-max-age-secs: {value}")))?;
             }
-            other => {
-                return Err(usage_err(format!(
-                    "opcao desconhecida em cleanup: --{other}"
-                )))
-            }
+            other => return Err(usage_err(format!("unknown option in cleanup: --{other}"))),
         }
     }
     if apply && dry_run {
-        return Err(usage_err("--apply e --dry-run sao exclusivos"));
+        return Err(usage_err("--apply and --dry-run are mutually exclusive"));
     }
     let temp_dir = temp_dir.unwrap_or_else(std::env::temp_dir);
     let cgroup_root = cgroup_root.or_else(|| {
@@ -313,7 +309,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             .unwrap_or(8765);
         let service = OrchestratorService::new(db_path)?;
         mcp::serve_http(Arc::new(service), &host, port).map_err(|e| {
-            OrchestratorError::new("internal_error", format!("servidor HTTP: {e}"), 500)
+            OrchestratorError::new("internal_error", format!("HTTP server: {e}"), 500)
         })?;
         return Ok(Value::Null);
     }
@@ -359,7 +355,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 && flags.contains("no-human-approval-required")
             {
                 return Err(usage_err(
-                    "--human-approval-required e --no-human-approval-required sao exclusivos",
+                    "--human-approval-required and --no-human-approval-required are mutually exclusive",
                 ));
             }
             let token = token_opt(&opts)?;
@@ -386,8 +382,8 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             if let Some(mode) = opts.get("ticket-ready-mode") {
                 args_json["ticket_ready_mode"] = json!(mode);
             }
-            // Aprovacao humana e o padrao; --no-human-approval-required desliga
-            // explicitamente (util em testes locais e projetos de dev).
+            // Human approval is the default; --no-human-approval-required disables
+            // it explicitly (useful in local tests and dev projects).
             args_json["human_approval_required"] =
                 json!(!flags.contains("no-human-approval-required"));
             if let Some(repo) = opts.get("github-repo") {
@@ -406,7 +402,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             } else {
                 serde_json::from_str(&raw).map_err(|e| {
                     usage_err(format!(
-                        "args invalido (use --args-json ou --args-file): {e}"
+                        "invalid args (use --args-json or --args-file): {e}"
                     ))
                 })?
             };
@@ -483,7 +479,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let raw = load_text(&opts, "payload-json", "payload-file");
             let payload: Value = serde_json::from_str(&raw).map_err(|e| {
                 usage_err(format!(
-                    "payload invalido (use --payload-json ou --payload-file): {e}"
+                    "invalid payload (use --payload-json or --payload-file): {e}"
                 ))
             })?;
             service.call_tool(
@@ -534,7 +530,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 .cloned()
                 .unwrap_or_else(|| load_text(&opts, "message", "message-file"));
             if message.is_empty() {
-                return Err(usage_err("--message ou --message-file e obrigatorio"));
+                return Err(usage_err("--message or --message-file is required"));
             }
             service.call_tool(
                 &ctx,
@@ -574,7 +570,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 })
                 .unwrap_or_else(|| "[]".into());
             let comments: Value = serde_json::from_str(&comments_raw)
-                .map_err(|e| usage_err(format!("comments invalido: {e}")))?;
+                .map_err(|e| usage_err(format!("invalid comments: {e}")))?;
             let mut payload = json!({
                 "project_id": project_id,
                 "pr_id": pr_id,
@@ -611,7 +607,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                     if snake == "lease_seconds" {
                         let parsed = value
                             .parse::<u64>()
-                            .map_err(|_| usage_err("--lease-seconds invalido"))?;
+                            .map_err(|_| usage_err("invalid --lease-seconds"))?;
                         payload[snake] = json!(parsed);
                     } else {
                         payload[snake] = json!(value);
@@ -687,7 +683,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             if let Some(limit) = opts.get("limit") {
                 let parsed = limit
                     .parse::<u64>()
-                    .map_err(|_| usage_err("--limit invalido"))?;
+                    .map_err(|_| usage_err("invalid --limit"))?;
                 payload["limit"] = json!(parsed);
             }
             service.call_tool(&ctx, "process_merge_queue", &payload)
@@ -783,7 +779,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                     .map_err(|e| OrchestratorError::new("github_error", e.to_string(), 502))?;
                 let header = github::git_authorization_header(&token);
                 let auth = RemoteAuth::for_url(&url, header).ok_or_else(|| {
-                    OrchestratorError::new("github_error", "url de clone do GitHub invalida", 500)
+                    OrchestratorError::new("github_error", "invalid GitHub clone URL", 500)
                 })?;
                 return match direction.as_str() {
                     "pull" => wm
@@ -797,7 +793,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                             OrchestratorError::new("sync_error", format!("repo push: {e}"), 500)
                         }),
                     other => Err(usage_err(format!(
-                        "--direction invalido: {other} (use pull|push)"
+                        "invalid --direction: {other} (use pull|push)"
                     ))),
                 };
             }
@@ -814,7 +810,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                         OrchestratorError::new("sync_error", format!("repo push: {e}"), 500)
                     }),
                 other => Err(usage_err(format!(
-                    "--direction invalido: {other} (use pull|push)"
+                    "invalid --direction: {other} (use pull|push)"
                 ))),
             }
         }
@@ -856,7 +852,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 .as_array()
                 .and_then(|items| items.iter().find(|p| p["project_id"] == json!(project_id)))
                 .cloned()
-                .ok_or_else(|| usage_err(format!("projeto nao encontrado: {project_id}")))?;
+                .ok_or_else(|| usage_err(format!("project not found: {project_id}")))?;
             let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
             let repo_path = service.effective_repo_path(&project_id, &raw_repo_path);
             let smoke_cmd = project["smoke_test_cmd"].as_str().unwrap_or("").to_string();
@@ -869,7 +865,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let recorded = service.run_smoke_test(&ctx, &project_id, &status, &logs)?;
             Ok(json!({"execution": result, "recorded": recorded}))
         }
-        other => Err(usage_err(format!("comando desconhecido: {other}\n{USAGE}"))),
+        other => Err(usage_err(format!("unknown command: {other}\n{USAGE}"))),
     }
 }
 
@@ -886,7 +882,7 @@ fn main() {
         if raw[idx] == "--db" {
             idx += 1;
             if idx >= raw.len() {
-                eprintln!("--db exige um caminho");
+                eprintln!("--db requires a path");
                 std::process::exit(2);
             }
             db_path = raw[idx].clone();
@@ -898,7 +894,7 @@ fn main() {
         }
     }
     let Some(cmd) = cmd else {
-        eprintln!("comando ausente\n{USAGE}");
+        eprintln!("missing command\n{USAGE}");
         std::process::exit(2);
     };
     let rest = &raw[idx..];

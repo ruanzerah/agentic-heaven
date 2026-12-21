@@ -8,8 +8,8 @@ import {
 const PROTOCOL_VERSION = "2025-03-26";
 const CLIENT_INFO = { name: "infra-exodus-openbot", version: "0.1.0" };
 
-/// Superficie fechada do token owner/OpenBot: aprovacoes, gate manual de
-/// ready, chat como owner, status/artefatos. Nunca implementa/revisa/administra.
+/// Closed surface for the owner/OpenBot token: approvals, manual ready gate,
+/// chat as owner, status/artifacts. Never implements/reviews/administers.
 export const OWNER_MCP_TOOLS = new Set([
   "list_projects",
   "get_tickets",
@@ -45,9 +45,9 @@ function extractErrorPayload(result) {
 
 function asStructuredResult(result) {
   if (result && typeof result === "object") {
-    // O servidor MCP embrulha resultados nao-objeto (ex.: listas) em
-    // structuredContent={result:[...]}; o texto de content preserva o valor
-    // original. Prefira content text e caia para structuredContent.
+    // The MCP server wraps non-object results (e.g. lists) in
+    // structuredContent={result:[...]}; the content text preserves the
+    // original value. Prefer content text and fall back to structuredContent.
     const first = Array.isArray(result.content) ? result.content[0] : undefined;
     if (first && typeof first.text === "string") {
       try {
@@ -63,8 +63,8 @@ function asStructuredResult(result) {
 
 export class McpClient {
   constructor({ url, token, timeoutMs = 10_000, fetchImpl = globalThis.fetch }) {
-    if (!url) throw new Error("McpClient exige url");
-    if (!token) throw new Error("McpClient exige token");
+    if (!url) throw new Error("McpClient requires url");
+    if (!token) throw new Error("McpClient requires token");
     this.url = url;
     this.token = token;
     this.timeoutMs = timeoutMs;
@@ -88,21 +88,21 @@ export class McpClient {
       });
     } catch (error) {
       throw new McpTransportError(
-        `falha de rede no MCP (${payload.method}): ${error?.message ?? error}`,
+        `network failure in MCP (${payload.method}): ${error?.message ?? error}`,
         { cause: error },
       );
     }
     const text = await response.text();
     if (!response.ok) {
       throw new McpTransportError(
-        `MCP respondeu HTTP ${response.status} em ${payload.method}`,
+        `MCP responded HTTP ${response.status} in ${payload.method}`,
         { status: response.status },
       );
     }
     if (!expectResponse && text.trim() === "") return undefined;
     if (text.trim() === "") {
       throw new McpTransportError(
-        `MCP respondeu vazio em ${payload.method}`,
+        `MCP responded with empty body in ${payload.method}`,
         { status: response.status },
       );
     }
@@ -111,7 +111,7 @@ export class McpClient {
       body = JSON.parse(text);
     } catch (error) {
       throw new McpTransportError(
-        `MCP retornou JSON invalido em ${payload.method}`,
+        `MCP returned invalid JSON in ${payload.method}`,
         { cause: error, status: response.status },
       );
     }
@@ -119,7 +119,7 @@ export class McpClient {
       const err = body.error;
       throw new McpRpcError(
         Number(err.code),
-        typeof err.message === "string" ? err.message : "erro JSON-RPC",
+        typeof err.message === "string" ? err.message : "JSON-RPC error",
         { data: err.data },
       );
     }
@@ -130,7 +130,7 @@ export class McpClient {
     const id = this.nextId++;
     const body = await this.#post({ jsonrpc: "2.0", id, method, params });
     if (!body || typeof body !== "object" || !("result" in body)) {
-      throw new McpTransportError(`resposta JSON-RPC sem result em ${method}`);
+      throw new McpTransportError(`JSON-RPC response without result in ${method}`);
     }
     return body.result;
   }
@@ -150,7 +150,7 @@ export class McpClient {
       clientInfo: CLIENT_INFO,
     });
     if (!result || typeof result !== "object") {
-      throw new McpTransportError("initialize do MCP sem resultado");
+      throw new McpTransportError("MCP initialize returned no result");
     }
     this.initialized = true;
     await this.#notify("notifications/initialized", {});
@@ -168,7 +168,7 @@ export class McpClient {
       const message =
         payload && typeof payload.message === "string"
           ? payload.message
-          : `tool ${name} falhou`;
+          : `tool ${name} failed`;
       throw new McpToolError(code, message, { data: payload });
     }
     return asStructuredResult(result);
@@ -177,7 +177,7 @@ export class McpClient {
 
 export class OwnerMcpClient {
   constructor({ client, allowed = OWNER_MCP_TOOLS }) {
-    if (!client) throw new Error("OwnerMcpClient exige client");
+    if (!client) throw new Error("OwnerMcpClient requires client");
     this.client = client;
     this.allowed = allowed;
   }
@@ -188,7 +188,7 @@ export class OwnerMcpClient {
 
   async callTool(name, args = {}) {
     if (!this.allowed.has(name)) {
-      throw new OpenBotError(`tool MCP nao permitida para o OpenBot: ${name}`, {
+      throw new OpenBotError(`MCP tool not allowed for OpenBot: ${name}`, {
         code: "forbidden_tool",
         status: 500,
       });

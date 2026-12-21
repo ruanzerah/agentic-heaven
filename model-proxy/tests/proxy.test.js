@@ -65,7 +65,7 @@ async function startProxy(options = {}) {
     }, stdio: ['ignore','pipe','inherit']});
     const exit = once(child, 'exit');
     const base = await Promise.race([once(child.stdout,'data').then(([s])=>s.toString().trim()),
-      exit.then(()=>{throw Error('proxy terminou antes de escutar')})]);
+      exit.then(()=>{throw Error('proxy exited before listening')})]);
     return {base, dataDir, close: async () => {
       child.kill(); await exit;
       if (ownsDir) fs.rmSync(dataDir,{recursive:true, force:true});
@@ -181,7 +181,7 @@ function parseSse(text) {
     .filter(Boolean);
 }
 
-test('validacao de providers/aliases e segredos nunca expostos', async () => {
+test('provider/alias validation and secrets never exposed', async () => {
   assert.throws(() => validateBaseUrl('http://insecure.example/v1', false));
   assert.throws(() => validateBaseUrl('ftp://example.com/v1', false));
   assert.throws(() => validateBaseUrl('https://user:pass@example.com/v1', false));
@@ -294,7 +294,7 @@ test('validacao de providers/aliases e segredos nunca expostos', async () => {
   }
 });
 
-test('estado de providers/aliases persiste entre reinicios', async () => {
+test('provider/alias state persists across restarts', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-persist-'));
   const config = {
     providers: [
@@ -325,7 +325,7 @@ test('estado de providers/aliases persiste entre reinicios', async () => {
   }
 });
 
-test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em falha', async () => {
+test('catalog sync normalizes metadata and preserves last good catalog on failure', async () => {
   let fail = false;
   const upstream = await startServer((req, res) => {
     if (req.url !== '/v1/models') {
@@ -334,7 +334,7 @@ test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em fal
     }
     if (fail) {
       res.writeHead(503, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'indisponivel' }));
+      res.end(JSON.stringify({ error: 'unavailable' }));
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -424,7 +424,7 @@ test('sync de catalogo normaliza metadados e preserva ultimo catalogo bom em fal
   }
 });
 
-test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', async () => {
+test('chat via alias routes, applies effort, retries/falls back and records usage', async () => {
   const cheap = await startServer((req, res) => sendChatOk(res, 'from cheap'));
   const bad = await startServer((req, res) => {
     res.writeHead(403, { 'content-type': 'application/json' });
@@ -436,7 +436,7 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
     retryHits += 1;
     if (retryHits === 1) {
       res.writeHead(503, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'temporario' }));
+      res.end(JSON.stringify({ error: 'temporary' }));
       return;
     }
     sendChatOk(res, 'after retry');
@@ -507,7 +507,7 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
 
     const missing = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
-      body: { model: 'nao-existe', messages: [{ role: 'user', content: 'x' }] },
+      body: { model: 'does-not-exist', messages: [{ role: 'user', content: 'x' }] },
     });
     assert.equal(missing.status, 404);
 
@@ -533,7 +533,7 @@ test('chat por alias roteia, aplica effort, faz retry/fallback e registra uso', 
   }
 });
 
-test('sync inicial sem agendamento registra chave ausente e responses incompleta preserva texto', async () => {
+test('initial sync without scheduling records missing key and incomplete responses preserves text', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') return res.end('{"data":[{"id":"m"}]}');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -572,7 +572,7 @@ test('sync inicial sem agendamento registra chave ausente e responses incompleta
   }
 });
 
-test('provider responses-only: chat vira responses (non-stream e stream) com tools', async () => {
+test('responses-only provider: chat becomes responses (non-stream and stream) with tools', async () => {
   let toolsOnly = false;
   const upstream = await startServer((req, res, call) => {
     if (req.url === '/v1/models') return res.end('{"data":[]}');
@@ -666,7 +666,7 @@ test('provider responses-only: chat vira responses (non-stream e stream) com too
   }
 });
 
-test('sem budget e sem usage nao inventa custo; modelo direto vazio nao chega ao provider', async () => {
+test('without budget and without usage does not invent cost; empty direct model does not reach provider', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') return res.end('{"data":[]}');
     res.end('{"choices":[{"message":{"content":"ok","role":"assistant"}}]}');
@@ -693,7 +693,7 @@ test('sem budget e sem usage nao inventa custo; modelo direto vazio nao chega ao
   }
 });
 
-test('ultimo target preserva erros HTTP e provider sem chave indica indisponibilidade', async () => {
+test('last target preserves HTTP errors and keyless provider indicates unavailability', async () => {
   const upstream = await startServer((req, res, call) => {
     if (req.url === '/v1/models') return res.end('{"data":[]}');
     res.writeHead(Number(call.json.model), { 'content-type': 'application/json' });
@@ -722,7 +722,7 @@ test('ultimo target preserva erros HTTP e provider sem chave indica indisponibil
   }
 });
 
-test('provider chat-only: cliente /v1/responses recebe resposta convertida', async () => {
+test('chat-only provider: /v1/responses client receives converted response', async () => {
   const upstream = await startServer((req, res, call) => {
     assert.equal(req.url, '/v1/chat/completions');
     assert.equal(call.json.model, 'chat-model');
@@ -805,7 +805,7 @@ test('provider chat-only: cliente /v1/responses recebe resposta convertida', asy
   }
 });
 
-test('budget esgotado bloqueia aliases caros e libera alias de downgrade', async () => {
+test('exhausted budget blocks expensive aliases and allows downgrade alias', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -875,7 +875,7 @@ test('budget esgotado bloqueia aliases caros e libera alias de downgrade', async
   }
 });
 
-test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar o mesmo provider', async () => {
+test('invalid 2xx response from first target falls back without retrying same provider', async () => {
   const badjson = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -883,7 +883,7 @@ test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar 
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end('nao-e-json');
+    res.end('not-json');
   });
   const good = await startServer((req, res) => {
     if (req.url === '/v1/models') {
@@ -925,7 +925,7 @@ test('resposta 2xx invalida do primeiro target cai para o fallback sem retentar 
   }
 });
 
-test('budget ativo exige pricing (provider, target ou catalogo) e bloqueia modelo sem preco', async () => {
+test('active budget requires pricing (provider, target or catalog) and blocks unpriced model', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1011,7 +1011,7 @@ test('budget ativo exige pricing (provider, target ou catalogo) e bloqueia model
   }
 });
 
-test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', async () => {
+test('concurrent queued call revalidates budget and does not send after exhaustion', async () => {
   let releaseGate;
   const gate = new Promise(resolve => { releaseGate = resolve; });
   const upstream = await startServer(async (req, res) => {
@@ -1021,8 +1021,8 @@ test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', a
       return;
     }
     await gate;
-    // Custo real muito acima da estimativa (max_tokens=1 no request):
-    // 1.000.000 tokens de saida * 1 USD/milhao = 1 USD > budget 0.5 USD.
+    // Actual cost far above the estimate (max_tokens=1 in request):
+    // 1,000,000 output tokens * 1 USD/million = 1 USD > 0.5 USD budget.
     sendChatOk(res, 'ok', {
       prompt_tokens: 0,
       completion_tokens: 1000000,
@@ -1080,7 +1080,7 @@ test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', a
     assert.ok(status.json.budget.spent_usd > 0.5);
     assert.equal(status.json.budget.reserved_usd, 0);
 
-    // Alias de downgrade continua liberado mesmo com budget esgotado.
+    // Downgrade alias remains allowed even with exhausted budget.
     const downgraded = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
       body: { ...body, model: 'budget' },
@@ -1093,7 +1093,7 @@ test('chamada concorrente na fila revalida o budget e nao envia apos esgotar', a
   }
 });
 
-test('rate limiter serializa chamadas respeitando o intervalo', async () => {
+test('rate limiter serializes calls respecting the interval', async () => {
   const limiter = createRateLimiter(600, 2);
   const stamps = [];
   const task = (id) =>
@@ -1104,7 +1104,7 @@ test('rate limiter serializa chamadas respeitando o intervalo', async () => {
   assert.equal(stamps.length, 2);
   assert.equal(stamps[0].id, 1);
   assert.equal(stamps[1].id, 2);
-  assert.ok(stamps[1].at - stamps[0].at >= 80, `intervalo curto demais: ${stamps[1].at - stamps[0].at}ms`);
+  assert.ok(stamps[1].at - stamps[0].at >= 80, `interval too short: ${stamps[1].at - stamps[0].at}ms`);
 
   const unlimited = createRateLimiter(0);
   const start = Date.now();
@@ -1112,7 +1112,7 @@ test('rate limiter serializa chamadas respeitando o intervalo', async () => {
   assert.ok(Date.now() - start < 50);
 });
 
-test('pricing parcial e rejeitado na config e ignorado no catalogo', async () => {
+test('partial pricing is rejected in config and ignored in catalog', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1216,7 +1216,7 @@ test('pricing parcial e rejeitado na config e ignorado no catalogo', async () =>
   }
 });
 
-test('desconexao no meio do streaming contabiliza uso conservador e libera reserva', async () => {
+test('disconnect mid-stream accounts conservative usage and releases reservation', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1286,8 +1286,8 @@ test('desconexao no meio do streaming contabiliza uso conservador e libera reser
       }
       await new Promise((r) => setTimeout(r, 20));
     }
-    assert.ok(usage, 'uso nao foi registrado apos desconexao');
-    assert.ok(usage.cost_usd > 0, 'custo conservador nao foi cobrado');
+    assert.ok(usage, 'usage was not recorded after disconnect');
+    assert.ok(usage.cost_usd > 0, 'conservative cost was not charged');
     assert.equal(usage.budget_reserved_usd, 0);
     assert.equal(usage.requests, 1);
   } finally {
@@ -1296,7 +1296,7 @@ test('desconexao no meio do streaming contabiliza uso conservador e libera reser
   }
 });
 
-test('fila do rate limiter e limitada e rejeita excesso com 429 queue_full', async () => {
+test('rate limiter queue is bounded and rejects excess with 429 queue_full', async () => {
   const upstream = await startServer(async (req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1357,7 +1357,7 @@ test('fila do rate limiter e limitada e rejeita excesso com 429 queue_full', asy
   }
 });
 
-test('cliente desconectado e removido da fila e libera espaco', async () => {
+test('disconnected client is removed from queue and frees space', async () => {
   const upstream = await startServer(async (req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1415,7 +1415,7 @@ test('cliente desconectado e removido da fila e libera espaco', async () => {
   }
 });
 
-test('limiter aplica max_concurrent sem RPM e mantem slot durante streaming', async () => {
+test('limiter applies max_concurrent without RPM and holds slot during streaming', async () => {
   const limiter = createRateLimiter(0, 1);
   const first = await limiter.acquire({});
   let secondResolved = false;
@@ -1497,7 +1497,7 @@ test('limiter aplica max_concurrent sem RPM e mantem slot durante streaming', as
 });
 
 for (const stream of [false, true]) {
-  test(`uso parcial preserva estimativa do contador ausente (stream=${stream})`, async () => {
+  test(`partial usage preserves estimate for missing counter (stream=${stream})`, async () => {
     const upstream = await startServer((req, res) => {
       if (req.url === '/v1/models') return res.end('{"data":[]}');
       if (!stream) return sendChatOk(res, 'hi', { prompt_tokens: 10 });
@@ -1528,7 +1528,7 @@ for (const stream of [false, true]) {
   });
 }
 
-test('streaming chat com budget pede include_usage e estima custo se provider omitir usage', async () => {
+test('streaming chat with budget requests include_usage and estimates cost if provider omits usage', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1576,7 +1576,7 @@ test('streaming chat com budget pede include_usage e estima custo se provider om
 
     const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
     assert.equal(usage.json.requests, 1);
-    assert.ok(usage.json.cost_usd > 0, 'custo zero apesar de budget ativo');
+    assert.ok(usage.json.cost_usd > 0, 'zero cost despite active budget');
     assert.equal(usage.json.budget_reserved_usd, 0);
   } finally {
     await proxy.close();
@@ -1584,7 +1584,7 @@ test('streaming chat com budget pede include_usage e estima custo se provider om
   }
 });
 
-test('falha de stream upstream antes dos headers do cliente contabiliza reserva', async () => {
+test('upstream stream failure before client headers accounts reservation', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1622,7 +1622,7 @@ test('falha de stream upstream antes dos headers do cliente contabiliza reserva'
     assert.equal(res.status, 502);
     const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
     assert.equal(usage.json.requests, 1);
-    assert.ok(usage.json.cost_usd > 0, 'falha antes dos headers nao foi cobrada');
+    assert.ok(usage.json.cost_usd > 0, 'failure before headers was not charged');
     assert.equal(usage.json.budget_reserved_usd, 0);
   } finally {
     await proxy.close();
@@ -1630,7 +1630,7 @@ test('falha de stream upstream antes dos headers do cliente contabiliza reserva'
   }
 });
 
-test('falha ambigua de transporte cobra estimativa e nao repete nem faz fallback', async () => {
+test('ambiguous transport failure charges estimate and neither retries nor falls back', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -1686,7 +1686,7 @@ test('falha ambigua de transporte cobra estimativa e nao repete nem faz fallback
     assert.equal(fallback.calls.filter((c) => c.url === '/v1/chat/completions').length, 0);
     const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
     assert.equal(usage.json.requests, 1);
-    assert.ok(usage.json.cost_usd > 0, 'falha ambigua nao foi cobrada');
+    assert.ok(usage.json.cost_usd > 0, 'ambiguous failure was not charged');
     assert.equal(usage.json.budget_reserved_usd, 0);
   } finally {
     await proxy.close();
@@ -1694,7 +1694,7 @@ test('falha ambigua de transporte cobra estimativa e nao repete nem faz fallback
   }
 });
 
-test('falha pre-conexao nao cobra e permite fallback', async () => {
+test('pre-connection failure does not charge and allows fallback', async () => {
   const dead = http.createServer();
   await new Promise((resolve) => dead.listen(0, '127.0.0.1', resolve));
   const deadPort = dead.address().port;
@@ -1740,14 +1740,14 @@ test('falha pre-conexao nao cobra e permite fallback', async () => {
     assert.equal(res.status, 200);
     const usage = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
     assert.equal(usage.json.requests, 1);
-    assert.ok(Math.abs(usage.json.cost_usd - 0.00006) < 1e-8, `custo inesperado: ${usage.json.cost_usd}`);
+    assert.ok(Math.abs(usage.json.cost_usd - 0.00006) < 1e-8, `unexpected cost: ${usage.json.cost_usd}`);
   } finally {
     await proxy.close();
     await upstream.close();
   }
 });
 
-test('parser SSE aceita terminadores CRLF em responses traduzido', async () => {
+test('SSE parser accepts CRLF terminators in translated responses', async () => {
   const upstream = await startServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });

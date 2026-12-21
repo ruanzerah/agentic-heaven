@@ -33,7 +33,7 @@ impl IntoResponse for Error {
             "conflict" | "invalid_state" => 409,
             "rpc" | "transport" => {
                 code = "control_plane_unavailable".into();
-                msg = "control plane indisponivel".into();
+                msg = "control plane unavailable".into();
                 502
             }
             _ => 502,
@@ -250,9 +250,9 @@ async fn main() -> anyhow::Result<()> {
     let bind = var("OPENBOT_BIND", "127.0.0.1");
     anyhow::ensure!(
         !access.is_empty() || matches!(bind.as_str(), "127.0.0.1" | "::1"),
-        "OPENBOT_ACCESS_TOKEN obrigatório fora de loopback"
+        "OPENBOT_ACCESS_TOKEN is required outside loopback"
     );
-    anyhow::ensure!(!access.chars().any(char::is_whitespace), "token invalido");
+    anyhow::ensure!(!access.chars().any(char::is_whitespace), "invalid token");
     let app = Arc::new(App {
         m: tokio::sync::Mutex::new((Mcp::configured("OPENBOT", "OWNER_TOKEN")?, false)),
         access,

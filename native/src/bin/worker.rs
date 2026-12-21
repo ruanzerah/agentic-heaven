@@ -14,7 +14,7 @@ struct Worker {
 }
 fn configure() -> Result<Worker> {
     let project = id(required("PROJECT_ID")?)?;
-    ensure!(project == project.to_ascii_lowercase(), "projeto invalido");
+    ensure!(project == project.to_ascii_lowercase(), "invalid project");
     let worker = id(required("WORKER_ID")?)?;
     let agent = id(required("AGENT_ID")?)?;
     required("ORCHESTRATOR_TOKEN")?;
@@ -70,11 +70,11 @@ impl Worker {
                 &json!({"version":1,"job":null,"pending_claim":p}),
             )?;
         } else {
-            log("retomando claim pendente")
+            log("resuming pending claim")
         }
         ensure!(
             p["project_id"] == m.project && p["key"].is_string(),
-            "claim invalido"
+            "invalid claim"
         );
         let mut args = json!({"lease_seconds":self.lease,"claim_key":p["key"]});
         if p["ticket_id"].is_string() {
@@ -83,7 +83,7 @@ impl Worker {
         let c = match m.call("claim_ticket", args).await {
             Err(e) if e.0 == "no_ready_ticket" => {
                 fs::remove_file(&self.file)?;
-                log("nenhum ticket pronto");
+                log("no ready ticket");
                 return Ok(Value::Null);
             }
             v => v?,
@@ -101,7 +101,7 @@ impl Worker {
                 && !alias.is_empty()
                 && c["lease"].is_object()
                 && c["run"].is_object(),
-            "claim incompleto"
+            "incomplete claim"
         );
         let durable = c["run"]["durable_task_id"]
             .as_str()
@@ -133,14 +133,14 @@ impl Worker {
                 && j["worker_id"] == self.config["workerId"]
                 && j["ticket_id"].is_string()
                 && j["durable_task_id"].is_string(),
-            "job fora de escopo"
+            "out-of-scope job"
         );
         match self.renew(m, j).await {
             Ok(v) => j["lease"] = v,
-            // A recusa de posse da ferramenta distingue-se de HTTP 401/403
-            // e JSON-RPC -32001, que o cliente traduz para unauthorized.
-            Err(e) if e.0 == "forbidden" && e.1 == "lease pertence a outro worker/agente" => {
-                log("lease transferido; descartando somente o job local");
+            // The tool ownership refusal is distinct from HTTP 401/403
+            // and JSON-RPC -32001, which the client translates to unauthorized.
+            Err(e) if e.0 == "forbidden" && e.1 == "lease belongs to another worker/agent" => {
+                log("lease transferred; discarding only the local job");
                 return Ok(false);
             }
             Err(e) if matches!(e.0.as_str(), "lease_expired" | "not_found") => {
@@ -157,7 +157,7 @@ impl Worker {
                 };
                 match text(ticket, "status") {
                     "in_review" | "changes_requested" | "done" | "blocked" => {
-                        release(m, j, "completed", "retomada apos entrega").await?;
+                        release(m, j, "completed", "resumed after delivery").await?;
                         return Ok(false);
                     }
                     "ready" | "in_progress" => {}
@@ -169,12 +169,12 @@ impl Worker {
             };
                 ensure!(
                     c["ticket"]["ticket_id"] == j["ticket_id"],
-                    "ticket divergente"
+                    "ticket mismatch"
                 );
                 j["lease"] = c["lease"].clone();
                 j["run_id"] = c["run"]["run_id"].clone();
                 j["ticket"] = c["ticket"].clone();
-                log("lease re-adquirido");
+                log("lease reacquired");
             }
             Err(e) => return Err(e.into()),
         }
@@ -186,7 +186,7 @@ impl Worker {
         let state = load(&self.file, json!({"version":1,"job":null}))?;
         ensure!(
             state["version"] == 1 && state.get("job").is_some(),
-            "estado invalido"
+            "invalid state"
         );
         let mut j = state["job"].clone();
         let fresh = j.is_null();
@@ -219,12 +219,12 @@ impl Worker {
                     reason = "done";
                     status = "completed"
                 }
-                Err(e) if !e.auth() && !e.transport() => log("PR recusada"),
+                Err(e) if !e.auth() && !e.transport() => log("PR declined"),
                 Err(e) => return Err(e.into()),
             }
         }
         let note = format!(
-            "ticket={}\nbranch={}\nresultado={reason}\npr={pr}\n{}",
+            "ticket={}\nbranch={}\nresult={reason}\npr={pr}\n{}",
             text(&j, "ticket_id"),
             text(&j, "branch"),
             text(r, "answer")
@@ -237,10 +237,10 @@ impl Worker {
         let projects = m.call("list_projects", json!({})).await?;
         let project = projects
             .as_array()
-            .context("projetos")?
+            .context("projects")?
             .iter()
             .find(|v| v["project_id"] == m.project)
-            .context("projeto ausente")?;
+            .context("project missing")?;
         let node = if unsafe { libc::geteuid() } == 0 {
             "/usr/local/bin/node".to_owned()
         } else {
@@ -301,7 +301,7 @@ impl Worker {
                                     v.is_null()
                                         || v.is_u64()
                                         || v.as_str().is_some_and(|s| s.len() < 1024),
-                                    "patch invalido"
+                                    "invalid patch"
                                 );
                                 j[key] = v.clone();
                             }
@@ -330,14 +330,14 @@ impl Worker {
                         let r = &msg["result"];
                         ensure!(
                             matches!(text(r, "status"), "done" | "failed"),
-                            "resultado invalido"
+                            "invalid result"
                         );
                         return Ok(r.clone());
                     }
-                    _ => anyhow::bail!("falha no protocolo do agente"),
+                    _ => anyhow::bail!("agent protocol failure"),
                 }
             }
-            anyhow::bail!("agente encerrado")
+            anyhow::bail!("agent exited")
         };
         let renewals = async {
             // Start the normal heartbeat after checkout; a slow checkout
@@ -352,7 +352,7 @@ impl Worker {
                     )
                     .await
                 {
-                    log("lease perdido");
+                    log("lease lost");
                     return e;
                 }
             }
@@ -379,7 +379,7 @@ fn bound_args(j: &Value, name: &str, raw: &Value) -> Result<Value> {
             json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(raw,"title"),300),"description":clip(text(raw,"description"),20000)})
         }
         "post_chat" => json!({"sender":j["agent_id"],"message":clip(text(raw,"message"),20000)}),
-        _ => anyhow::bail!("tool proibida"),
+        _ => anyhow::bail!("tool not allowed"),
     })
 }
 async fn send(pipe: &mut ChildStdin, v: Value) -> Result<()> {
@@ -404,7 +404,7 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
             break;
         }
         let desc = format!(
-            "{}\n\nResultado do worker:\n{answer}",
+            "{}\n\nWorker result:\n{answer}",
             text(&j["ticket"], "description")
         );
         let args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000)});
@@ -460,7 +460,7 @@ async fn run(w: Worker) -> Result<()> {
                 && agent.uid() == num("WORKER_CHILD_UID", 10001, 1, 65535) as u32
                 && agent.gid() == gid
                 && agent.mode() & 0o777 == 0o700,
-            "layout de dados invalido"
+            "invalid data layout"
         );
     } else {
         fs::create_dir_all(data)?;
@@ -470,7 +470,7 @@ async fn run(w: Worker) -> Result<()> {
     loop {
         match w.cycle(&m).await {
             Err(e) if fatal(&e) || once => return Err(e),
-            Err(_) => log("falha no ciclo; estado preservado"),
+            Err(_) => log("cycle failed; state preserved"),
             Ok(true) if !once => continue,
             Ok(_) if once => return Ok(()),
             _ => {}
@@ -487,7 +487,7 @@ async fn run(w: Worker) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let Ok(w) = configure() else {
-        log("configuracao invalida");
+        log("invalid configuration");
         std::process::exit(2)
     };
     let mut term =
@@ -495,7 +495,7 @@ async fn main() {
     tokio::select! {
         _=term.recv()=>{},
         _=tokio::signal::ctrl_c()=>{},
-        r=run(w)=>if let Err(e)=r{log(&format!("worker falhou: {e}"));std::process::exit(1)}
+        r=run(w)=>if let Err(e)=r{log(&format!("worker failed: {e}"));std::process::exit(1)}
     }
 }
 #[test]

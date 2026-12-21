@@ -18,8 +18,8 @@ async function call(name, args = {}, token = admin) {
 
 function ticket(title) {
   return call("create_ticket", { payload: {
-    type: "feature", title, description: "Teste de isolamento",
-    acceptance_criteria: ["Provar acesso ao display e ao banco privado"],
+    type: "feature", title, description: "Isolation test",
+    acceptance_criteria: ["Prove access to the display and the private database"],
     depends_on: [], status: "ready",
   } });
 }
@@ -38,7 +38,7 @@ if (step === "start") {
     ci_config: { cmd: "grep -qx :91 T-*-attempt-*.txt" },
     validation_config: { required: true, phases },
   });
-  await ticket("Primeiro");
+  await ticket("First");
 } else if (step === "chat" || step === "reply") {
   const url = "http://openbot:8080/api/chat";
   const headers = { authorization: "Bearer ui-test", "content-type": "application/json" };
@@ -79,15 +79,15 @@ if (step === "start") {
   assert.ok(png.content.startsWith("iVBOR"));
   const approval = await call("request_approval", { pr_id });
   assert.equal(approval.head_sha, head_sha);
-  await assert.rejects(call("enqueue_merge", { pr_id }), /aprova|approval/i);
+  await assert.rejects(call("enqueue_merge", { pr_id }), /approval/i);
   await call("decide_approval", { approval_ids: [approval.approval_id], decision: "approve" }, owner);
   await call("enqueue_merge", { pr_id });
   const { actions } = await call("process_merge_queue");
   assert.equal(actions[0].status, "merged", JSON.stringify(actions));
   assert.equal((await call("get_tickets"))[0].status, "done");
   console.log("PHASE_H_ONE_OK", head_sha);
-  await ticket("Segundo");
-  await ticket("Terceiro");
+  await ticket("Second");
+  await ticket("Third");
 } else if (step === "pair") {
   const prs = await call("list_prs", { status: "open" });
   assert.deepEqual(prs.map(p => p.author_agent_id).sort(), ["worker-1", "worker-2"]);
@@ -100,4 +100,4 @@ if (step === "start") {
     assert.ok(diff.includes(`+:9${pr.author_agent_id.at(-1)}`), diff);
   }
   console.log("PHASE_H_TWO_OK");
-} else throw Error("etapa desconhecida");
+} else throw Error("unknown step");

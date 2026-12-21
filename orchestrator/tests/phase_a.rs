@@ -83,7 +83,7 @@ impl Fixture {
             "type": "feature",
             "title": title,
             "description": "desc",
-            "acceptance_criteria": ["funciona"],
+            "acceptance_criteria": ["works"],
             "depends_on": [],
             "status": status
         });
@@ -155,11 +155,11 @@ fn auto_vs_manual_ready_mode() {
     assert_eq!(auto["github_repo"], "");
     assert_eq!(auto["ci_config"]["cmd"], "true");
 
-    // PM em modo auto cria ticket ja ready, com prioridade/dificuldade.
+    // PM in auto mode creates a ticket already ready, with priority/difficulty.
     let ready = f.ticket(
         &pm_auto,
         "auto-proj",
-        "pronto",
+        "ready",
         "ready",
         json!({"priority": "urgent", "difficulty": "hard"}),
     );
@@ -168,7 +168,7 @@ fn auto_vs_manual_ready_mode() {
     assert_eq!(ready["difficulty"], "hard");
     assert_eq!(ready["attempts"], 0);
 
-    // PM em modo auto tambem pode promover backlog -> ready.
+    // PM in auto mode can also promote backlog -> ready.
     let backlog = f.ticket(&pm_auto, "auto-proj", "backlog", "backlog", json!({}));
     let promoted = f
         .service
@@ -180,7 +180,7 @@ fn auto_vs_manual_ready_mode() {
         .unwrap();
     assert_eq!(promoted["status"], "ready");
 
-    // Worker nunca cria ready nem promove backlog, mesmo em modo auto.
+    // Worker never creates ready nor promotes backlog, even in auto mode.
     let err = f
         .service
         .call_tool(
@@ -197,7 +197,7 @@ fn auto_vs_manual_ready_mode() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
 
-    // Modo manual: PM so cria backlog e nao promove; admin promove.
+    // Manual mode: PM only creates backlog and does not promote; admin promotes.
     let err = f
         .service
         .call_tool(
@@ -233,7 +233,7 @@ fn auto_vs_manual_ready_mode() {
         .unwrap();
     assert_eq!(promoted["status"], "ready");
 
-    // update_project altera configuracao (admin only).
+    // update_project changes configuration (admin only).
     let err = f
         .service
         .call_tool(
@@ -281,20 +281,20 @@ fn claim_lease_renew_release_and_expired_reclaim() {
     let t1 = f.ticket(
         &f.admin,
         "proj",
-        "primeiro",
+        "first",
         "ready",
         json!({"priority": "medium"}),
     );
     let t2 = f.ticket(
         &f.admin,
         "proj",
-        "urgente dependente",
+        "urgent dependent",
         "ready",
         json!({"priority": "urgent", "depends_on": [t1["ticket_id"]]}),
     );
 
-    // No maximo um claim ativo por ticket; outro worker recebe no_ready_ticket
-    // porque o dependente ainda nao pode rodar.
+    // At most one active claim per ticket; another worker gets no_ready_ticket
+    // because the dependent ticket cannot run yet.
     let claim1 = f
         .service
         .call_tool(
@@ -320,7 +320,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
         .unwrap_err();
     assert_eq!(err.code, "no_ready_ticket");
 
-    // Outro worker nao renova lease alheio; dono renova.
+    // Another worker cannot renew someone else's lease; the owner renews.
     let err = f
         .service
         .call_tool(
@@ -342,7 +342,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
         renewed["expires_at"].as_str().unwrap() >= claim1["lease"]["expires_at"].as_str().unwrap()
     );
 
-    // Falha devolve ticket para ready e encerra o run como failed.
+    // Failure returns the ticket to ready and ends the run as failed.
     let released = f
         .service
         .call_tool(
@@ -352,7 +352,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
                 "project_id": "proj",
                 "ticket_id": t1["ticket_id"],
                 "final_status": "failed",
-                "note": "teste falhou"
+                "note": "test failed"
             }),
         )
         .unwrap();
@@ -368,7 +368,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
     assert_eq!(runs[0]["status"], "failed");
     assert!(runs[0]["finished_at"].is_string());
 
-    // Novo claim (w2) incrementa attempts/attempt.
+    // New claim (w2) increments attempts/attempt.
     let claim2 = f
         .service
         .call_tool(
@@ -381,7 +381,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
     assert_eq!(claim2["lease"]["attempt"], 2);
     assert_eq!(claim2["run"]["run_id"], "RUN-0002");
 
-    // Claim de ticket com lease ativo e recusado explicitamente.
+    // Claiming a ticket with an active lease is explicitly refused.
     let err = f
         .service
         .call_tool(
@@ -392,7 +392,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
         .unwrap_err();
     assert_eq!(err.code, "lease_active");
 
-    // Simula crash: lease expirado e reivindicado por outro worker; run antigo vira abandoned.
+    // Simulate crash: expired lease is reclaimed by another worker; old run becomes abandoned.
     {
         let conn = f.raw_conn();
         conn.execute(
@@ -424,7 +424,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
     assert_eq!(runs[1]["status"], "abandoned");
     assert_eq!(runs[2]["status"], "running");
 
-    // Release completed mantem ticket em in_progress (PR/merge gate decide o resto).
+    // Release completed keeps the ticket in_progress (PR/merge gate decides the rest).
     let done = f
         .service
         .call_tool(
@@ -445,7 +445,7 @@ fn claim_lease_renew_release_and_expired_reclaim() {
         .unwrap();
     assert_eq!(runs.as_array().unwrap().len(), 1);
 
-    // PM/admin-only e project-scope.
+    // PM/admin-only and project-scope.
     let err = f
         .service
         .call_tool(&pm, "claim_ticket", &json!({"project_id": "proj"}))
@@ -469,12 +469,12 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
     let (reviewer, _) = f.token("proj", "r-1", "agent-rev", "reviewer");
 
-    let t1 = f.ticket(&f.admin, "proj", "um", "ready", json!({}));
-    let t2 = f.ticket(&f.admin, "proj", "dois", "ready", json!({}));
-    let t3 = f.ticket(&f.admin, "proj", "tres", "ready", json!({}));
-    let t4 = f.ticket(&f.admin, "proj", "quatro", "ready", json!({}));
+    let t1 = f.ticket(&f.admin, "proj", "one", "ready", json!({}));
+    let t2 = f.ticket(&f.admin, "proj", "two", "ready", json!({}));
+    let t3 = f.ticket(&f.admin, "proj", "three", "ready", json!({}));
+    let t4 = f.ticket(&f.admin, "proj", "four", "ready", json!({}));
 
-    // Claim T1, abrir PR e passar CI/review.
+    // Claim T1, open PR and pass CI/review.
     let _claimed = f
         .service
         .call_tool(
@@ -492,7 +492,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     );
     let pr1_id = pr1["pr_id"].as_str().unwrap().to_string();
 
-    // Sem head_sha observado ainda nao pode enfileirar aprovacao.
+    // Without an observed head_sha, cannot enqueue approval yet.
     let err = f
         .service
         .call_tool(
@@ -522,7 +522,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         )
         .unwrap();
 
-    // Gate humano ativo: sem aprovacao nao faz merge.
+    // Human gate active: does not merge without approval.
     let err = f.service.merge_pr(&f.admin, "proj", &pr1_id).unwrap_err();
     assert_eq!(err.code, "human_approval_required");
     let ap1 = f
@@ -539,7 +539,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     let err = f.service.merge_pr(&f.admin, "proj", &pr1_id).unwrap_err();
     assert_eq!(err.code, "approval_pending");
 
-    // Fila nao bloqueia: enquanto AP1 espera, T2/T3/T4 seguem sendo trabalhados.
+    // Queue does not block: while AP1 waits, T2/T3/T4 continue to be worked on.
     let claim2 = f
         .service
         .call_tool(
@@ -600,7 +600,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(claim3["ticket"]["status"], "in_progress");
     let _ = &claim2;
 
-    // Pedido duplicado para o mesmo head_sha e conflito.
+    // Duplicate request for the same head_sha is a conflict.
     let err = f
         .service
         .call_tool(
@@ -621,7 +621,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         .unwrap();
     assert_eq!(pending.as_array().unwrap().len(), 2);
 
-    // Aprovacao em lote: worker nao pode; admin aprova os dois de uma vez.
+    // Batch approval: worker cannot; admin approves both at once.
     let err = f
         .service
         .call_tool(
@@ -640,7 +640,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
                 "project_id": "proj",
                 "approval_ids": [ap1_id, ap2_id],
                 "decision": "approve",
-                "note": "lote ok"
+                "note": "batch ok"
             }),
         )
         .unwrap();
@@ -651,7 +651,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         .all(|r| r["ok"] == true && r["status"] == "approved"));
     let merged1 = f.service.merge_pr(&f.admin, "proj", &pr1_id).unwrap();
     assert_eq!(merged1["status"], "merged");
-    // Decidir de novo um pedido ja decidido nao tem efeito.
+    // Deciding again on an already-decided request has no effect.
     let again = f
         .service
         .call_tool(
@@ -663,7 +663,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(again["results"][0]["ok"], false);
     assert_eq!(again["results"][0]["error"], "not_pending");
 
-    // Novo push no PR2 invalida a aprovacao aprovada (por head_sha) e reviews/CI.
+    // New push on PR2 invalidates the approved approval (by head_sha) and reviews/CI.
     let push2b = f
         .service
         .push_observed(&f.admin, "proj", &pr2_id, "sha2b", "diff2b", false)
@@ -681,7 +681,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     let err = f.service.merge_pr(&f.admin, "proj", &pr2_id).unwrap_err();
     assert_eq!(err.code, "ci_pending");
 
-    // Revalidar head novo; pedido antigo continua stale e nao pode ser decidido.
+    // Revalidate new head; old request remains stale and cannot be decided.
     f.service
         .complete_ci(
             &f.admin,
@@ -733,7 +733,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
                 "project_id": "proj",
                 "approval_ids": [ap2_new["approval_id"]],
                 "decision": "reject",
-                "note": "nao agora"
+                "note": "not now"
             }),
         )
         .unwrap();
@@ -741,7 +741,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     let err = f.service.merge_pr(&f.admin, "proj", &pr2_id).unwrap_err();
     assert_eq!(err.code, "approval_rejected");
 
-    // T4 continua pronto para trabalho mesmo com PRs aguardando decisao.
+    // T4 remains ready for work even with PRs awaiting a decision.
     let claim4 = f
         .service
         .call_tool(
@@ -761,8 +761,8 @@ fn validations_artifacts_and_model_decisions() {
     let (validator, _) = f.token("proj", "val-1", "agent-val", "validator");
     let (pm, _) = f.token("proj", "pm-1", "pm-agent", "pm");
 
-    let t1 = f.ticket(&f.admin, "proj", "um", "ready", json!({}));
-    let t2 = f.ticket(&f.admin, "proj", "dois", "ready", json!({}));
+    let t1 = f.ticket(&f.admin, "proj", "one", "ready", json!({}));
+    let t2 = f.ticket(&f.admin, "proj", "two", "ready", json!({}));
     let claimed = f
         .service
         .call_tool(
@@ -784,7 +784,7 @@ fn validations_artifacts_and_model_decisions() {
         .push_observed(&f.admin, "proj", &pr_id, "sha1", "diff1", false)
         .unwrap();
 
-    // Worker nao cria validacao; admin cria.
+    // Worker does not create validation; admin creates it.
     let err = f
         .service
         .call_tool(
@@ -807,7 +807,7 @@ fn validations_artifacts_and_model_decisions() {
     assert_eq!(val["head_sha"], "sha1");
     assert_eq!(val["ticket_id"], t1["ticket_id"]);
 
-    // Worker nao registra validacao/artefato; validator sim, apos claim.
+    // Worker does not record validation/artifact; validator does, after claim.
     let claimed_val = f
         .service
         .call_tool(
@@ -864,7 +864,7 @@ fn validations_artifacts_and_model_decisions() {
     assert_eq!(passed["status"], "pass");
     assert_eq!(passed["summary"], "build+visual ok");
     assert!(passed["finished_at"].is_string());
-    // Fases mantidas quando omitidas no update.
+    // Phases kept when omitted in the update.
     assert_eq!(passed["phases"].as_array().unwrap().len(), 2);
 
     let listed = f
@@ -886,7 +886,7 @@ fn validations_artifacts_and_model_decisions() {
         .unwrap();
     assert_eq!(filtered.as_array().unwrap().len(), 1);
 
-    // Artefatos: valida vinculo e permite filtros.
+    // Artifacts: validates linkage and supports filters.
     let err = f
         .service
         .call_tool(
@@ -919,7 +919,7 @@ fn validations_artifacts_and_model_decisions() {
     let art_id = art["artifact_id"].as_str().unwrap();
     assert_eq!(art_id, "ART-0001");
     assert_eq!(art["metadata"]["std"], 0.42);
-    // Validacao de outro ticket e recusada.
+    // Validation from another ticket is refused.
     let err = f
         .service
         .call_tool(
@@ -953,7 +953,7 @@ fn validations_artifacts_and_model_decisions() {
         .unwrap();
     assert_eq!(none.as_array().unwrap().len(), 0);
 
-    // Decisoes de modelo: admin registra, membros do projeto leem.
+    // Model decisions: admin records, project members read.
     let err = f
         .service
         .call_tool(
@@ -986,8 +986,8 @@ fn validations_artifacts_and_model_decisions() {
             }),
         )
         .unwrap();
-    // O claim_ticket ja registrou a decisao automatica do rule engine
-    // (decision_id 1); as decisoes manuais abaixo continuam a sequencia.
+    // claim_ticket already recorded the rule engine's automatic decision
+    // (decision_id 1); the manual decisions below continue the sequence.
     assert_eq!(decision["decision_id"], 2);
     assert_eq!(decision["model_alias"], "default");
     assert_eq!(decision["details"]["attempt"], 1);
@@ -1023,9 +1023,9 @@ fn validations_artifacts_and_model_decisions() {
     assert_eq!(filtered[0]["rule_applied"], "worker_tier_fast");
     assert_eq!(filtered[1]["rule_applied"], "base:difficulty=normal");
 
-    // Escopo entre projetos continua valendo para as novas tabelas.
-    f.register_project("outro", json!({}));
-    let (other_worker, _) = f.token("outro", "w-9", "agent-9", "worker");
+    // Cross-project scope still applies to the new tables.
+    f.register_project("other", json!({}));
+    let (other_worker, _) = f.token("other", "w-9", "agent-9", "worker");
     let err = f
         .service
         .call_tool(
@@ -1060,7 +1060,7 @@ fn git_in(repo: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {args:?} falhou: {}",
+        "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -1145,7 +1145,7 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
     let subjects = git_in(&repo, &["log", "--merges", "-1", "--pretty=%s"]);
     assert!(
         subjects.contains("feat/t1"),
-        "merge commit inesperado: {subjects}"
+        "unexpected merge commit: {subjects}"
     );
     let tickets = f
         .service
@@ -1157,7 +1157,7 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
         .unwrap();
     assert_eq!(tickets[0]["status"], "done");
 
-    // Falha de branch ausente nao pode marcar PR/ticket como merged/done.
+    // Missing branch failure cannot mark PR/ticket as merged/done.
     f.register_project(
         "failproj",
         json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
@@ -1167,7 +1167,7 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
     let fail_head_before = git_in(&fail_repo, &["rev-parse", "HEAD"]);
     let (worker2, _) = f.token("failproj", "w-1", "agent-w", "worker");
     let (reviewer2, _) = f.token("failproj", "r-1", "agent-rev", "reviewer");
-    let t2 = f.ticket(&f.admin, "failproj", "sem branch", "ready", json!({}));
+    let t2 = f.ticket(&f.admin, "failproj", "no branch", "ready", json!({}));
     f.service
         .call_tool(
             &worker2,
@@ -1251,8 +1251,8 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
     assert_eq!(first["ticket"]["ticket_id"], t1["ticket_id"]);
     assert_eq!(first["run"]["status"], "running");
 
-    // Retry identico (ex.: resposta perdida na rede) devolve o mesmo claim,
-    // sem consumir o segundo ticket nem incrementar attempts.
+    // Identical retry (e.g. lost network response) returns the same claim,
+    // without consuming the second ticket or incrementing attempts.
     let replay = f
         .service
         .call_tool(
@@ -1281,7 +1281,7 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
     assert_eq!(tickets[0]["status"], "ready");
     assert_eq!(tickets[0]["attempts"], 0);
 
-    // Outro worker nao pode reutilizar a mesma chave.
+    // Another worker cannot reuse the same key.
     let err = f
         .service
         .call_tool(
@@ -1292,8 +1292,8 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
         .unwrap_err();
     assert_eq!(err.code, "conflict");
 
-    // Depois de liberar o lease, a chave antiga e descartada e um novo
-    // claim com a mesma chave segue como operacao nova.
+    // After releasing the lease, the old key is discarded and a new
+    // claim with the same key proceeds as a new operation.
     let released = f
         .service
         .call_tool(
@@ -1303,7 +1303,7 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
                 "project_id": "proj",
                 "ticket_id": t1["ticket_id"],
                 "final_status": "failed",
-                "note": "teste"
+                "note": "test"
             }),
         )
         .unwrap();

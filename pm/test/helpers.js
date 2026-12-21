@@ -34,7 +34,7 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
     req.on("data", (chunk) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error("body muito grande"));
+        reject(new Error("body too large"));
         req.destroy();
         return;
       }
@@ -61,9 +61,9 @@ export async function startMockMcp(options = {}) {
       {
         ticket_id: "T-0001",
         type: "feature",
-        title: "Resposta 42",
-        description: "Deve responder 42",
-        acceptance_criteria: ["responde 42"],
+        title: "Response 42",
+        description: "Must respond 42",
+        acceptance_criteria: ["responds 42"],
         depends_on: [],
         target_files: ["server/src/app.cpp"],
         difficulty: "normal",
@@ -84,7 +84,7 @@ export async function startMockMcp(options = {}) {
     if (state.expectedToken && req.headers.authorization !== `Bearer ${state.expectedToken}`) {
       state.unauthorized = true;
       if (state.rpcAuthError) {
-        // Formato real do orchestrator: HTTP 200 + erro JSON-RPC -32001.
+        // Real orchestrator format: HTTP 200 + JSON-RPC error -32001.
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -92,8 +92,8 @@ export async function startMockMcp(options = {}) {
             id: null,
             error: {
               code: -32001,
-              message: "token invalido",
-              data: { code: "unauthorized", message: "token invalido" },
+              message: "invalid token",
+              data: { code: "unauthorized", message: "invalid token" },
             },
           }),
         );
@@ -200,11 +200,11 @@ export async function startMockMcp(options = {}) {
       return;
     }
     if (name === "read_file") {
-      send(toolOk({ path: args.path, content: "int resposta = 42;\n" }));
+      send(toolOk({ path: args.path, content: "int answer = 42;\n" }));
       return;
     }
     if (name === "search_code") {
-      send(toolOk({ matches: [{ path: "server/src/app.cpp", line: 1, text: "resposta" }] }));
+      send(toolOk({ matches: [{ path: "server/src/app.cpp", line: 1, text: "answer" }] }));
       return;
     }
     if (["create_ticket", "update_ticket", "update_ticket_status"].includes(name)) {
@@ -238,7 +238,7 @@ export async function startMockMcp(options = {}) {
       send(toolOk(ticket));
       return;
     }
-    send(toolError("unknown_tool", `ferramenta desconhecida: ${name}`));
+    send(toolError("unknown_tool", `unknown tool: ${name}`));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -279,7 +279,7 @@ export async function startMockModelProxy(options = {}) {
     if (typeof next === "string") next = { content: next };
     if (next.httpStatus && next.httpStatus !== 200) {
       res.writeHead(next.httpStatus, { "content-type": "application/json" });
-      res.end(JSON.stringify(next.body ?? { error: { message: next.error ?? "erro" } }));
+      res.end(JSON.stringify(next.body ?? { error: { message: next.error ?? "error" } }));
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });
@@ -306,7 +306,7 @@ export function ownerMessage(overrides = {}) {
     project_id: overrides.projectId ?? "exodus",
     message_id: overrides.messageId ?? 1,
     sender: overrides.sender ?? "owner",
-    message: overrides.message ?? "Crie um ticket para responder 42",
+    message: overrides.message ?? "Create a ticket to respond 42",
     created_at: "2026-12-19T00:00:00Z",
   };
 }
@@ -317,7 +317,7 @@ export function makeWorkDir() {
 
 export function replyContent(overrides = {}) {
   return JSON.stringify({
-    reply: overrides.reply ?? "Feito.",
+    reply: overrides.reply ?? "Done.",
     actions: overrides.actions ?? [],
   });
 }
@@ -340,7 +340,7 @@ export function spawnPm(env, { timeoutMs = 45_000 } = {}) {
   const exited = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error("timeout aguardando pm"));
+      reject(new Error("timeout waiting for pm"));
     }, timeoutMs);
     child.on("exit", (code, signal) => {
       clearTimeout(timer);

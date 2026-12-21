@@ -1,17 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-// Executar da cópia confiável do operador, sem checkout da contribuição.
+// Run from the operator's trusted copy, without checking out the contribution.
 export function openDraft(repo, branch, title, gh) {
   if (!/^[\w-]+\/[\w-][\w.-]*$/.test(repo) ||
       !/^[\w][\w./-]*$/.test(branch) || branch.includes("..") ||
       branch === "main" || !title?.trim())
-    throw Error("Uso: node e2e/open-draft.mjs dono/repo branch 'Título'");
+    throw Error("Usage: node e2e/open-draft.mjs owner/repo branch 'Title'");
   const base = `repos/${repo}`;
   const existing = gh(`${base}/pulls?state=open&head=${repo.split("/")[0]}:${encodeURIComponent(branch)}`);
   if (existing.length) return existing[0].html_url;
   const template = gh(`${base}/contents/.github/pull_request_template.md?ref=main`);
-  if (template.encoding !== "base64" || !template.content) throw Error("Template ausente na main");
+  if (template.encoding !== "base64" || !template.content) throw Error("Template missing on main");
   const body = Buffer.from(template.content, "base64").toString("utf8");
   return gh(`${base}/pulls`, { base: "main", head: branch, title, body, draft: true }).html_url;
 }

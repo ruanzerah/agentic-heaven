@@ -12,9 +12,9 @@ const pr = {
 };
 const files = [{ filename: "worker/package.json", status: "modified", additions: 1, deletions: 1,
   patch: "@@ -9 +9 @@\n-old\n+new" }];
-const verdict = { event: "APPROVE", body: "A mudança afeta apenas a versão do pacote e preserva o runtime.", comments: [] };
+const verdict = { event: "APPROVE", body: "The change only updates the package version and preserves the runtime.", comments: [] };
 
-test("requer proteção e os dez checks de Actions", () => {
+test("requires protection and the ten Actions checks", () => {
   const { rules } = JSON.parse(readFileSync(new URL("../.github/main.ruleset.json", import.meta.url)));
   assert.equal(protectedMain(rules), true);
   rules.find(r => r.type === "required_status_checks").parameters.required_status_checks.pop();
@@ -24,14 +24,14 @@ test("requer proteção e os dez checks de Actions", () => {
   assert.equal(protectedMain(original.rules), false);
 });
 
-test("exige autor real, repositório, branch, base e PR pronta", () => {
+test("requires real author, repository, branch, base and ready PR", () => {
   assert.ok(eligible(pr));
   for (const change of [{ draft: true }, { state: "closed" }, { user: { ...pr.user, id: 9 } },
     { head: { ...pr.head, repo: { id: 9 } } }, { base: { ...pr.base, ref: "dev" } }])
     assert.equal(eligible({ ...pr, ...change }), false);
 });
 
-test("exige push do Dependabot e decisão agregada sem bloqueios", () => {
+test("requires a Dependabot push and an aggregate decision without blockers", () => {
   const run = { event: "pull_request", conclusion: "success", head_repository: { id: 1506064801 },
     triggering_actor: { id: 49699333, login: "dependabot[bot]" } };
   assert.equal(trustedPush(run), true);
@@ -50,7 +50,7 @@ test("exige push do Dependabot e decisão agregada sem bloqueios", () => {
   ] }), "ok");
 });
 
-test("aceita commits do Dependabot assinados pelo GitHub e recusa committer estranho", () => {
+test("accepts Dependabot commits signed by GitHub and rejects unknown committers", () => {
   const commit = { sha: head, author: { id: 49699333, login: "dependabot[bot]" },
     committer: { id: 19864447, login: "web-flow" },
     commit: { verification: { verified: true, reason: "valid" } } };
@@ -65,7 +65,7 @@ test("aceita commits do Dependabot assinados pelo GitHub e recusa committer estr
   assert.equal(trustedCommits([commit], 2, head), false);
 });
 
-test("não repete revisão já publicada para o mesmo SHA", () => {
+test("does not repeat a published review for the same SHA", () => {
   const approved = { id: 1, commit_id: head, state: "APPROVED", user: { login: "app-exodus-bot[bot]" } };
   const commented = { id: 2, commit_id: head, state: "COMMENTED", user: { login: "app-exodus-bot[bot]" } };
   assert.equal(botReview({ reviews: [approved] }, head).id, 1);
@@ -76,20 +76,20 @@ test("não repete revisão já publicada para o mesmo SHA", () => {
   assert.equal(botReview({ reviews: [{ ...approved, user: { login: "ruanzerah" } }] }, head), undefined);
 });
 
-test("merge já concluído só é aceito para o head revisado", () => {
+test("a completed merge is only accepted for the reviewed head", () => {
   assert.equal(alreadyMerged({ merged: true, head: { sha: head } }, head), true);
   assert.equal(alreadyMerged({ merged: true, head: { sha: "b".repeat(40) } }, head), false);
   assert.equal(alreadyMerged({ merged: false, head: { sha: head } }, head), false);
 });
 
-test("digest acompanha exatamente o diff revisado", () => {
+test("digest tracks the reviewed diff exactly", () => {
   const copy = structuredClone(files);
   assert.equal(digest(files), digest(copy));
   copy[0].patch = "@@ -9 +9 @@\n-old\n+other";
   assert.notEqual(digest(files), digest(copy));
 });
 
-test("recusa inventário parcial, patches truncados e mudanças fora do escopo", () => {
+test("rejects partial inventories, truncated patches and out-of-scope changes", () => {
   checkFiles(pr, files);
   assert.throws(() => checkFiles(pr, []));
   for (const change of [{ patch: null }, { additions: 3 }, { filename: ".github/workflows/dependency-review.yml" },
@@ -101,14 +101,14 @@ test("recusa inventário parcial, patches truncados e mudanças fora do escopo",
   }]));
 });
 
-test("parecer fica preso ao commit e à linha; não aceita instruções ao bot", () => {
+test("review is pinned to the commit and line; instructions to the bot are not accepted", () => {
   const parse = data => parseReview(JSON.stringify(data), head, files);
   const parsed = parse(verdict);
   assert.equal(parsed.commit_id, head);
   assert.deepEqual(parsed.comments, []);
   const stored = { event: parsed.event, body: parsed.body, comments: parsed.comments };
   assert.equal(parseReview(JSON.stringify(stored), head, files).commit_id, head);
-  const comment = { path: files[0].filename, line: 9, side: "RIGHT", body: "Mudança incompatível: restaure a versão e teste a instalação." };
+  const comment = { path: files[0].filename, line: 9, side: "RIGHT", body: "Incompatible change: restore the version and test the installation." };
   const reject = { ...verdict, event: "REQUEST_CHANGES", comments: [comment] };
   assert.equal(parse(reject).comments.length, 1);
   for (const change of [{ event: "MERGE" }, { body: "@dependabot merge" }, { commit_id: "other" },
@@ -116,7 +116,7 @@ test("parecer fica preso ao commit e à linha; não aceita instruções ao bot",
     assert.throws(() => parse({ ...verdict, ...change }));
 });
 
-test("somente HTTPS, sem redirecionar credenciais nem incluir token GitHub no prompt", async () => {
+test("HTTPS only, without redirecting credentials or including the GitHub token in the prompt", async () => {
   const config = { REVIEW_BASE_URL: "https://example.org/v1/", REVIEW_API_KEY: "private", REVIEW_MODEL: "test", GH_TOKEN: "hidden-token" };
   const mock = async (url, init) => {
     assert.equal(String(url), "https://example.org/v1/chat/completions");

@@ -72,7 +72,7 @@ impl Fixture {
             "type": "feature",
             "title": title,
             "description": "desc",
-            "acceptance_criteria": ["funciona"],
+            "acceptance_criteria": ["works"],
             "depends_on": [],
             "status": "backlog"
         });
@@ -125,7 +125,7 @@ fn git_in(repo: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {:?} falhou: {}",
+        "git {:?} failed: {}",
         args,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -154,9 +154,9 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
     let reviewer = f.token("proj", "r-1", "agent-rev", "reviewer");
     let owner = f.token("proj", "owner-1", "owner", "owner");
 
-    let dep = f.ticket(&pm, "proj", "dependencia", json!({}));
+    let dep = f.ticket(&pm, "proj", "dependency", json!({}));
     let dep_id = dep["ticket_id"].as_str().unwrap().to_string();
-    let ticket = f.ticket(&pm, "proj", "titulo antigo", json!({"priority": "low"}));
+    let ticket = f.ticket(&pm, "proj", "old title", json!({"priority": "low"}));
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
 
     let updated = f
@@ -168,8 +168,8 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
                 "project_id": "proj",
                 "ticket_id": ticket_id,
                 "changes": {
-                    "title": "titulo novo",
-                    "description": "descricao revisada",
+                    "title": "new title",
+                    "description": "revised description",
                     "acceptance_criteria": ["a", "b"],
                     "priority": "high",
                     "difficulty": "hard",
@@ -180,8 +180,8 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             }),
         )
         .unwrap();
-    assert_eq!(updated["title"], "titulo novo");
-    assert_eq!(updated["description"], "descricao revisada");
+    assert_eq!(updated["title"], "new title");
+    assert_eq!(updated["description"], "revised description");
     assert_eq!(updated["acceptance_criteria"], json!(["a", "b"]));
     assert_eq!(updated["priority"], "high");
     assert_eq!(updated["difficulty"], "hard");
@@ -189,8 +189,8 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
     assert_eq!(updated["contracts"], json!({"api": "v1"}));
     assert_eq!(updated["depends_on"], json!([dep_id]));
 
-    // changes vazio, campo desconhecido, auto-dependencia e dependencia
-    // inexistente sao rejeitados.
+    // empty changes, unknown field, self-dependency and nonexistent
+    // dependency are rejected.
     let err = f
         .service
         .call_tool(
@@ -237,7 +237,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         .unwrap_err();
     assert_eq!(err.code, "validation_error");
 
-    // Somente admin/PM editam; owner/worker/reviewer nao.
+    // Only admin/PM can edit; owner/worker/reviewer cannot.
     for ctx in [&worker, &reviewer, &owner] {
         let err = f
             .service
@@ -253,7 +253,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         assert_eq!(err.code, "forbidden");
     }
 
-    // PM pode selecionar modelo do proprio papel e registrar decisao.
+    // PM can select a model for its own role and log a decision.
     let decision = f
         .service
         .call_tool(
@@ -272,13 +272,13 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             "log_private_note",
             &json!({
                 "project_id": "proj", "agent_id": "pm-exodus",
-                "turn_phase": "plan", "note": "rascunho"
+                "turn_phase": "plan", "note": "draft"
             }),
         )
         .unwrap();
     assert_eq!(private_note["agent_id"], "pm-exodus");
 
-    // Superficie do PM fechada: nao implementa, nao revisa, nao aprova.
+    // PM surface is closed: does not implement, review, or approve.
     for name in [
         "open_pr",
         "review_pr",
@@ -301,20 +301,17 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
                 &json!({"project_id": "proj", "pr_id": "PR-0001"}),
             )
             .unwrap_err();
-        assert_eq!(err.code, "forbidden", "PM deveria ser bloqueado em {name}");
+        assert_eq!(err.code, "forbidden", "PM should be blocked on {name}");
     }
     for name in ["create_ticket", "update_ticket", "select_model"] {
         let err = f
             .service
             .call_tool(&owner, name, &json!({"project_id": "proj"}))
             .unwrap_err();
-        assert_eq!(
-            err.code, "forbidden",
-            "owner deveria ser bloqueado em {name}"
-        );
+        assert_eq!(err.code, "forbidden", "owner should be blocked on {name}");
     }
 
-    // Ticket em andamento nao pode ser editado pelo PM.
+    // An in-progress ticket cannot be edited by the PM.
     let promoted = f
         .service
         .call_tool(
@@ -338,7 +335,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             "update_ticket",
             &json!({
                 "project_id": "proj", "ticket_id": dep_id,
-                "changes": {"title": "durante execucao"}
+                "changes": {"title": "during execution"}
             }),
         )
         .unwrap_err();
@@ -356,8 +353,8 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
     assert!(TOOL_NAMES.contains(&"update_ticket"));
     assert!(TOOL_NAMES.contains(&"read_artifact"));
 
-    // request_id deterministico torna mutacoes do PM idempotentes (retry apos
-    // resposta perdida devolve o mesmo resultado sem duplicar).
+    // deterministic request_id makes PM mutations idempotent (retry after a
+    // lost response returns the same result without duplicating).
     let req = "pm:turn-1:create-0";
     let first = f
         .service
@@ -390,8 +387,8 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         )
         .unwrap();
     assert_eq!(first, again);
-    // Mesmo request_id nao pode ser reutilizado em outra tool (evita devolver
-    // a resposta errada silenciosamente).
+    // The same request_id cannot be reused on another tool (avoids silently
+    // returning the wrong response).
     let reused = f
         .service
         .call_tool(
@@ -401,13 +398,13 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
                 "project_id": "proj",
                 "ticket_id": first["ticket_id"],
                 "request_id": req,
-                "changes": {"title": "outro"}
+                "changes": {"title": "other"}
             }),
         )
         .unwrap_err();
     assert_eq!(reused.code, "conflict");
-    // Mesmo request_id na mesma tool com argumentos diferentes tambem conflita
-    // (o registro idempotente e vinculado aos argumentos da chamada).
+    // The same request_id on the same tool with different arguments also conflicts
+    // (the idempotent record is bound to the call arguments).
     let req_diff_args = "pm:turn-1:create-diff";
     f.service
         .call_tool(
@@ -417,7 +414,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
                 "project_id": "proj",
                 "request_id": req_diff_args,
                 "payload": {
-                    "type": "feature", "title": "primeiro", "description": "d",
+                    "type": "feature", "title": "first", "description": "d",
                     "acceptance_criteria": ["ok"], "depends_on": []
                 }
             }),
@@ -432,7 +429,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
                 "project_id": "proj",
                 "request_id": req_diff_args,
                 "payload": {
-                    "type": "feature", "title": "segundo", "description": "d",
+                    "type": "feature", "title": "second", "description": "d",
                     "acceptance_criteria": ["ok"], "depends_on": []
                 }
             }),
@@ -458,7 +455,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             &pm,
             "post_chat",
             &json!({
-                "project_id": "proj", "sender": "pm", "message": "oi",
+                "project_id": "proj", "sender": "pm", "message": "hi",
                 "request_id": chat_req
             }),
         )
@@ -469,7 +466,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             &pm,
             "post_chat",
             &json!({
-                "project_id": "proj", "sender": "pm", "message": "oi",
+                "project_id": "proj", "sender": "pm", "message": "hi",
                 "request_id": chat_req
             }),
         )
@@ -483,7 +480,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         chat.as_array()
             .unwrap()
             .iter()
-            .filter(|m| m["sender"] == "pm" && m["message"] == "oi")
+            .filter(|m| m["sender"] == "pm" && m["message"] == "hi")
             .count(),
         1
     );
@@ -496,16 +493,16 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         "proj",
         json!({"ticket_ready_mode": "manual", "human_approval_required": true}),
     );
-    f.register_project("outro", json!({"ticket_ready_mode": "manual"}));
+    f.register_project("other", json!({"ticket_ready_mode": "manual"}));
     let repo = f.tmp.join("proj");
     init_git_project(&repo);
     let worker = f.token("proj", "w-1", "agent-w", "worker");
     let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
     let owner = f.token("proj", "owner-1", "owner", "owner");
-    let owner_other = f.token("outro", "owner-2", "owner", "owner");
+    let owner_other = f.token("other", "owner-2", "owner", "owner");
 
-    // Owner (OpenBot) cumpre o gate manual backlog -> ready, mas nao faz
-    // outras transicoes.
+    // Owner (OpenBot) fulfills the manual backlog -> ready gate, but does not
+    // perform other transitions.
     let backlog = f.ticket(&f.admin, "proj", "manual", json!({}));
     let backlog_id = backlog["ticket_id"].as_str().unwrap().to_string();
     let promoted = f
@@ -527,7 +524,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
 
-    // Cria PR aprovada tecnicamente e pede aprovacao humana.
+    // Creates a technically approved PR and requests human approval.
     let ticket = f.ticket(&f.admin, "proj", "pr", json!({"status": "ready"}));
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     f.service
@@ -577,7 +574,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
             "decide_approval",
             &json!({
                 "project_id": "proj", "approval_ids": [ap_id],
-                "decision": "approve", "note": "ok pelo OpenBot"
+                "decision": "approve", "note": "ok by OpenBot"
             }),
         )
         .unwrap();
@@ -595,13 +592,13 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .unwrap_err();
     assert_eq!(err.code, "cross_project");
 
-    // Chat: owner so publica como owner; agentes nao podem forjar owner.
+    // Chat: owner can only post as owner; agents cannot forge owner.
     let msg = f
         .service
         .call_tool(
             &owner,
             "post_chat",
-            &json!({"project_id": "proj", "sender": "owner", "message": "oi PM"}),
+            &json!({"project_id": "proj", "sender": "owner", "message": "hi PM"}),
         )
         .unwrap();
     assert_eq!(msg["sender"], "owner");
@@ -610,7 +607,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .call_tool(
             &owner,
             "post_chat",
-            &json!({"project_id": "proj", "sender": "pm", "message": "forjado"}),
+            &json!({"project_id": "proj", "sender": "pm", "message": "forged"}),
         )
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
@@ -619,7 +616,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .call_tool(
             &pm,
             "post_chat",
-            &json!({"project_id": "proj", "sender": "owner", "message": "forjado"}),
+            &json!({"project_id": "proj", "sender": "owner", "message": "forged"}),
         )
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
@@ -628,7 +625,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .call_tool(
             &worker,
             "post_chat",
-            &json!({"project_id": "proj", "sender": "owner", "message": "forjado"}),
+            &json!({"project_id": "proj", "sender": "owner", "message": "forged"}),
         )
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
@@ -637,7 +634,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .call_tool(
             &pm,
             "post_chat",
-            &json!({"project_id": "proj", "sender": "worker-1", "message": "forjado"}),
+            &json!({"project_id": "proj", "sender": "worker-1", "message": "forged"}),
         )
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
@@ -646,7 +643,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .call_tool(
             &pm,
             "post_chat",
-            &json!({"project_id": "proj", "sender": "pm", "message": "ola"}),
+            &json!({"project_id": "proj", "sender": "pm", "message": "hello"}),
         )
         .unwrap();
     assert_eq!(pm_msg["sender"], "pm");
@@ -660,7 +657,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
         .unwrap();
     assert_eq!(admin_owner["sender"], "owner");
 
-    // Role owner nao acessa tools de implementacao/revisao.
+    // owner role cannot access implementation/review tools.
     for name in [
         "create_ticket",
         "claim_ticket",
@@ -672,10 +669,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
             .service
             .call_tool(&owner, name, &json!({"project_id": "proj"}))
             .unwrap_err();
-        assert_eq!(
-            err.code, "forbidden",
-            "owner deveria ser bloqueado em {name}"
-        );
+        assert_eq!(err.code, "forbidden", "owner should be blocked on {name}");
     }
 }
 
@@ -754,7 +748,7 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
     assert_eq!(decoded, png_bytes);
     assert_eq!(binary["mime"], "image/png");
 
-    // Worker nao le artefatos; projeto errado nao atravessa escopo.
+    // Worker cannot read artifacts; wrong project does not cross scope.
     let err = f
         .service
         .call_tool(
@@ -764,8 +758,8 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
         )
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
-    f.register_project("outro", json!({}));
-    let pm_other = f.token("outro", "pm-2", "pm-2", "pm");
+    f.register_project("other", json!({}));
+    let pm_other = f.token("other", "pm-2", "pm-2", "pm");
     let err = f
         .service
         .call_tool(
@@ -785,10 +779,10 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
         .unwrap_err();
     assert_eq!(err.code, "not_found");
 
-    // Arquivo fora da raiz configurada e symlink apontando para fora sao
-    // rejeitados mesmo registrados como artefato.
+    // File outside the configured root and symlink pointing outside are
+    // rejected even when registered as an artifact.
     let outside = f.tmp.join("outside.txt");
-    fs::write(&outside, "segredo").unwrap();
+    fs::write(&outside, "secret").unwrap();
     let escape_artifact = f
         .service
         .call_tool(
@@ -832,7 +826,7 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
         .unwrap_err();
     assert_eq!(err.code, "validation_error");
 
-    // Sem raiz configurada, falha fechado.
+    // Without a configured root, fails closed.
     let _unset = EnvGuard::set("ORCHESTRATOR_ARTIFACTS_ROOT", None);
     let err = f
         .service

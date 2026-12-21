@@ -22,10 +22,10 @@ async function main() {
   try {
     await ownerClient.initialize();
   } catch (error) {
-    // O OpenBot e apenas UI/cliente: se o control plane estiver fora no boot,
-    // continua servindo /health e a UI e reconecta (lazy initialize) na
-    // proxima chamada.
-    logger.warn("control plane indisponivel no boot do OpenBot", {
+    // OpenBot is only UI/client: if the control plane is down at boot, it
+    // keeps serving /health and the UI reconnects (lazy initialize) on the
+    // next call.
+    logger.warn("control plane unavailable at OpenBot boot", {
       code: error?.code,
       error: String(error?.message ?? error).slice(0, 300),
     });
@@ -44,13 +44,13 @@ async function main() {
     server.once("error", reject);
     server.listen(config.port, config.bind, resolve);
   });
-  logger.info("OpenBot ouvindo", { bind: config.bind, port: config.port });
+  logger.info("OpenBot listening", { bind: config.bind, port: config.port });
   let closing = false;
   const shutdown = () => {
     if (closing) return;
     closing = true;
     server.close(() => {
-      logger.info("OpenBot encerrado");
+      logger.info("OpenBot stopped");
       process.exit(0);
     });
     setTimeout(() => process.exit(0), 3000).unref();
@@ -68,7 +68,7 @@ if (isEntry) {
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "openbot falhou",
+        msg: "openbot failed",
         error: error instanceof OpenBotError ? error.message : String(error?.message ?? error),
         code: error?.code,
       })}\n`,

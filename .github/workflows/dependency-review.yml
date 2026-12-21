@@ -1,4 +1,4 @@
-name: Revisão de dependências
+name: Dependency review
 on:
   schedule:
     - cron: "23 */3 * * *"
@@ -22,22 +22,22 @@ jobs:
     outputs:
       ready: ${{ steps.prepare.outputs.ready }}
     steps:
-      - name: Verificar configuração privada
+      - name: Check private configuration
         id: config
         env:
           ENABLED: ${{ secrets.REVIEW_BASE_URL != '' && secrets.REVIEW_API_KEY != '' && secrets.REVIEW_MODEL != '' }}
         run: |
           echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
           if [ "$ENABLED" != true ]; then
-            echo "::notice::Revisão inativa até configurar os secrets do modelo no environment dependency-review."
+            echo "::notice::Review disabled until the model secrets are configured in the dependency-review environment."
           fi
-      - name: Obter somente o código confiável da main
+      - name: Fetch only trusted code from main
         if: steps.config.outputs.enabled == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Analisar uma PR elegível sem credencial de escrita
+      - name: Analyze one eligible PR without a write credential
         if: steps.config.outputs.enabled == 'true'
         id: prepare
         env:
@@ -47,7 +47,7 @@ jobs:
           REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
           REVIEW_MODEL: ${{ secrets.REVIEW_MODEL }}
         run: node e2e/dependency-review.mjs prepare
-      - name: Guardar o parecer para o publicador
+      - name: Store the review for the publisher
         if: steps.prepare.outputs.ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -63,17 +63,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Obter somente o código confiável da main
+      - name: Fetch only trusted code from main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Baixar o parecer preparado
+      - name: Download the prepared review
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dependency-review-${{ github.run_id }}
           path: ${{ runner.temp }}
-      - name: Autorizar publicação no repositório atual
+      - name: Authorize publication in the current repository
         id: app
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
@@ -81,7 +81,7 @@ jobs:
           private-key: ${{ secrets.REVIEW_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Revalidar e publicar parecer pelo App
+      - name: Revalidate and publish the review through the App
         env:
           GITHUB_TOKEN: ${{ github.token }}
           APP_TOKEN: ${{ steps.app.outputs.token }}

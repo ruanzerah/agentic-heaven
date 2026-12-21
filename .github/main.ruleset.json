@@ -1,5 +1,5 @@
 {
-  "name": "main: PR, aprovação independente e CI",
+  "name": "main: PR, independent approval and CI",
   "target": "branch",
   "enforcement": "active",
   "bypass_actors": [],

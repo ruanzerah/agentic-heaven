@@ -1,123 +1,125 @@
-# CI de uma fase
+# CI for a phase
 
-1. Abra a PR como rascunho. Rode as suítes locais durante a implementação.
-   O workflow de PR considera apenas a base `main`. Em rascunho os nove
-   jobs ficam pulados, sem alocar runners. PRs encadeadas devem aguardar
-   em rascunho até a fase anterior ser integrada e a base mudar para `main`.
-2. Depois dos testes locais e da revisão independente, marque a PR como
-   pronta para revisão. Isso dispara a suíte completa. Cada novo push
-   nessa PR pronta cancela a execução anterior e testa o novo commit.
-   Voltar a rascunho cancela a execução em curso. Para testar uma nova
-   base sem novo commit, volte a rascunho e marque a PR como pronta.
-3. Antes do merge, em uma cópia confiável e com `gh` autenticado para
-   leitura de PRs e Actions, execute `node e2e/verify-pr-ci.mjs NUMERO`.
-   Exija saída zero e use o SHA impresso como condição do merge
-   (`--match-head-commit` no GitHub CLI). Confira também a revisão
-   independente no mesmo commit. Interrompa em caso de falha, falta de
-   franquia ou mudança da base. Uma execução pulada não aprova a entrega.
-4. Após o merge, a suíte roda em `main`. Esses pushes não cancelam
-   outros testes. Atualize a base da próxima PR antes de excluir a branch
-   anterior e confirme que a nova base foi incorporada.
+1. Open the PR as a draft. Run the local suites during implementation.
+   The PR workflow considers only the `main` base. In draft the nine
+   jobs are skipped, without allocating runners. Chained PRs must wait
+   in draft until the previous phase is integrated and the base changes to `main`.
+2. After local tests and independent review, mark the PR as
+   ready for review. This triggers the full suite. Each new push
+   on this ready PR cancels the previous run and tests the new commit.
+   Returning to draft cancels the run in progress. To test a new
+   base without a new commit, return to draft and mark the PR as ready.
+3. Before merging, in a trusted copy with `gh` authenticated for
+   reading PRs and Actions, run `node e2e/verify-pr-ci.mjs NUMBER`.
+   Require zero exit status and use the printed SHA as the merge condition
+   (`--match-head-commit` in the GitHub CLI). Also check the independent
+   review on the same commit. Stop on failure, lack of
+   entitlement or base change. A skipped run does not approve the delivery.
+4. After the merge, the suite runs on `main`. These pushes do not cancel
+   other tests. Update the base of the next PR before deleting the
+   previous branch and confirm that the new base was incorporated.
 
-O verificador consulta os nove jobs e compara o SHA do checkout de teste
-com o merge atual do GitHub. Ele não faz merge nem concede permissões.
-É uma verificação do operador; outros clientes e a interface do GitHub
-dependem das regras de proteção configuradas no servidor.
+The verifier queries the nine jobs and compares the test checkout SHA
+with the current GitHub merge. It does not merge or grant permissions.
+It is an operator check; other clients and the GitHub interface
+depend on the protection rules configured on the server.
 
 ## GitHub Actions
 
-O destino usa exclusivamente `ubuntu-24.04` hospedado pelo GitHub. Os nove
-jobs de `infra-ci` e o check `security` rodam em PRs prontas para `main` e
-nos pushes à `main`. A auditoria de segurança também roda semanalmente.
-Nenhum runner local, registro na API ou token de administração é necessário.
-O verificador local confere os nove jobs funcionais; confira também `security`
-e a aprovação independente nas regras de `main`.
+The target uses exclusively GitHub-hosted `ubuntu-24.04`. The nine
+jobs of `infra-ci` and the `security` check run on ready PRs to `main` and
+on pushes to `main`. The security audit also runs weekly.
+No local runner, API registration or administration token is required.
+The local verifier checks the nine functional jobs; also check `security`
+and the independent approval in the `main` rules.
 
-Para abrir um rascunho a partir de uma branch publicada, use
-`node e2e/open-draft.mjs ruanzerah/agentic-heaven feat/exemplo "Título"`.
-Preencha o template antes de liberar a revisão. Veja [publicação](publicacao.md).
+To open a draft from a published branch, use
+`node e2e/open-draft.mjs ruanzerah/agentic-heaven feat/example "Title"`.
+Fill in the template before releasing the review. See [publication](publication.md).
 
-## Parecer técnico
+## Technical review
 
-O operador solicita a revisão independente do diff entre a base e a ponta
-da PR. O GitHub Actions executa os checks; a revisão por agente é iniciada
-separadamente. Registre os dois SHAs e indique quais testes foram executados,
-com links para a execução correspondente. Separe evidências históricas de
-resultados obtidos na versão revisada.
+The operator requests the independent review of the diff between the base and head
+of the PR. GitHub Actions runs the checks; the agent review is started
+separately. Record both SHAs and indicate which tests were run,
+with links to the corresponding run. Separate historical evidence from
+results obtained on the reviewed version.
 
-Para cada problema, comente na linha alterada ou inclua um link permanente
-para `arquivo:linha` no SHA revisado. Descreva:
+For each problem, comment on the changed line or include a permalink
+to `file:line` at the reviewed SHA. Describe:
 
-- a entrada ou sequência de eventos que dispara o problema;
-- o comportamento observado no código, o resultado esperado e o impacto;
-- a gravidade, se bloqueia o merge e por quê;
-- a correção proposta e um teste que falharia antes dela.
+- the input or event sequence that triggers the problem;
+- the behavior observed in the code, the expected result and the impact;
+- the severity, whether it blocks the merge and why;
+- the proposed fix and a test that would fail before it.
 
-Identifique hipóteses e limitações da análise. Se não houver achados, registre
-os comportamentos verificados e as lacunas de cobertura. Evite recomendações
-baseadas apenas em nomes de arquivos ou títulos da descrição.
+Identify hypotheses and analysis limitations. If there are no findings, record
+the verified behaviors and coverage gaps. Avoid recommendations
+based only on file names or description titles.
 
-Use `REQUEST_CHANGES` para falhas bloqueantes, `COMMENT` quando faltar evidência
-para decidir e `APPROVE` somente com parecer favorável e checks confirmados.
-Se a base ou a ponta mudar, revalide o diff antes de publicar pelo GitHub App.
+Use `REQUEST_CHANGES` for blocking failures, `COMMENT` when evidence is missing
+to decide and `APPROVE` only with a favorable review and confirmed checks.
+If the base or head changes, revalidate the diff before publishing through the GitHub App.
 
-## Revisão do Dependabot
+## Dependabot review
 
-O GitHub verifica versões às segundas (08h–10h de São Paulo) e trata alertas
-de segurança separadamente. O workflow **Revisão de dependências** roda na
-`main` a cada três horas ou via **Actions → Run workflow**, sem OpenCode.
-Processa no máximo uma PR elegível por execução. O provedor pode cobrar por
-chamada. Desative o workflow para interromper novas chamadas.
+GitHub checks versions on Mondays (08:00–10:00 UTC-3) and handles
+security alerts separately. The **Dependency review** workflow runs on `main`
+every three hours or via **Actions → Run workflow**, without OpenCode. It
+processes at most one eligible PR per run. The provider may bill per call.
+Disable the workflow to stop new calls.
 
-Em **Settings → Environments → dependency-review**, limite o ambiente à branch
-`main` com deployment branch policy e cadastre como **Environment secrets**:
+In **Settings → Environments → dependency-review**, restrict the environment to
+the `main` branch with a deployment branch policy and register as
+**Environment secrets**:
 
-| Nome | Conteúdo |
+| Name | Content |
 | --- | --- |
-| `REVIEW_BASE_URL` | URL HTTPS acessível pelo runner, incluindo o prefixo da API, por exemplo `https://api.example.org/v1`. O cliente acrescenta `/chat/completions`. |
-| `REVIEW_API_KEY` | Chave exclusiva do modelo, com limite de gastos. |
-| `REVIEW_MODEL` | ID do modelo no provedor compatível com OpenAI Chat Completions. |
-| `REVIEW_APP_CLIENT_ID` | Client ID do `app-exodus-bot`. |
-| `REVIEW_APP_PRIVATE_KEY` | Chave PEM do App. Revogue e substitua em caso de exposição. |
+| `REVIEW_BASE_URL` | HTTPS URL reachable by the runner, including the API prefix, for example `https://api.example.org/v1`. The client appends `/chat/completions`. |
+| `REVIEW_API_KEY` | Dedicated model key, with a spending limit. |
+| `REVIEW_MODEL` | Model ID at the OpenAI Chat Completions-compatible provider. |
+| `REVIEW_APP_CLIENT_ID` | Client ID of `app-exodus-bot`. |
+| `REVIEW_APP_PRIVATE_KEY` | App PEM key. Revoke and replace if exposed. |
 
-Não cadastre esses valores como secrets de repositório: secrets de repositório
-ficam disponíveis a todos os jobs. O ambiente não deve exigir aprovadores
-manuais, pois o workflow roda no agendamento; basta a restrição de branch.
+Do not register these values as repository secrets: repository secrets are
+available to all jobs. The environment must not require manual approvers,
+because the workflow runs on schedule; the branch restriction is enough.
 
-A análise roda no job `prepare` com o ambiente `dependency-review`, sem o secret
-do App no passo que chama o modelo e sem credencial de escrita. Apenas os três
-secrets do modelo são mapeados no passo de análise, e somente o diff público é
-enviado ao provedor. O job de publicação roda em outro runner, no mesmo
-ambiente, e não recebe os secrets do modelo no passo de publicação: mapeia
-apenas as credenciais do App. Ele baixa o parecer, refaz a leitura da PR e do
-diff, confere o digest, revalida o formato e só então publica pelo App. Um
-parecer adulterado ou preso a outro SHA é recusado.
+Analysis runs in the `prepare` job with the `dependency-review` environment,
+without the App secret in the step that calls the model and without a write
+credential. Only the three model secrets are mapped into the analysis step, and
+only the public diff is sent to the provider. The publication job runs on another
+runner, in the same environment, and does not receive the model secrets in the
+publication step: it maps only the App credentials. It downloads the review,
+re-reads the PR and diff, checks the digest, revalidates the format and only
+then publishes through the App. A tampered review or one pinned to another SHA
+is rejected.
 
-Como os dois jobs usam o mesmo ambiente, alterações no workflow podem mudar o
-mapeamento de secrets. Por isso qualquer mudança em `.github/workflows/` exige
-revisão manual e o App não recebe escrita em workflows.
+Because both jobs use the same environment, workflow changes can alter secret
+mapping. Therefore any change under `.github/workflows/` requires manual review
+and the App does not receive workflow write permission.
 
-Não salve valores no Git, na descrição de PRs ou em logs. A chave do App
-permite criar tokens para suas instalações: revise com atenção qualquer
-workflow com acesso ao ambiente.
+Do not save values in Git, PR descriptions or logs. The App key allows creating
+tokens for its installations: carefully review any workflow with access to the
+environment.
 
-A revisão exige PR do Dependabot na origem, commits com autor `dependabot[bot]`
-e verificação válida (o GitHub pode usar `web-flow` como committer), dez checks
-verdes, base atual e que a CI e a auditoria tenham sido disparadas pelo próprio
-Dependabot (`triggering_actor`). A auditoria precisa comprovar o checkout do
-merge de teste atual. Antes de aprovar, o workflow consulta a decisão agregada
-e as discussões: com alterações solicitadas ou discussão pendente, um APPROVE
-vira COMMENT. Após publicar e revalidar tudo, ele integra imediatamente com o
-SHA conferido; não agenda merge para depois. Se a proteção exigir aprovação
-extra para a alteração, o merge é recusado e a PR fica para o proprietário.
-Um parecer já publicado para o mesmo SHA evita nova chamada ao modelo: se for
-APPROVE, o workflow apenas revalida e tenta integrar novamente; se for COMMENT
-ou REQUEST_CHANGES, aguarda um novo commit ou intervenção manual. Nenhum
-resultado de IA substitui as proteções do GitHub.
+The review requires a Dependabot PR from the origin, commits with author
+`dependabot[bot]` and valid verification (GitHub may use `web-flow` as
+committer), ten green checks, an up-to-date base and that CI and audit were
+triggered by Dependabot itself (`triggering_actor`). The audit must prove
+checkout of the current test merge. Before approving, the workflow checks the
+aggregate decision and discussions: with requested changes or a pending
+discussion, an APPROVE becomes a COMMENT. After publishing and revalidating
+everything, it merges immediately with the verified SHA; it does not schedule a
+later merge. If protection requires extra approval for the change, the merge is
+rejected and the PR is left to the owner. A review already published for the same
+SHA avoids a new model call: if it is APPROVE, the workflow only revalidates and
+retries the merge; if it is COMMENT or REQUEST_CHANGES, it waits for a new commit
+or manual intervention. No AI result replaces GitHub protections.
 
-Use revisão manual para diffs grandes (mais de 60 mil caracteres serializados),
-incompletos, arquivos novos ou fora da lista permitida e qualquer mudança em
-`.github/workflows/`. Atualizações do Dependabot para Actions exigem revisão e
-integração pelo proprietário; o token usado neste workflow não recebe escrita
-em workflows. Se o provedor falhar, confira os secrets do ambiente
-`dependency-review` e o suporte a `finish_reason: stop` e rode novamente.
+Use manual review for large diffs (more than 60 thousand serialized characters),
+incomplete diffs, new files or files outside the allowlist and any change under
+`.github/workflows/`. Dependabot updates to Actions require review and merging
+by the owner; the token used in this workflow does not receive workflow write
+permission. If the provider fails, check the secrets of the `dependency-review`
+environment and support for `finish_reason: stop`, then run again.

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-/// Converte dias desde 1970-01-01 em (ano, mes, dia) — algoritmo civil_from_days.
+/// Converts days since 1970-01-01 into (year, month, day) — civil_from_days algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -20,7 +20,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Formata um timestamp Unix (segundos UTC) no padrao `YYYY-MM-DDTHH:MM:SSZ`.
+/// Formats a Unix timestamp (UTC seconds) as `YYYY-MM-DDTHH:MM:SSZ`.
 fn format_unix_utc(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -41,18 +41,18 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Timestamp UTC no formato `YYYY-MM-DDTHH:MM:SSZ`.
+/// UTC timestamp in the format `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn now_utc() -> String {
     format_unix_utc(unix_now())
 }
 
-/// Timestamp UTC `secs` segundos no futuro (ex.: expiracao de lease).
+/// UTC timestamp `secs` seconds in the future (e.g. lease expiration).
 pub fn now_plus_secs(secs: u64) -> String {
     format_unix_utc(unix_now().saturating_add(secs as i64))
 }
 
-/// Timestamp UTC `secs` segundos no passado (ex.: corte de recuperacao de
-/// processamento orfao).
+/// UTC timestamp `secs` seconds in the past (e.g. recovery cutoff for
+/// orphaned processing).
 pub fn now_minus_secs(secs: u64) -> String {
     format_unix_utc(unix_now().saturating_sub(secs as i64))
 }
@@ -79,7 +79,7 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
             return buf;
         }
     }
-    // Fallback (nunca esperado em Linux): deriva entropia de tempo/pid.
+    // Fallback (never expected on Linux): derives entropy from time/pid.
     let seed = format!("{}-{}-{}", now_utc(), std::process::id(), buf.len());
     for (idx, byte) in buf.iter_mut().enumerate() {
         let mut h = Sha256::new();
@@ -100,7 +100,7 @@ pub fn random_hex(n: usize) -> String {
     out
 }
 
-/// Serializa JSON de forma deterministica (chaves ordenadas, UTF-8).
+/// Serializes JSON deterministically (sorted keys, UTF-8).
 pub fn dumps(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".into())
 }
