@@ -330,7 +330,7 @@ wait
       assert.equal(ctx.mcp.state.chats[0].message, "Progresso: ação 1");
       assert.match(toolResultContents(ctx.model.requests[2].body).join(" "), /MSG-0001/);
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
-        ["bash", "edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "write"]);
+        ["bash", "codemode", "edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "tool_search", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
     } finally { await ctx.cleanup(); }
@@ -350,6 +350,49 @@ wait
       if (process.getuid() === 0) assert.match(output, /uid=10001 token=unset git=0/);
       else assert.match(output, /token=unset git=0/);
       assert.match(output, /pwd=.*worktrees\/exodus\/agent-agent-1/);
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt: codemode combina ferramentas do checkout", async () => {
+    const calls = [
+      ["write", { path: "code.txt", content: "codemode-ok\n" }],
+      ["codemode", { code: 'await tools.edit({path:"code.txt",edits:[{oldText:"ok",newText:"done"}]});return await tools.read({path:"code.txt"})' }],
+    ];
+    const ctx = await setup({ handler(body) {
+      const next = calls[body.messages.filter(m => m.role === "tool").length];
+      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.match(toolResultContents(ctx.model.requests[2].body).at(-1), /codemode-done/);
+      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot,
+        "worktrees/exodus/agent-agent-1/code.txt"), "utf8"), "codemode-done\n");
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) test("Bolt: codemode não contorna o confinamento nem a entrega", async () => {
+    const calls = [
+      ["codemode", { code: 'return await tools.read({path:"../../../outside"})' }],
+      ["open_pr", {}],
+      ["codemode", { code: 'await tools.write({path:"nested-late",content:"late"});return "done"' }],
+    ];
+    const ctx = await setup({ handler(body) {
+      const outside = path.join(ctx.workspaceRoot, "outside");
+      fs.writeFileSync(outside, "OUTSIDE_SECRET");
+      const next = calls[body.messages.filter(m => m.role === "tool").length];
+      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
+    } });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      const output = toolResultContents(ctx.model.requests[3].body).at(-1);
+      assert.match(output, /checkout fechado/);
+      assert.equal(fs.existsSync(path.join(ctx.workspaceRoot,
+        "worktrees/exodus/agent-agent-1/nested-late")), false);
+      assert.doesNotMatch(toolResultContents(ctx.model.requests[1].body).at(-1), /OUTSIDE_SECRET/);
     } finally { await ctx.cleanup(); }
   });
 

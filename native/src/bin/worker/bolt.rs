@@ -137,8 +137,8 @@ impl Worker {
             .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--mode","rpc","--offline","--no-session","--no-mcp","--no-context-files",
-                "--no-skills","--no-extensions","-e"]).arg(extension)
-            .args(["--tools","read,write,edit,bash,list_prs,post_chat,open_pr,ls,find,grep","--model",&format!("exodus/{alias}"),
+                "--no-skills","--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e"]).arg(extension)
+            .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
