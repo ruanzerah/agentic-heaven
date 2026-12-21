@@ -1,5 +1,6 @@
 import { Type } from "@earendil-works/pi-ai";
 import { resolveConfinedPath } from "./paths.js";
+import { confineCodemodeCode } from "./budget.js";
 
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
 const SEARCH_TOOLS = new Set(["ls", "find", "grep"]);
@@ -35,6 +36,9 @@ export default function worker(pi) {
   pi.on("tool_call", async (event, ctx) => {
     if (submitted && ["write", "edit", "bash"].includes(event.toolName)) {
       return { block: true, reason: "checkout fechado para entrega da PR" };
+    }
+    if (event.toolName === "codemode" && event.input && typeof event.input === "object") {
+      event.input.code = confineCodemodeCode(event.input.code);
     }
     const search = SEARCH_TOOLS.has(event.toolName);
     if (!search && !FILE_TOOLS.has(event.toolName)) return undefined;
