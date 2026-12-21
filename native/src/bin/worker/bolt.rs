@@ -157,6 +157,7 @@ impl Worker {
             response(&state, "init", "get_state")
                 && model["provider"] == "exodus"
                 && model["id"] == alias
+                && state["data"]["thinkingLevel"] == j["effort"]
                 && state["data"]["messageCount"] == 0,
             "estado Bolt invalido"
         );
