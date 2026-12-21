@@ -18,6 +18,6 @@ fontes entre processos. A montagem somente leitura ainda permite leitura.
 Não use a pilha como serviço público para múltiplos clientes.
 
 Contribuições externas devem executar apenas em runners hospedados
-descartáveis, sem segredos. A triagem com `workflow_run` lê somente
-metadados da API. Não adicione checkout, execução de comandos da PR,
-artefatos, caches ou instalação de dependências a esse workflow.
+descartáveis, sem segredos. Mantenha a credencial de publicação de pareceres
+fora do ambiente que analisa o diff ou executa código da PR. Antes de publicar,
+confirme a base e a ponta revisadas e vincule o parecer ao SHA com `commit_id`.
