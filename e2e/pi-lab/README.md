@@ -32,9 +32,15 @@ entre eventos RPC no cliente, em ms:
 
 Eventos podem chegar juntos pelo pipe, comprimindo intervalos curtos.
 O `read` interno está incluído em `codemode`. A regressão observada em
-Code Mode exige investigação antes da promoção. Continuam pendentes o
-orçamento aprovado, inferência externa, comparação com extensão AOT própria
-e métricas dos dois workers completos em Compose.
+Code Mode exige investigação antes da promoção. Em
+`e2e/pi-lab/codemode.test.mjs`, chamadas repetidas na mesma sessão com
+`return "constant-ok"` mediram, sem medianas, 337–384 ms no Bolt e 55–63 ms
+no Pi na primeira chamada, 322–327 ms e 29–34 ms na segunda. O resultado
+`Script completed` do Bolt reporta `Wall time 0.3 seconds` também para a
+constante, indicando custo por chamada antes de a leitura do arquivo
+participar. Esses números são de execuções locais e não definem orçamento.
+Continuam pendentes o orçamento aprovado, inferência externa, comparação
+com extensão AOT própria e métricas dos dois workers completos em Compose.
 
 ## Reprodução
 

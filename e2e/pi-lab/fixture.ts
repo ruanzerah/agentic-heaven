@@ -21,9 +21,13 @@ export default async function fixture(pi) {
     const { messages, tools } = JSON.parse(body);
     const prompt = messages.find(m => m.role === "user")?.content;
     const label = typeof prompt === "string" ? prompt : prompt?.[0]?.text;
-    if (!["alpha", "beta", "crash", "bridge", "mcp"].includes(label)) return res.writeHead(400).end();
+    if (!["alpha", "beta", "crash", "bridge", "mcp", "repeat"].includes(label)) return res.writeHead(400).end();
     const path = "sample.txt";
-    const calls = label === "mcp" ? [
+    const calls = label === "repeat" ? [
+      ["codemode", { code: 'return "constant-ok"' }],
+      ["codemode", { code: 'return "constant-ok"' }],
+      ["codemode", { code: 'await tools.write({path:"sample.txt",content:"read-ok\\n"});return await tools.read({path:"sample.txt"})' }],
+    ] : label === "mcp" ? [
       ["mcp__lab__echo", {}],
       ["list_mcp_resources", { server: "lab" }],
       ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
