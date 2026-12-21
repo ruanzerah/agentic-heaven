@@ -19,14 +19,30 @@ export default function worker(pi) {
   // O agente so pode ver o proprio checkout; remove instrucoes de fora.
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
-    if (!Array.isArray(options?.contextFiles)) return;
+    if (!options) return;
     try {
-      options.contextFiles = options.contextFiles.filter(
-        (file) => resolveConfinedPath(ctx.cwd, file?.path) !== null,
-      );
+      // SYSTEM.md/APPEND_SYSTEM.md (projeto ou globais) nao podem substituir
+      // nem acrescentar o prompt; a politica do supervisor permanece unica.
+      options.customPrompt = undefined;
+      options.appendSystemPrompt = "";
+      options.forceSystemPrompt = undefined;
+      if (Array.isArray(options.contextFiles)) {
+        options.contextFiles = options.contextFiles.filter(
+          (file) => resolveConfinedPath(ctx.cwd, file?.path) !== null,
+        );
+      }
+      if (Array.isArray(options.skills)) {
+        options.skills = options.skills.filter(
+          (skill) => resolveConfinedPath(ctx.cwd, skill?.filePath) !== null,
+        );
+      }
     } catch {
       // Fail-safe: em erro inesperado, nenhuma instrucao externa e enviada.
       options.contextFiles = [];
+      options.skills = [];
+      options.customPrompt = undefined;
+      options.appendSystemPrompt = "";
+      options.forceSystemPrompt = undefined;
     }
   });
   // A selecao de ferramentas nao confina caminhos: sem este filtro, read/
