@@ -174,7 +174,7 @@ impl Worker {
                 j["lease"] = c["lease"].clone();
                 j["run_id"] = c["run"]["run_id"].clone();
                 j["ticket"] = c["ticket"].clone();
-                log("lease re-acquired");
+                log("lease reacquired");
             }
             Err(e) => return Err(e.into()),
         }
