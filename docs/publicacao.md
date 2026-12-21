@@ -1,12 +1,9 @@
 # Avaliação de publicação — 21/12/2026
 
-**Decisão recomendada: manter a origem privada.** Preparar `agentic-heaven`
-como repositório separado, com uma cópia revisada dos fontes e atribuições.
-Isso preserva as PRs em andamento e evita expor a discussão privada, branches
-de backup, históricos de execução e artefatos. Antes da cópia, confirmar
-titularidade, preservar créditos e revisar referências ao produto, prompts,
-URLs, exemplos e dados dos autores. MIT é a proposta para o código próprio.
-Dependências e binários mantêm suas licenças. Conferir avisos e obrigações
+**Destino público:** [Agentic Heaven](https://github.com/ruanzerah/agentic-heaven).
+O repositório novo preserva a história Git e as branches de desenvolvimento.
+As PRs migradas exigem nova revisão. O código próprio usa a licença MIT;
+dependências e binários mantêm suas licenças. Conferir avisos e obrigações
 de redistribuição antes de publicar imagens ou empacotar Pi-Bolt.
 
 ## Evidências e limites
@@ -17,7 +14,7 @@ de redistribuição antes de publicar imagens ou empacotar Pi-Bolt.
   de `phase_a.rs`. Testes agora geram a chave em memória com `openssl`
   e usam um identificador distinto. Nenhuma credencial operacional confirmada.
   Repetir `gitleaks git --log-opts="--all --full-history" --redact=100 .`
-  e `gitleaks dir --redact=100 .` antes da publicação. A primeira varredura
+  e `gitleaks dir --redact=100 .` antes de cada lançamento. A primeira varredura
   ainda aponta as versões antigas. Conferir cada alerta.
 - `npm audit` nos lockfiles de worker e validator: zero avisos. RustSec:
   `RUSTSEC-2026-0459` corrigido com `libsqlite3-sys` 0.39.1 via `rusqlite`
@@ -30,7 +27,7 @@ de redistribuição antes de publicar imagens ou empacotar Pi-Bolt.
   ausentes deste clone e configurações da conta. Uma varredura limpa não
   certifica ausência de segredos ou falhas.
 
-## Antes de abrir
+## Controles de publicação e manutenção
 
 1. Usar uma instalação do GitHub App limitada ao projeto. Separar a identidade
    autora do revisor e da administração. Não copiar chaves para o novo repo.

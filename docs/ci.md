@@ -24,35 +24,16 @@ com o merge atual do GitHub. Ele não faz merge nem concede permissões.
 É uma verificação do operador; outros clientes e a interface do GitHub
 dependem das regras de proteção configuradas no servidor.
 
-## Executor local
+## GitHub Actions
 
-Em repositório privado, os nove jobs usam `exodus-kvm` em PRs internas
-e na `main`. O controlador local solicita o código de registro pela API
-com um GitHub App autorizado (`Administration: write`). Um erro de emissão
-pausa a fila. Não cole tokens em logs, PRs ou chats.
-O controlador local inicia uma VM Ubuntu 24.04 descartável para cada job;
-dentro dela, um runner oficial efêmero é cadastrado com nome único,
-executa um único job e a VM é destruída. A VM tem Docker próprio e requer
-AppArmor, cgroups v2 e acesso HTTPS. O controlador consulta a fila
-enquanto a sessão do computador estiver ativa; os jobs aguardam quando
-não há runner online. O código temporário de cadastro fica em cache
-volátil (tmpfs) por até 50 minutos; numa VM, ele é copiado para um disco
-descartável, apagado na própria VM antes do job e removido do host ao
-fim da execução. O job nunca recebe acesso ao código. Nunca envie esse
-código em PRs. Falhas repetidas, inclusive VM morta antes de concluir o
-job, pausam o controlador para evitar laços.
+O destino usa exclusivamente `ubuntu-24.04` hospedado pelo GitHub. Os nove
+jobs de `infra-ci` e o check `security` rodam em PRs prontas para `main` e
+nos pushes à `main`. A auditoria de segurança também roda semanalmente.
+Nenhum runner local, registro na API ou token de administração é necessário.
+O verificador local confere os nove jobs funcionais; confira também `security`
+e a aprovação independente nas regras de `main`.
 
-O controlador recusa iniciar se houver forks, mais de um colaborador ou
-algum job solicitando a etiqueta fora do workflow confiável, para que
-código não autorizado não dispute a VM. Mantenha o repositório privado
-com o dono como único colaborador; desativar **Allow forking** é
-recomendado.
-
-Repositórios públicos e PRs de forks usam `ubuntu-24.04` hospedado pelo
-GitHub. O workflow público `security` é um décimo check independente
-do verificador dos nove jobs. Veja [publicação](publicacao.md).
-Para voltar a
-esse executor também nas PRs internas e na `main`, defina a variável
-de repositório `EXODUS_HOSTED_CI=true` antes da execução. Esse caminho
-usa a franquia do GitHub. A etiqueta serve para roteamento: restrinja
-o cadastro ao repositório privado e revise mudanças de workflows.
+A triagem usa os metadados da PR e publica um comentário sem baixar código.
+Para abrir um rascunho a partir de uma branch publicada, use
+`node e2e/open-draft.mjs ruanzerah/agentic-heaven feat/exemplo "Título"`.
+Preencha o template antes de liberar a revisão. Veja [publicação](publicacao.md).

@@ -1,19 +1,24 @@
-# infra-exodus
+# Agentic Heaven
 
-[Segurança](SECURITY.md) · [Avaliação para publicação como Agentic Heaven](docs/publicacao.md)
+Plataforma local para organizar tickets, executar agentes de desenvolvimento,
+validar alterações e revisar PRs. O orquestrador Rust mantém o estado em
+SQLite e expõe ferramentas via MCP. O primeiro perfil é o Exodus; a
+generalização e o suporte a múltiplos projetos estão planejados na
+[fase U.4](docs/blueprint.md#fase-u4--generalização-e-múltiplos-projetos).
 
-Infraestrutura local-first de agentes para o projeto **Exodus** (MMORPG 2D, protocolo 772).
-Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
-orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
-O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
+[Arquitetura](docs/arquitetura-desejada.md) · [Roteiro](docs/blueprint.md) ·
+[CI](docs/ci.md) · [Segurança](SECURITY.md) · [Licença MIT](LICENSE)
 
-> **Alvo atual do dono (21/12/2026):** 1 worker único com fila de tickets,
-> harness Pi-Bolt completo + Pi Durable, pacotes/extensões pelo catálogo
-> aprovado/marketplace e alvo exclusivo Linux. Ver
-> [`docs/arquitetura-desejada.md`](docs/arquitetura-desejada.md). As seções
-> seguintes documentam o runtime validado até a fase S (incluindo o perfil
-> opcional `worker-2` e o fallback temporário); a simplificação será aplicada
-> nas próximas fases.
+O ponto de partida desta `main` é a fase R com correções de segurança.
+As fases S (Pi-Bolt), T (recuperação) e U (paridade) têm branches próprias.
+Os exemplos com `exodus` e o segundo worker descrevem o perfil legado.
+A meta é um worker com fila, Pi-Bolt e Pi Durable, exclusivamente em Linux.
+
+Para o Compose, copie `deploy/.env.example` para `deploy/.env` se ainda não
+existir, aplique `chmod 600 deploy/.env` e defina `WORKER1_DB_PASSWORD`,
+`WORKER2_DB_PASSWORD` e `OPENBOT_ACCESS_TOKEN` com valores distintos
+(`openssl rand -hex 32` para cada um). Ambos os perfis são interpolados.
+Em volumes existentes, atualize também a senha no MariaDB.
 
 > Arquitetura hibrida (fases I a Q): control plane Rust + SQLite +
 > MCP + schema de leases, aprovacoes, validacoes, artefatos e decisoes;
@@ -33,12 +38,6 @@ O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do pr
 
 ## Estrutura
 
-Antes de usar Compose, copie `deploy/.env.example` para `deploy/.env` se ainda
-não existir, use `chmod 600 deploy/.env` e preencha `WORKER1_DB_PASSWORD`,
-`WORKER2_DB_PASSWORD` e `OPENBOT_ACCESS_TOKEN` com valores distintos
-(`openssl rand -hex 32` para cada um). Compose interpola os dois perfis
-mesmo com o segundo desligado. Para volumes existentes, atualize a senha
-no MariaDB antes de trocar a configuração; preserve os dados.
 Use `docker compose -f deploy/docker-compose.yml build` na raiz do repo.
 O build usa contextos adicionais para a UI do OpenBot e os supervisores.
 Em producao apenas a imagem do worker precisa de Node. O JavaScript do

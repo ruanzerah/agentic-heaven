@@ -1,4 +1,4 @@
-# Arquitetura desejada — infraestrutura do Exodus
+# Arquitetura desejada — Agentic Heaven
 
 > Decisão do dono (21/12/2026): simplificar o worker para **um único
 > agente com harness completo** e uma **fila de tickets**. Este documento
@@ -199,6 +199,9 @@ existir como caminho paralelo.
 - **U**: inventariar e testar a paridade completa do harness Pi (ferramentas,
   comandos, hooks, contexto, sessões, modelos e raciocínio) — alvo exclusivo
   Linux.
+- **U.4**: generalização e múltiplos projetos. Perfis configuráveis, seleção
+  explícita, isolamento de dados e uma fila compartilhada com um worker.
+  [Critérios de aceite](blueprint.md#fase-u4--generalização-e-múltiplos-projetos).
 - **V**: subtarefas dentro do mesmo worker, com cotas herdadas e cancelamento.
 - **W/X**: extensibilidade e catálogo Pi/Bolt com versões fixadas, permissões
   mínimas e rollback.

@@ -1,11 +1,11 @@
-# Blueprint (local-first, deployavel em VPS depois)
+# Agentic Heaven — roteiro de implementação
 
 ## Objetivo
 
-Infra de agentes para o **Exodus** com 1 worker e fila de tickets, 1 reviewer e 1 PM/Brainstormer,
-harness Pi-Bolt, orquestrador MCP generico (registrando apenas `exodus`),
+Infra de agentes com 1 worker e fila de tickets, 1 reviewer e 1 PM/Brainstormer,
+harness Pi-Bolt, orquestrador MCP e perfil inicial `exodus`,
 validacao deterministica, model-proxy e continuidade duravel para tickets longos.
-O cliente web proprio (nome interno `openbot`) evolui para Exodus Workspace,
+O cliente web proprio (nome interno `openbot`) evolui para Agentic Heaven Workspace,
 sem dependencia do app Android de terceiros. As fases R–AO descrevem a evolucao
 planejada; a fase Q documenta o runtime entregue.
 
@@ -39,7 +39,7 @@ planejada; a fase Q documenta o runtime entregue.
 
 - `ruanzerah/exodus` — produto: codigo, `AGENTS.md`, `docs/tickets/`, testes do
   Exodus (incluindo cenarios/assercoes de validacao visual).
-- `ruanzerah/infra-exodus` (este repo, privado) — orquestrador, workers,
+- `ruanzerah/agentic-heaven` (este projeto) — orquestrador, workers,
   reviewer, validator, model-proxy, prompts, compose/Dockerfiles, testes da infra
   e runner de validacao.
 
@@ -386,7 +386,7 @@ Para localizar a consolidacao: `git log -1 --fixed-strings --grep='(phase-q)'`.
 Em caso de rollback, reconstruir a imagem do commit anterior a troca do
 servico e parar a imagem atual antes de reutilizar os volumes.
 
-## Exodus Workspace — fases R a AO (2026-12-20)
+## Agentic Heaven Workspace — fases R a AO
 
 ### Requisitos permanentes
 
@@ -437,6 +437,38 @@ servico e parar a imagem atual antes de reutilizar os volumes.
   find, ls, codemode, tool_search, recursos e ferramentas MCP. Alvo exclusivo
   Linux (sem Windows/PowerShell). Incluir comandos, hooks, contexto, sessões,
   modelos, níveis de raciocínio e inventário por versão, plataforma e papel.
+
+#### Fase U.4 — Generalização e múltiplos projetos
+
+Depois da paridade U, antes das subtarefas V. Preservar os identificadores
+das fases e as referências das PRs existentes. Entregar em etapas verificáveis:
+
+- [ ] **U.4a — Perfis.** Extrair nomes, prompts, comandos de build, testes,
+  requisitos de banco, servidor, Lua e validação visual para perfis versionados.
+  O núcleo funciona com um repositório Linux vazio de configurações do jogo;
+  o perfil Exodus continua passando nos testes atuais. Comandos e permissões
+  exigem aprovação do operador, sem confiar na configuração de uma PR.
+- [ ] **U.4b — Cadastro.** Implementar criação, edição, seleção e arquivamento
+  por `project_id` no Workspace e MCP. Mostrar o projeto ativo antes de criar
+  tickets, aprovar, revisar ou fazer merge. Migrar bancos e volumes legados
+  com backup, simulação e restauração documentados.
+- [ ] **U.4c — Isolamento.** Validar no Rust cada combinação de projeto,
+  identidade, papel e recurso. Separar tokens, redes, cache de fontes,
+  checkouts, bancos, logs, artefatos, configurações MCP, pacotes e sessões
+  Durable. Restringir cada instalação GitHub ao repo autorizado. Aplicar
+  orçamento e limites por projeto no proxy.
+- [ ] **U.4d — Fila única.** Um worker processa um ticket por vez, com
+  prioridade, desempate FIFO e proteção contra espera indefinida. Encerrar
+  processos e limpar contexto antes da troca de projeto. Ao recuperar um
+  lease, validar projeto e tentativa e reconciliar efeitos externos.
+- [ ] **U.4e — Aceite.** Executar dois projetos independentes, um deles
+  sem Exodus, com IDs de tickets iguais. Testar negação de acesso cruzado
+  em MCP, Git, arquivos, ferramentas, custos e UI. Alternar tickets, matar
+  e retomar o worker, comprovar ausência de PR e cobrança duplicadas,
+  restaurar o backup e registrar evidências de revisão independente.
+
+#### Continuação do runtime
+
 - [ ] **V — Subtarefas.** Grafo ao vivo, filhos supervisionados, cotas herdadas,
   cancelamento e retomada. Manter o worker único isolado e reviewer independente.
 - [ ] **W — Extensibilidade.** Pacotes, perfis, skills, templates, temas e

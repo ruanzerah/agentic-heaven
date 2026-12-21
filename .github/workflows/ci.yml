@@ -17,17 +17,13 @@ permissions:
 jobs:
   native:
     if: &ready github.event_name == 'push' || github.event.pull_request.draft == false
-    # Only explicitly private repositories may use the local VM.
-    runs-on: &runner ${{ (github.event.repository.visibility == 'private' && vars.EXODUS_HOSTED_CI != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && 'exodus-kvm' || 'ubuntu-24.04' }}
+    runs-on: &runner ubuntu-24.04
     steps:
       - name: Checkout ${{ github.sha }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: native
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -120,9 +116,6 @@ jobs:
           sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/exodus-infra-ci
           echo "ORCHESTRATOR_CI_CGROUP_ROOT=/sys/fs/cgroup/exodus-infra-ci" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: orchestrator
       - name: Run tests inside the delegated cgroup
         run: |
           # cgroup v2 checks write access at the common ancestor of both
