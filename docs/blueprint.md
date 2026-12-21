@@ -2,12 +2,38 @@
 
 ## Objetivo
 
-Infra de agentes para o **Exodus** com 2 workers, 1 reviewer e 1 PM/Brainstormer,
+Infra de agentes para o **Exodus** com 1 worker e fila de tickets, 1 reviewer e 1 PM/Brainstormer,
 harness Pi-Bolt, orquestrador MCP generico (registrando apenas `exodus`),
 validacao deterministica, model-proxy e continuidade duravel para tickets longos.
 O cliente web proprio (nome interno `openbot`) evolui para Exodus Workspace,
 sem dependencia do app Android de terceiros. As fases R–AO descrevem a evolucao
 planejada; a fase Q documenta o runtime entregue.
+
+## Decisao do dono — 2026-12-21 (simplificacao do worker)
+
+- **Um unico worker** com **fila de tickets** no orquestrador (FIFO/prioridade),
+  análoga às filas de validação, review e merge. Nao ha segundo worker.
+- O worker e **um agente com o harness Pi-Bolt completo**: todas as ferramentas
+  de codigo, Code Mode, `tool_search`, MCP, comandos, hooks, contexto, skills,
+  sessoes, modelos e niveis de raciocinio.
+- **Pi Durable** e a camada de continuidade desse mesmo agente (sessao,
+  checkpoints, retomada da mesma tentativa sem repetir efeitos), nao outro
+  executor.
+- **Pacotes/extensoes do harness** (skills, plugins, ferramentas, perfis,
+  templates e temas) entram pelo catalogo aprovado/marketplace: quarentena +
+  ClamAV, origem/assinatura/hash, compatibilidade, versao fixada, permissao
+  minima, ativacao por papel/projeto, auditoria, atualizacao testada e
+  rollback; o agente solicita, o Rust autoriza/instala/ativa.
+- **Somente Linux**: o alvo e exclusivamente Linux; sem suporte, testes ou
+  requisitos de Windows/PowerShell.
+- O supervisor Rust e minimo: token MCP escopado, lease, mediacao de acoes
+  externas, coleta de bundle e finalizacao; nao limita as ferramentas do harness.
+- O runner validado da fase Q permanece apenas como fallback temporario ate a
+  retomada duravel do Bolt estar provada; depois deixa de ser caminho paralelo.
+- Arquitetura alvo detalhada em [`arquitetura-desejada.md`](arquitetura-desejada.md).
+- Referencias historicas a dois workers e a dois executores nas secoes das
+  fases A–S registram o runtime validado ate aqui; o alvo atual e o descrito
+  nesta secao.
 
 ## Repositorios
 
@@ -22,7 +48,7 @@ planejada; a fase Q documenta o runtime entregue.
 | Papel | Onde vive | Pode |
 |---|---|---|
 | PM / Brainstormer | OpenBot (chat) | criar/editar tickets, ler repo (read-only), acompanhar status; nao implementa nem revisa |
-| Worker 1/2 | container proprio | visao total do checkout do Exodus, banco e servidor de dev; implementa, commita, abre PR |
+| Worker (unico) | container proprio | puxa o proximo ticket `ready` da fila; ve checkout do Exodus, banco e servidor de dev; implementa, commita, abre PR |
 | Reviewer | contexto limpo proprio | revisar PR de outro agente; nunca o proprio trabalho |
 | Validator | runner deterministico | build, testes Lua, server-side, visual (Xvfb+XFCE+scrot), smoke; gera artefatos |
 | Operador | OpenBot/CLI | aprovar/rejeitar PRs; gate humano de ready quando modo manual |
@@ -38,6 +64,11 @@ ou credenciais de outros containers.
   producao, mas o desenho continua agnostico de projeto.
 - **Leases + runs duraveis** no orquestrador: `claim_ticket`, `renew_lease`,
   `release_lease`, `agent_runs`, `attempts`, `durable_task_id`.
+- **Fila de tickets**: tickets `ready` sao reivindicados em FIFO/prioridade
+  pelo worker unico via `claim_ticket` atomico/idempotente; `release_lease`
+  com falha devolve para `ready`, enquanto crash ou lease expirado abandona o
+  run e remove o lease, mantendo o ticket `in_progress` reivindicavel por
+  `claim_ticket`.
 - **Aprovacoes**: vinculadas a `pr_id + head_sha`; novo push -> `stale`. Fila
   nao bloqueia despacho de outros tickets. `decide_approval` aceita lote.
   `human_approval_required` (padrao `true`; desligavel por projeto) faz o merge
@@ -366,10 +397,13 @@ servico e parar a imagem atual antes de reutilizar os volumes.
   Também cabe ao Rust validar arquivos, chamadas de ferramentas e operações de
   voz. O navegador e o processo Pi isolado podem solicitar ações; o Rust
   autoriza e aplica os limites, inclusive para chamadas indiretas via Code Mode.
-- Pi-Bolt é o alvo para execução dos agentes. Durable mantém a continuidade.
-  Um único executor por tentativa. Manter o caminho validado na fase Q até
-  provar recuperação, compatibilidade e isolamento no candidato. Preservar
-  contexto novo por papel/tarefa/tentativa e reabrir só a mesma tentativa.
+- Pi-Bolt é o harness completo do agente no alvo (ferramentas, Code Mode,
+  MCP, comandos, hooks, contexto, skills, sessões, modelos e raciocínio).
+  Durable mantém a continuidade do mesmo agente. Um único executor por
+  tentativa; sem caminho paralelo definitivo. Manter o fallback validado apenas
+  até provar recuperação, compatibilidade e isolamento do harness alvo.
+  Preservar contexto novo por papel/tarefa/tentativa e reabrir só a mesma
+  tentativa.
 - Operação local por padrão. **Sem virtualização aninhada** em desenvolvimento,
   CI ou VPS. Execução remota opcional, sem exigir KVM, Docker Desktop ou VMM.
   A plataforma deve funcionar com o navegador fechado.
@@ -386,26 +420,32 @@ servico e parar a imagem atual antes de reutilizar os volumes.
 - [ ] **R.2 — Sandboxes.** Comparar o isolamento Linux atual (runc, seccomp,
   namespaces, cgroups e Bubblewrap da CI) com alternativas em espaço de usuário
   como gVisor/runsc em modo systrap. Descartar opções que exigem VM aninhada.
-  Verificar limites de rede, arquivos, segredos, processos e memória; medir
-  impacto em AOT, compilação, MariaDB, Xvfb e execução de dois workers.
+  Verificar limites de rede, arquivos, segredos, processos e memoria; medir
+  impacto em AOT, compilação, MariaDB, Xvfb e execução do worker único.
   [Inventário inicial e cenários](sandbox-r2.md).
-- [ ] **S — Pi-Bolt.** [Candidato do worker](bolt-worker.md). Supervisor Rust, protocolo limitado, cancelamento,
-  seleção por papel e retorno ao runner Q entre tentativas. Validar falha de
-  inicialização, perda de lease e encerramento de toda a árvore de processos.
+- [ ] **S — Pi-Bolt.** [Candidato do worker](bolt-worker.md). Supervisor Rust
+  minimo, harness Pi-Bolt completo (ferramentas, Code Mode, MCP, comandos,
+  hooks, contexto, skills, sessões, modelos e raciocínio; paridade detalhada
+  na fase U), fila de tickets, cancelamento e fallback temporario até T.
+  Validar falha de inicialização, perda de lease e encerramento de toda a
+  árvore de processos.
 - [ ] **T — Durable.** Checkpoints, sinais, espera por CI ou resposta humana
-  com prazo, retomada e reconciliação. Repetir só operações seguras; provar
-  que falhas e reinícios não duplicam PR, cobrança local ou comando destrutivo.
+  com prazo, retomada e reconciliação do harness Pi-Bolt completo. Repetir só
+  operações seguras; provar que falhas e reinícios não duplicam PR, cobrança
+  local ou comando destrutivo; depois retirar o fallback anterior.
 - [ ] **U — Paridade Pi.** Testar execução de read, write, edit, bash, grep,
-  find, ls, codemode, tool_search, recursos e ferramentas MCP. Documentar
-  PowerShell em Windows. Incluir comandos, hooks, contexto, sessões, modelos,
-  níveis de raciocínio e inventário por versão, plataforma e papel.
+  find, ls, codemode, tool_search, recursos e ferramentas MCP. Alvo exclusivo
+  Linux (sem Windows/PowerShell). Incluir comandos, hooks, contexto, sessões,
+  modelos, níveis de raciocínio e inventário por versão, plataforma e papel.
 - [ ] **V — Subtarefas.** Grafo ao vivo, filhos supervisionados, cotas herdadas,
-  cancelamento e retomada. Manter dois workers isolados e reviewer independente.
-- [ ] **W — Extensibilidade.** Perfis, skills, templates, temas e plugins com
-  versões fixadas, permissões mínimas e instalação isolada após revisão.
-- [ ] **X — Catálogo Pi e Bolt.** Indexar todo o catálogo público, pacotes
-  OpenSec, npm e fontes Git autorizadas. Separar descoberta, compatibilidade
-  (RPC/web, Durable, JIT/AOT), aprovação, ativação por papel e reversão.
+  cancelamento e retomada. Manter o worker único isolado e reviewer independente.
+- [ ] **W — Extensibilidade.** Pacotes, perfis, skills, templates, temas e
+  plugins do catálogo aprovado, com versões fixadas, permissões mínimas e
+  instalação isolada após revisão.
+- [ ] **X — Catálogo Pi e Bolt.** Indexar o catálogo público, pacotes OpenSec,
+  npm e fontes Git autorizadas. Exigir quarentena + ClamAV, origem/assinatura/
+  hash e limites de extração; separar descoberta, compatibilidade (RPC/web,
+  Durable, JIT/AOT), aprovação, ativação por papel/projeto, auditoria e reversão.
 - [ ] **Y — Ferramentas especializadas.** Pesquisa e leitura web, PDFs,
   navegador e LSP. Validar fontes, limites de saída e proteção de credenciais.
 
@@ -443,8 +483,8 @@ Comparar com os mesmos áudios PT-BR autorizados (fala natural, ruído, pausas,
 nomes de arquivos, OTClient, TFS, Lua e Rust). Medir erros de palavras e termos
 técnicos, naturalidade avaliada pelo usuário, cortes indevidos, memória,
 CPU, tamanho, tempo até primeira transcrição e primeiro áudio, latência de
-troca de turno e interrupção (mediana e p95). Medir também com dois workers
-ativos. Documentar a escolha por hardware e o modo de descarregar modelos.
+troca de turno e interrupção (mediana e p95). Medir também com o worker
+ativo. Documentar a escolha por hardware e o modo de descarregar modelos.
 
 ### Administração e entrega
 

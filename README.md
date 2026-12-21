@@ -5,6 +5,14 @@ Este repositorio e separado do repo do produto (`ruanzerah/exodus`): aqui vivem
 orquestrador, runners, validacao, prompts, model-proxy, deploy e testes da infra.
 O repo do Exodus continua limpo, com codigo, `AGENTS.md`, tickets e testes do produto.
 
+> **Alvo atual do dono (21/12/2026):** 1 worker único com fila de tickets,
+> harness Pi-Bolt completo + Pi Durable, pacotes/extensões pelo catálogo
+> aprovado/marketplace e alvo exclusivo Linux. Ver
+> [`docs/arquitetura-desejada.md`](docs/arquitetura-desejada.md). As seções
+> seguintes documentam o runtime validado até a fase S (incluindo o perfil
+> opcional `worker-2` e o fallback temporário); a simplificação será aplicada
+> nas próximas fases.
+
 > Arquitetura hibrida (fases I a Q): control plane Rust + SQLite +
 > MCP + schema de leases, aprovacoes, validacoes, artefatos e decisoes;
 > adaptador GitHub App com clone/fetch/push via installation token, PR, checks,
@@ -289,6 +297,15 @@ retomada de sessao do Pi-Bolt nao garante ausencia de efeitos duplicados em
 tool calls; a alternativa prevista no blueprint (`pi-agent-core`/`pi-durable`)
 foi adotada.
 
+A fase S adiciona um candidato opt-in do Pi-Bolt na primeira tentativa
+(`WORKER_EXECUTOR=bolt`), mantendo Q como padrão e como fallback nas
+tentativas seguintes. O Bolt ainda não usa retomada de sessão; o histórico
+fica por tentativa e a entrega é mediada pelo supervisor Rust. Alvo aprovado
+em 21/12/2026: um único worker com Pi-Bolt completo + Pi Durable e fila de
+tickets; o fallback/Q permanece só até a fase T. Detalhes, paridade e limites
+em [docs/bolt-worker.md](docs/bolt-worker.md) e
+[docs/arquitetura-desejada.md](docs/arquitetura-desejada.md).
+
 **Runner** (`native/src/bin/worker.rs`, filho Node >= 22.19 em `worker/`):
 
 - O supervisor Rust guarda o token MCP e o estado do claim. Inicia o filho
@@ -310,7 +327,8 @@ foi adotada.
   `WORKER_LEASE_SECONDS`, `WORKER_RENEW_INTERVAL_MS`, `WORKER_IDLE_POLL_MS`,
   `WORKER_MCP_TIMEOUT_MS`, `WORKER_MAX_TURNS`,
   `WORKER_MODEL_CONTEXT_WINDOW`, `WORKER_MODEL_MAX_TOKENS`,
-  `WORKER_LOG_LEVEL`.
+  `WORKER_EXECUTOR` (`q` padrão ou `bolt` na primeira tentativa; ver
+  [docs/bolt-worker.md](docs/bolt-worker.md)), `WORKER_LOG_LEVEL`.
 - `claim_ticket` cria `state.json` atomico (`0600`: ticket, branch, attempt,
   `durable_task_id`, lease, run, `model_decision`, `request_id` deterministico
   `worker:<durable_task_id>:initial`). Cada ticket/tentativa usa uma conversa
@@ -690,6 +708,15 @@ do validator, leitura de PNG, reviewer, aprovacao pelo papel owner e merge
 local. Depois `PHASE_H_TWO_OK` confirma dois autores com tickets, branches
 e commits distintos. Os comandos do agente testam o banco e display e gravam
 marcadores no mesmo caminho em cada volume privado.
+
+Para exercitar o [candidato Bolt](docs/bolt-worker.md) depois das duas
+rodadas Q, defina `BOLT_ARCHIVE` com o caminho do
+`pi-bolt-linux-x64-jit.tar.xz` da [versao verificada](e2e/pi-lab/README.md)
+e `BOLT_VARIANT=jit` (ou `default` com o `.tar.xz` padrão correspondente).
+O teste confere o SHA-256 e monta o pacote somente para leitura nos workers
+temporários; os dois workers Bolt precisam sobrepor as sessões. O chat e as
+PRs locais são independentes por worker, e `PHASE_S_BOLT_OK` confirma a
+entrega. A imagem de produção continua com Q.
 
 No deploy, comece sem perfil. Para atualizar um ambiente anterior, finalize
 os tickets ativos antes da troca de volumes: os checkouts e bundles antigos

@@ -1,5 +1,11 @@
 # Fase S — candidato experimental do worker Linux
 
+> **Alvo atual do dono (21/12/2026):** um único worker com o harness Pi-Bolt
+> completo + Pi Durable e fila de tickets; alvo exclusivo Linux. O par
+> `WORKER_EXECUTOR=q`/`bolt`, o perfil `worker-2` e o fallback descritos
+> abaixo são o runtime validado/temporário até a fase T. Ver
+> [`arquitetura-desejada.md`](arquitetura-desejada.md).
+
 O supervisor lê `WORKER_EXECUTOR=q` (padrão) ou `bolt` apenas no papel
 worker. PM, reviewer e validator continuam no fluxo Q. O worker grava a
 escolha no claim pendente e no job. Somente a tentativa 1 pode usar Bolt.
@@ -102,6 +108,35 @@ Sem pedido explícito, a entrega automática usa o bundle depois de encerrar
 o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do
 agente. O supervisor usa grupos de processos e subreaper Linux para limpar
 descendentes; requer `/proc` e permissão de sinalizar o UID do agente.
+
+## Paridade com o runner Q (S.1)
+
+A matriz abaixo liga cada recurso ao comportamento do perfil de produção
+(opt-in) e à evidência correspondente. O Q continua sendo o padrão e o
+fallback da tentativa seguinte.
+
+| Recurso | Perfil Bolt | Evidência e limite |
+| --- | --- | --- |
+| `read`, `write`, `edit` | Habilitados, confinados ao checkout | `bolt-paths.test.js` e E2E com Bolt real bloqueiam absolutos externos, `..`, `~`, NUL e symlinks; a ferramenta recebe o caminho canônico validado. |
+| `bash` | Habilitado no checkout, como o UID do agente | Ambiente sem token MCP, `TERM=dumb`, Git não interativo; bloqueado após `open_pr`. O container segue como limite de acesso. |
+| `ls`, `find`, `grep` | Habilitados com raiz confinada | E2E cobre busca recursiva ignorando links externos; imagem traz `fd-find` e `ripgrep`. |
+| `codemode`, `tool_search` | Built-ins habilitados | Chamadas aninhadas passam pelo mesmo filtro e bloqueio pós-entrega; `timeout_ms` forçado a 60 s. Heap do built-in é 256 MiB contra 64 MiB no Q (divergência registrada). |
+| Ferramentas e recursos MCP | `.pi/mcp.json` do projeto via `builtin:mcp` | Servidor real local cobre ferramenta, lista/leitura de recurso e descoberta `deferred`; MCP roda como o UID do agente, sem `ORCHESTRATOR_TOKEN`, e é bloqueado após `open_pr`. Config é código do projeto, executado na confiança de `--approve`. |
+| Hooks | `before_agent_start` e `tool_call` ativos | Filtram contexto, skills e caminhos com falha fechada; `SYSTEM.md`, `APPEND_SYSTEM.md` e `forceSystemPrompt` são neutralizados. |
+| Context files e skills | `AGENTS.md` e `.pi/skills` do checkout | Testes cobrem instrução/skill externa ou global removida e neutralização de override de prompt. |
+| Sessões | Uma sessão nova por tentativa; histórico JSONL fora do checkout | `--session-dir` fixa `$HOME/sessions` mesmo com `.pi/settings.json`; histórico é diagnóstico e não é usado como recibo nem retomado (fase T). |
+| Raciocínio | `low`, `medium`, `high` | O Rust exige `get_state` com provedor `exodus`, alias, nível e zero mensagens antes do prompt; testes conferem `reasoning_effort` no proxy. |
+| `open_pr`, `post_chat`, `list_prs` | Mediados pelo supervisor Rust | Lease/tentativa, remetente e projeto fixados pelo Rust; recibos transacionais e recuperação após queda testados. |
+| Comandos de extensão (`/...`) | Não expostos no worker | O supervisor envia um prompt fixo; não há canal interativo de comandos e o Q também não expõe comandos. O dono decidiu em 21/12/2026 manter a omissão igual ao Q; o laboratório da fase U valida comandos do runtime. |
+
+Decisões do dono em 21/12/2026: o orçamento de referência do Bolt JIT está em
+[e2e/pi-lab/README.md](../e2e/pi-lab/README.md)
+(startup mediano ≤ 80 ms, primeira resposta ≤ 20 ms, Code Mode constante
+≤ 100 ms, pico do container worker ≤ 120 MiB, CPU ≤ 1,5 s; regressão maior
+que 10% sobre a mediana registrada ou violação de teto bloqueia a promoção;
+inferência externa fora do orçamento). A imagem e o worker opt-in continuam
+com Bolt JIT e extensão dinâmica; o build AOT fica como alternativa de
+laboratório.
 
 Se o supervisor gravou `bolt_started` e não persistiu `delivery`, ele para
 antes de renovar ou executar novamente. Preserve o volume e confira o run,
