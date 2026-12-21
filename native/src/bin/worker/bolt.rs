@@ -1,4 +1,82 @@
 use super::*;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+// A process group alone misses setsid() writers. Stop parents before inspecting
+// every thread's children, then rescan the subreaper for newly adopted orphans.
+// No Git helper is running during this barrier. Only Bolt resumes after delivery.
+fn stop_tree(root: i32, baseline: &[i32]) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let supervisor = std::process::id() as i32;
+    let mut stopped = std::collections::HashSet::new();
+    let mut writers = Vec::<OwnedFd>::new();
+    loop {
+        let mut pending = Vec::new();
+        for pid in AttemptChildren::children()? {
+            if !baseline.contains(&pid) && !stopped.contains(&pid) {
+                pending.push((pid, supervisor));
+            }
+        }
+        if pending.is_empty() {
+            ensure!(stopped.contains(&root), "Bolt ausente na entrega");
+            break;
+        }
+        while let Some((pid, parent)) = pending.pop() {
+            ensure!(std::time::Instant::now() < deadline, "timeout suspendendo escritores");
+            if !stopped.insert(pid) {
+                continue;
+            }
+            // Pin the target before verifying parentage; never signal a reused PID.
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            ensure!(raw >= 0, "pidfd indisponivel na entrega");
+            let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+            let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+            ensure!(status.lines().any(|s| s == format!("PPid:\t{parent}")), "pai inesperado");
+            ensure!(unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGSTOP,
+                    std::ptr::null::<libc::siginfo_t>(), 0)
+            } == 0, "falha suspendendo escritor");
+            if pid != root {
+                writers.push(fd);
+            }
+            loop {
+                let mut children = Vec::new();
+                let mut ready = true;
+                for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+                    let dir = task?.path();
+                    let status = fs::read_to_string(dir.join("status"))?;
+                    if !status.lines().any(|s| s.starts_with("State:\tT") || s.starts_with("State:\tZ")) {
+                        ready = false;
+                        break;
+                    }
+                    for child in fs::read_to_string(dir.join("children"))?.split_whitespace() {
+                        children.push((child.parse::<i32>()?, pid));
+                    }
+                }
+                if ready {
+                    pending.extend(children);
+                    break;
+                }
+                ensure!(std::time::Instant::now() < deadline, "escritor ainda ativo");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+    // An orphaned, stopped process group can receive SIGHUP + SIGCONT when
+    // its parent exits. Terminate writers before Git and before resuming Bolt.
+    for fd in writers.iter().rev() {
+        ensure!(unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(), 0)
+        } == 0, "falha encerrando escritor");
+    }
+    for fd in writers {
+        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
+        ensure!(unsafe { libc::poll(&mut poll, 1, ms) } == 1 && poll.revents & libc::POLLIN != 0,
+            "escritor nao terminou");
+    }
+    Ok(())
+}
 
 pub(super) fn verify_lease(job: &Value, lease: &Value) -> Result<()> {
     for key in [
@@ -49,7 +127,7 @@ impl Worker {
             if j.get("bolt_commit").is_none() {
                 self.git_step(node, j, project, &home, "prepare").await?;
                 let mut descendants = AttemptChildren::begin()?;
-                let result = self.rpc(m, j, &home, project, node).await?;
+                let result = self.rpc(m, j, &home, project, node, &descendants.baseline).await?;
                 descendants.finish()?;
                 if !j["pr_id"].is_null() {
                     return Ok(result);
@@ -116,7 +194,7 @@ impl Worker {
         Ok(String::from_utf8(output)?)
     }
 
-    async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str, project: &Value, node: &str) -> Result<Value> {
+    async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str, project: &Value, node: &str, baseline: &[i32]) -> Result<Value> {
         let exe = if unsafe { libc::geteuid() } == 0 {
             "/opt/pi-bolt/pi".to_owned()
         } else {
@@ -136,7 +214,7 @@ impl Worker {
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
             .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
-            .args(["--approve","--mode","rpc","--offline","--no-session",
+            .args(["--approve","--mode","rpc","--offline","--session-dir",&format!("{home}/sessions"),
                 "--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e","builtin:mcp","-e"]).arg(extension)
             .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
@@ -182,7 +260,17 @@ impl Worker {
         let mut answer = None;
         let mut queries = std::collections::HashSet::new();
         let mut chat_seq = 0;
-        while let Some(line) = lines.next().await {
+        // A suspended descendant can keep stdout open after Bolt exits.
+        // Drain ready frames first, then observe the leader independently.
+        while let Some(line) = tokio::select! {
+            biased;
+            line = lines.next() => line,
+            status = process.wait() => {
+                status?;
+                group.disarm();
+                None
+            }
+        } {
             let event: Value = serde_json::from_str(&line?)?;
             match text(&event, "type") {
                 "response" if !accepted && response(&event, "task", "prompt") => accepted = true,
@@ -219,6 +307,7 @@ impl Worker {
                             )), "dados da PR invalidos");
                             let args = bound_args(j, "open_pr", &raw)?;
                             j["bolt_pr"] = json!({"title":args["title"],"description":args["description"]});
+                            stop_tree(group.pgid, baseline)?;
                             verify_lease(j, &self.renew(m, j).await?)?;
                             let head = self.git_step(node, j, project, home, "commit").await?;
                             j["bolt_commit"] = json!({"head":head,"result":{"status":"done","answer":"Entrega explícita pelo Bolt"}});
@@ -231,6 +320,9 @@ impl Worker {
                             ensure!(!pr.is_empty(), Reconciliation);
                             j["pr_id"] = json!(pr);
                             self.persist(j)?;
+                            // The RPC child remains unreaped, so its PID is pinned.
+                            ensure!(unsafe { libc::kill(group.pgid, libc::SIGCONT) } == 0,
+                                "falha retomando Bolt");
                         }
                         json!({"status":if existing {"existing"} else {"opened"},
                             "pr_id":j["pr_id"],"ticket_id":j["ticket_id"],"branch":j["branch"]})

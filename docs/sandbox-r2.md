@@ -98,7 +98,7 @@ parte por causa da carga de fundo variável da máquina; o `runc` também tem o
 custo do daemon Docker, ausente nos outros dois. O número de tarefas inclui as
 threads do sentry no gVisor; no Docker, 17–30 tarefas refletem a variação de
 threads do MariaDB entre rodadas. São cinco rodadas em uma máquina; não
-substituem medição com o worker real, checkout do Exodus, AOT e dois workers.
+substituem medição com o worker real, checkout do Exodus, AOT e worker único.
 O gVisor pode expor métricas mais finas via `runsc metric-server`, ainda não
 coletadas.
 
@@ -133,7 +133,7 @@ verificado do gVisor.
 ## Comparação a executar
 
 Usar o mesmo checkout descartável, toolchain, respostas simuladas, banco
-temporário e carga de dois workers. Registrar versões, arquitetura, tempo
+temporário e carga do worker único. Registrar versões, arquitetura, tempo
 até o primeiro evento, CPU, pico de memória do cgroup, PIDs e duração de
 compilação, testes e renderização. Medir o grupo completo, incluindo o custo
 do processo de sandbox. Repetir em ordem alternada.

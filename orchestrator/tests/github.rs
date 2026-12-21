@@ -1,8 +1,4 @@
 //! Fase B: testes do adaptador GitHub App (API mockada localmente, sem rede).
-//!
-//! A chave RSA abaixo e sintetica, gerada exclusivamente para estes testes;
-//! nao e uma credencial real e o teste apenas assina JWTs contra um servidor
-//! HTTP local descartavel.
 
 use base64::Engine as _;
 use orchestrator::github::{git_authorization_header, validate_repo, GitHubApp};
@@ -13,34 +9,17 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-const TEST_ONLY_RSA_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC5XODX9pESvLYL
-/sDQd705/2LZ81N0znzldYBfnTY2oXyPXlOqDV7V/4b1tIOxz7eQnrfF7fVRTBlH
-ObRvJYzZu4d6BakMMvKxL2efZdNj2y47Plqa+NVKOViKMruLlNJ5pGXrnyZBurjT
-jJElAcgSllSayVWaQ8J8vsumS0GZeVeVndvHt0irmbTYpCDhaA+W2KHEhGebm//l
-Me+0CRTZEpxYBaglA9WMJQche6DpEP64UpvsDohcKA2rsapHqRN80Q9AOdpvhNnY
-1W6m/ibkaBHIgrZ/Hjk1sFU+gtZrnMR1+hwkBJBzhptqmbOYexzEgMDSvwCH0Vi9
-XMw27ldNAgMBAAECggEAHowOGMEPRNt5E856l5BYDJYIBBt7sijyP71Gt9sYa1Xf
-CWB14LUd3x3ib5z9RAETgv+JERMHRcvI8aoykEuLo/kp2SPUKUi/IpCJnuTgupjN
-DGHY/CeMPNRpATNdoWHX8shzLGqYmyXqniBQ7hyWTGveSvjphMfsZfLqbEAEMkaa
-79lEcNA8ZNQsaupDjNxnBxRjUV9wj7OtJVaX0qxqzdIUNRF+gp3uEvv97HWzS9EI
-RTjpa9M47cq1bNjpdQVFWUUk7rKv/VLWt72paWbCAOlu1ohyc6BwIUK4m0q95q11
-KLt/FtcGLvkCSoTMCi3M9TIHHkKAlbkNdi4p5137qQKBgQD0eVLGsSTOpBnCW3HZ
-vA6MRbRYC/ODDzoWKT98dru++lx409y/QuG5XMUIVFk2vTVcEwN1qToLYKjb3/Qy
-DvMfp4QvGvbD5UBG3iqZ5XsfxQt0g/0sWCpgtAiBVInQN4e2LBWsLnm/RPPvbZ8K
-gzRsKV9b27UECin67NfCVpkVBQKBgQDCGh0abmr1ZxZL4iZWmO7sKZC+gxdr7PMN
-Eb2r15qbtiuFo00MmfJbBi7qCFYHONt2IAu0ZDNfMXElLzhegtlMBpdXFHKgTvp+
-r/g8bRPBb+gW8VQjAA1lx0sFb3p6+Rgoq/LXWy9DXC9iiZKDa1ug3Hr6nS1wI500
-jb0u9YtLqQKBgQCYZvWSRaYTZ7tjLQx5VsGe8mktpi2k2x4z6HzaQ05hDMQO0sw/
-MxtyKYHu4l5HQIZ+IqA6fkdgBl7dyuv5NNadOhmuH9oLXuPGCgN2stchg/3TIeD2
-/vNUG4dd0GylL6jbiPntv39IHF0ROj42GHranqQCqKFcplVrRrBuRvvhXQKBgA8B
-CcLjSi1SHK0c/C2xgLaMt/2iEIttM5SNDIZeEjt7J34bE3en5s4WekXpAw1n3b8R
-1xXIsRfosIBZWBgmMTnpQIWgtQOjV0W3wI6bN+26AszTNtfFx0NY1nnDFkqvOqja
-Mdln2Q1x8M/DJqo2AE08/dyljb+fYSWQ11Dr9iqRAoGBAKPEvIiwHa8B9Ps3sHNA
-XkIqH0LD4vXMskmsKr9s4mdtOi/AQRrLZd/dW1GxF8t02Gn7jCO09SbIeE0j4QP6
-v4SPf5VCy4X3ek4WUNjha06Cgj+uAMgxwEAl3cTWM/VRB575ItjwRWLbmEidB72j
-Y+E38IPAUpChcqMgqjtmSzrc
------END PRIVATE KEY-----"#;
+fn test_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let output = std::process::Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+            .output()
+            .expect("openssl necessário para gerar a chave descartável de teste");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("PEM")
+    })
+}
 
 #[derive(Clone, Debug)]
 struct Recorded {
@@ -145,7 +124,7 @@ impl MockServer {
 fn test_app(server: &MockServer) -> GitHubApp {
     GitHubApp::from_config_for_tests(
         12345,
-        TEST_ONLY_RSA_KEY,
+        test_key(),
         Some(42),
         &server.addr,
         "https://github.com",

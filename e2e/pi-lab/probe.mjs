@@ -16,11 +16,22 @@ function launch(runtime, experiment) {
   const mcp = experiment?.label === "mcp";
   const extension = experiment?.label === "parity" ? "./parity.ts"
     : durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
+  // Lab AOT: the extension is compiled into the Bolt binary. The agent
+  // directory with its source must stay visible and writable for trust locks.
+  const aotAgentDir = process.env.PI_LAB_AOT === "1" && bolt ? process.env.PI_LAB_AGENT_DIR : undefined;
+  if (process.env.PI_LAB_AOT === "1" && bolt) {
+    if (!aotAgentDir) throw new Error("PI_LAB_AOT=1 requires PI_LAB_AGENT_DIR");
+    if (!experiment || durable || bridge || mcp || experiment.label === "parity") {
+      throw new Error("PI_LAB_AOT requires a fixture experiment (turn/codemode)");
+    }
+  }
   const mounts = { runtime: realpathSync(dir), trial: experiment?.dir && realpathSync(experiment.dir) };
   const { file, args, state, cleanup } = sandboxCommand();
   args.push(
     "--ro-bind", mounts.runtime, bolt ? "/runtime" : "/node_modules",
-    "--ro-bind", fileURLToPath(new URL(extension, import.meta.url)), "/lab.ts",
+    ...(aotAgentDir
+      ? ["--bind", realpathSync(aotAgentDir), realpathSync(aotAgentDir)]
+      : ["--ro-bind", fileURLToPath(new URL(extension, import.meta.url)), "/lab.ts"]),
     ...(durable || bridge ? ["--ro-bind", fileURLToPath(new URL("../../worker/node_modules", import.meta.url)), "/node_modules"] : []),
     ...(durable ? ["--ro-bind", fileURLToPath(new URL("../../worker/src/codemode.js", import.meta.url)), "/codemode.js"] : []),
     ...(bridge ? ["--ro-bind", fileURLToPath(new URL("./bridge.ts", import.meta.url)), "/bridge.ts"] : []),
@@ -28,10 +39,13 @@ function launch(runtime, experiment) {
     ...(durable && experiment.id !== undefined ? ["--setenv", "TASK_ID", JSON.stringify(experiment.id)] : []),
     ...(mcp ? ["--ro-bind", fileURLToPath(new URL("./mcp.mjs", import.meta.url)), "/mcp.mjs"] : []),
     ...command, "--mode", "rpc", "--offline", ...(mcp ? [] : ["--no-mcp"]),
+    ...(aotAgentDir ? ["--agent-dir", realpathSync(aotAgentDir)] : []),
     ...(experiment?.dir && !durable && !bridge ? ["--session", "/trial/session.jsonl"] : ["--no-session"]),
     ...(experiment && !durable ? ["--model", "fixture/local"] : []),
-    "--no-context-files", "--no-skills", "--no-extensions",
-    "-e", "builtin:codemode", "-e", "builtin:tool-search", "-e", "/lab.ts",
+    "--no-context-files", "--no-skills",
+    ...(aotAgentDir ? [] : ["--no-extensions"]),
+    "-e", "builtin:codemode", "-e", "builtin:tool-search",
+    ...(aotAgentDir ? [] : ["-e", "/lab.ts"]),
     ...(mcp ? ["-e", "builtin:mcp"] : []),
     ...(bridge ? ["-e", "/bridge.ts"] : []),
     "--tools", experiment ? "+grep,+find,+ls,+codemode,+tool_search"
