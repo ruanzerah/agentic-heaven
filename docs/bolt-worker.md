@@ -150,7 +150,12 @@ release identify the run and attempt. Lease expiry alone cannot authorize
 another generation. Publication replaces the disposable clone's Git config,
 ignores the agent's global config, disables hooks and reaps helper descendants.
 The supervisor saves `bolt_commit` before export and verifies the bundle ref.
-Recovery can export the saved commit without another prompt. The PR must
+Recovery can export the saved commit without another prompt. The supervisor
+allows three export attempts across restarts and stops on checkout divergence.
+The orchestrator stages objects without moving the cache branch and promotes
+the SHA under the lease transaction. Git and SQLite have separate durability
+boundaries: check the ref and PR if a crash interrupts the database commit.
+The PR must
 match the ticket, branch, author and SHA. Creating it consumes the reservation.
 
 The supervisor saves `release_intent` before releasing the lease. After a

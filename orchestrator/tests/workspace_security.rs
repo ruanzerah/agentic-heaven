@@ -256,6 +256,7 @@ impl Fixture {
 
 #[test]
 fn orchestrator_never_executes_git_in_agent_writable_worktree() {
+    rejected_checkpoints_preserve_the_cache(&Fixture::new());
     let f = Fixture::new();
     let (ticket_a, worker) = f.ready_ticket();
 
@@ -436,4 +437,64 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert!(!inboxes.join("admin").exists());
     std::env::remove_var("ORCHESTRATOR_INBOXES");
     f.assert_no_markers("final");
+}
+
+fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
+    let (ticket, worker) = f.ready_ticket();
+    let runs = f
+        .service
+        .call_tool(&f.admin, "list_agent_runs", &json!({"project_id":"exodus"}))
+        .unwrap();
+    let run = &runs[0]["run_id"];
+    let branch = "feat/checkpoint";
+    let cache = f.workspace.join("repos/exodus");
+    git(&cache, &["branch", branch]);
+    let original = git(&cache, &["rev-parse", branch]);
+    let (wt, head) = f.make_malicious_worktree("checkpoint", branch);
+    let bundle = f.workspace.join("incoming/exodus/feat%2Fcheckpoint.bundle");
+    fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+    git(
+        &wt,
+        &[
+            "bundle",
+            "create",
+            &bundle.to_string_lossy(),
+            "refs/heads/feat/checkpoint",
+        ],
+    );
+    f.service
+        .call_tool(
+            &worker,
+            "renew_lease",
+            &json!({"project_id":"exodus","ticket_id":ticket,
+        "begin_bolt":true,"expected_run_id":run,"expected_attempt":1}),
+        )
+        .unwrap();
+    let args = json!({"project_id":"exodus","ticket_id":ticket,"branch":branch,"title":"checkpoint",
+        "description":"test","expected_local_head":head,"expected_attempt":1,"expected_run_id":run,"bolt_checkpoint":true});
+    let db = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
+    for field in ["expected_run_id", "expected_local_head", "expired"] {
+        let mut wrong = args.clone();
+        match field {
+            "expired" => {
+                db.execute("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'", [])
+                    .unwrap();
+            }
+            "expected_run_id" => wrong[field] = json!("stale"),
+            _ => wrong[field] = json!(original),
+        }
+        assert!(f.service.call_tool(&worker, "open_pr", &wrong).is_err());
+        assert_eq!(git(&cache, &["rev-parse", branch]), original, "{field}");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM bolt_generations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM prs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
 }
