@@ -2,7 +2,7 @@
   "name": "@infra-exodus/worker",
   "version": "0.1.0",
   "private": true,
-  "description": "Runner duravel do worker Exodus (Pi Durable + model-proxy)",
+  "description": "Durable runner for the Exodus worker (Pi Durable + model-proxy)",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"

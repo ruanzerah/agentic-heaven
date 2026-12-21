@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
-      - run: node --test e2e/verify-pr-ci.test.mjs
+      - run: node --test e2e/verify-pr-ci.test.mjs e2e/dependency-review.test.mjs
       - run: cargo test --locked --manifest-path native/Cargo.toml
       - run: cargo build --locked --manifest-path native/Cargo.toml
       - run: REVIEWER_BIN="$PWD/native/target/debug/reviewer" npm --prefix reviewer test
@@ -36,13 +36,19 @@ jobs:
       - run: PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix model-proxy test
       - run: VALIDATOR_BIN="$PWD/native/target/debug/validator" npm --prefix validator test
       - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
-      - name: Worker recovery with pinned Bolt and Rust accounting
+      - name: Exercise the non-root worker with verified Bolt
+        shell: bash
         run: |
+          test "$(id -u)" -ne 0
           BOLT_DIR="$(bash e2e/bolt-runtime.sh)"
           export BOLT_DIR
           test -x "$BOLT_DIR/pi"
+          PROXY_BIN="$PWD/native/target/debug/model-proxy" \
           WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" \
-            PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix worker test
+            node --test --test-reporter=tap worker/test/*.test.js | tee "$RUNNER_TEMP/worker.tap"
+          for scenario in history MCP 'Code Mode combines' SIGKILL; do
+            grep -E "^ok [0-9]+ - Bolt: $scenario .*" "$RUNNER_TEMP/worker.tap" | grep -Ev '# (SKIP|TODO)'
+          done
 
   phase-h:
     if: *ready
@@ -74,7 +80,6 @@ jobs:
         run: |
           BOLT_ARCHIVE="$(bash e2e/bolt-runtime.sh --archive)"
           export BOLT_ARCHIVE
-          test -s "$BOLT_ARCHIVE"
           export BOLT_VARIANT=jit
           bash e2e/run.sh
       - name: Verify worker image built by Compose

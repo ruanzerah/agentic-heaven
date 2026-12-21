@@ -13,7 +13,7 @@ export function validateBranch(branch) {
     branch.includes("..") ||
     branch.endsWith("/")
   ) {
-    throw new Error(`branch invalida: ${branch}`);
+    throw new Error(`invalid branch: ${branch}`);
   }
   return branch;
 }
@@ -32,10 +32,10 @@ export function buildBranchName(ticketId, attempt) {
 
 export function worktreePath(workspaceRoot, projectId, agentId) {
   if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`project_id invalido: ${projectId}`);
+    throw new Error(`invalid project_id: ${projectId}`);
   }
   if (!SAFE_AGENT_ID.test(agentId)) {
-    throw new Error(`agent_id invalido: ${agentId}`);
+    throw new Error(`invalid agent_id: ${agentId}`);
   }
   return path.join(workspaceRoot, "worktrees", projectId, `agent-${agentId}`);
 }
@@ -49,8 +49,8 @@ export function gitEnv(home) {
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "safe.directory",
     GIT_CONFIG_VALUE_0: "*",
-    // Compartilhado por grupo (gid infra): o orchestrator (grupo suplementar
-    // 10001) le/importa objetos e refs criados pelo worker sem DAC_OVERRIDE.
+    // Shared by group (infra gid): the orchestrator (supplementary group
+    // 10001) reads/imports objects and refs created by the worker without DAC_OVERRIDE.
     GIT_CONFIG_KEY_1: "core.sharedRepository",
     GIT_CONFIG_VALUE_1: "group",
     LC_ALL: "C",
@@ -70,7 +70,7 @@ export function encodeBranchComponent(branch) {
 
 export function branchBundlePath(workspaceRoot, projectId, branch) {
   if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`project_id invalido: ${projectId}`);
+    throw new Error(`invalid project_id: ${projectId}`);
   }
   return path.join(
     workspaceRoot,
@@ -106,7 +106,7 @@ function runGit(args, { cwd, home, timeoutMs = 120_000 }) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      reject(new Error(`falha ao executar git: ${error.message}`));
+      reject(new Error(`failed to execute git: ${error.message}`));
     });
     child.on("close", (code) => {
       if (settled) return;
@@ -148,9 +148,9 @@ export async function prepareCheckout({
   baseBranch = "main",
 }) {
   validateBranch(branch);
-  if (!sourceRepo) throw new Error("sourceRepo ausente para prepareCheckout");
+  if (!sourceRepo) throw new Error("sourceRepo missing for prepareCheckout");
   if (!fs.existsSync(sourceRepo) || !fs.statSync(sourceRepo).isDirectory()) {
-    throw new Error(`sourceRepo nao existe: ${sourceRepo}`);
+    throw new Error(`sourceRepo does not exist: ${sourceRepo}`);
   }
   const dest = worktreePath(workspaceRoot, projectId, agentId);
   fs.rmSync(dest, { recursive: true, force: true });
@@ -169,12 +169,12 @@ export async function prepareCheckout({
   if (!clone.ok) {
     fs.rmSync(dest, { recursive: true, force: true });
     throw new Error(
-      `falha ao clonar checkout ${projectId}/${agentId}: ${clone.stderr.slice(0, 1000)}`,
+      `failed to clone checkout ${projectId}/${agentId}: ${clone.stderr.slice(0, 1000)}`,
     );
   }
   if (!fs.existsSync(path.join(dest, ".git")) || !fs.statSync(path.join(dest, ".git")).isDirectory()) {
     fs.rmSync(dest, { recursive: true, force: true });
-    throw new Error("checkout nao ficou autocontido (gitdir externo detectado)");
+    throw new Error("checkout is not self-contained (external gitdir detected)");
   }
   const checkout = await runGit(["checkout", "-B", branch], {
     cwd: dest,
@@ -183,7 +183,7 @@ export async function prepareCheckout({
   if (!checkout.ok) {
     fs.rmSync(dest, { recursive: true, force: true });
     throw new Error(
-      `falha ao criar branch ${branch}: ${checkout.stderr.slice(0, 1000)}`,
+      `failed to create branch ${branch}: ${checkout.stderr.slice(0, 1000)}`,
     );
   }
   return dest;
@@ -195,7 +195,7 @@ export async function commitAll({ cwd, home, message }) {
     String(message ?? "").trim().slice(0, maxLen) || "Worker changes";
   const add = await runGit(["add", "-A"], { cwd, home });
   if (!add.ok) {
-    throw new Error(`git add falhou: ${add.stderr.slice(0, 1000)}`);
+    throw new Error(`git add failed: ${add.stderr.slice(0, 1000)}`);
   }
   const commit = await runGit(
     [
@@ -211,11 +211,11 @@ export async function commitAll({ cwd, home, message }) {
     { cwd, home },
   );
   if (!commit.ok) {
-    throw new Error(`git commit falhou: ${commit.stderr.slice(0, 1000)}`);
+    throw new Error(`git commit failed: ${commit.stderr.slice(0, 1000)}`);
   }
   const head = await runGit(["rev-parse", "HEAD"], { cwd, home, timeoutMs: 15_000 });
   if (!head.ok) {
-    throw new Error(`nao consegui obter HEAD: ${head.stderr.slice(0, 1000)}`);
+    throw new Error(`could not get HEAD: ${head.stderr.slice(0, 1000)}`);
   }
   return head.stdout;
 }
@@ -240,11 +240,11 @@ export async function currentBranch({ cwd, home }) {
 
 
 /**
- * Exporta a branch do checkout do worker como git bundle atomico em
- * incoming/<project>/<branch-codificada>.bundle. O orchestrator importa esse
- * arquivo (dados inertes) para o cache root-owned; ele nunca roda git no
- * checkout gravavel pelo agente. O nome do arquivo e um unico componente
- * (mesma codificacao %XX do Rust) e a troca e via rename atomico.
+ * Exports the worker checkout branch as an atomic git bundle in
+ * incoming/<project>/<encoded-branch>.bundle. The orchestrator imports this
+ * file (inert data) into the root-owned cache; it never runs git in the
+ * checkout writable by the agent. The file name is a single component
+ * (same %XX encoding as Rust) and replacement happens via atomic rename.
  */
 export async function exportBranchBundle({
   workspaceRoot,
@@ -253,11 +253,12 @@ export async function exportBranchBundle({
   branch,
   cwd,
   home,
+  expectedHead,
   timeoutMs = 120_000,
 }) {
-  if (!sharedRoot) throw new Error("sharedRoot ausente para exportar bundle");
+  if (!sharedRoot) throw new Error("sharedRoot missing to export bundle");
   if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`project_id invalido: ${projectId}`);
+    throw new Error(`invalid project_id: ${projectId}`);
   }
   const target = branchBundlePath(sharedRoot, projectId, branch);
   const dir = path.dirname(target);
@@ -275,8 +276,14 @@ export async function exportBranchBundle({
     });
     if (!result.ok) {
       throw new Error(
-        `git bundle create falhou para ${branch}: ${result.stderr.slice(0, 1000)}`,
+        `git bundle create failed for ${branch}: ${result.stderr.slice(0, 1000)}`,
       );
+    }
+    if (expectedHead !== undefined) {
+      const heads = await runGit(["bundle", "list-heads", tmp], { cwd, home, timeoutMs });
+      if (!heads.ok || heads.stdout !== `${expectedHead} refs/heads/${branch}`) {
+        throw new Error("bundle checkpoint mismatch");
+      }
     }
     fs.chmodSync(tmp, 0o660);
     fs.renameSync(tmp, target);

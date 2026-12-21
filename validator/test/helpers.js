@@ -61,13 +61,13 @@ export async function startMockMcp(options = {}) {
       let resumed = false;
       if (requested) {
         found = state.validations.get(requested);
-        if (!found) throw new MockToolFailure("not_found", "validacao inexistente");
+        if (!found) throw new MockToolFailure("not_found", "validation does not exist");
         if (found.status === "running" && found.claimed_by === state.agentId) {
           resumed = true;
         } else if (found.status === "pending") {
           // claim
         } else {
-          throw new MockToolFailure("invalid_state", "validacao nao pendente");
+          throw new MockToolFailure("invalid_state", "validation is not pending");
         }
       } else {
         const ownRunning = [...state.validations.values()].find(
@@ -110,12 +110,12 @@ export async function startMockMcp(options = {}) {
     }
     if (name === "record_validation") {
       const found = state.validations.get(args.validation_id);
-      if (!found) throw new MockToolFailure("not_found", "validacao inexistente");
+      if (!found) throw new MockToolFailure("not_found", "validation does not exist");
       if (found.claimed_by !== state.agentId) {
-        throw new MockToolFailure("forbidden", "validacao de outro validator");
+        throw new MockToolFailure("forbidden", "validation belongs to another validator");
       }
       if (found.status === "pass" || found.status === "fail") {
-        throw new MockToolFailure("invalid_state", "validacao finalizada");
+        throw new MockToolFailure("invalid_state", "validation already finished");
       }
       const now = new Date().toISOString();
       found.status = args.status;
@@ -147,7 +147,7 @@ export async function startMockMcp(options = {}) {
       state.artifacts.push(record);
       return clone(record);
     }
-    throw new MockToolFailure("unknown_tool", `tool desconhecida: ${name}`);
+    throw new MockToolFailure("unknown_tool", `unknown tool: ${name}`);
   }
 
   const server = http.createServer((req, res) => {
@@ -186,7 +186,7 @@ export async function startMockMcp(options = {}) {
           JSON.stringify({
             jsonrpc: "2.0",
             id: payload.id,
-            error: { code: -32601, message: "metodo desconhecido" },
+            error: { code: -32601, message: "unknown method" },
           }),
         );
         return;
@@ -240,7 +240,7 @@ function git(cwd, args) {
     },
   });
   if (out.status !== 0) {
-    throw new Error(`git ${args.join(" ")} falhou: ${out.stderr ?? out.error}`);
+    throw new Error(`git ${args.join(" ")} failed: ${out.stderr ?? out.error}`);
   }
   return out.stdout.trim();
 }
@@ -249,8 +249,8 @@ export function createGitRepo(baseDir) {
   const repo = path.join(baseDir, "source-repo");
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ["init", "-b", "main"]);
-  git(repo, ["config", "user.name", "Teste"]);
-  git(repo, ["config", "user.email", "teste@example.com"]);
+  git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
   fs.writeFileSync(path.join(repo, "app.txt"), "v1\n");
   git(repo, ["add", "."]);
   git(repo, ["commit", "-m", "init"]);
@@ -306,7 +306,7 @@ export function spawnValidator(env, { timeoutMs = 45_000 } = {}) {
   const exited = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error("timeout aguardando validator"));
+      reject(new Error("timeout waiting for validator"));
     }, timeoutMs);
     child.on("exit", (code, signal) => {
       clearTimeout(timer);

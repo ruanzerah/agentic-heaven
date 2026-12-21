@@ -6,26 +6,26 @@ services:
       context: ../orchestrator
     image: exodus-infra/orchestrator:local
     restart: unless-stopped
-    # O cgroup v2 delegado do host e controlado por root dentro do container;
-    # o processo da CI (bubblewrap) e sempre rebaixado para uid 10001. Rootfs
-    # read-only e cap_drop ALL deixam apenas SETUID/SETGID para esse rebaixe.
+    # The host's delegated cgroup v2 is controlled by root inside the container;
+    # the CI process (bubblewrap) is always dropped to uid 10001. Read-only rootfs
+    # and cap_drop ALL leave only SETUID/SETGID for that drop.
     user: "0:0"
     cgroup: host
     read_only: true
     security_opt:
       - no-new-privileges:true
-      # Perfil base do Docker + syscalls minimos para o bubblewrap criar
-      # namespaces/mounts do sandbox de CI (ver deploy/seccomp-bubblewrap.json).
+      # Docker base profile + minimum syscalls for bubblewrap to create
+      # CI sandbox namespaces/mounts (see deploy/seccomp-bubblewrap.json).
       - seccomp=./seccomp-bubblewrap.json
     cap_drop:
       - ALL
     cap_add:
       - SETUID
       - SETGID
-    # Grupo infra (gid 10001): o worker grava o checkout/bundle compartilhado
-    # com core.sharedRepository=group/umask 007; sem DAC_OVERRIDE, o
-    # orchestrator precisa pertencer ao grupo para ler/importar o bundle em
-    # incoming/<project> (nunca roda git em worktrees).
+    # Infra group (gid 10001): the worker writes the shared checkout/bundle
+    # with core.sharedRepository=group/umask 007; without DAC_OVERRIDE, the
+    # orchestrator must belong to the group to read/import the bundle in
+    # incoming/<project> (never runs git in worktrees).
     group_add:
       - "10001"
     environment:
@@ -33,24 +33,24 @@ services:
       ORCHESTRATOR_WORKSPACE_ROOT: /data/workspace
       ORCHESTRATOR_INBOXES: /inboxes
       ORCHESTRATOR_CI_CGROUP_ROOT: /ci-cgroup
-      # Credenciais do GitHub App (Fase B). Ficam somente neste container
-      # (control plane); workers nunca recebem estes valores. Preencha via
-      # deploy/.env (ignorado pelo git) ou ambiente do host.
+      # GitHub App credentials (Phase B). They live only in this container
+      # (control plane); workers never receive these values. Fill in via
+      # deploy/.env (ignored by git) or the host environment.
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_INSTALLATION_ID: ${GITHUB_APP_INSTALLATION_ID:-}
       GITHUB_APP_PRIVATE_KEY_B64: ${GITHUB_APP_PRIVATE_KEY_B64:-}
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
       GITHUB_WEB_URL: ${GITHUB_WEB_URL:-https://github.com}
-      # Model-proxy (Fase C). O orquestrador so precisa do endpoint admin
-      # para consultar disponibilidade/budget no rule engine; agentes recebem
-      # apenas MODEL_PROXY_URL (sem token admin nem chaves de provider).
+      # Model-proxy (Phase C). The orchestrator only needs the admin endpoint
+      # to query availability/budget in the rule engine; agents receive
+      # only MODEL_PROXY_URL (no admin token or provider keys).
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_ADMIN_URL: http://model-proxy:4000/admin/status
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
-      # Artefatos (Fase E/G): raiz para read_artifact (OpenBot/PM leem prints e
-      # logs registrados). Mesmo volume publicado pelo validator em /artifacts,
-      # montado read-only aqui no mesmo caminho (paths registrados sao absolutos).
+      # Artifacts (Phase E/G): root for read_artifact (OpenBot/PM read registered
+      # prints and logs). Same volume published by the validator at /artifacts,
+      # mounted read-only here at the same path (registered paths are absolute).
       ORCHESTRATOR_ARTIFACTS_ROOT: /artifacts
     depends_on:
       model-proxy:
@@ -59,12 +59,12 @@ services:
       - "127.0.0.1:8765:8765"
     volumes:
       - orchestrator-data:/data
-      # Cache somente leitura nos workers. Cada autor entrega em volume proprio.
+      # Read-only cache in the workers. Each author delivers to its own volume.
       - orchestrator-workspace:/data/workspace
       - worker-1-inbox:/inboxes/${WORKER1_AGENT_ID:-worker-1}
       - worker-2-inbox:/inboxes/${WORKER2_AGENT_ID:-worker-2}
-      # Criado por deploy/setup-ci-cgroup.sh no host (root, cgroup v2 com
-      # cpu/memory/pids habilitados em subtree_control).
+      # Created by deploy/setup-ci-cgroup.sh on the host (root, cgroup v2 with
+      # cpu/memory/pids enabled in subtree_control).
       - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}:/ci-cgroup:rw
       - validator-artifacts:/artifacts:ro
     tmpfs:
@@ -85,10 +85,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     restart: unless-stopped
-    # Gateway unico de providers/modelos. Escuta na rede interna do compose
-    # (porta 4000) e apenas em 127.0.0.1 no host para administracao local.
-    # Chaves de provider ficam somente aqui (env ou estado 0600 no volume);
-    # workers nunca recebem estas credenciais.
+    # Single gateway for providers/models. Listens on the compose internal network
+    # (port 4000) and only on 127.0.0.1 on the host for local administration.
+    # Provider keys live only here (env or 0600 state in the volume);
+    # workers never receive these credentials.
     environment:
       MODEL_PROXY_PORT: "4000"
       MODEL_PROXY_BIND: 0.0.0.0
@@ -100,9 +100,9 @@ services:
       MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS: ${MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS:-1024}
       MODEL_PROXY_MAX_QUEUE: ${MODEL_PROXY_MAX_QUEUE:-32}
       MODEL_PROXY_MAX_QUEUE_BYTES: ${MODEL_PROXY_MAX_QUEUE_BYTES:-67108864}
-      # Exemplo: providers do config.example.json leem estas chaves do env.
-      # Providers adicionados via /admin/providers podem usar api_key_env
-      # (declare aqui/em override do compose) ou api_key (persistida 0600).
+      # Example: providers from config.example.json read these keys from env.
+      # Providers added via /admin/providers can use api_key_env
+      # (declare here/in a compose override) or api_key (stored 0600).
       PROVIDER_A_API_KEY: ${PROVIDER_A_API_KEY:-}
       PROVIDER_B_API_KEY: ${PROVIDER_B_API_KEY:-}
       PROVIDER_C_API_KEY: ${PROVIDER_C_API_KEY:-}
@@ -110,10 +110,10 @@ services:
       - "127.0.0.1:4000:4000"
     volumes:
       - model-proxy-data:/data
-      # Seed inicial de providers/aliases. Depois do primeiro boot o estado
-      # fica persistido em model-proxy-data (alteracoes via API admin) e o
-      # seed nao e reaplicado. Aponte MODEL_PROXY_CONFIG_FILE para outro JSON
-      # se quiser subir com um seed proprio.
+      # Initial seed of providers/aliases. After the first boot the state
+      # is persisted in model-proxy-data (changes via admin API) and the
+      # seed is not reapplied. Point MODEL_PROXY_CONFIG_FILE to another JSON
+      # if you want to start with your own seed.
       - ${MODEL_PROXY_CONFIG_FILE:-../model-proxy/config.example.json}:/config/config.json:ro
     healthcheck:
       test: ["CMD", "model-proxy", "health"]
@@ -147,17 +147,18 @@ services:
       MARIADB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
     volumes: [worker-2-db:/var/lib/mysql]
 
-  # Token proprio escopado ao projeto (WORKER1_TOKEN,
-  # emitido por `orchestrator issue-worker-token`); sem chaves de provider,
-  # token admin, token GitHub App ou socket. O supervisor do worker roda
-  # root read-only com SETUID/SETGID e KILL para cancelar o agente de outro UID:
-  # nao executa comandos do modelo; o processo do agente (Pi Durable/tools)
-  # roda como uid/gid 10001 (infra) via setpriv --clear-groups, sem o token
-  # no ambiente, e so pode pedir open_pr/list_prs/post_chat pelo pipe do
-  # supervisor. O checkout vive no volume privado do worker;
-  # o estado duravel fica em worker-1-data (/data 0750 root:infra com
-  # state.json root 0600; /data/agent pertence ao uid/gid 10001, 0700, com
-  # durable.sqlite/home do agente).
+  # Project-scoped own token (WORKER1_TOKEN,
+  # issued by `orchestrator issue-worker-token`); no provider keys,
+  # admin token, GitHub App token or socket. The worker supervisor runs
+  # as read-only root with only SETUID/SETGID (and KILL to cancel an agent
+  # running under another UID): it holds the token and speaks MCP, but
+  # does not execute model commands; the agent process (Pi Durable/tools)
+  # runs as uid/gid 10001 (infra) via setpriv --clear-groups, without the token
+  # in the environment, and can only request open_pr/list_prs/post_chat through the
+  # supervisor pipe. The checkout lives in the worker's private volume;
+  # durable state lives in worker-1-data (/data 0750 root:infra with
+  # state.json root 0600; /data/agent belongs to uid/gid 10001, 0700, with
+  # durable.sqlite/agent home).
   worker-1: &worker
     networks: [default, db1]
     build:
@@ -193,7 +194,7 @@ services:
       WORKER_DB_USER: exodus
       WORKER_DB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
       WORKER_DATA_DIR: /data
-      # Opcional: caminho do repo fonte quando o cache do workspace nao existe.
+      # Optional: source repo path when the workspace cache does not exist.
       WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}}
       WORKER_LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
       WORKER_CHILD_UID: "10001"
@@ -240,14 +241,14 @@ services:
       - worker-2-workspace:/workspace
       - worker-2-data:/data
 
-  # Validator deterministico (Fase E). Token proprio escopado ao projeto
-  # (VALIDATOR_TOKEN, papel validator); sem chaves de provider, token admin
-  # ou token GitHub App. Supervisor root read-only (apenas SETUID/SETGID)
-  # segura o token e fala MCP; checkout/clone git, fases e harness visual
-  # rodam como uid/gid 10001 via setpriv, com ambiente explicito sem token.
-  # O cache confiavel do control plane entra read-only em /workspace-src; o
-  # validator clona para o volume privado validator-work e publica logs,
-  # screenshots e relatorios em validator-artifacts.
+  # Deterministic validator (Phase E). Project-scoped own token
+  # (VALIDATOR_TOKEN, validator role); no provider keys, admin token
+  # or GitHub App token. Read-only root supervisor (only SETUID/SETGID)
+  # holds the token and speaks MCP; git checkout/clone, phases and visual harness
+  # run as uid/gid 10001 via setpriv, with an explicit environment without the token.
+  # The trusted control-plane cache is mounted read-only at /workspace-src; the
+  # validator clones to the private validator-work volume and publishes logs,
+  # screenshots and reports to validator-artifacts.
   validator:
     build:
       context: ../validator
@@ -281,23 +282,23 @@ services:
       orchestrator:
         condition: service_healthy
     volumes:
-      # Cache git confiavel do control plane (repos/<project>): somente
-      # leitura; o validator nunca altera o cache nem usa worktrees do worker.
+      # Trusted control-plane git cache (repos/<project>): read-only;
+      # the validator never changes the cache or uses worker worktrees.
       - orchestrator-workspace:/workspace-src:ro
       - validator-work:/work
       - validator-artifacts:/artifacts
     tmpfs:
       - /tmp:size=512m,mode=1777
 
-  # Reviewer independente (Fase F). Token proprio escopado ao projeto
-  # (REVIEWER_TOKEN, papel reviewer); sem chaves de provider, token admin ou
-  # token GitHub App. Supervisor root read-only (apenas SETUID/SETGID) segura
-  # o token e fala MCP (claim_review/review_pr/release_review); o filho que
-  # chama o model-proxy roda como uid/gid 10001 via setpriv --clear-groups com
-  # ambiente sanitizado (sem token/credenciais). Recebe diff/contexto via MCP;
-  # nao monta o workspace nem o repo de trabalho.
+  # Independent reviewer (Phase F). Project-scoped own token
+  # (REVIEWER_TOKEN, reviewer role); no provider keys, admin token or
+  # GitHub App token. Read-only root supervisor (only SETUID/SETGID) holds
+  # the token and speaks MCP (claim_review/review_pr/release_review); the child that
+  # calls the model-proxy runs as uid/gid 10001 via setpriv --clear-groups with
+  # a sanitized environment (no token/credentials). Receives diff/context via MCP;
+  # does not mount the workspace or the working repo.
   reviewer:
-    # spawn faz chdir em /work (infra:infra 0750) antes do setpriv.
+    # spawn chdirs into /work (infra:infra 0750) before setpriv.
     group_add: ["10001"]
     build:
       context: ../native
@@ -334,13 +335,13 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777
 
-  # PM/Brainstormer (Fase G). Token proprio escopado ao projeto (PM_TOKEN,
-  # papel pm); sem chaves de provider, token admin ou token GitHub App.
-  # Supervisor root read-only (apenas SETUID/SETGID) segura o token, fala MCP
-  # com a superficie fechada do papel pm e persiste cursor/turno em pm-state
-  # (root 0700). O filho que chama o model-proxy roda como uid/gid 10001 via
-  # setpriv --clear-groups com ambiente sanitizado. Conversa apenas via chat
-  # do control plane (OpenBot do dono); nao implementa, nao revisa, nao aprova.
+  # PM/Brainstormer (Phase G). Project-scoped own token (PM_TOKEN,
+  # pm role); no provider keys, admin token or GitHub App token.
+  # Read-only root supervisor (only SETUID/SETGID) holds the token, speaks MCP
+  # with the closed pm role surface and persists cursor/turn in pm-state
+  # (root 0700). The child that calls the model-proxy runs as uid/gid 10001 via
+  # setpriv --clear-groups with a sanitized environment. Converse only via chat
+  # in the control plane (owner's OpenBot); does not implement, review or approve.
   pm:
     group_add: ["10001"]
     build:
@@ -381,10 +382,10 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777
 
-  # OpenBot (Fase G): container proprio, UI/mobile do operador. Token owner
-  # escopado (OWNER_TOKEN, papel owner): chat como owner, aprovacoes, gate
-  # manual backlog->ready, status/artefatos/prints. Nao guarda estado de
-  # dominio; se cair, tickets/git/control plane continuam funcionando.
+  # OpenBot (Phase G): own container, operator UI/mobile. Scoped owner
+  # token (OWNER_TOKEN, owner role): chat as owner, approvals, manual
+  # backlog->ready gate, status/artifacts/prints. It stores no domain
+  # state; if it goes down, tickets/git/control plane keep working.
   openbot:
     build:
       context: ../native
@@ -406,8 +407,8 @@ services:
       OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-exodus}
       OPENBOT_BIND: 0.0.0.0
       OPENBOT_PORT: "8080"
-      # Opcional: token de acesso da UI/API (o navegador envia Bearer ou
-      # X-OpenBot-Token). Vazio desabilita (use apenas em rede confiavel).
+      # Optional: UI/API access token (the browser sends Bearer or
+      # X-OpenBot-Token). Empty disables it (use only on a trusted network).
       OPENBOT_ACCESS_TOKEN: ${OPENBOT_ACCESS_TOKEN:?configure OPENBOT_ACCESS_TOKEN}
       OPENBOT_LOG_LEVEL: ${OPENBOT_LOG_LEVEL:-info}
     depends_on:

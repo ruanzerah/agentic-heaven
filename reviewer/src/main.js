@@ -33,7 +33,7 @@ export async function runReviewer({ config, logger, mcp, isStopped = () => false
       if (claim?.claimed === true) {
         processed += 1;
         failedRounds = 0;
-        logger.info("revisao reivindicada", {
+        logger.info("review claimed", {
           review_task_id: claim.task?.review_task_id,
           pr_id: claim.pr?.pr_id,
           resumed: claim.resumed === true,
@@ -44,7 +44,7 @@ export async function runReviewer({ config, logger, mcp, isStopped = () => false
         if (lastOutcome.status === "released") {
           failedRounds += 1;
         }
-        logger.info("revisao processada", {
+        logger.info("review processed", {
           review_task_id: lastOutcome.review_task_id,
           pr_id: lastOutcome.pr_id,
           status: lastOutcome.status,
@@ -63,7 +63,7 @@ export async function runReviewer({ config, logger, mcp, isStopped = () => false
       if (config.once) return { processed, stopped: false, last_outcome: lastOutcome };
     } catch (error) {
       failedRounds += 1;
-      logger.error("erro no ciclo do reviewer", {
+      logger.error("error in reviewer loop", {
         error: error?.message ?? String(error),
         code: error?.code,
         auth_error: isAuthError(error),
@@ -104,7 +104,7 @@ async function main() {
     mcp,
     isStopped: () => stopped,
   });
-  logger.info("reviewer encerrado", { processed: outcome.processed });
+  logger.info("reviewer stopped", { processed: outcome.processed });
 }
 
 const isEntry =
@@ -116,7 +116,7 @@ if (isEntry) {
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "reviewer falhou",
+        msg: "reviewer failed",
         error: error?.message ?? String(error),
         code: error?.code,
       })}\n`,

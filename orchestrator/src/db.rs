@@ -6,7 +6,7 @@ use crate::errors::OrchestratorError;
 const SCHEMA: &str = include_str!("schema.sql");
 
 pub fn db_err(err: rusqlite::Error) -> OrchestratorError {
-    OrchestratorError::new("internal_error", format!("erro de banco: {err}"), 500)
+    OrchestratorError::new("internal_error", format!("database error: {err}"), 500)
 }
 
 fn add_column_if_missing(
@@ -47,7 +47,7 @@ impl Database {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     OrchestratorError::new(
                         "internal_error",
-                        format!("nao consegui criar diretorio do banco: {e}"),
+                        format!("could not create database directory: {e}"),
                         500,
                     )
                 })?;
@@ -72,9 +72,9 @@ impl Database {
     pub fn migrate(&self) -> Result<(), OrchestratorError> {
         let conn = self.connect()?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
-        // Bancos criados em fases anteriores recebem as colunas novas de
-        // estado GitHub sem perder dados (CREATE TABLE IF NOT EXISTS nao
-        // altera tabelas existentes).
+        // Databases created in earlier phases receive the new GitHub state
+        // columns without losing data (CREATE TABLE IF NOT EXISTS does not
+        // alter existing tables).
         add_column_if_missing(&conn, "prs", "title", "TEXT NOT NULL DEFAULT ''")?;
         add_column_if_missing(&conn, "prs", "description", "TEXT NOT NULL DEFAULT ''")?;
         add_column_if_missing(&conn, "prs", "github_pr_number", "INTEGER")?;
@@ -120,7 +120,7 @@ impl Database {
         Ok(())
     }
 
-    /// Executa `f` com uma conexao de leitura/escrita e devolve o resultado.
+    /// Runs `f` with a read/write connection and returns the result.
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, OrchestratorError>,
@@ -129,7 +129,7 @@ impl Database {
         f(&conn)
     }
 
-    /// Transacao serializada (`BEGIN IMMEDIATE`), com rollback em erro.
+    /// Serialized transaction (`BEGIN IMMEDIATE`), with rollback on error.
     pub fn with_tx<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, OrchestratorError>,

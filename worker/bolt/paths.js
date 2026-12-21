@@ -9,8 +9,7 @@ function isInside(root, candidate) {
   );
 }
 
-// Resolve o caminho real do alvo mais proximo que existe. Symlinks (inclusive
-// pendentes) fora do checkout sao recusados, assim como `~`, NUL e escapes.
+// Resolve the nearest existing ancestor and reject external or dangling links.
 export function resolveConfinedPath(root, requested) {
   if (
     typeof requested !== "string" ||

@@ -4,8 +4,7 @@ import { confineCodemodeCode } from "./budget.js";
 
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
 const SEARCH_TOOLS = new Set(["ls", "find", "grep"]);
-// Code Mode passa pelo mesmo hook a cada chamada aninhada. Ferramentas de
-// projeto, inclusive recursos MCP, podem ter efeitos mesmo quando anunciam leitura.
+// Nested Code Mode calls use this hook too. Project tools may have side effects.
 const AFTER_SUBMISSION = new Set([
   "read", ...SEARCH_TOOLS, "codemode", "list_prs", "post_chat", "open_pr",
 ]);
@@ -20,14 +19,12 @@ export default function worker(pi) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow, maxTokens }],
   });
-  // Context files do Pi sobem a arvore de diretorios (e o diretorio global).
-  // O agente so pode ver o proprio checkout; remove instrucoes de fora.
+  // Filter inherited context and global skills before sending the prompt.
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
     if (!options) return;
     try {
-      // SYSTEM.md/APPEND_SYSTEM.md (projeto ou globais) nao podem substituir
-      // nem acrescentar o prompt; a politica do supervisor permanece unica.
+      // Keep the supervisor prompt independent of project and global overrides.
       options.customPrompt = undefined;
       options.appendSystemPrompt = "";
       options.forceSystemPrompt = undefined;
@@ -42,7 +39,7 @@ export default function worker(pi) {
         );
       }
     } catch {
-      // Fail-safe: em erro inesperado, nenhuma instrucao externa e enviada.
+      // Fail closed if filtering fails.
       options.contextFiles = [];
       options.skills = [];
       options.customPrompt = undefined;
@@ -50,13 +47,10 @@ export default function worker(pi) {
       options.forceSystemPrompt = undefined;
     }
   });
-  // A selecao de ferramentas nao confina caminhos: sem este filtro, read/
-  // write/edit aceitam caminhos absolutos, `..` e symlinks fora do checkout.
-  // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
-  // da execucao (fail-safe: erro no filtro tambem bloqueia).
+  // Validate file and search paths before running the tool.
   pi.on("tool_call", async (event, ctx) => {
     if (submitted && !AFTER_SUBMISSION.has(event.toolName)) {
-      return { block: true, reason: "checkout fechado para entrega da PR" };
+      return { block: true, reason: "checkout closed for PR delivery" };
     }
     if (event.toolName === "codemode" && event.input && typeof event.input === "object") {
       event.input.code = confineCodemodeCode(event.input.code);
@@ -67,47 +61,46 @@ export default function worker(pi) {
     try {
       const resolved = resolveConfinedPath(ctx.cwd, target);
       if (resolved && event.input && typeof event.input === "object") {
-        // A ferramenta abre exatamente o caminho canonico validado, sem
-        // reatravessar os symlinks/.. que o modelo enviou.
+        // Use the canonical path without following the original links again.
         event.input.path = resolved;
         return undefined;
       }
     } catch {
-      // Cai no bloqueio abaixo.
+      // Block the call below.
     }
     return {
       block: true,
-      reason: `caminho fora do checkout do job: ${String(target).slice(0, 200)}`,
+      reason: `path outside the checkout: ${String(target).slice(0, 200)}`,
     };
   });
   pi.registerTool({
-    name: "open_pr", label: "Abrir PR",
-    description: "Finaliza as edições e abre ou reutiliza a PR do ticket. Depois disso o checkout fica somente para leitura.",
+    name: "open_pr", label: "Open PR",
+    description: "Finish editing and open or reuse the ticket PR. The checkout becomes read-only.",
     parameters: Type.Object({ title: Type.Optional(Type.String()), description: Type.Optional(Type.String()) }),
     executionMode: "sequential",
     async execute(_id, { title, description }, _signal, _update, ctx) {
       submitted = true;
       const text = await ctx.ui.input("exodus:open_pr", JSON.stringify({ title, description }));
-      if (!text) throw new Error("entrega sem confirmação");
+      if (!text) throw new Error("missing delivery confirmation");
       return { content: [{ type: "text", text }], details: {} };
     },
   });
   pi.registerTool({
-    name: "post_chat", label: "Chat", description: "Publica uma mensagem no canal do projeto como o worker atual.",
+    name: "post_chat", label: "Chat", description: "Post to the project channel as the current worker.",
     parameters: Type.Object({ message: Type.String() }),
     async execute(_id, { message }, _signal, _update, ctx) {
-      if (!message.trim()) throw new Error("mensagem vazia");
+      if (!message.trim()) throw new Error("empty message");
       const text = await ctx.ui.input("exodus:post_chat", message);
-      if (!text) throw new Error("envio recusado");
+      if (!text) throw new Error("message rejected");
       return { content: [{ type: "text", text }], details: {} };
     },
   });
   pi.registerTool({
-    name: "list_prs", label: "List PRs", description: "Lista PRs abertas do projeto.",
+    name: "list_prs", label: "List PRs", description: "List open project PRs.",
     parameters: Type.Object({}),
     async execute(_id, _args, _signal, _update, ctx) {
       const text = await ctx.ui.input("exodus:list_prs");
-      if (!text) throw new Error("consulta recusada");
+      if (!text) throw new Error("query rejected");
       return { content: [{ type: "text", text }], details: {} };
     },
   });

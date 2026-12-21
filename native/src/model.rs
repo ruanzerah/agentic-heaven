@@ -18,17 +18,17 @@ struct Comment {
 }
 
 pub fn review(value: Value, max: usize, issue_limit: usize) -> Result<Value> {
-    let r: Review = serde_json::from_value(value).context("decisao de revisao invalida")?;
+    let r: Review = serde_json::from_value(value).context("invalid review decision")?;
     ensure!(
         matches!(r.decision.as_str(), "approve" | "request_changes")
             && (r.decision == "approve" || !r.comments.is_empty()),
-        "decisao sem justificativa"
+        "decision without justification"
     );
     ensure!(
         r.summary.chars().count() <= 4000
             && !r.summary.chars().any(char::is_control)
             && r.comments.len() <= max,
-        "limite de revisao"
+        "review limit"
     );
     let mut comments = vec![];
     for c in r.comments {
@@ -43,18 +43,18 @@ pub fn review(value: Value, max: usize, issue_limit: usize) -> Result<Value> {
                     .issue
                     .chars()
                     .any(|v| v.is_control() && !matches!(v, '\n' | '\r' | '\t')),
-            "comentario invalido"
+            "invalid comment"
         );
         comments.push(json!({"file":c.file.trim(),"line":c.line,"issue":c.issue.trim()}))
     }
     Ok(json!({"decision":r.decision,"comments":comments}))
 }
 
-// Somente o filho sem token pode fazer a chamada de inferencia.
+// Only the tokenless child can make the inference call.
 pub async fn infer() -> Result<()> {
     ensure!(
         env::var_os("REVIEWER_TOKEN").is_none() && env::var_os("PM_TOKEN").is_none(),
-        "ambiente invalido"
+        "invalid environment"
     );
     let req: Value = serde_json::from_slice(&read_cap(tokio::io::stdin(), 32 << 20).await?)?;
     let mut response = reqwest::Client::builder()
@@ -73,7 +73,7 @@ pub async fn infer() -> Result<()> {
     }
     let mut bytes = vec![];
     while let Some(chunk) = response.chunk().await? {
-        ensure!(bytes.len() + chunk.len() <= 4 << 20, "resposta grande");
+        ensure!(bytes.len() + chunk.len() <= 4 << 20, "response too large");
         bytes.extend_from_slice(&chunk)
     }
     let data: Value = serde_json::from_slice(&bytes)?;
@@ -81,14 +81,14 @@ pub async fn infer() -> Result<()> {
     let out = match c {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts.iter().map(|v| text(v, "text")).collect(),
-        _ => anyhow::bail!("conteudo invalido"),
+        _ => anyhow::bail!("invalid content"),
     };
     println!("{}", json!({"content":out}));
     Ok(())
 }
 
-// Hook restrito a builds debug para fixtures de teste. A imagem de producao
-// usa release e sempre executa `infer` do proprio binario.
+// Hook restricted to debug builds for test fixtures. The production image
+// uses release and always runs `infer` from the binary itself.
 fn child_entry(role: &str) -> Option<String> {
     #[cfg(debug_assertions)]
     {
@@ -105,13 +105,13 @@ fn child_entry(role: &str) -> Option<String> {
 
 pub async fn ask(role: &str, decision: &Value, messages: Value) -> Result<Value> {
     let alias = text(decision, "model_alias");
-    ensure!(!alias.trim().is_empty(), "modelo ausente");
+    ensure!(!alias.trim().is_empty(), "model is missing");
     let ms = num(&format!("{role}_REQUEST_TIMEOUT_MS"), 180000, 1000, 1800000);
     let dir = var(&format!("{role}_WORK_DIR"), "/work");
     let mut cmd = match child_entry(role) {
         Some(entry) => child(role, &entry),
         None => {
-            let mut c = child(role, env::current_exe()?.to_str().context("binario")?);
+            let mut c = child(role, env::current_exe()?.to_str().context("binary")?);
             c.arg("infer");
             c
         }
@@ -137,5 +137,5 @@ pub async fn ask(role: &str, decision: &Value, messages: Value) -> Result<Value>
         .or_else(|| raw.strip_prefix("```"))
         .and_then(|s| s.strip_suffix("```"))
         .unwrap_or(raw);
-    serde_json::from_str(raw).context("modelo nao retornou JSON valido")
+    serde_json::from_str(raw).context("model did not return valid JSON")
 }

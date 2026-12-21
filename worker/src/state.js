@@ -42,7 +42,7 @@ export class WorkerState {
     try {
       parsed = JSON.parse(raw);
     } catch (error) {
-      throw new Error(`state.json corrompido: ${error.message}`);
+      throw new Error(`corrupted state.json: ${error.message}`);
     }
     if (
       !parsed ||
@@ -51,7 +51,7 @@ export class WorkerState {
       !(parsed.job === null || (parsed.job && typeof parsed.job === "object")) ||
       !isValidPendingClaim(parsed.pending_claim)
     ) {
-      throw new Error("state.json com formato invalido");
+      throw new Error("state.json has an invalid format");
     }
     this.state = {
       version: STATE_VERSION,
@@ -71,7 +71,7 @@ export class WorkerState {
 
   setPendingClaim(pendingClaim) {
     if (!isValidPendingClaim(pendingClaim) || pendingClaim === null) {
-      throw new Error("pending_claim invalido");
+      throw new Error("invalid pending_claim");
     }
     this.state = { ...this.state, pending_claim: pendingClaim };
     this.persist();
@@ -103,7 +103,7 @@ export class WorkerState {
   }
 
   updateJob(patch) {
-    if (!this.state.job) throw new Error("updateJob sem job ativo");
+    if (!this.state.job) throw new Error("updateJob without active job");
     this.state = {
       ...this.state,
       version: STATE_VERSION,
@@ -141,7 +141,7 @@ export class WorkerState {
           fs.closeSync(dirFd);
         }
       } catch {
-        // fsync de diretorio e best-effort em filesystems sem suporte.
+        // directory fsync is best-effort on filesystems without support.
       }
     } catch (error) {
       if (fd !== undefined) {

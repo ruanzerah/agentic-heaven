@@ -20,25 +20,25 @@ function optional(env, key) {
 function parseIntInRange(key, raw, fallback, min, max) {
   if (raw === undefined) return fallback;
   if (!/^[0-9]+$/.test(raw)) {
-    throw new Error(`${key} invalido: ${raw}`);
+    throw new Error(`${key} invalid: ${raw}`);
   }
   const value = Number.parseInt(raw, 10);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new Error(`${key} fora do intervalo ${min}..${max}: ${raw}`);
+    throw new Error(`${key} out of range ${min}..${max}: ${raw}`);
   }
   return value;
 }
 
 function requireUrl(key, raw) {
-  if (!raw) throw new Error(`${key} e obrigatorio`);
+  if (!raw) throw new Error(`${key} is required`);
   let parsed;
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`${key} invalido: ${raw}`);
+    throw new Error(`${key} invalid: ${raw}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`${key} deve usar http/https: ${raw}`);
+    throw new Error(`${key} must use http/https: ${raw}`);
   }
   return raw;
 }
@@ -49,21 +49,21 @@ export function loadConfig(env = process.env) {
     optional(env, "ORCHESTRATOR_MCP_URL"),
   );
   const token = optional(env, "ORCHESTRATOR_TOKEN");
-  if (!token) throw new Error("ORCHESTRATOR_TOKEN e obrigatorio");
-  if (/\s/.test(token)) throw new Error("ORCHESTRATOR_TOKEN invalido");
+  if (!token) throw new Error("ORCHESTRATOR_TOKEN is required");
+  if (/\s/.test(token)) throw new Error("invalid ORCHESTRATOR_TOKEN");
 
   const projectId = optional(env, "VALIDATOR_PROJECT_ID") ?? "exodus";
   if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`VALIDATOR_PROJECT_ID invalido: ${projectId}`);
+    throw new Error(`invalid VALIDATOR_PROJECT_ID: ${projectId}`);
   }
   const agentId = optional(env, "VALIDATOR_AGENT_ID") ?? "validator-1";
   if (!SAFE_AGENT_ID.test(agentId)) {
-    throw new Error(`VALIDATOR_AGENT_ID invalido: ${agentId}`);
+    throw new Error(`invalid VALIDATOR_AGENT_ID: ${agentId}`);
   }
 
-  // Raiz do volume do control plane montada read-only no recipient (cache
-  // git confiavel em repos/<project>). O validator nunca le/worktree do
-  // worker; clona o cache em seu proprio workDir.
+  // Root of the control plane volume mounted read-only in the recipient (trusted
+  // git cache in repos/<project>). The validator never reads the worker
+  // worktree; it clones the cache in its own workDir.
   const sourceRoot =
     optional(env, "VALIDATOR_SOURCE_ROOT") ??
     optional(env, "VALIDATOR_WORKSPACE_ROOT") ??
@@ -76,7 +76,7 @@ export function loadConfig(env = process.env) {
     optional(env, "VALIDATOR_SCREENSHOT_HELPER") ?? DEFAULT_SCREENSHOT_HELPER;
   const visualScreen = optional(env, "VALIDATOR_VISUAL_SCREEN") ?? "1280x800x24";
   if (!SAFE_SCREEN.test(visualScreen)) {
-    throw new Error(`VALIDATOR_VISUAL_SCREEN invalido: ${visualScreen}`);
+    throw new Error(`invalid VALIDATOR_VISUAL_SCREEN: ${visualScreen}`);
   }
   const phasePath =
     optional(env, "VALIDATOR_PHASE_PATH") ??

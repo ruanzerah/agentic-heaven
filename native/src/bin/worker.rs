@@ -36,7 +36,7 @@ impl AttemptChildren {
     fn begin() -> Result<Self> {
         ensure!(
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
-            "subreaper indisponivel"
+            "subreaper unavailable"
         );
         Ok(Self {
             baseline: Self::children()?,
@@ -64,7 +64,7 @@ impl AttemptChildren {
                 self.active = false;
                 return Ok(());
             }
-            ensure!(std::time::Instant::now() < deadline, "descendentes ativos");
+            ensure!(std::time::Instant::now() < deadline, "active descendants");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -72,7 +72,7 @@ impl AttemptChildren {
 impl Drop for AttemptChildren {
     fn drop(&mut self) {
         if self.active && self.finish().is_err() {
-            log("falha ao limpar arvore do agente");
+            log("failed to clean up the agent process tree");
             std::process::exit(1);
         }
     }
@@ -86,7 +86,7 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     fn new(child: &Child) -> Result<Self> {
         Ok(Self {
-            pgid: child.id().context("pid do agente ausente")? as i32,
+            pgid: child.id().context("missing agent PID")? as i32,
             armed: true,
         })
     }
@@ -140,10 +140,10 @@ fn configure() -> Result<Worker> {
     let executor = var("WORKER_EXECUTOR", "q");
     ensure!(
         matches!(executor.as_str(), "q" | "bolt"),
-        "executor invalido"
+        "invalid executor"
     );
     let project = id(required("PROJECT_ID")?)?;
-    ensure!(project == project.to_ascii_lowercase(), "projeto invalido");
+    ensure!(project == project.to_ascii_lowercase(), "invalid project");
     let worker = id(required("WORKER_ID")?)?;
     let agent = id(required("AGENT_ID")?)?;
     required("ORCHESTRATOR_TOKEN")?;
@@ -201,11 +201,11 @@ impl Worker {
                 &json!({"version":1,"job":null,"pending_claim":p}),
             )?;
         } else {
-            log("retomando claim pendente")
+            log("resuming pending claim")
         }
         ensure!(
             p["project_id"] == m.project && p["key"].is_string(),
-            "claim invalido"
+            "invalid claim"
         );
         let mut args = json!({"lease_seconds":self.lease,"claim_key":p["key"]});
         if p["ticket_id"].is_string() {
@@ -214,7 +214,7 @@ impl Worker {
         let c = match m.call("claim_ticket", args).await {
             Err(e) if e.0 == "no_ready_ticket" => {
                 fs::remove_file(&self.file)?;
-                log("nenhum ticket pronto");
+                log("no ready ticket");
                 return Ok(Value::Null);
             }
             v => v?,
@@ -232,7 +232,7 @@ impl Worker {
                 && !alias.is_empty()
                 && c["lease"].is_object()
                 && c["run"].is_object(),
-            "claim incompleto"
+            "incomplete claim"
         );
         let durable = c["run"]["durable_task_id"]
             .as_str()
@@ -259,6 +259,7 @@ impl Worker {
         let mut args = json!({"ticket_id":j["ticket_id"],"lease_seconds":self.lease});
         if j["executor"] == "bolt" {
             args["expected_attempt"] = j["attempt"].clone();
+            args["expected_run_id"] = j["run_id"].clone();
         }
         m.call("renew_lease", args).await
     }
@@ -269,8 +270,13 @@ impl Worker {
                 && j["worker_id"] == self.config["workerId"]
                 && j["ticket_id"].is_string()
                 && j["durable_task_id"].is_string(),
-            "job fora de escopo"
+            "out-of-scope job"
         );
+        // A committed release removes the lease. Replay its receipt before renewal.
+        if j["executor"] == "bolt" && j.get("release_intent").is_some() {
+            release_bolt(m, j).await?;
+            return Ok(false);
+        }
         match self.renew(m, j).await {
             Ok(v) => {
                 if j["executor"] == "bolt" {
@@ -278,10 +284,10 @@ impl Worker {
                 }
                 j["lease"] = v;
             }
-            // A recusa de posse da ferramenta distingue-se de HTTP 401/403
-            // e JSON-RPC -32001, que o cliente traduz para unauthorized.
-            Err(e) if e.0 == "forbidden" && e.1 == "lease pertence a outro worker/agente" => {
-                log("lease transferido; descartando somente o job local");
+            // The tool ownership refusal is distinct from HTTP 401/403
+            // and JSON-RPC -32001, which the client translates to unauthorized.
+            Err(e) if e.0 == "forbidden" && e.1 == "lease belongs to another worker/agent" => {
+                log("lease transferred; discarding only the local job");
                 return Ok(false);
             }
             Err(e) if matches!(e.0.as_str(), "lease_expired" | "not_found") => {
@@ -301,7 +307,7 @@ impl Worker {
                 };
                 match text(ticket, "status") {
                     "in_review" | "changes_requested" | "done" | "blocked" => {
-                        release(m, j, "completed", "retomada apos entrega").await?;
+                        release(m, j, "completed", "resumed after delivery").await?;
                         return Ok(false);
                     }
                     "ready" | "in_progress" => {}
@@ -313,12 +319,12 @@ impl Worker {
             };
                 ensure!(
                     c["ticket"]["ticket_id"] == j["ticket_id"],
-                    "ticket divergente"
+                    "ticket mismatch"
                 );
                 j["lease"] = c["lease"].clone();
                 j["run_id"] = c["run"]["run_id"].clone();
                 j["ticket"] = c["ticket"].clone();
-                log("lease re-adquirido");
+                log("lease reacquired");
             }
             Err(e) => return Err(e.into()),
         }
@@ -330,7 +336,7 @@ impl Worker {
         let state = load(&self.file, json!({"version":1,"job":null}))?;
         ensure!(
             state["version"] == 1 && state.get("job").is_some(),
-            "estado invalido"
+            "invalid state"
         );
         let mut j = state["job"].clone();
         if j.get("ci_wait").is_some() {
@@ -380,28 +386,34 @@ impl Worker {
                     status = "completed"
                 }
                 Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
-                Err(_) if j["executor"] == "bolt" && !j["pr_id"].is_null() => {
+                Err(e) if j["executor"] == "bolt" && !e.transport() && !e.auth() => {
                     return Err(Reconciliation.into());
                 }
-                Err(e) if !e.auth() && !e.transport() => log("PR recusada"),
+                Err(e) if !e.auth() && !e.transport() => log("PR declined"),
                 Err(e) => return Err(e.into()),
             }
         }
         let note = format!(
-            "ticket={}\nbranch={}\nresultado={reason}\npr={pr}\n{}",
+            "ticket={}\nbranch={}\nresult={reason}\npr={pr}\n{}",
             text(&j, "ticket_id"),
             text(&j, "branch"),
             text(r, "answer")
         );
-        let seconds = num("WORKER_BOLT_WAIT_CI_SECONDS", 0, 0, 86400);
-        if j["executor"] == "bolt" && status == "completed" && seconds > 0 {
-            j["ci_wait"] = json!({"pr":pr,"note":clip(&note,4000),
-                "id":uuid::Uuid::new_v4().to_string(),
-                "deadline":chrono::Utc::now().timestamp_millis()+seconds as i64*1000});
+        if j["executor"] == "bolt" {
+            j["release_intent"] = json!({"request_id":format!("bolt-release:{}",uuid::Uuid::new_v4()),
+                "final_status":status,"note":clip(&note,4000)});
+            let seconds = num("WORKER_BOLT_WAIT_CI_SECONDS", 0, 0, 86400);
+            if status == "completed" && seconds > 0 {
+                j["ci_wait"] = json!({"pr":pr,"id":uuid::Uuid::new_v4().to_string(),
+                    "deadline":chrono::Utc::now().timestamp_millis()+seconds as i64*1000});
+                self.persist(&j)?;
+                return self.wait_ci(m, &mut j).await;
+            }
             self.persist(&j)?;
-            return self.wait_ci(m, &mut j).await;
+            release_bolt(m, &j).await?;
+        } else {
+            release(m, &j, status, &clip(&note, 4000)).await?;
         }
-        release(m, &j, status, &clip(&note, 4000)).await?;
         self.persist(&Value::Null)?;
         Ok(true)
     }
@@ -409,19 +421,19 @@ impl Worker {
         let projects = m.call("list_projects", json!({})).await?;
         let project = projects
             .as_array()
-            .context("projetos")?
+            .context("projects")?
             .iter()
             .find(|v| v["project_id"] == m.project)
-            .context("projeto ausente")?;
+            .context("project missing")?;
         let node = worker_node();
         if j["executor"] == "bolt" {
             return self.bolt(m, j, project, &node).await;
         }
         ensure!(
             j.get("executor").is_none() || j["executor"] == "q",
-            "executor invalido"
+            "invalid executor"
         );
-        let mut cmd = child("WORKER", &node);
+        let mut cmd = agent_command(&node);
         cmd.arg("src/agent-child.js")
             .env(
                 "HOME",
@@ -431,19 +443,6 @@ impl Worker {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("NODE_ENV", "production")
             .env("TERM", "dumb");
-        for key in [
-            "DISPLAY",
-            "WORKER_DB_HOST",
-            "WORKER_DB_PORT",
-            "WORKER_DB_NAME",
-            "WORKER_DB_USER",
-            "WORKER_DB_PASSWORD",
-            "WORKER_LOG_LEVEL",
-        ] {
-            if let Ok(v) = std::env::var(key) {
-                cmd.env(key, v);
-            }
-        }
         let mut process = cmd.spawn()?;
         let mut process_group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
@@ -478,7 +477,7 @@ impl Worker {
                                     v.is_null()
                                         || v.is_u64()
                                         || v.as_str().is_some_and(|s| s.len() < 1024),
-                                    "patch invalido"
+                                    "invalid patch"
                                 );
                                 j[key] = v.clone();
                             }
@@ -507,14 +506,14 @@ impl Worker {
                         let r = &msg["result"];
                         ensure!(
                             matches!(text(r, "status"), "done" | "failed"),
-                            "resultado invalido"
+                            "invalid result"
                         );
                         return Ok(r.clone());
                     }
-                    _ => anyhow::bail!("falha no protocolo do agente"),
+                    _ => anyhow::bail!("agent protocol failure"),
                 }
             }
-            anyhow::bail!("agente encerrado")
+            anyhow::bail!("agent exited")
         };
         let renewals = async {
             // Start the normal heartbeat after checkout; a slow checkout
@@ -529,7 +528,7 @@ impl Worker {
                     )
                     .await
                 {
-                    log("lease perdido");
+                    log("lease lost");
                     return e;
                 }
             }
@@ -550,6 +549,23 @@ impl Worker {
         result
     }
 }
+fn agent_command(exe: &str) -> tokio::process::Command {
+    let mut cmd = child("WORKER", exe);
+    for key in [
+        "DISPLAY",
+        "WORKER_DB_HOST",
+        "WORKER_DB_PORT",
+        "WORKER_DB_NAME",
+        "WORKER_DB_USER",
+        "WORKER_DB_PASSWORD",
+        "WORKER_LOG_LEVEL",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd
+}
 fn worker_node() -> String {
     if unsafe { libc::geteuid() } == 0 {
         "/usr/local/bin/node".to_owned()
@@ -567,12 +583,12 @@ fn bound_args(j: &Value, name: &str, raw: &Value) -> Result<Value> {
             json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(raw,"title"),300),"description":clip(text(raw,"description"),20000)})
         }
         "post_chat" => json!({"sender":j["agent_id"],"message":clip(text(raw,"message"),20000)}),
-        _ => anyhow::bail!("tool proibida"),
+        _ => anyhow::bail!("tool not allowed"),
     })
 }
 
 fn validate_child_message(msg: &Value) -> Result<()> {
-    ensure!(msg.is_object(), "mensagem do agente invalida");
+    ensure!(msg.is_object(), "invalid agent message");
     let mut keys = msg.as_object().unwrap().keys();
     match text(msg, "type") {
         "opened" => {
@@ -584,18 +600,16 @@ fn validate_child_message(msg: &Value) -> Result<()> {
                     .as_str()
                     .is_some_and(|s| !s.is_empty() && s.len() <= 4096)
                     && msg["reused"].is_boolean(),
-                "abertura do agente invalida"
+                "invalid agent handshake"
             );
         }
         "job_patch" => {
             ensure!(
                 keys.all(|key| matches!(key.as_str(), "type" | "patch")),
-                "campos extras no patch"
+                "unexpected patch fields"
             );
-            let patch = msg["patch"]
-                .as_object()
-                .context("patch do agente invalido")?;
-            ensure!(patch.len() <= 5, "patch do agente grande");
+            let patch = msg["patch"].as_object().context("invalid agent patch")?;
+            ensure!(patch.len() <= 5, "agent patch too large");
             for (key, value) in patch {
                 ensure!(
                     matches!(
@@ -606,7 +620,7 @@ fn validate_child_message(msg: &Value) -> Result<()> {
                             | "continues"
                             | "last_submission_id"
                     ),
-                    "campo de patch proibido"
+                    "forbidden patch field"
                 );
                 let valid = match key.as_str() {
                     "continues" => value.as_u64().is_some_and(|n| n <= 100),
@@ -624,7 +638,7 @@ fn validate_child_message(msg: &Value) -> Result<()> {
                                 .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
                     }
                 };
-                ensure!(valid, "valor de patch invalido");
+                ensure!(valid, "invalid patch value");
             }
         }
         "mcp_call" => ensure!(
@@ -632,7 +646,7 @@ fn validate_child_message(msg: &Value) -> Result<()> {
                 && msg["id"].as_u64().is_some_and(|id| id > 0)
                 && ALLOWED_CHILD_TOOLS.contains(&text(msg, "name"))
                 && msg["args"].is_object(),
-            "chamada MCP invalida"
+            "invalid MCP call"
         ),
         "result" => {
             let result = &msg["result"];
@@ -646,10 +660,10 @@ fn validate_child_message(msg: &Value) -> Result<()> {
                     && result
                         .get("commitError")
                         .is_none_or(|v| v.is_null() || v.is_object()),
-                "resultado do agente invalido"
+                "invalid agent result"
             );
         }
-        _ => anyhow::bail!("tipo de mensagem do agente proibido"),
+        _ => anyhow::bail!("forbidden agent message type"),
     }
     Ok(())
 }
@@ -661,11 +675,13 @@ async fn send(pipe: &mut ChildStdin, v: Value) -> Result<()> {
 }
 fn checked_pr(j: &Value, pr: &Value) -> Result<String, Failure> {
     if j["executor"] == "bolt"
-        && (pr["head_sha"] != j["bolt_commit"]["head"]
+        && (text(&j["bolt_commit"], "head").len() != 40
+            || pr["head_sha"] != j["bolt_commit"]["head"]
             || pr["branch"] != j["branch"]
             || pr["ticket_id"] != j["ticket_id"]
             || pr["author_agent_id"] != j["agent_id"]
-            || text(pr, "pr_id").is_empty())
+            || text(pr, "pr_id").trim().is_empty()
+            || pr["status"] != "open")
     {
         return Err(Failure("checkpoint_mismatch".into(), String::new()));
     }
@@ -693,7 +709,7 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
             break;
         }
         let desc = format!(
-            "{}\n\nResultado do worker:\n{answer}",
+            "{}\n\nWorker result:\n{answer}",
             text(&j["ticket"], "description")
         );
         let mut args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000)});
@@ -701,6 +717,7 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
             args["expected_local_head"] = j["bolt_commit"]["head"].clone();
             args["bolt_checkpoint"] = json!(true);
             args["expected_attempt"] = j["attempt"].clone();
+            args["expected_run_id"] = j["run_id"].clone();
             for key in ["title", "description"] {
                 let value = text(&j["bolt_pr"], key).trim();
                 if !value.is_empty() {
@@ -715,12 +732,51 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
     }
     Err(Failure("conflict".into(), String::new()))
 }
+async fn release_bolt(m: &Mcp, j: &Value) -> Result<()> {
+    let intent = &j["release_intent"];
+    let status = text(intent, "final_status");
+    ensure!(
+        !text(j, "run_id").is_empty()
+            && j["attempt"] == 1
+            && matches!(status, "failed" | "completed")
+            && !text(intent, "request_id").is_empty(),
+        Reconciliation
+    );
+    let args = json!({"ticket_id":j["ticket_id"],"expected_run_id":j["run_id"],
+        "expected_attempt":j["attempt"],"final_status":status,
+        "note":intent["note"],"request_id":intent["request_id"]});
+    let receipt = match m.call("release_lease", args).await {
+        Err(e) if !e.auth() && !e.transport() => return Err(Reconciliation.into()),
+        r => r?,
+    };
+    ensure!(
+        receipt["released"] == true
+            && receipt["runs_updated"] == 1
+            && receipt["project_id"] == j["project_id"]
+            && receipt["ticket_id"] == j["ticket_id"]
+            && receipt["run_id"] == j["run_id"]
+            && receipt["attempt"] == j["attempt"]
+            && receipt["final_status"] == status
+            && matches!(
+                (status, text(&receipt, "ticket_status")),
+                ("failed", "ready")
+                    | (
+                        "completed",
+                        "in_review" | "changes_requested" | "done" | "blocked"
+                    )
+            ),
+        Reconciliation
+    );
+    Ok(())
+}
 async fn release(m: &Mcp, j: &Value, status: &str, note: &str) -> Result<()> {
-    let mut args = json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note});
-    if j["executor"] == "bolt" {
-        args["expected_attempt"] = j["attempt"].clone();
-    }
-    match m.call("release_lease", args).await {
+    match m
+        .call(
+            "release_lease",
+            json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note}),
+        )
+        .await
+    {
         Err(e) if e.0 == "not_found" => {
             let tickets = m
                 .call("get_tickets", json!({"filter":{"id":j["ticket_id"]}}))
@@ -746,7 +802,7 @@ async fn release(m: &Mcp, j: &Value, status: &str, note: &str) -> Result<()> {
 struct Reconciliation;
 impl std::fmt::Display for Reconciliation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Bolt interrompido: reconciliacao necessaria")
+        write!(f, "Bolt interrupted: reconciliation required")
     }
 }
 impl std::error::Error for Reconciliation {}
@@ -767,7 +823,7 @@ async fn run(w: Worker) -> Result<()> {
                 && agent.uid() == num("WORKER_CHILD_UID", 10001, 1, 65535) as u32
                 && agent.gid() == gid
                 && agent.mode() & 0o777 == 0o700,
-            "layout de dados invalido"
+            "invalid data layout"
         );
     } else {
         fs::create_dir_all(data)?;
@@ -777,7 +833,7 @@ async fn run(w: Worker) -> Result<()> {
     loop {
         match w.cycle(&m).await {
             Err(e) if fatal(&e) || once || e.is::<Reconciliation>() => return Err(e),
-            Err(_) => log("falha no ciclo; estado preservado"),
+            Err(_) => log("cycle failed; state preserved"),
             Ok(true) if !once => continue,
             Ok(_) if once => return Ok(()),
             _ => {}
@@ -794,7 +850,7 @@ async fn run(w: Worker) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let Ok(w) = configure() else {
-        log("configuracao invalida");
+        log("invalid configuration");
         std::process::exit(2)
     };
     let mut term =
@@ -802,7 +858,7 @@ async fn main() {
     tokio::select! {
         _=term.recv()=>{},
         _=tokio::signal::ctrl_c()=>{},
-        r=run(w)=>if let Err(e)=r{log(&format!("worker falhou: {e}"));std::process::exit(1)}
+        r=run(w)=>if let Err(e)=r{log(&format!("worker failed: {e}"));std::process::exit(1)}
     }
 }
 #[test]

@@ -10,11 +10,11 @@ export function findSetpriv() {
 
 export function childProcessSpec(argv, config) {
   if (!Array.isArray(argv) || argv.length === 0) {
-    throw new Error("argv vazio");
+    throw new Error("empty argv");
   }
   for (const part of argv) {
     if (typeof part !== "string" || part.includes("\u0000")) {
-      throw new Error("argv invalido");
+      throw new Error("invalid argv");
     }
   }
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -53,9 +53,9 @@ function normalizeEnv(env) {
 }
 
 /**
- * Roda o processo filho (uid/gid 10001 quando supervisor e root) com ambiente
- * explicito montado pelo supervisor; nunca herda process.env (que contem o
- * token MCP). Mate o grupo inteiro em timeout/fim.
+ * Runs the child process (uid/gid 10001 when the supervisor is root) with an
+ * explicit environment built by the supervisor; never inherits process.env
+ * (which contains the MCP token). Kill the whole group on timeout/exit.
  */
 export function runChild({
   argv,
@@ -109,7 +109,7 @@ export function runChild({
     let settled = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      logger?.warn?.("processo filho do reviewer excedeu timeout; encerrando grupo", {
+      logger?.warn?.("reviewer child process exceeded timeout; terminating group", {
         timeoutMs,
       });
       try {
@@ -118,7 +118,7 @@ export function runChild({
         try {
           child.kill("SIGTERM");
         } catch {
-          // processo ja saiu
+          // process already exited
         }
       }
       killTimer = setTimeout(() => {
@@ -128,7 +128,7 @@ export function runChild({
           try {
             child.kill("SIGKILL");
           } catch {
-            // processo ja saiu
+            // process already exited
           }
         }
       }, 2000);
@@ -148,7 +148,7 @@ export function runChild({
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      reject(new Error(`falha ao executar filho do reviewer: ${error?.message ?? error}`, { cause: error }));
+      reject(new Error(`failed to execute reviewer child: ${error?.message ?? error}`, { cause: error }));
     });
     child.on("close", (code, signal) => {
       if (settled) return;
@@ -158,7 +158,7 @@ export function runChild({
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {
-        // grupo ja vazio
+        // group already empty
       }
       resolve({
         code: typeof code === "number" ? code : null,

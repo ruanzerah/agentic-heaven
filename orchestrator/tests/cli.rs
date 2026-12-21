@@ -30,12 +30,12 @@ fn cli_end_to_end_admin_flow() {
     fs::create_dir_all(&repo).unwrap();
 
     let (ok, out, _) = run(&["--db", &db_str, "init"]);
-    assert!(ok, "init falhou");
+    assert!(ok, "init failed");
     let init: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(init["status"], "initialized");
 
     let (ok, out, err) = run(&["--db", &db_str, "issue-admin-token"]);
-    assert!(ok, "issue-admin-token falhou: {err}");
+    assert!(ok, "issue-admin-token failed: {err}");
     let token = serde_json::from_str::<Value>(&out).unwrap()["token"]
         .as_str()
         .unwrap()
@@ -62,7 +62,7 @@ fn cli_end_to_end_admin_flow() {
         "--github-repo",
         "ruanzerah/exodus",
     ]);
-    assert!(ok, "register-project falhou: {err}");
+    assert!(ok, "register-project failed: {err}");
     let project: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(project["project_id"], "project-a");
     assert_eq!(project["ticket_ready_mode"], "auto");
@@ -80,20 +80,20 @@ fn cli_end_to_end_admin_flow() {
         "--agent-id",
         "agent-1",
     ]);
-    assert!(ok, "issue-worker-token falhou: {err}");
+    assert!(ok, "issue-worker-token failed: {err}");
     let worker_token = serde_json::from_str::<Value>(&out).unwrap()["token"]
         .as_str()
         .unwrap()
         .to_string();
 
-    // call-tool generico: admin cria ticket ready; worker reivindica via lease.
+    // Generic call-tool: admin creates a ready ticket; worker claims it via lease.
     let create_payload = serde_json::json!({
         "project_id": "project-a",
         "payload": {
             "type": "feature",
-            "title": "ticket cli",
+            "title": "cli ticket",
             "description": "desc",
-            "acceptance_criteria": ["funciona"],
+            "acceptance_criteria": ["works"],
             "depends_on": [],
             "status": "ready",
             "priority": "urgent"
@@ -111,7 +111,7 @@ fn cli_end_to_end_admin_flow() {
         "--args-json",
         &create_payload,
     ]);
-    assert!(ok, "create_ticket via call-tool falhou: {err}");
+    assert!(ok, "create_ticket via call-tool failed: {err}");
     let created: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(created["ticket_id"], "T-0001");
     assert_eq!(created["status"], "ready");
@@ -127,14 +127,14 @@ fn cli_end_to_end_admin_flow() {
         "--args-json",
         claim_payload,
     ]);
-    assert!(ok, "claim_ticket via call-tool falhou: {err}");
+    assert!(ok, "claim_ticket via call-tool failed: {err}");
     let claimed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(claimed["ticket"]["status"], "in_progress");
     assert_eq!(claimed["lease"]["worker_id"], "w-1");
 
-    // Comando de agente nao deve permitir ler private notes.
+    // Agent command must not allow reading private notes.
     let (ok, _, err) = run(&["--db", &db_str, "read-private-notes", "--token", &token]);
-    assert!(ok, "read-private-notes admin deveria funcionar: {err}");
+    assert!(ok, "read-private-notes admin should succeed: {err}");
     let (ok, _, _) = run(&[
         "--db",
         &db_str,
@@ -142,10 +142,10 @@ fn cli_end_to_end_admin_flow() {
         "--token",
         &worker_token,
     ]);
-    assert!(!ok, "worker nao pode ler private notes");
+    assert!(!ok, "worker must not read private notes");
 
-    // Comando inexistente retorna erro JSON e exit != 0.
-    let (ok, _, err) = run(&["--db", &db_str, "nao-existe"]);
+    // Nonexistent command returns a JSON error and exit != 0.
+    let (ok, _, err) = run(&["--db", &db_str, "does-not-exist"]);
     assert!(!ok);
     assert!(err.contains("usage_error"));
 

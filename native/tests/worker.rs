@@ -5,5 +5,5 @@ fn rejects_incomplete_worker_config() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("configuracao invalida"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid configuration"));
 }

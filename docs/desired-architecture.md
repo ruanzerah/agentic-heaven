@@ -1,0 +1,214 @@
+# Desired architecture — Agentic Heaven
+
+> Owner decision (2026-12-21): simplify the worker to **a single
+> agent with a full harness** and a **ticket queue**. This document
+> describes the target; the migration history continues in
+> [`blueprint.md`](blueprint.md).
+
+## 1. Core idea
+
+Think of the worker as **a person with a full harness at their disposal**:
+
+- a single worker;
+- it pulls tickets from a queue, one at a time;
+- the full Pi-Bolt harness runs inside it, with all available tools and
+  features — like an agent in OpenCode, Pi or another harness;
+- **Pi Durable** is the continuity layer of that same agent: it keeps the session,
+  checkpoints and recovery after a crash, SIGKILL or lease loss, without repeating
+  effects;
+- **Code Mode** stays enabled because it keeps context clean and makes
+  execution faster on composed calls.
+
+There are no two workers or two executors competing per attempt. There is
+**one agent, one harness, one session per attempt** and, behind it, a minimal
+Rust supervisor that only handles identity, lease, security and
+delivery.
+
+## 2. What the agent has at its disposal
+
+The Pi-Bolt harness runs in full inside the worker:
+
+- code tools: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`;
+- **Code Mode** and `tool_search`;
+- project MCP tools and resources;
+- commands, hooks, context files (`AGENTS.md` etc.) and skills;
+- sessions, models, `reasoning_effort` selection and reasoning levels;
+- subagents/harness features when enabled by phase V/W;
+- **harness packages/extensions**: skills, plugins, tools, profiles,
+  templates and themes, installed from the approved catalog.
+
+### 2.1 Harness packages, plugins and marketplace
+
+The worker is not stuck only with what ships in the image: it can use
+packages from the harness ecosystem — the same idea as an OpenCode/Pi with
+plugins, skills and extra tools — as long as they go through the
+orchestrator's control.
+
+- **Catalog**: indexes Pi/Bolt, OpenSec packages, npm and authorized Git sources,
+  separating the public catalog from the project-approved catalog.
+- **Types**: skills, plugins, tools, profiles, templates and themes.
+- **Discovery vs. activation**: finding a package does not mean it can
+  run. The operator/policy approves; activation is per role, project and
+  attempt.
+- **Security**: every package enters quarantine, goes through ClamAV, origin/signature/hash
+  verification, extraction limits and permission review.
+- **Compatibility**: before activating, validate Pi-Bolt/harness version,
+  RPC/web protocol, Durable support, JIT/AOT, available tools and
+  Linux platform).
+- **Isolated installation**: pinned version, own directory/volume, minimal
+  permissions and no access to secrets; the agent uses the package, but does not receive
+  control-plane tokens or provider keys.
+- **Rust decides**: the agent may request/discover a package; whoever authorizes,
+  installs, activates and records the audit is the Rust side (orchestrator/supervisor).
+- **Lifecycle**: update tested in a candidate image, approval before
+  the switch, preservation of active tasks and rollback to the previous version.
+- **Visual marketplace**: evolution in Exodus Workspace (phase AE) with search,
+  filters, profiles, installation, updates, compatibility diagnosis and
+  rollback.
+
+The Rust supervisor **is not a second agent** and does not trim the harness
+tools. It only:
+
+- holds the worker's scoped MCP token (the agent never sees secrets);
+- renews the lease and terminates the process tree if it loses the lease;
+- mediates external actions (`open_pr`, `post_chat`, `list_prs`) with an allowlist;
+- collects the atomic bundle and performs idempotent finalization.
+
+The child agent runs as UID/GID `10001`, with a sanitized environment, without
+provider keys, without GitHub App credentials and without an MCP token in the process.
+
+## 3. Roles
+
+| Role | Where it lives | Responsibility |
+|---|---|---|
+| Operator | OpenBot/CLI | chat, follow up, approve/reject PRs and promote tickets in manual mode |
+| PM/Brainstormer | Own container + OpenBot | read repo read-only, create/edit tickets, track status; chat with the owner |
+| **Worker (single)** | Own container | pull the next ticket from the queue, implement with the full harness, commit and deliver PR |
+| Validator | Deterministic runner | build, Lua, server-side, visual (Xvfb + XFCE + scrot) and smoke; generate artifacts |
+| Reviewer | Own clean context | review another agent's PR; never review its own work |
+| Orchestrator | Rust control plane | queues, tickets, leases, decisions, approvals, merge queue and audit |
+| Model-proxy | Separate Rust service | inference with aliases, fallback, budget, rate limit and catalog |
+
+## 4. Queue flow
+
+The system is a pipeline of queues; each stage claims an item, works with
+a lease and delivers the next step.
+
+### 4.1 Ticket queue
+
+- Tickets are in `backlog` or `ready` in the orchestrator.
+- In automatic mode the PM promotes `backlog → ready`; in manual mode the operator
+  promotes.
+- The **single worker** performs atomic/idempotent `claim_ticket` and takes the next
+  `ready` ticket (FIFO, with optional priority defined by the project).
+- While it works on one ticket, the others wait in the queue — there
+  is no second worker competing.
+- On definitive failure (`release_lease` with failure), the ticket returns to
+  `ready`; on crash or expired lease, the old run is abandoned and the lease
+  removed, keeping the ticket `in_progress` claimable by `claim_ticket`.
+
+### 4.2 Execution in the worker
+
+1. `claim_ticket` returns `{ticket, lease, run, model_decision}`; `attempt`
+   is nested in `run`/`lease`, while `ticket.attempts` stores the
+   attempt counter, and `executor` is local worker configuration
+   persisted alongside the pending claim.
+2. The Pi-Bolt agent starts a durable session for the attempt
+   (stable `durable_task_id`).
+3. The agent uses the full harness: code tools, Code Mode, MCP,
+   commands, hooks, context, skills, chosen model/effort.
+4. Inference always through model-proxy, with no key in the agent.
+5. On crash/SIGKILL/lease loss, Durable resumes the **same attempt** with
+   checkpoints and without repeating already confirmed effects.
+6. New attempt (`changes_requested`) opens a new session with clean context.
+7. On completion, the agent requests `open_pr`; the supervisor exports an atomic bundle and
+   publishes it through the orchestrator.
+
+### 4.3 Validation/CI queue
+
+- `open_pr` creates/updates PR, check and validation task.
+- The Validator performs atomic `claim_validation` and runs the exact `head_sha` in
+  read-only checkout.
+- The CI sandbox runs the same `head_sha` in a disposable copy without network.
+- Results and artifacts are recorded against ticket, PR and SHA.
+
+### 4.4 Review queue
+
+- `review_tasks` receives one task per PR/head.
+- The Reviewer claims with `claim_review`, always excluding the PR author.
+- Receives diff, CI, validation, artifacts and model decision; responds with strict
+  JSON (`approve` or `request_changes`).
+- A new push invalidates old review/approval.
+
+### 4.5 Approval and merge queue
+
+- Human approval is linked to `pr_id + head_sha`; a new push makes it `stale`.
+- The `merge_queue` is sequential: revalidates open PR, head, gate, validation and CI
+  before applying the merge exactly on the approved `head_sha`.
+- Conflict or head change → `stale`/`blocked`, requiring rebase and new
+  review.
+- Failed smoke on the integrated head creates a hotfix ticket and an
+  `EMERGENCY MEETING` message in chat.
+
+## 5. Pi-Bolt + Pi Durable, without confusion
+
+| Piece | What it is | What it is not |
+|---|---|---|
+| **Pi-Bolt** | the agent's full harness: tools, Code Mode, MCP, commands, hooks, context, skills, sessions, model/effort | not a second agent nor a security supervisor |
+| **Pi Durable** | persistence/continuity layer: journal/checkpoints, `durable_task_id`, resuming the same attempt, deduplication of effects | not another executor nor another harness |
+| **Rust Supervisor** | worker gatekeeper: scoped token, lease, external mediation, bundle, finalization | not the agent's brain nor does it limit harness tools |
+
+The target is **a single agent runtime**: Pi-Bolt as harness and Durable as
+continuity. During the transition, the already validated runner may remain as an internal
+fallback until Bolt's durable resumption is proven; afterward it ceases to
+exist as a parallel path.
+
+## 6. Limits that still apply
+
+- Secrets only in the control plane and model-proxy; never in the agent.
+- The agent talks only to model-proxy and authorized MCP.
+- Control-plane git never executes in a worktree writable by the agent; every
+  fetch/diff/merge/push uses neutral environment and config.
+- Bundles are validated inert files (regular, no symlink, ≤ 512 MiB).
+- External actions have `request_id`/receipt and reconciliation to avoid duplicating PR,
+  charge or command.
+- CI runs without network, with cgroup v2, rlimits, quota tmpfs and group kill.
+- Containers with read-only rootfs, `cap_drop: ALL` and minimal capabilities.
+- Everything scoped by `project_id` and role; cross-project operation is rejected.
+- Local-first operation, without nested virtualization; VPS is optional.
+
+## 7. What changes compared with the previous design
+
+- **The second worker leaves**; an explicit ticket queue for a single
+  worker **enters**.
+- **The idea of two executors/"modes" competing leaves**; a full Pi-Bolt harness
+  with Durable as continuity **enters**.
+- **Exposure of supervisor internals as if they were the
+  agent leaves**; a minimal Rust supervisor invisible for security/lease **stays**.
+- **Code Mode stays** as an important context and performance feature.
+- **Harness packages/extensions and marketplace are included** (skills, plugins,
+  tools, profiles, templates and themes) with pinned version, quarantine,
+  approval, role-based activation and rollback.
+- **Separate queues for validation/CI, review and merge stay**, now added to the
+  ticket queue.
+
+## 8. Phases and evolution
+
+- **Current/next**: close phase S and phase T to consolidate the single worker
+  with full Pi-Bolt + Durable (resumption without duplicating effects).
+- **U**: inventory and test full Pi harness parity (tools,
+  commands, hooks, context, sessions, models and reasoning) — Linux-only
+  target.
+- **U.4**: generalization and multiple projects. Configurable profiles, explicit
+  selection, data isolation and a shared queue with one worker.
+  [Acceptance criteria](blueprint.md#phase-u4--generalization-and-multiple-projects).
+- **V**: subtasks inside the same worker, with inherited quotas and cancellation.
+- **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
+  permissions and rollback.
+- **Y**: specialized tools (web, PDF, browser, LSP).
+- **Z–AE**: Exodus Workspace Web/PWA, conversations with streaming/attachments, local
+  STT/TTS voice, tracking, management, quarantine import and marketplace.
+- **AF–AN**: provider administration, pricing, global fallback, circuit
+  breaker, evaluations, observability, versions, updates, performance and real E2E.
+- **AO**: optional VPS with HTTPS, backup and restore, keeping independent
+  local operation.

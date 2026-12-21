@@ -42,7 +42,7 @@ const BASE_ENV = {
   ORCHESTRATOR_TOKEN: "wrk_test",
 };
 
-test("config: carrega defaults e normaliza URL do proxy", () => {
+test("config: loads defaults and normalizes proxy URL", () => {
   const cfg = loadConfig({ ...BASE_ENV });
   assert.equal(cfg.projectId, "exodus");
   assert.equal(cfg.agentId, "agent-1");
@@ -62,20 +62,20 @@ test("config: carrega defaults e normaliza URL do proxy", () => {
   assert.equal(normalizeModelProxyUrl("http://proxy:4000/api/v1"), "http://proxy:4000/api/v1");
   assert.equal(normalizeModelProxyUrl("http://proxy:4000/api"), "http://proxy:4000/api/v1");
   assert.throws(() => normalizeModelProxyUrl("ftp://proxy:4000"), /http\/https/);
-  assert.throws(() => normalizeModelProxyUrl("http://u:p@proxy:4000"), /credenciais/);
+  assert.throws(() => normalizeModelProxyUrl("http://u:p@proxy:4000"), /credentials/);
   assert.throws(() => normalizeModelProxyUrl("http://proxy:4000/v1?x=1"), /query/);
 });
 
-test("config: rejeita entradas invalidas", () => {
+test("config: rejects invalid inputs", () => {
   assert.throws(() => loadConfig({}), /PROJECT_ID/);
   assert.throws(() => loadConfig({ ...BASE_ENV, PROJECT_ID: "Exodus" }), /PROJECT_ID/);
   assert.throws(() => loadConfig({ ...BASE_ENV, AGENT_ID: "a/b" }), /AGENT_ID/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ID: "" }), /WORKER_ID/);
-  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ONCE: "talvez" }), /booleano/);
-  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_LEASE_SECONDS: "10" }), /intervalo/);
-  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_MAX_TURNS: "0" }), /intervalo/);
-  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_CHILD_UID: "0" }), /intervalo/);
-  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_TICKET_ID: "x".repeat(65) }), /excede/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ONCE: "talvez" }), /boolean/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_LEASE_SECONDS: "10" }), /range/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_MAX_TURNS: "0" }), /range/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_CHILD_UID: "0" }), /range/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_TICKET_ID: "x".repeat(65) }), /exceeds/);
   assert.equal(validateProjectId("exodus-2").length, 8);
   assert.equal(validateAgentId("agent_1").length, 7);
   assert.equal(normalizeThinkingLevel("HIGH"), "high");
@@ -107,7 +107,7 @@ test("config: rejeita entradas invalidas", () => {
   assert.equal(custom.sharedRoot, "/tmp/shared");
 });
 
-test("git: valida branches, prepara checkout e commita", async () => {
+test("git: validates branches, prepares checkout and commits", async () => {
   assert.equal(buildBranchName("T-42/abc", 2), "feat/T-42-abc-attempt-2");
   assert.equal(buildBranchName("???", 1), "feat/ticket-attempt-1");
   assert.throws(() => validateBranch("main"));
@@ -136,23 +136,23 @@ test("git: valida branches, prepara checkout e commita", async () => {
     assert.equal(await checkoutIsUsable(dest, home), true);
     assert.equal(await currentBranch({ cwd: dest, home }), "feat/T-1-attempt-1");
 
-    fs.writeFileSync(path.join(dest, "hello.txt"), "conteudo\n", "utf8");
+    fs.writeFileSync(path.join(dest, "hello.txt"), "content\n", "utf8");
     const head = await commitAll({
       cwd: dest,
       home,
-      message: "Implement T-1: teste",
+      message: "Implement T-1: test",
     });
     assert.match(head, /^[0-9a-f]{40}$/);
     assert.equal(git(["rev-parse", "HEAD"], { cwd: dest }), head);
-    assert.equal(git(["log", "-1", "--pretty=%s"], { cwd: dest }), "Implement T-1: teste");
+    assert.equal(git(["log", "-1", "--pretty=%s"], { cwd: dest }), "Implement T-1: test");
     assert.equal(
       git(["status", "--porcelain"], { cwd: dest }),
       "",
-      "checkout deve ficar limpo apos commit",
+      "checkout should be clean after commit",
     );
 
-    // Bundle exportado em incoming/<project>/<branch codificada>.bundle,
-    // atomico (rename) e legivel pelo grupo infra (0660).
+    // Bundle exported to incoming/<project>/<encoded branch>.bundle,
+    // atomic (rename) and readable by the infra group (0660).
     assert.equal(encodeBranchComponent("feat/T-1-attempt-1"), "feat%2FT-1-attempt-1");
     const bundle = await exportBranchBundle({
       workspaceRoot: workspace,
@@ -172,7 +172,7 @@ test("git: valida branches, prepara checkout e commita", async () => {
     );
 
     fs.writeFileSync(path.join(dest, "hello.txt"), "v2\n", "utf8");
-    const head2 = await commitAll({ cwd: dest, home, message: "segundo" });
+    const head2 = await commitAll({ cwd: dest, home, message: "second" });
     const bundle2 = await exportBranchBundle({
       workspaceRoot: workspace,
       projectId: "exodus",
@@ -195,7 +195,7 @@ test("git: valida branches, prepara checkout e commita", async () => {
   }
 });
 
-test("state: persiste atomicamente e recarrega job", () => {
+test("state: persists atomically and reloads job", () => {
   const dir = makeTempDir("state-unit-");
   try {
     const state = new WorkerState(dir);
@@ -226,20 +226,20 @@ test("state: persiste atomicamente e recarrega job", () => {
     assert.deepEqual(completed.load(), job);
     assert.equal(completed.getPendingClaim(), null);
     assert.throws(
-      () => completed.setPendingClaim({ ...pending, key: "curta" }),
-      /pending_claim invalido/,
+      () => completed.setPendingClaim({ ...pending, key: "short" }),
+      /invalid pending_claim/,
     );
 
-    fs.writeFileSync(file, "{quebrado", "utf8");
-    assert.throws(() => new WorkerState(dir).load(), /state.json corrompido/);
+    fs.writeFileSync(file, "{broken", "utf8");
+    assert.throws(() => new WorkerState(dir).load(), /corrupted state\.json/);
     fs.writeFileSync(file, JSON.stringify({ version: 99, job: null }), "utf8");
-    assert.throws(() => new WorkerState(dir).load(), /formato invalido/);
+    assert.throws(() => new WorkerState(dir).load(), /invalid format/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("prompt: extrai resposta do assistente e trunca texto", () => {
+test("prompt: extracts assistant answer and truncates text", () => {
   const page = {
     items: [
       {
@@ -248,36 +248,36 @@ test("prompt: extrai resposta do assistente e trunca texto", () => {
         model: [
           {
             role: "assistant",
-            content: [{ type: "text", text: "Resposta final do worker" }],
+            content: [{ type: "text", text: "Final worker answer" }],
           },
         ],
       },
       {
         id: 8,
         kind: "pi.assistant",
-        model: [{ role: "assistant", content: "Outra resposta" }],
+        model: [{ role: "assistant", content: "Another answer" }],
       },
     ],
   };
-  assert.equal(extractAnswerText(page, 8), "Outra resposta");
-  assert.equal(extractAnswerText(page, 9), "Resposta final do worker");
-  assert.equal(extractAnswerText(page, 99), "Resposta final do worker");
+  assert.equal(extractAnswerText(page, 8), "Another answer");
+  assert.equal(extractAnswerText(page, 9), "Final worker answer");
+  assert.equal(extractAnswerText(page, 99), "Final worker answer");
   assert.equal(extractAnswerText({ items: [] }, 1), "");
   assert.equal(truncateText("a".repeat(20), 10, "..."), "aaaaaaa...");
-  assert.equal(truncateText("curto", 10), "curto");
+  assert.equal(truncateText("short", 10), "short");
 });
 
-test("pr: payload, truncamento e release idempotente por status", async () => {
+test("pr: payload, truncation and idempotent release by status", async () => {
   const payload = buildPrPayload(
-    makeTicket({ title: "Titulo", description: "Descricao do ticket" }),
-    "Resumo do worker",
+    makeTicket({ title: "Title", description: "Ticket description" }),
+    "Worker summary",
   );
-  assert.equal(payload.title, "Titulo");
-  assert.match(payload.description, /Descricao do ticket/);
-  assert.match(payload.description, /Resumo do worker/);
+  assert.equal(payload.title, "Title");
+  assert.match(payload.description, /Ticket description/);
+  assert.match(payload.description, /Worker summary/);
   const fallback = buildPrPayload({ title: "", description: "" });
-  assert.equal(fallback.title, "Implementacao de ticket");
-  assert.equal(fallback.description, "Sem descricao");
+  assert.equal(fallback.title, "Ticket implementation");
+  assert.equal(fallback.description, "No description");
 
   const tmp = makeTempDir("pr-unit-");
   const mcp = await startMcpServer({
@@ -301,7 +301,7 @@ test("pr: payload, truncamento e release idempotente por status", async () => {
     assert.equal(result.already, true);
     assert.equal(result.ticket_status, "in_review");
 
-    // Ticket em estado incompativel nao pode ser mascarado como liberado.
+    // Ticket in an incompatible state cannot be masked as released.
     mcp.state.tickets.set("T-9", makeTicket({ ticket_id: "T-9", status: "ready" }));
     await assert.rejects(
       () =>
@@ -319,7 +319,7 @@ test("pr: payload, truncamento e release idempotente por status", async () => {
   }
 });
 
-test("mcp: initialize, chamada de ferramenta, erro de tool e auth", async () => {
+test("mcp: initialize, tool call, tool error and auth", async () => {
   const mcp = await startMcpServer({ tickets: [makeTicket()] });
   try {
     const client = new McpClient({ url: mcp.url, token: "wrk_test" });
@@ -340,10 +340,10 @@ test("mcp: initialize, chamada de ferramenta, erro de tool e auth", async () => 
       (error) =>
         error instanceof McpToolError &&
         error.code === "no_ready_ticket" &&
-        /nenhum ticket/.test(error.message),
+        /no eligible ticket/.test(error.message),
     );
 
-    const bad = new McpClient({ url: mcp.url, token: "errado" });
+    const bad = new McpClient({ url: mcp.url, token: "wrong" });
     await assert.rejects(
       () => bad.initialize(),
       (error) => error.code === "unauthorized" && error.rpcCode === -32001,

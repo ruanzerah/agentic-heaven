@@ -279,6 +279,6 @@ pub fn serve_listener(
 
 pub fn serve_http(service: Arc<OrchestratorService>, host: &str, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind((host, port))?;
-    println!("orchestrator MCP em http://{host}:{port}/mcp");
+    println!("orchestrator MCP at http://{host}:{port}/mcp");
     serve_listener(listener, service)
 }

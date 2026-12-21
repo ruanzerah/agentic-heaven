@@ -102,8 +102,8 @@ fn create_ticket(h: &Harness, ctx: &AuthContext, project_id: &str, title: &str) 
                 "payload": {
                     "type": "feature",
                     "title": title,
-                    "description": "descricao",
-                    "acceptance_criteria": ["funciona"],
+                    "description": "description",
+                    "acceptance_criteria": ["works"],
                     "depends_on": [],
                     "status": "backlog"
                 }
@@ -204,8 +204,8 @@ fn domain_tables_are_project_scoped() {
         let found = cols
             .iter()
             .find(|(name, _)| name == "project_id")
-            .unwrap_or_else(|| panic!("{table} sem project_id"));
-        assert_eq!(found.1, 1, "{table}.project_id deve ser NOT NULL");
+            .unwrap_or_else(|| panic!("{table} missing project_id"));
+        assert_eq!(found.1, 1, "{table}.project_id must be NOT NULL");
     }
 }
 
@@ -228,7 +228,7 @@ fn mcp_tool_surface_excludes_private_note_read() {
 #[test]
 fn cross_project_and_cross_dependency_rejected() {
     let h = Harness::new();
-    let ticket = create_ticket(&h, &h.a_ctx, "project-a", "Implementar feature");
+    let ticket = create_ticket(&h, &h.a_ctx, "project-a", "Implement feature");
     assert_eq!(ticket["ticket_id"], "T-0001");
     let err = h
         .service
@@ -272,7 +272,7 @@ fn strict_validation_and_human_gate() {
             &json!({
                 "project_id": "project-a",
                 "sender": "agent-a",
-                "message": "oi",
+                "message": "hi",
                 "extra": true
             }),
         )
@@ -293,7 +293,7 @@ fn strict_validation_and_human_gate() {
         .unwrap();
     assert_eq!(ready.as_array().unwrap().len(), 1);
     assert_eq!(ready[0]["ticket_id"], ticket_id);
-    // Worker de outro projeto nao passa o gate usando o proprio token.
+    // A worker from another project cannot pass the gate using its own token.
     let err = set_status(&h, &h.b_ctx, "project-a", ticket_id, "in_progress").unwrap_err();
     assert_eq!(err.code, "cross_project");
 }
@@ -309,7 +309,7 @@ fn private_notes_write_only() {
                 "project_id": "project-a",
                 "agent_id": "agent-a",
                 "turn_phase": "build",
-                "note": "fiz e testei"
+                "note": "done and tested"
             }),
         )
         .unwrap();
@@ -341,8 +341,8 @@ fn private_notes_write_only() {
         .read_private_notes(&h.admin, Some("project-a"))
         .unwrap();
     assert_eq!(notes.as_array().unwrap().len(), 1);
-    assert_eq!(notes[0]["note"], "fiz e testei");
-    // Nem admin consegue ler private notes via tools/call (fora do MCP).
+    assert_eq!(notes[0]["note"], "done and tested");
+    // Even an admin cannot read private notes via tools/call (outside MCP).
     let err = h
         .service
         .call_tool(
@@ -357,7 +357,7 @@ fn private_notes_write_only() {
 #[test]
 fn full_cycle_with_stale_review_dismissal() {
     let h = Harness::new();
-    let ticket = create_ticket(&h, &h.a_ctx, "project-a", "Implementar feature");
+    let ticket = create_ticket(&h, &h.a_ctx, "project-a", "Implement feature");
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     set_status(&h, &h.admin, "project-a", &ticket_id, "ready").unwrap();
     set_status(&h, &h.a_ctx, "project-a", &ticket_id, "in_progress").unwrap();
@@ -400,7 +400,7 @@ fn full_cycle_with_stale_review_dismissal() {
             }),
         )
         .unwrap();
-    // Auto-review bloqueado.
+    // Auto-review blocked.
     let err = h
         .service
         .call_tool(
@@ -416,7 +416,7 @@ fn full_cycle_with_stale_review_dismissal() {
         )
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
-    // Novo push invalida approval antiga e reabre CI.
+    // A new push invalidates the old approval and reopens CI.
     let push2 = h
         .service
         .push_observed(&h.admin, "project-a", &pr_id, "sha2", "diff2", false)
@@ -480,7 +480,7 @@ fn full_cycle_with_stale_review_dismissal() {
 #[test]
 fn conflict_requires_rebase_and_rereview() {
     let h = Harness::new();
-    let ticket = create_ticket(&h, &h.a_ctx, "project-a", "conflito");
+    let ticket = create_ticket(&h, &h.a_ctx, "project-a", "conflict");
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     set_status(&h, &h.admin, "project-a", &ticket_id, "ready").unwrap();
     set_status(&h, &h.a_ctx, "project-a", &ticket_id, "in_progress").unwrap();
@@ -541,7 +541,7 @@ fn dependency_gate_and_next_ready() {
                 "project_id": "project-a",
                 "payload": {
                     "type": "feature",
-                    "title": "dependente",
+                    "title": "dependent",
                     "description": "x",
                     "acceptance_criteria": ["x"],
                     "depends_on": [t1_id],
@@ -567,9 +567,9 @@ fn dependency_gate_and_next_ready() {
         )
         .unwrap();
     let err = set_status(&h, &h.admin, "project-a", &t1_id, "done").unwrap_err();
-    // done so pelo merge gate: admin tambem nao muda direto (regra atual: so via merge)
+    // done only via merge gate: admin cannot change directly either (current rule: only via merge)
     assert_eq!(err.code, "invalid_state");
-    // standup registra mensagem no chat
+    // standup records a message in chat
     let standup = h.service.standup(&h.admin, "project-a").unwrap();
     assert!(standup["summary"].as_str().unwrap().contains("STANDUP"));
     let chat = h
@@ -595,7 +595,7 @@ fn pm_agent_tools_are_read_only_and_project_scoped() {
         "fn hello() { println!(\"hi\"); }\n",
     )
     .unwrap();
-    fs::write(repo_b.join("secret-b.txt"), "segredo-de-b\n").unwrap();
+    fs::write(repo_b.join("secret-b.txt"), "secret-b-content\n").unwrap();
     let pm_token = h
         .service
         .issue_worker_token("project-a", "pm-a", "pm-agent", "pm", "")
@@ -628,7 +628,7 @@ fn pm_agent_tools_are_read_only_and_project_scoped() {
         )
         .unwrap();
     assert_eq!(found["matches"].as_array().unwrap().len(), 1);
-    // Cross-project e path traversal bloqueados.
+    // Cross-project access and path traversal blocked.
     let err = h
         .service
         .call_tool(&pm_ctx, "list_files", &json!({"project_id": "project-b"}))
@@ -643,13 +643,13 @@ fn pm_agent_tools_are_read_only_and_project_scoped() {
         )
         .unwrap_err();
     assert_eq!(err.code, "validation_error");
-    // Worker comum nao acessa tools de PM.
+    // A regular worker cannot access PM tools.
     let err = h
         .service
         .call_tool(&h.a_ctx, "list_files", &json!({"project_id": "project-a"}))
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
-    // tools/list do PM expoe TOOL_NAMES+3; worker comum ve TOOL_NAMES.
+    // PM tools/list exposes TOOL_NAMES+3; a regular worker sees TOOL_NAMES.
     let server = McpServer::new(Arc::clone(&h.service));
     let pm_list = mcp_call(&server, Some(&pm_token), 1, "tools/list", json!({}));
     assert_eq!(
@@ -668,7 +668,7 @@ fn smoke_failure_creates_hotfix_ticket_and_emergency_chat() {
     let h = Harness::new();
     let result = h
         .service
-        .run_smoke_test(&h.admin, "project-a", "fail", "timeout no smoke")
+        .run_smoke_test(&h.admin, "project-a", "fail", "smoke timeout")
         .unwrap();
     assert!(result["created_ticket"].is_string());
     let tickets = h
@@ -679,7 +679,7 @@ fn smoke_failure_creates_hotfix_ticket_and_emergency_chat() {
     assert!(tickets[0]["description"]
         .as_str()
         .unwrap()
-        .contains("timeout no smoke"));
+        .contains("smoke timeout"));
     let chat = h
         .service
         .call_tool(&h.a_ctx, "read_chat", &json!({"project_id": "project-a"}))
@@ -689,7 +689,7 @@ fn smoke_failure_creates_hotfix_ticket_and_emergency_chat() {
         .unwrap()
         .iter()
         .any(|m| m["message"].as_str().unwrap().contains("EMERGENCY MEETING")));
-    // Worker nao pode rodar smoke test (operacao admin).
+    // A worker cannot run smoke tests (admin operation).
     let err = h
         .service
         .run_smoke_test(&h.a_ctx, "project-a", "pass", "")
@@ -732,13 +732,13 @@ fn mcp_http_independent_scope() {
         "infra-exodus-orchestrator"
     );
 
-    // Token ausente/invalido -> erro JSON-RPC -32001.
-    let (status, body) = http_request(port, "POST", "/mcp", Some("invalido"), &init_body);
+    // Missing/invalid token -> JSON-RPC error -32001.
+    let (status, body) = http_request(port, "POST", "/mcp", Some("invalid"), &init_body);
     assert_eq!(status, 200);
     let denied: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(denied["error"]["code"], -32001);
 
-    // Worker de project-a so enxerga project-a; admin enxerga os dois.
+    // A project-a worker only sees project-a; admin sees both.
     let call_body = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -776,7 +776,7 @@ fn mcp_http_independent_scope() {
         .collect();
     assert_eq!(visible, vec!["project-a", "project-b"]);
 
-    // Cross-project via HTTP retorna isError=true, sem vazar dados.
+    // Cross-project via HTTP returns isError=true without leaking data.
     let cross_body = json!({
         "jsonrpc": "2.0",
         "id": 3,

@@ -1,11 +1,11 @@
-//! Adaptador GitHub App do orquestrador.
+//! Orchestrator GitHub App adapter.
 //!
-//! As credenciais do App (App ID + chave privada) ficam somente no ambiente do
-//! control plane. O modulo gera o JWT RS256, troca por um installation token de
-//! curta duracao (com cache em memoria) e executa as operacoes de API usadas
-//! pelo adaptador: PRs, comentarios, checks e merge. Operacoes git ficam em
-//! `workspace.rs`, que recebe o token apenas como header temporario de config
-//! do git (nunca na URL nem no config persistido).
+//! The App credentials (App ID + private key) live only in the control plane
+//! environment. The module generates the RS256 JWT, exchanges it for a
+//! short-lived installation token (cached in memory) and performs the API
+//! operations used by the adapter: PRs, comments, checks and merge. Git
+//! operations live in `workspace.rs`, which receives the token only as a
+//! temporary git config header (never in the URL or persisted config).
 
 use base64::Engine as _;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -72,7 +72,7 @@ pub fn validate_repo(repo: &str) -> Result<String, GitHubError> {
         .to_string();
     let Some((owner, name)) = clean.split_once('/') else {
         return Err(GitHubError(format!(
-            "repositorio invalido: {repo} (use owner/repo)"
+            "invalid repository: {repo} (use owner/repo)"
         )));
     };
     let valid_part = |part: &str| {
@@ -83,13 +83,13 @@ pub fn validate_repo(repo: &str) -> Result<String, GitHubError> {
     };
     if !valid_part(owner) || !valid_part(name) || name == "." || name == ".." {
         return Err(GitHubError(format!(
-            "repositorio invalido: {repo} (use owner/repo)"
+            "invalid repository: {repo} (use owner/repo)"
         )));
     }
     Ok(format!("{owner}/{name}"))
 }
 
-/// Percent-encode minimo para valores de query (head/base de PR).
+/// Minimal percent-encoding for query values (PR head/base).
 fn encode_query(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -107,16 +107,16 @@ fn decode_private_key() -> Result<String, GitHubError> {
     if let Some(b64) = env_nonempty("GITHUB_APP_PRIVATE_KEY_B64") {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64.as_bytes())
-            .map_err(|e| GitHubError(format!("GITHUB_APP_PRIVATE_KEY_B64 invalida: {e}")))?;
+            .map_err(|e| GitHubError(format!("invalid GITHUB_APP_PRIVATE_KEY_B64: {e}")))?;
         let pem = String::from_utf8(bytes)
-            .map_err(|_| GitHubError("GITHUB_APP_PRIVATE_KEY_B64 nao e UTF-8".into()))?;
+            .map_err(|_| GitHubError("GITHUB_APP_PRIVATE_KEY_B64 is not UTF-8".into()))?;
         return Ok(pem);
     }
     if let Some(pem) = env_nonempty("GITHUB_APP_PRIVATE_KEY") {
         return Ok(pem.replace("\\n", "\n"));
     }
     Err(GitHubError(
-        "credenciais GitHub App ausentes (GITHUB_APP_PRIVATE_KEY_B64 ou GITHUB_APP_PRIVATE_KEY)"
+        "missing GitHub App credentials (GITHUB_APP_PRIVATE_KEY_B64 or GITHUB_APP_PRIVATE_KEY)"
             .into(),
     ))
 }
@@ -124,26 +124,26 @@ fn decode_private_key() -> Result<String, GitHubError> {
 impl GitHubApp {
     pub fn from_env() -> Result<Self, GitHubError> {
         let raw_id = env_nonempty("GITHUB_APP_ID")
-            .ok_or_else(|| GitHubError("GITHUB_APP_ID ausente".into()))?;
+            .ok_or_else(|| GitHubError("GITHUB_APP_ID missing".into()))?;
         if !raw_id.chars().all(|c| c.is_ascii_digit()) {
             return Err(GitHubError(
-                "GITHUB_APP_ID invalido (use o App ID numerico)".into(),
+                "invalid GITHUB_APP_ID (use the numeric App ID)".into(),
             ));
         }
         let app_id = raw_id
             .parse::<u64>()
-            .map_err(|_| GitHubError("GITHUB_APP_ID invalido".into()))?;
+            .map_err(|_| GitHubError("invalid GITHUB_APP_ID".into()))?;
         let private_key_pem = decode_private_key()?;
         let installation_id = match env_nonempty("GITHUB_APP_INSTALLATION_ID") {
             Some(raw) => {
                 if !raw.chars().all(|c| c.is_ascii_digit()) {
                     return Err(GitHubError(
-                        "GITHUB_APP_INSTALLATION_ID invalido (use o numero da instalacao)".into(),
+                        "invalid GITHUB_APP_INSTALLATION_ID (use the installation number)".into(),
                     ));
                 }
                 Some(
                     raw.parse::<u64>()
-                        .map_err(|_| GitHubError("GITHUB_APP_INSTALLATION_ID invalido".into()))?,
+                        .map_err(|_| GitHubError("invalid GITHUB_APP_INSTALLATION_ID".into()))?,
                 )
             }
             None => None,
@@ -159,9 +159,9 @@ impl GitHubApp {
         Self::from_parts(app_id, private_key_pem, installation_id, api_base, web_base)
     }
 
-    /// Le as credenciais do ambiente somente se ao menos uma variavel do App
-    /// estiver presente. Sem nenhuma, devolve `None` (control plane local sem
-    /// GitHub continua funcionando). Com configuracao parcial/invalida, falha.
+    /// Reads credentials from the environment only if at least one App variable
+    /// is present. With none, returns `None` (a local control plane without
+    /// GitHub keeps working). With partial/invalid configuration, fails.
     pub fn from_env_optional() -> Result<Option<Self>, GitHubError> {
         let present = env_nonempty("GITHUB_APP_ID").is_some()
             || env_nonempty("GITHUB_APP_PRIVATE_KEY").is_some()
@@ -180,18 +180,16 @@ impl GitHubApp {
         web_base: String,
     ) -> Result<Self, GitHubError> {
         if !private_key_pem.contains("PRIVATE KEY") {
-            return Err(GitHubError(
-                "chave privada do App ausente ou invalida".into(),
-            ));
+            return Err(GitHubError("App private key missing or invalid".into()));
         }
         EncodingKey::from_rsa_pem(private_key_pem.as_bytes())
-            .map_err(|e| GitHubError(format!("chave privada do App invalida: {e}")))?;
+            .map_err(|e| GitHubError(format!("invalid App private key: {e}")))?;
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45))
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| GitHubError(format!("falha ao criar cliente HTTP: {e}")))?;
+            .map_err(|e| GitHubError(format!("failed to create HTTP client: {e}")))?;
         Ok(Self {
             app_id,
             private_key_pem,
@@ -203,7 +201,7 @@ impl GitHubApp {
         })
     }
 
-    /// Construcao controlada para testes locais (sem ler segredos do ambiente).
+    /// Controlled construction for local tests (does not read secrets from the environment).
     #[doc(hidden)]
     pub fn from_config_for_tests(
         app_id: u64,
@@ -234,9 +232,9 @@ impl GitHubApp {
             "iss": self.app_id.to_string(),
         });
         let key = EncodingKey::from_rsa_pem(self.private_key_pem.as_bytes())
-            .map_err(|e| GitHubError(format!("chave privada do App invalida: {e}")))?;
+            .map_err(|e| GitHubError(format!("invalid App private key: {e}")))?;
         encode(&Header::new(Algorithm::RS256), &claims, &key)
-            .map_err(|e| GitHubError(format!("falha ao assinar JWT do App: {e}")))
+            .map_err(|e| GitHubError(format!("failed to sign App JWT: {e}")))
     }
 
     fn execute(
@@ -264,11 +262,11 @@ impl GitHubApp {
         }
         let resp = req
             .send()
-            .map_err(|e| GitHubError(format!("falha de rede ao chamar GitHub: {e}")))?;
+            .map_err(|e| GitHubError(format!("network failure calling GitHub: {e}")))?;
         let status = resp.status().as_u16();
         let text = resp
             .text()
-            .map_err(|e| GitHubError(format!("falha ao ler resposta do GitHub: {e}")))?;
+            .map_err(|e| GitHubError(format!("failed to read GitHub response: {e}")))?;
         let value = if text.trim().is_empty() {
             json!({})
         } else {
@@ -285,11 +283,11 @@ impl GitHubApp {
         let message = value
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("erro desconhecido");
+            .unwrap_or("unknown error");
         let hint = match status {
-            401 => " (App ID/chave privada invalidos ou token expirado)",
-            403 => " (o App nao tem permissao para esta operacao)",
-            404 => " (App nao instalado, repo fora da instalacao ou recurso inexistente)",
+            401 => " (invalid App ID/private key or expired token)",
+            403 => " (the App lacks permission for this operation)",
+            404 => " (App not installed, repo outside the installation or missing resource)",
             _ => "",
         };
         Err(GitHubError(format!(
@@ -304,7 +302,7 @@ impl GitHubApp {
             let cache = self
                 .tokens
                 .lock()
-                .map_err(|_| GitHubError("cache de token corrompido".into()))?;
+                .map_err(|_| GitHubError("corrupted token cache".into()))?;
             if let Some(cached) = cache.get(&cache_key) {
                 if cached.expires_at > now_secs().saturating_add(TOKEN_SAFETY_SECS) {
                     let id = self.installation_id.unwrap_or(0);
@@ -317,15 +315,15 @@ impl GitHubApp {
             Some(id) => id,
             None => {
                 let repo = repo.as_deref().ok_or_else(|| {
-                    GitHubError("GITHUB_APP_INSTALLATION_ID ausente e repo nao informado".into())
+                    GitHubError("GITHUB_APP_INSTALLATION_ID missing and repo not provided".into())
                 })?;
                 let path = format!("/repos/{repo}/installation");
                 let (status, value) = self.execute(Method::GET, &path, Some(&jwt), None)?;
-                let value = Self::ensure_ok("resolver instalacao", status, value)?;
+                let value = Self::ensure_ok("resolve installation", status, value)?;
                 value
                     .get("id")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| GitHubError("resposta de instalacao sem id".into()))?
+                    .ok_or_else(|| GitHubError("installation response without id".into()))?
             }
         };
         let path = format!("/app/installations/{installation_id}/access_tokens");
@@ -337,19 +335,19 @@ impl GitHubApp {
         }
         let (status, value) =
             self.execute(Method::POST, &path, Some(&jwt), Some(&Value::Object(body)))?;
-        let value = Self::ensure_ok("gerar installation token", status, value)?;
+        let value = Self::ensure_ok("generate installation token", status, value)?;
         let token = value
             .get("token")
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| GitHubError("resposta de token sem token".into()))?
+            .ok_or_else(|| GitHubError("token response without token".into()))?
             .to_string();
         let expires_at = now_secs().saturating_add(55 * 60);
         {
             let mut cache = self
                 .tokens
                 .lock()
-                .map_err(|_| GitHubError("cache de token corrompido".into()))?;
+                .map_err(|_| GitHubError("corrupted token cache".into()))?;
             cache.insert(
                 cache_key,
                 CachedToken {
@@ -361,8 +359,8 @@ impl GitHubApp {
         Ok((token, installation_id))
     }
 
-    /// Token de instalacao (escopado ao repo quando informado). Uso interno do
-    /// adaptador; nao deve ser exposto a workers nem gravado em disco/logs.
+    /// Installation token (scoped to the repo when provided). Internal to the
+    /// adapter; must not be exposed to workers or written to disk/logs.
     pub fn installation_token_for_repo(&self, repo: &str) -> Result<String, GitHubError> {
         Ok(self.installation_token(Some(repo))?.0)
     }
@@ -451,7 +449,7 @@ impl GitHubApp {
             let number = existing
                 .get("number")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| GitHubError("PR existente sem numero".into()))?;
+                .ok_or_else(|| GitHubError("existing PR without number".into()))?;
             let payload = json!({"title": title, "body": body});
             return self.api(
                 Method::PATCH,
@@ -480,7 +478,7 @@ impl GitHubApp {
                 let number = existing
                     .get("number")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| GitHubError("PR existente sem numero".into()))?;
+                    .ok_or_else(|| GitHubError("existing PR without number".into()))?;
                 let payload = json!({"title": title, "body": body});
                 return self.api(
                     Method::PATCH,
@@ -490,7 +488,7 @@ impl GitHubApp {
                 );
             }
         }
-        Self::ensure_ok("abrir PR", status, value)
+        Self::ensure_ok("open PR", status, value)
     }
 
     pub fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<Value, GitHubError> {
@@ -517,7 +515,7 @@ impl GitHubApp {
             "APPROVE" | "REQUEST_CHANGES" | "COMMENT" => event,
             other => {
                 return Err(GitHubError(format!(
-                    "evento de review invalido: {other} (use APPROVE|REQUEST_CHANGES|COMMENT)"
+                    "invalid review event: {other} (use APPROVE|REQUEST_CHANGES|COMMENT)"
                 )))
             }
         };
@@ -553,11 +551,7 @@ impl GitHubApp {
         let repo = validate_repo(repo)?;
         let state = match state {
             "error" | "failure" | "pending" | "success" => state,
-            other => {
-                return Err(GitHubError(format!(
-                    "estado de commit status invalido: {other}"
-                )))
-            }
+            other => return Err(GitHubError(format!("invalid commit status state: {other}"))),
         };
         let mut payload = Map::new();
         payload.insert("state".into(), json!(state));
@@ -705,19 +699,19 @@ impl GitHubApp {
         )?;
         if value.get("merged").and_then(Value::as_bool) != Some(true) {
             return Err(GitHubError(format!(
-                "GitHub nao confirmou merge da PR #{number}: {}",
+                "GitHub did not confirm merge of PR #{number}: {}",
                 value
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("resposta sem merged=true")
+                    .unwrap_or("response without merged=true")
             )));
         }
         Ok(value)
     }
 }
 
-/// Header de autorizacao HTTP para o git falar com o GitHub em nome da
-/// instalacao, sem colocar o token na URL/remote.
+/// HTTP authorization header for git to talk to GitHub on behalf of the
+/// installation, without putting the token in the URL/remote.
 pub fn git_authorization_header(token: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD
         .encode(format!("x-access-token:{token}").as_bytes());
@@ -738,11 +732,11 @@ mod tests {
             validate_repo("https://github.com/ruanzerah/exodus.git")
                 .unwrap_err()
                 .0
-                .contains("invalido"),
+                .contains("invalid"),
             true
         );
         assert!(validate_repo("owner/../repo").is_err());
-        assert!(validate_repo("sem-slash").is_err());
+        assert!(validate_repo("no-slash").is_err());
         assert!(validate_repo("a/b/c").is_err());
     }
 

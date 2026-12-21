@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project="phase-h-$$-$RANDOM"
-# Isolar os testes também de valores exportados no shell do operador.
+# Isolate the tests also from values exported in the operator's shell.
 WORKER1_DB_PASSWORD="$(openssl rand -hex 24)"
 WORKER2_DB_PASSWORD="$(openssl rand -hex 24)"
 export WORKER1_DB_PASSWORD WORKER2_DB_PASSWORD
@@ -87,7 +87,7 @@ if [[ -n ${BOLT_ARCHIVE:-} ]]; then
     jit)
       bolt_dir=pi-bolt-linux-x64-jit
       bolt_sha=1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c ;;
-    *) echo "BOLT_VARIANT inválida" >&2; exit 1 ;;
+    *) echo "invalid BOLT_VARIANT" >&2; exit 1 ;;
   esac
   echo "$bolt_sha  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
   tar --no-same-owner -xf "$bolt_tmp/bolt.tar.xz" -C "$bolt_tmp"

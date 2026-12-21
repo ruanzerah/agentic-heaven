@@ -31,43 +31,43 @@ export function slugifyPhase(name, index) {
 
 export function validatePhases(raw) {
   if (!Array.isArray(raw) || raw.length === 0) {
-    throw new Error("validation_config.phases vazio ou ausente");
+    throw new Error("validation_config.phases is empty or missing");
   }
   if (raw.length > 20) {
-    throw new Error("validation_config.phases excede 20 fases");
+    throw new Error("validation_config.phases exceeds 20 phases");
   }
   return raw.map((item, index) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new Error(`fase ${index + 1} invalida`);
+      throw new Error(`phase ${index + 1} invalid`);
     }
     const name = item.name;
     if (typeof name !== "string" || name.length === 0 || name.length > 128) {
-      throw new Error(`fase ${index + 1} com name invalido`);
+      throw new Error(`phase ${index + 1} has invalid name`);
     }
     const kind = item.kind;
     if (!PHASE_KINDS.has(kind)) {
-      throw new Error(`fase ${name} com kind invalido: ${kind}`);
+      throw new Error(`phase ${name} has invalid kind: ${kind}`);
     }
     let cmd;
     if (typeof item.cmd === "string") {
       if (item.cmd.trim() === "" || item.cmd.length > 8192) {
-        throw new Error(`fase ${name} com cmd string invalido`);
+        throw new Error(`phase ${name} has invalid cmd string`);
       }
       cmd = item.cmd;
     } else if (Array.isArray(item.cmd)) {
       if (item.cmd.length === 0 || item.cmd.length > 64) {
-        throw new Error(`fase ${name} com cmd array invalido`);
+        throw new Error(`phase ${name} has invalid cmd array`);
       }
       if (
         item.cmd.some(
           (part) => typeof part !== "string" || part === "" || part.length > 2048,
         )
       ) {
-        throw new Error(`fase ${name} com argumento de cmd invalido`);
+        throw new Error(`phase ${name} has invalid cmd argument`);
       }
       cmd = [...item.cmd];
     } else {
-      throw new Error(`fase ${name} com cmd invalido`);
+      throw new Error(`phase ${name} has invalid cmd`);
     }
     let cwd = ".";
     if (item.cwd !== undefined) {
@@ -78,7 +78,7 @@ export function validatePhases(raw) {
         path.isAbsolute(item.cwd) ||
         item.cwd.split(/[\\/]/).some((part) => part === "..")
       ) {
-        throw new Error(`fase ${name} com cwd invalido: ${item.cwd}`);
+        throw new Error(`phase ${name} has invalid cwd: ${item.cwd}`);
       }
       cwd = item.cwd;
     }
@@ -89,25 +89,25 @@ export function validatePhases(raw) {
         item.timeout_secs < 1 ||
         item.timeout_secs > 7200
       ) {
-        throw new Error(`fase ${name} com timeout_secs invalido`);
+        throw new Error(`phase ${name} has invalid timeout_secs`);
       }
       timeoutSecs = item.timeout_secs;
     }
     let env = {};
     if (item.env !== undefined) {
       if (!item.env || typeof item.env !== "object" || Array.isArray(item.env)) {
-        throw new Error(`fase ${name} com env invalido`);
+        throw new Error(`phase ${name} has invalid env`);
       }
       const entries = Object.entries(item.env);
       if (entries.length > 32) {
-        throw new Error(`fase ${name} com env demais`);
+        throw new Error(`phase ${name} has too many env entries`);
       }
       for (const [key, value] of entries) {
         if (!SAFE_ENV_KEY.test(key)) {
-          throw new Error(`fase ${name} com chave de env invalida: ${key}`);
+          throw new Error(`phase ${name} has invalid env key: ${key}`);
         }
         if (typeof value !== "string" || value.length > 4096) {
-          throw new Error(`fase ${name} com valor de env invalido: ${key}`);
+          throw new Error(`phase ${name} has invalid env value: ${key}`);
         }
       }
       env = { ...item.env };
@@ -115,7 +115,7 @@ export function validatePhases(raw) {
     let screenshots;
     if (item.screenshots !== undefined) {
       if (typeof item.screenshots !== "boolean") {
-        throw new Error(`fase ${name} com screenshots invalido`);
+        throw new Error(`phase ${name} has invalid screenshots`);
       }
       screenshots = item.screenshots;
     }
@@ -135,27 +135,27 @@ function resolvePhaseCwd(checkoutDir, cwd) {
   const root = path.resolve(checkoutDir);
   const resolved = path.resolve(root, cwd ?? ".");
   if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
-    throw new Error(`cwd da fase escapou do checkout: ${cwd}`);
+    throw new Error(`phase cwd escaped checkout: ${cwd}`);
   }
-  // Rejeita symlink do repo apontando para fora do checkout (ex.: /etc ou
-  // /workspace-src) antes de executar comandos do projeto.
+  // Rejects repo symlink pointing outside the checkout (e.g. /etc or
+  // /workspace-src) before running project commands.
   let realRoot;
   let realResolved;
   try {
     realRoot = fs.realpathSync(root);
     realResolved = fs.realpathSync(resolved);
   } catch (error) {
-    throw new Error(`cwd da fase inacessivel (${cwd}): ${error?.message ?? error}`);
+    throw new Error(`phase cwd inaccessible (${cwd}): ${error?.message ?? error}`);
   }
   if (realResolved !== realRoot && !realResolved.startsWith(`${realRoot}${path.sep}`)) {
-    throw new Error(`cwd da fase escapou do checkout via symlink: ${cwd}`);
+    throw new Error(`phase cwd escaped checkout via symlink: ${cwd}`);
   }
   return realResolved;
 }
 
 function truncateToBytes(text, maxBytes) {
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, truncated: false };
-  const marker = "\n...[log truncado]...\n";
+  const marker = "\n...[truncated log]...\n";
   const budget = Math.max(0, maxBytes - Buffer.byteLength(marker));
   const buffer = Buffer.from(text, "utf8").subarray(0, budget);
   return { text: `${buffer.toString("utf8")}${marker}`, truncated: true };
@@ -183,8 +183,8 @@ function commandLine(phase) {
 }
 
 function phaseFailureSummary(result, timeoutSecs) {
-  if (result.timedOut) return `timeout apos ${timeoutSecs}s`;
-  if (result.signal) return `encerrado por sinal ${result.signal}`;
+  if (result.timedOut) return `timeout after ${timeoutSecs}s`;
+  if (result.signal) return `terminated by signal ${result.signal}`;
   return `exit=${result.code}`;
 }
 
@@ -236,7 +236,7 @@ async function runPhase({
   }
 
   const startedAt = new Date();
-  logger?.info?.("executando fase de validacao", {
+  logger?.info?.("running validation phase", {
     validation_id: base.validationId,
     phase: phaseDef.name,
     kind: phaseDef.kind,
@@ -256,14 +256,14 @@ async function runPhase({
   let passed = result.code === 0 && !result.timedOut && !result.signal;
 
   const logBody = [
-    `=== validacao ${base.validationId} / fase ${phaseDef.name} (${phaseDef.kind}) ===`,
+    `=== validation ${base.validationId} / phase ${phaseDef.name} (${phaseDef.kind}) ===`,
     `head_sha: ${base.headSha}`,
     `branch: ${base.branch}`,
     `cwd: ${cwd}`,
-    `comando: ${commandLine(phaseDef)}`,
-    `inicio: ${startedAt.toISOString()}`,
-    `fim: ${finishedAt.toISOString()}`,
-    `duracao_ms: ${durationMs}`,
+    `command: ${commandLine(phaseDef)}`,
+    `start: ${startedAt.toISOString()}`,
+    `end: ${finishedAt.toISOString()}`,
+    `duration_ms: ${durationMs}`,
     `timeout_secs: ${timeoutSecs}`,
     `exit_code: ${result.code}`,
     `signal: ${result.signal ?? ""}`,
@@ -306,7 +306,7 @@ async function runPhase({
       });
     } catch (error) {
       passed = false;
-      logger?.error?.("falha ao registrar screenshots", {
+      logger?.error?.("failed to register screenshots", {
         phase: phaseDef.name,
         error: error?.message ?? String(error),
       });
@@ -316,7 +316,7 @@ async function runPhase({
     }
     if (screenshots && passed && screenshotsRegistered.length === 0) {
       passed = false;
-      logger?.warn?.("fase visual sem screenshots", { phase: phaseDef.name });
+      logger?.warn?.("visual phase without screenshots", { phase: phaseDef.name });
     }
   }
 
@@ -324,12 +324,12 @@ async function runPhase({
   if (passed) {
     summary = `ok (${durationMs}ms${visual ? `, ${screenshotsRegistered.length} screenshot(s)` : ""})`;
   } else if (result.timedOut || result.signal || result.code !== 0) {
-    summary = `falha: ${phaseFailureSummary(result, timeoutSecs)}`;
+    summary = `failure: ${phaseFailureSummary(result, timeoutSecs)}`;
   } else {
-    summary = "falha: evidencia visual ausente ou screenshot invalido";
+    summary = "failure: missing visual evidence or invalid screenshot";
   }
   if (screenshots && screenshotsRegistered.length === 0) {
-    summary = `${summary}; nenhum screenshot valido`;
+    summary = `${summary}; no valid screenshot`;
   }
 
   return {
@@ -395,18 +395,18 @@ async function writeAndRegisterReport({
 }
 
 /**
- * Executa uma validacao ja reivindicada (claim_validation):
- * 1. clona o cache confiavel no /work privado e faz checkout exato do head_sha;
- * 2. roda fases deterministas na ordem (build/lua/server/visual/smoke),
- *    coletando logs e screenshots como artefatos;
- * 3. registra relatorio final e record_validation pass/fail.
+ * Runs an already claimed validation (claim_validation):
+ * 1. clones the trusted cache into private /work and checks out the exact head_sha;
+ * 2. runs deterministic phases in order (build/lua/server/visual/smoke),
+ *    collecting logs and screenshots as artifacts;
+ * 3. registers the final report and record_validation pass/fail.
  */
 export async function runValidation({ config, claim, mcp, logger }) {
   const validation = claim?.validation ?? {};
   validateValidationId(validation.validation_id);
   if (validation.project_id !== config.projectId) {
     throw new Error(
-      `validacao de projeto diferente: ${validation.project_id} != ${config.projectId}`,
+      `validation from a different project: ${validation.project_id} != ${config.projectId}`,
     );
   }
   const base = {
@@ -432,7 +432,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
   try {
     phaseDefs = validatePhases(claim.validation_config?.phases);
   } catch (error) {
-    const summary = `configuracao de validacao invalida: ${error?.message ?? error}`;
+    const summary = `invalid validation configuration: ${error?.message ?? error}`;
     const entries = [
       {
         name: "config",
@@ -460,7 +460,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
       });
       entries[0].artifacts = [reportArtifact.artifact_id];
     } catch (reportError) {
-      logger?.error?.("falha ao registrar relatorio de config invalida", {
+      logger?.error?.("failed to register invalid config report", {
         error: reportError?.message ?? String(reportError),
       });
     }
@@ -479,8 +479,8 @@ export async function runValidation({ config, claim, mcp, logger }) {
     try {
       checkout = await prepareCheckout({ config, claim, logger });
     } catch (error) {
-      failureSummary = `falha no checkout confiavel: ${error?.message ?? error}`;
-      logger?.error?.("falha no checkout da validacao", {
+      failureSummary = `trusted checkout failure: ${error?.message ?? error}`;
+      logger?.error?.("validation checkout failed", {
         validation_id: base.validationId,
         error: error?.message ?? String(error),
       });
@@ -503,7 +503,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
         ...entries.map((entry) => ({
           name: entry.name,
           status: "skip",
-          summary: "checkout falhou",
+          summary: "checkout failed",
         })),
       ];
       const report = {
@@ -525,7 +525,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
         });
         reportArtifactId = reportArtifact.artifact_id;
       } catch (reportError) {
-        logger?.error?.("falha ao registrar relatorio pos-erro de checkout", {
+        logger?.error?.("failed to register post-checkout-error report", {
           error: reportError?.message ?? String(reportError),
         });
       }
@@ -555,8 +555,8 @@ export async function runValidation({ config, claim, mcp, logger }) {
         });
         entries[index] = outcome.entry;
       } catch (error) {
-        const summary = `erro ao executar fase: ${error?.message ?? error}`;
-        logger?.error?.("erro interno na fase", {
+        const summary = `error running phase: ${error?.message ?? error}`;
+        logger?.error?.("internal error in phase", {
           validation_id: base.validationId,
           phase: phaseDef.name,
           error: error?.message ?? String(error),
@@ -569,12 +569,12 @@ export async function runValidation({ config, claim, mcp, logger }) {
         };
       }
       if (entries[index].status !== "pass") {
-        failureSummary = `falha na fase ${phaseDef.name}: ${entries[index].summary ?? ""}`;
+        failureSummary = `phase ${phaseDef.name} failed: ${entries[index].summary ?? ""}`;
         for (let rest = index + 1; rest < entries.length; rest += 1) {
           entries[rest] = {
             name: phaseDefs[rest].name,
             status: "skip",
-            summary: "fase anterior falhou",
+            summary: "previous phase failed",
           };
         }
         break;
@@ -585,7 +585,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
           base,
           "running",
           entries,
-          `fase ${phaseDef.name} passou`,
+          `phase ${phaseDef.name} passed`,
         );
       }
     }
@@ -598,8 +598,8 @@ export async function runValidation({ config, claim, mcp, logger }) {
   const allPass = entries.length > 0 && entries.every((entry) => entry.status === "pass");
   let status = allPass ? "pass" : "fail";
   let summary = allPass
-    ? `${entries.length}/${entries.length} fases pass: ${entries.map((entry) => entry.name).join(", ")}`
-    : failureSummary || "validacao falhou";
+    ? `${entries.length}/${entries.length} phases pass: ${entries.map((entry) => entry.name).join(", ")}`
+    : failureSummary || "validation failed";
 
   const report = {
     validation_id: base.validationId,
@@ -622,8 +622,8 @@ export async function runValidation({ config, claim, mcp, logger }) {
     });
   } catch (error) {
     status = "fail";
-    summary = `falha ao registrar relatorio de validacao: ${error?.message ?? error}`;
-    logger?.error?.("falha ao registrar relatorio final", {
+    summary = `failed to register validation report: ${error?.message ?? error}`;
+    logger?.error?.("failed to register final report", {
       validation_id: base.validationId,
       error: error?.message ?? String(error),
     });

@@ -73,7 +73,7 @@ impl Fixture {
                         "type": "feature",
                         "title": title,
                         "description": "desc",
-                        "acceptance_criteria": ["funciona"],
+                        "acceptance_criteria": ["works"],
                         "depends_on": [],
                         "status": "ready"
                     }
@@ -92,7 +92,7 @@ fn git_in(repo: &PathBuf, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {:?} falhou: {}",
+        "git {:?} failed: {}",
         args,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -102,8 +102,8 @@ fn git_in(repo: &PathBuf, args: &[&str]) -> String {
 fn init_git_project(repo: &PathBuf) {
     fs::create_dir_all(repo).unwrap();
     git_in(repo, &["init", "-b", "main"]);
-    git_in(repo, &["config", "user.name", "Teste"]);
-    git_in(repo, &["config", "user.email", "teste@example.com"]);
+    git_in(repo, &["config", "user.name", "Test"]);
+    git_in(repo, &["config", "user.email", "test@example.com"]);
     fs::write(repo.join("app.txt"), "v1\n").unwrap();
     git_in(repo, &["add", "."]);
     git_in(repo, &["commit", "-m", "init"]);
@@ -135,7 +135,7 @@ fn project_validation_config_is_strict_and_persisted() {
         .unwrap();
     assert_eq!(listed[0]["validation_config"], config);
 
-    // Kind fora do enum e recusado pelo schema estrito.
+    // Kind outside the enum is rejected by the strict schema.
     let err = f
         .service
         .call_tool(
@@ -181,7 +181,7 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
     let validator = f.token("proj", "val-1", "agent-val", "validator");
     let validator2 = f.token("proj", "val-2", "agent-val-2", "validator");
 
-    let t1 = f.ticket("proj", "um");
+    let t1 = f.ticket("proj", "one");
     f.service
         .call_tool(
             &worker,
@@ -217,7 +217,7 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
         .unwrap();
     let val_id = val["validation_id"].as_str().unwrap();
 
-    // Worker nao pode claim.
+    // Worker cannot claim.
     let err = f
         .service
         .call_tool(&worker, "claim_validation", &json!({"project_id": "proj"}))
@@ -242,7 +242,7 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
     assert_eq!(claimed["validation_config"]["phases"][0]["kind"], "build");
     assert!(claimed["repo_path"].as_str().unwrap().ends_with("/proj"));
 
-    // Mesmo agente retoma a propria validacao running; outro nao.
+    // Same agent resumes its own running validation; another does not.
     let resumed = f
         .service
         .call_tool(
@@ -272,7 +272,7 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
 
-    // Finaliza e proximo claim nao devolve a validacao concluida.
+    // Finishes, and the next claim does not return the completed validation.
     let finished = f
         .service
         .call_tool(
@@ -299,7 +299,7 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
     assert_eq!(empty["claimed"], false);
     assert!(empty["validation"].is_null());
 
-    // Outro projeto com mesmo token nao atravessa.
+    // Another project with the same token does not cross over.
     f.register_project("other", json!({}));
     let err = f
         .service
@@ -335,7 +335,7 @@ fn merge_gate_enforces_validation_when_required_or_requested() {
     let reviewer = f.token("proj", "r-1", "agent-rev", "reviewer");
     let validator = f.token("proj", "val-1", "agent-val", "validator");
 
-    let t1 = f.ticket("proj", "com validacao");
+    let t1 = f.ticket("proj", "with validation");
     f.service
         .call_tool(
             &worker,
@@ -385,14 +385,14 @@ fn merge_gate_enforces_validation_when_required_or_requested() {
         )
         .unwrap();
 
-    // Sem validacao e required=true: bloqueia.
+    // No validation and required=true: blocks.
     let err = f
         .service
         .merge_pr_git(&f.admin, "proj", &pr_id)
         .unwrap_err();
     assert_eq!(err.code, "validation_required");
 
-    // Validacao pendente/running bloqueia.
+    // Pending/running validation blocks.
     let val1 = f
         .service
         .call_tool(
@@ -420,7 +420,7 @@ fn merge_gate_enforces_validation_when_required_or_requested() {
         .unwrap_err();
     assert_eq!(err.code, "validation_pending");
 
-    // Fail bloqueia; uma nova validacao pass libera o merge.
+    // Fail blocks; a new passing validation allows the merge.
     f.service
         .call_tool(
             &validator,
@@ -429,7 +429,7 @@ fn merge_gate_enforces_validation_when_required_or_requested() {
                 "project_id": "proj",
                 "validation_id": val1_id,
                 "status": "fail",
-                "summary": "build falhou",
+                "summary": "build failed",
                 "phases": [{"name": "build", "status": "fail"}]
             }),
         )
@@ -489,7 +489,7 @@ fn validator_claim_ownership_and_artifact_binding() {
     let validator1 = f.token("proj", "val-1", "agent-val", "validator");
     let validator2 = f.token("proj", "val-2", "agent-val-2", "validator");
 
-    let t1 = f.ticket("proj", "um");
+    let t1 = f.ticket("proj", "one");
     f.service
         .call_tool(
             &worker,
@@ -516,7 +516,7 @@ fn validator_claim_ownership_and_artifact_binding() {
         .push_observed(&f.admin, "proj", pr_id, "sha1", "diff", false)
         .unwrap();
 
-    // Duas validacoes: validator1 retoma a propria running antes da pendente.
+    // Two validations: validator1 resumes its own running one before the pending one.
     let val1 = f
         .service
         .call_tool(
@@ -553,7 +553,7 @@ fn validator_claim_ownership_and_artifact_binding() {
     assert_eq!(resumed["resumed"], true);
     assert_eq!(resumed["validation"]["validation_id"], val1_id);
 
-    // Outro validator nao registra resultado nem artefato da validacao alheia.
+    // Another validator registers neither a result nor an artifact for someone else's validation.
     let err = f
         .service
         .call_tool(
@@ -580,7 +580,7 @@ fn validator_claim_ownership_and_artifact_binding() {
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
 
-    // Dono registra artefato e finaliza; resultado terminal nao e reescrito.
+    // Owner registers an artifact and finishes; a terminal result is not overwritten.
     f.service
         .call_tool(
             &validator1,
@@ -616,7 +616,7 @@ fn validator_claim_ownership_and_artifact_binding() {
         )
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
-    // Depois de finalizar a primeira, pega a segunda pendente.
+    // After finishing the first, it picks up the second pending one.
     let next = f
         .service
         .call_tool(

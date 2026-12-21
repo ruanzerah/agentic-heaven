@@ -1,22 +1,22 @@
-## Objetivo
-<!-- Qual problema resolve? Vincule a issue ou ticket e descreva o comportamento anterior. -->
+## Goal
+<!-- What problem does it solve? Link the issue or ticket and describe the previous behavior. -->
 
-## Mudanças
-<!-- Componentes, decisões, alternativas descartadas e o que fica fora do escopo. -->
+## Changes
+<!-- Components, decisions, discarded alternatives and what is out of scope. -->
 
-## Segurança
-<!-- Quem pode disparar a ação? Que dados, projetos, ferramentas, permissões ou redes são afetados?
-Inclua o caso de acesso negado. Nunca cole tokens, arquivos .env ou logs sem revisão. -->
+## Security
+<!-- Who can trigger the action? What data, projects, tools, permissions or networks are affected?
+Include the denied-access case. Never paste tokens, .env files or unreviewed logs. -->
 
-## Testes
-<!-- Comandos reproduzíveis, resultado esperado e observado, regressões e verificações pendentes. -->
+## Tests
+<!-- Reproducible commands, expected and observed results, regressions and pending verifications. -->
 
-## Implantação e reversão
-<!-- Variáveis, migrações, compatibilidade, backups, sinais de falha e passos para reverter. -->
+## Deployment and rollback
+<!-- Variables, migrations, compatibility, backups, failure signals and steps to roll back. -->
 
-## Revisão
-<!-- Onde o revisor deve concentrar atenção? Indique dependências novas e respectivas licenças. -->
+## Review
+<!-- Where should the reviewer focus? List new dependencies and their licenses. -->
 
-- [ ] Revisei o diff e removi informações privadas.
-- [ ] Atualizei testes e documentação aplicáveis.
-- [ ] Registrei os riscos e as limitações restantes.
+- [ ] I reviewed the diff and removed private information.
+- [ ] I updated applicable tests and documentation.
+- [ ] I recorded the remaining risks and limitations.

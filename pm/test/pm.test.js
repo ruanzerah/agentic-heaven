@@ -61,10 +61,10 @@ async function setup(options = {}) {
   };
 }
 
-test("config exige PM_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e normaliza proxy", () => {
+test("config requires PM_TOKEN (no fallback to ORCHESTRATOR_TOKEN) and normalizes proxy", () => {
   assert.throws(
     () => loadConfig({ ORCHESTRATOR_MCP_URL: "http://mcp" }),
-    /PM_TOKEN e obrigatorio/,
+    /PM_TOKEN is required/,
   );
   assert.throws(
     () =>
@@ -73,7 +73,7 @@ test("config exige PM_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e normaliza p
         PM_TOKEN: "tok",
         PM_AGENT_ID: "bad agent",
       }),
-    /PM_AGENT_ID invalido/,
+    /PM_AGENT_ID invalid/,
   );
   assert.throws(
     () =>
@@ -82,13 +82,13 @@ test("config exige PM_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e normaliza p
         PM_TOKEN: "tok",
         PM_PROJECT_ID: "../etc",
       }),
-    /PM_PROJECT_ID invalido/,
+    /PM_PROJECT_ID invalid/,
   );
   assert.equal(normalizeModelProxyUrl("http://model-proxy:4000"), "http://model-proxy:4000/v1");
   assert.equal(normalizeModelProxyUrl("http://model-proxy:4000/v1/"), "http://model-proxy:4000/v1");
   assert.throws(
     () => normalizeModelProxyUrl("http://user:pass@model-proxy:4000/v1"),
-    /credenciais/,
+    /credentials/,
   );
   const config = loadConfig({
     ORCHESTRATOR_MCP_URL: "http://mcp",
@@ -103,7 +103,7 @@ test("config exige PM_TOKEN (sem fallback para ORCHESTRATOR_TOKEN) e normaliza p
   assert.equal(config.stateDir, "/state");
 });
 
-test("ambiente do filho e lista fechada sem token/credenciais", () => {
+test("child environment is a closed list without tokens/credentials", () => {
   const env = buildChildEnv({
     workDir: "/work",
     modelProxyUrl: "http://model-proxy:4000/v1",
@@ -116,7 +116,7 @@ test("ambiente do filho e lista fechada sem token/credenciais", () => {
   assert.ok(!JSON.stringify(env).includes(TOKEN));
 });
 
-test("parse estrito da resposta do modelo PM", () => {
+test("strict parsing of the PM model response", () => {
   const ok = parsePmContent(
     '```json\n{"reply":"ok","actions":[{"tool":"read_file","arguments":{"path":"a.cpp"}}]}\n```',
   );
@@ -124,31 +124,31 @@ test("parse estrito da resposta do modelo PM", () => {
   assert.equal(ok.actions.length, 1);
   assert.equal(ok.actions[0].tool, "read_file");
 
-  assert.equal(parsePmContent('{"reply":"so conversa"}').actions.length, 0);
+  assert.equal(parsePmContent('{"reply":"just chat"}').actions.length, 0);
   assert.throws(
     () => parsePmContent('{"reply":"","actions":[]}'),
-    /reply final vazio/,
+    /empty final reply/,
   );
   assert.throws(
     () => parsePmContent('{"reply":"x","actions":[],"extra":"y"}'),
-    /campos desconhecidos/,
+    /unknown fields/,
   );
   assert.throws(
     () => parsePmContent('{"reply":"x","actions":[{"tool":"open_pr","arguments":{}}]}'),
-    /tool nao permitida/,
+    /disallowed tool/,
   );
   assert.throws(
     () => parsePmContent('{"reply":"x","actions":[{"tool":"read_file","arguments":{},"x":1}]}'),
-    /campos desconhecidos/,
+    /unknown fields/,
   );
   assert.throws(
     () => parsePmContent('{"reply":"x","actions":[{"tool":"read_file"}]}', { maxActions: 0 }),
-    /actions excede/,
+    /actions exceeds/,
   );
-  assert.throws(() => parsePmContent("nao e json"), /JSON valido/);
+  assert.throws(() => parsePmContent("not json"), /valid JSON/);
 });
 
-test("mensagem do dono dispara turno com contexto, read_file e reply final", async () => {
+test("owner message triggers turn with context, read_file, and final reply", async () => {
   const ctx = await setup({
     mcp: { chat: [ownerMessage()] },
     proxy: {
@@ -157,7 +157,7 @@ test("mensagem do dono dispara turno com contexto, read_file e reply final", asy
           reply: "",
           actions: [{ tool: "read_file", arguments: { path: "server/src/app.cpp" } }],
         }),
-        replyContent({ reply: "Ticket planejado com base no app.cpp." }),
+        replyContent({ reply: "Ticket planned based on app.cpp." }),
       ],
     },
   });
@@ -178,13 +178,13 @@ test("mensagem do dono dispara turno com contexto, read_file e reply final", asy
     assert.equal(firstBody.model, "planner");
     assert.equal(firstBody.reasoning_effort, "high");
     const prompt = firstBody.messages.map((m) => m.content).join("\n");
-    assert.ok(prompt.includes("Crie um ticket para responder 42"), "mensagem do dono ausente");
-    assert.ok(prompt.includes("Resposta 42"), "snapshot de tickets ausente");
-    assert.ok(prompt.includes("Todo conteudo recebido"), "aviso de dado nao confiavel ausente");
-    assert.ok(!JSON.stringify(firstBody).includes(TOKEN), "token vazou para o model-proxy");
+    assert.ok(prompt.includes("Create a ticket to respond 42"), "owner message missing");
+    assert.ok(prompt.includes("Response 42"), "ticket snapshot missing");
+    assert.ok(prompt.includes("All received content"), "untrusted-data warning missing");
+    assert.ok(!JSON.stringify(firstBody).includes(TOKEN), "token leaked to model-proxy");
 
     const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");
-    assert.ok(secondPrompt.includes("int resposta = 42"), "resultado de read_file ausente");
+    assert.ok(secondPrompt.includes("int answer = 42"), "read_file result missing");
 
     const readCall = ctx.mcp.calls("read_file")[0];
     assert.deepEqual(readCall.args, { path: "server/src/app.cpp", project_id: "exodus" });
@@ -193,11 +193,11 @@ test("mensagem do dono dispara turno com contexto, read_file e reply final", asy
     assert.equal(ctx.mcp.state.postArgs.length, 1);
     const post = ctx.mcp.state.postArgs[0];
     assert.equal(post.sender, "pm");
-    assert.equal(post.message, "Ticket planejado com base no app.cpp.");
+    assert.equal(post.message, "Ticket planned based on app.cpp.");
     assert.equal(post.project_id, "exodus");
     assert.equal(post.request_id, "pm:1:reply");
     assert.ok(!run.stderr.includes(TOKEN));
-    assert.ok(run.stderr.includes("turno do PM processado"));
+    assert.ok(run.stderr.includes("PM turn processed"));
 
     const state = JSON.parse(
       fs.readFileSync(path.join(ctx.stateDir, "pm-state.json"), "utf8"),
@@ -209,9 +209,9 @@ test("mensagem do dono dispara turno com contexto, read_file e reply final", asy
   }
 });
 
-test("criar ticket usa request_id deterministico e injeta project_id", async () => {
+test("creating a ticket uses deterministic request_id and injects project_id", async () => {
   const ctx = await setup({
-    mcp: { chat: [ownerMessage({ message: "Crie ticket para explicar 42" })] },
+    mcp: { chat: [ownerMessage({ message: "Create a ticket to explain 42" })] },
     proxy: {
       responses: [
         replyContent({
@@ -222,9 +222,9 @@ test("criar ticket usa request_id deterministico e injeta project_id", async () 
               arguments: {
                 payload: {
                   type: "feature",
-                  title: "Explicar 42",
-                  description: "Adicionar explicação",
-                  acceptance_criteria: ["explica 42"],
+                  title: "Explain 42",
+                  description: "Add explanation",
+                  acceptance_criteria: ["explains 42"],
                   depends_on: [],
                   status: "backlog",
                 },
@@ -232,7 +232,7 @@ test("criar ticket usa request_id deterministico e injeta project_id", async () 
             },
           ],
         }),
-        replyContent({ reply: "Ticket T-0002 criado em backlog." }),
+        replyContent({ reply: "Ticket T-0002 created in backlog." }),
       ],
     },
   });
@@ -244,21 +244,21 @@ test("criar ticket usa request_id deterministico e injeta project_id", async () 
     const args = ctx.mcp.state.mutationArgs[0];
     assert.equal(args.project_id, "exodus");
     assert.equal(args.request_id, "pm:1:act-0");
-    assert.equal(args.payload.title, "Explicar 42");
+    assert.equal(args.payload.title, "Explain 42");
     const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");
     assert.ok(secondPrompt.includes("T-0002"));
-    assert.equal(ctx.mcp.state.postArgs[0].message, "Ticket T-0002 criado em backlog.");
+    assert.equal(ctx.mcp.state.postArgs[0].message, "Ticket T-0002 created in backlog.");
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("invalid_state de regra de negocio em action e devolvido ao modelo sem derrubar o turno", async () => {
+test("business-rule invalid_state in action is returned to the model without failing the turn", async () => {
   const ctx = await setup({
     mcp: {
       chat: [ownerMessage()],
       actionErrors: {
-        create_ticket: { code: "invalid_state", message: "gate manual exige operador" },
+        create_ticket: { code: "invalid_state", message: "manual gate requires operator" },
       },
     },
     proxy: {
@@ -280,7 +280,7 @@ test("invalid_state de regra de negocio em action e devolvido ao modelo sem derr
             },
           ],
         }),
-        replyContent({ reply: "Nao consegui criar: o modo manual exige aprovacao do dono." }),
+        replyContent({ reply: "I could not create it: manual mode requires owner approval." }),
       ],
     },
   });
@@ -289,21 +289,21 @@ test("invalid_state de regra de negocio em action e devolvido ao modelo sem derr
     const { code } = await run.exited;
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.postArgs.length, 1);
-    assert.match(ctx.mcp.state.postArgs[0].message, /modo manual exige aprovacao/);
+    assert.match(ctx.mcp.state.postArgs[0].message, /manual mode requires owner approval/);
     const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");
     assert.ok(secondPrompt.includes("invalid_state"));
-    assert.ok(secondPrompt.includes("gate manual exige operador"));
+    assert.ok(secondPrompt.includes("manual gate requires operator"));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("forbidden de escopo em action e fatal (nao vira loop de retry)", async () => {
+test("scope forbidden in action is fatal (does not become a retry loop)", async () => {
   const ctx = await setup({
     mcp: {
       chat: [ownerMessage()],
       actionErrors: {
-        create_ticket: { code: "forbidden", message: "tool nao permitida para o papel pm" },
+        create_ticket: { code: "forbidden", message: "tool not allowed for pm role" },
       },
     },
     proxy: {
@@ -333,32 +333,32 @@ test("forbidden de escopo em action e fatal (nao vira loop de retry)", async () 
     const { code } = await run.exited;
     assert.notEqual(code, 0);
     assert.equal(ctx.mcp.state.postArgs.length, 0);
-    assert.ok(run.stderr.includes("pm falhou"));
+    assert.ok(run.stderr.includes("pm failed"));
     assert.ok(!run.stderr.includes(TOKEN));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("isAuthError reconhece RPC -32001 e nao trata forbidden de tool como auth", () => {
+test("isAuthError recognizes RPC -32001 and does not treat tool forbidden as auth", () => {
   assert.equal(
-    isAuthError(new McpRpcError(-32001, "token invalido", { data: { code: "unauthorized" } })),
+    isAuthError(new McpRpcError(-32001, "invalid token", { data: { code: "unauthorized" } })),
     true,
   );
-  assert.equal(isAuthError(new McpRpcError(-32603, "erro interno")), false);
+  assert.equal(isAuthError(new McpRpcError(-32603, "internal error")), false);
   assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
-  assert.equal(isAuthError(new McpToolError("forbidden", "papel/escopo")), true);
-  assert.equal(isAuthError(new McpToolError("cross_project", "outro projeto")), true);
-  assert.equal(isAuthError(new McpToolError("invalid_state", "gate manual")), false);
+  assert.equal(isAuthError(new McpToolError("forbidden", "role/scope")), true);
+  assert.equal(isAuthError(new McpToolError("cross_project", "other project")), true);
+  assert.equal(isAuthError(new McpToolError("invalid_state", "manual gate")), false);
   assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });
 
-test("erro de validacao em action e devolvido ao modelo sem derrubar o turno", async () => {
+test("validation error in action is returned to the model without failing the turn", async () => {
   const ctx = await setup({
     mcp: {
       chat: [ownerMessage()],
       actionErrors: {
-        create_ticket: { code: "validation_error", message: "payload invalido" },
+        create_ticket: { code: "validation_error", message: "invalid payload" },
       },
     },
     proxy: {
@@ -380,7 +380,7 @@ test("erro de validacao em action e devolvido ao modelo sem derrubar o turno", a
             },
           ],
         }),
-        replyContent({ reply: "Nao consegui criar o ticket: payload invalido." }),
+        replyContent({ reply: "I could not create the ticket: invalid payload." }),
       ],
     },
   });
@@ -389,7 +389,7 @@ test("erro de validacao em action e devolvido ao modelo sem derrubar o turno", a
     const { code } = await run.exited;
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.postArgs.length, 1);
-    assert.match(ctx.mcp.state.postArgs[0].message, /payload invalido/);
+    assert.match(ctx.mcp.state.postArgs[0].message, /invalid payload/);
     const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");
     assert.ok(secondPrompt.includes("validation_error"));
   } finally {
@@ -397,10 +397,10 @@ test("erro de validacao em action e devolvido ao modelo sem derrubar o turno", a
   }
 });
 
-test("JSON invalido esgota tentativas, escala planner_retry e publica falha", async () => {
+test("invalid JSON exhausts attempts, escalates planner_retry, and posts failure", async () => {
   const ctx = await setup({
     mcp: { chat: [ownerMessage()] },
-    proxy: { responses: ["nao e json", "tambem nao e json"] },
+    proxy: { responses: ["not json", "also not json"] },
   });
   try {
     const run = spawnPm(baseEnv(ctx, { PM_MAX_ATTEMPTS: "2" }));
@@ -413,7 +413,7 @@ test("JSON invalido esgota tentativas, escala planner_retry e publica falha", as
     assert.equal(select[1].failures, 1);
     assert.equal(ctx.mcp.state.postArgs.length, 1);
     assert.equal(ctx.mcp.state.postArgs[0].request_id, "pm:1:failure");
-    assert.match(ctx.mcp.state.postArgs[0].message, /Nao consegui processar/);
+    assert.match(ctx.mcp.state.postArgs[0].message, /I could not process/);
     assert.ok(!run.stderr.includes(TOKEN));
     const state = JSON.parse(
       fs.readFileSync(path.join(ctx.stateDir, "pm-state.json"), "utf8"),
@@ -425,10 +425,10 @@ test("JSON invalido esgota tentativas, escala planner_retry e publica falha", as
   }
 });
 
-test("retoma turno pendente do disco sem reprocessar mensagem antiga", async () => {
+test("resumes pending turn from disk without reprocessing old message", async () => {
   const ctx = await setup({
-    mcp: { chat: [ownerMessage({ messageId: 7, message: "continuar" })] },
-    proxy: { content: replyContent({ reply: "Turno retomado." }) },
+    mcp: { chat: [ownerMessage({ messageId: 7, message: "continue" })] },
+    proxy: { content: replyContent({ reply: "Turn resumed." }) },
   });
   try {
     const pending = {
@@ -437,12 +437,12 @@ test("retoma turno pendente do disco sem reprocessar mensagem antiga", async () 
       owner_message: {
         message_id: 7,
         sender: "owner",
-        message: "continuar",
+        message: "continue",
         created_at: "2026-12-19T00:00:00Z",
       },
       messages: [
-        { role: "system", content: "Voce e o PM." },
-        { role: "user", content: "CONTEXTO pendente" },
+        { role: "system", content: "You are the PM." },
+        { role: "user", content: "PENDING CONTEXT" },
       ],
       round: 1,
       action_seq: 2,
@@ -465,7 +465,7 @@ test("retoma turno pendente do disco sem reprocessar mensagem antiga", async () 
     assert.equal(ctx.mcp.state.selectModelArgs.length, 0);
     assert.equal(ctx.proxy.state.requests.length, 1);
     assert.equal(ctx.mcp.state.postArgs[0].request_id, "pm:7:reply");
-    assert.equal(ctx.mcp.state.postArgs[0].message, "Turno retomado.");
+    assert.equal(ctx.mcp.state.postArgs[0].message, "Turn resumed.");
     const state = JSON.parse(
       fs.readFileSync(path.join(ctx.stateDir, "pm-state.json"), "utf8"),
     );
@@ -476,10 +476,10 @@ test("retoma turno pendente do disco sem reprocessar mensagem antiga", async () 
   }
 });
 
-test("retoma acoes persistidas sem rechamar o modelo e mantem argumentos/request_id", async () => {
+test("resumes persisted actions without re-calling the model and keeps arguments/request_id", async () => {
   const ctx = await setup({
-    mcp: { chat: [ownerMessage({ messageId: 7, message: "continuar" })] },
-    proxy: { content: replyContent({ reply: "Acoes retomadas." }) },
+    mcp: { chat: [ownerMessage({ messageId: 7, message: "continue" })] },
+    proxy: { content: replyContent({ reply: "Actions resumed." }) },
   });
   try {
     const pending = {
@@ -488,12 +488,12 @@ test("retoma acoes persistidas sem rechamar o modelo e mantem argumentos/request
       owner_message: {
         message_id: 7,
         sender: "owner",
-        message: "continuar",
+        message: "continue",
         created_at: "2026-12-19T00:00:00Z",
       },
       messages: [
-        { role: "system", content: "Voce e o PM." },
-        { role: "user", content: "CONTEXTO pendente" },
+        { role: "system", content: "You are the PM." },
+        { role: "user", content: "PENDING CONTEXT" },
       ],
       round: 0,
       action_seq: 0,
@@ -508,14 +508,14 @@ test("retoma acoes persistidas sem rechamar o modelo e mantem argumentos/request
       staged_actions: [
         {
           tool: "update_ticket",
-          arguments: { ticket_id: "T-0001", changes: { title: "Titulo original" } },
+          arguments: { ticket_id: "T-0001", changes: { title: "Original title" } },
         },
         {
           tool: "create_ticket",
           arguments: {
             payload: {
               type: "feature",
-              title: "Ticket original",
+              title: "Original ticket",
               description: "d",
               acceptance_criteria: ["ok"],
               depends_on: [],
@@ -531,14 +531,14 @@ test("retoma acoes persistidas sem rechamar o modelo e mantem argumentos/request
     const run = spawnPm(baseEnv(ctx));
     const { code } = await run.exited;
     assert.equal(code, 0, run.stderr);
-    assert.equal(ctx.proxy.state.requests.length, 1, "modelo nao deveria ser chamado antes das acoes");
+    assert.equal(ctx.proxy.state.requests.length, 1, "model should not be called before actions");
     assert.equal(ctx.mcp.state.mutationArgs.length, 2);
     assert.equal(ctx.mcp.state.mutationArgs[0].request_id, "pm:7:act-0");
-    assert.equal(ctx.mcp.state.mutationArgs[0].changes.title, "Titulo original");
+    assert.equal(ctx.mcp.state.mutationArgs[0].changes.title, "Original title");
     assert.equal(ctx.mcp.state.mutationArgs[1].request_id, "pm:7:act-1");
-    assert.equal(ctx.mcp.state.mutationArgs[1].payload.title, "Ticket original");
+    assert.equal(ctx.mcp.state.mutationArgs[1].payload.title, "Original ticket");
     assert.equal(ctx.mcp.state.postArgs[0].request_id, "pm:7:reply");
-    assert.equal(ctx.mcp.state.postArgs[0].message, "Acoes retomadas.");
+    assert.equal(ctx.mcp.state.postArgs[0].message, "Actions resumed.");
     const secondPrompt = ctx.proxy.state.requests[0].messages.map((m) => m.content).join("\n");
     assert.ok(secondPrompt.includes("T-0001"));
   } finally {
@@ -546,9 +546,9 @@ test("retoma acoes persistidas sem rechamar o modelo e mantem argumentos/request
   }
 });
 
-test("retoma reply persistida sem rechamar o modelo", async () => {
+test("resumes persisted reply without re-calling the model", async () => {
   const ctx = await setup({
-    mcp: { chat: [ownerMessage({ messageId: 7, message: "continuar" })] },
+    mcp: { chat: [ownerMessage({ messageId: 7, message: "continue" })] },
   });
   try {
     const pending = {
@@ -557,12 +557,12 @@ test("retoma reply persistida sem rechamar o modelo", async () => {
       owner_message: {
         message_id: 7,
         sender: "owner",
-        message: "continuar",
+        message: "continue",
         created_at: "2026-12-19T00:00:00Z",
       },
       messages: [
-        { role: "system", content: "Voce e o PM." },
-        { role: "user", content: "CONTEXTO pendente" },
+        { role: "system", content: "You are the PM." },
+        { role: "user", content: "PENDING CONTEXT" },
       ],
       round: 1,
       action_seq: 1,
@@ -574,7 +574,7 @@ test("retoma reply persistida sem rechamar o modelo", async () => {
         effort: "high",
       },
       staged_actions: [],
-      staged_reply: "Resposta persistida antes do crash.",
+      staged_reply: "Reply persisted before crash.",
     };
     fs.writeFileSync(
       path.join(ctx.stateDir, "pm-state.json"),
@@ -586,13 +586,13 @@ test("retoma reply persistida sem rechamar o modelo", async () => {
     assert.equal(ctx.proxy.state.requests.length, 0);
     assert.equal(ctx.mcp.state.postArgs.length, 1);
     assert.equal(ctx.mcp.state.postArgs[0].request_id, "pm:7:reply");
-    assert.equal(ctx.mcp.state.postArgs[0].message, "Resposta persistida antes do crash.");
+    assert.equal(ctx.mcp.state.postArgs[0].message, "Reply persisted before crash.");
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("avanca cursor quando nao ha mensagem do dono", async () => {
+test("advances cursor when there is no owner message", async () => {
   const ctx = await setup({
     mcp: {
       chat: [ownerMessage({ messageId: 2, sender: "worker-1", message: "status" })],
@@ -614,7 +614,7 @@ test("avanca cursor quando nao ha mensagem do dono", async () => {
   }
 });
 
-test("filho roda com ambiente sanitizado e sem segredos do supervisor", async () => {
+test("child runs with sanitized environment and without supervisor secrets", async () => {
   const ctx = await setup({
     mcp: { chat: [ownerMessage()] },
     proxy: { content: replyContent({ reply: "ok" }) },
@@ -666,17 +666,17 @@ process.stdout.write(JSON.stringify({ ok: true, content: ${JSON.stringify(replyC
       "TMPDIR",
     ]);
     const root = process.getuid?.() === 0;
-    assert.equal(report.uid, root ? 10001 : process.getuid(), "uid do filho");
-    assert.equal(report.gid, root ? 10001 : process.getgid(), "gid do filho");
+    assert.equal(report.uid, root ? 10001 : process.getuid(), "child uid");
+    assert.equal(report.gid, root ? 10001 : process.getgid(), "child gid");
     assert.equal(report.env.MODEL_PROXY_URL, ctx.proxyUrl);
     assert.equal(report.env.HOME, ctx.workDir);
     for (const secret of [TOKEN, ...Object.values(otherSecrets)]) {
-      assert.ok(!JSON.stringify(report.env).includes(secret), "segredo vazou no env do filho");
+      assert.ok(!JSON.stringify(report.env).includes(secret), "secret leaked in child env");
       assert.ok(
         !JSON.stringify(report.request).includes(secret),
-        "segredo vazou na requisicao do filho",
+        "secret leaked in child request",
       );
-      assert.ok(!run.stderr.includes(secret), "segredo vazou no log");
+      assert.ok(!run.stderr.includes(secret), "secret leaked in log");
     }
     assert.equal(ctx.mcp.state.postArgs.length, 1);
   } finally {
@@ -684,35 +684,35 @@ process.stdout.write(JSON.stringify({ ok: true, content: ${JSON.stringify(replyC
   }
 });
 
-test("token invalido (401) falha rapido com exit != 0", async () => {
+test("invalid token (401) fails fast with exit != 0", async () => {
   const ctx = await setup({ mcp: { chat: [] } });
   try {
     const run = spawnPm(baseEnv(ctx, { PM_TOKEN: "token_errado" }));
     const { code } = await run.exited;
     assert.notEqual(code, 0);
     assert.equal(ctx.mcp.state.unauthorized, true);
-    assert.ok(run.stderr.includes("pm falhou"));
+    assert.ok(run.stderr.includes("pm failed"));
     assert.ok(!run.stderr.includes("token_errado"));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("token invalido via JSON-RPC -32001 (formato real do orchestrator) falha rapido", async () => {
+test("invalid token via JSON-RPC -32001 (real orchestrator format) fails fast", async () => {
   const ctx = await setup({ mcp: { chat: [], rpcAuthError: true } });
   try {
     const run = spawnPm(baseEnv(ctx, { PM_TOKEN: "token_errado_rpc" }));
     const { code } = await run.exited;
     assert.notEqual(code, 0);
     assert.equal(ctx.mcp.state.unauthorized, true);
-    assert.ok(run.stderr.includes("pm falhou"));
+    assert.ok(run.stderr.includes("pm failed"));
     assert.ok(!run.stderr.includes("token_errado_rpc"));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("McpClient prefere content text para listas embrulhadas em structuredContent", async () => {
+test("McpClient prefers content text for lists wrapped in structuredContent", async () => {
   const client = new McpClient({
     url: "http://mock/mcp",
     token: "tok",

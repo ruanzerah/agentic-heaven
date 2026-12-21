@@ -2,7 +2,7 @@
 name = "exodus-orchestrator"
 version = "0.1.0"
 edition = "2021"
-description = "Control plane MCP agnostico de projeto para a infraestrutura do Exodus (SQLite, git, CI, leases e aprovacoes)"
+description = "Project-agnostic MCP control plane for the Exodus infrastructure (SQLite, git, CI, leases and approvals)"
 
 [lib]
 name = "orchestrator"

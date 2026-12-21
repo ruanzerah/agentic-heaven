@@ -1,4 +1,4 @@
-# Build output e dependencias locais
+# Build output and local dependencies
 orchestrator/target/
 target/
 worker/node_modules/

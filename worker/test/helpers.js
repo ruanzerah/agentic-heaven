@@ -3,6 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 
 export const WORKER_ROOT = path.resolve(import.meta.dirname, "..");
 export const TMP_ROOT = "/tmp/opencode";
@@ -31,18 +32,18 @@ export function createSourceRepo(dir) {
   fs.mkdirSync(dir, { recursive: true });
   git(["init"], { cwd: dir });
   git(["symbolic-ref", "HEAD", "refs/heads/main"], { cwd: dir });
-  fs.writeFileSync(path.join(dir, "README.md"), "# Repo de teste\n", "utf8");
-  fs.writeFileSync(path.join(dir, "AGENTS.md"), "# Instrucoes\n", "utf8");
+  fs.writeFileSync(path.join(dir, "README.md"), "# Test repo\n", "utf8");
+  fs.writeFileSync(path.join(dir, "AGENTS.md"), "# Instructions\n", "utf8");
   git(["add", "-A"], { cwd: dir });
   git(
     [
       "-c",
-      "user.name=Teste",
+      "user.name=Test",
       "-c",
-      "user.email=teste@example.com",
+      "user.email=test@example.com",
       "commit",
       "-m",
-      "estado inicial",
+      "initial state",
     ],
     { cwd: dir },
   );
@@ -57,7 +58,7 @@ export function readJsonLines(text) {
     try {
       entries.push(JSON.parse(trimmed));
     } catch {
-      // linha nao-JSON (ex.: warning de runtime)
+      // non-JSON line (e.g. runtime warning)
     }
   }
   return entries;
@@ -66,7 +67,7 @@ export function readJsonLines(text) {
 export async function waitFor(predicate, {
   timeoutMs = 20_000,
   intervalMs = 40,
-  label = "condicao",
+  label = "condition",
 } = {}) {
   const start = Date.now();
   while (true) {
@@ -78,7 +79,7 @@ export async function waitFor(predicate, {
     }
     if (value) return value;
     if (Date.now() - start > timeoutMs) {
-      throw new Error(`timeout esperando ${label}`);
+      throw new Error(`timeout waiting for ${label}`);
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
@@ -119,8 +120,8 @@ export function makeTicket(overrides = {}) {
   return {
     project_id: "exodus",
     ticket_id: "T-1",
-    title: "Implementar hello world",
-    description: "Criar hello.txt com saudacao.",
+    title: "Implement hello world",
+    description: "Create hello.txt with a greeting.",
     type: "feature",
     priority: "medium",
     difficulty: "normal",
@@ -138,7 +139,7 @@ export function makeTicket(overrides = {}) {
 }
 
 /**
- * Servidor MCP mock com a semantica essencial do orchestrator Rust:
+ * Mock MCP server with the essential semantics of the Rust orchestrator:
  * claim/renew/release, open_pr, list_prs, get_tickets, list_projects, post_chat.
  */
 export async function startMcpServer(options = {}) {
@@ -157,7 +158,7 @@ export async function startMcpServer(options = {}) {
       stage: "implement",
       model_alias: "worker-fast",
       effort: "high",
-      rationale: "teste",
+      rationale: "test",
     }),
     ...options,
   };
@@ -179,6 +180,10 @@ export async function startMcpServer(options = {}) {
     releaseFailWith: null,
     claimFailWith: null,
     renewHook: null,
+    openPrHook: null,
+    releaseHook: null,
+    mutationRequests: new Map(),
+    dropNextReleaseResponse: false,
     claimRequests: new Map(),
     dropNextClaimResponse: false,
   };
@@ -191,9 +196,9 @@ export async function startMcpServer(options = {}) {
     return `RUN-${String(state.runSeq).padStart(4, "0")}`;
   }
 
-  // Mimetiza o orchestrator: resolve a branch importando o bundle exportado
-  // pelo worker em incoming/<project>/<encoded>.bundle; nunca le git de dentro
-  // do worktree gravavel pelo agente.
+  // Mimics the orchestrator: resolves the branch by importing the bundle exported
+  // by the worker in incoming/<project>/<encoded>.bundle; never reads git from inside
+  // the agent-writable worktree.
   function resolveHead(branch) {
     const bundleRoot = opts.sharedRoot || opts.workspaceRoot;
     if (!bundleRoot) return "unknown";
@@ -230,7 +235,7 @@ export async function startMcpServer(options = {}) {
         if (ref === `refs/heads/${branch}` && /^[0-9a-f]{64}$/.test(sha)) return sha;
       }
     } catch {
-      // bundle invalido/ausente
+      // invalid/missing bundle
     }
     return "unknown";
   }
@@ -299,22 +304,22 @@ export async function startMcpServer(options = {}) {
     let selected;
     if (requested) {
       selected = state.tickets.get(requested);
-      if (!selected) throw new MockToolFailure("not_found", `ticket ${requested} inexistente`);
+      if (!selected) throw new MockToolFailure("not_found", `ticket ${requested} does not exist`);
       if (!["ready", "in_progress", "changes_requested"].includes(selected.status)) {
         throw new MockToolFailure(
           "invalid_state",
-          `ticket ${requested} nao pode ser reivindicado no estado ${selected.status}`,
+          `ticket ${requested} cannot be claimed in state ${selected.status}`,
         );
       }
       if (state.leases.has(requested)) {
-        throw new MockToolFailure("lease_active", `ticket ${requested} ja possui lease ativo`);
+        throw new MockToolFailure("lease_active", `ticket ${requested} already has an active lease`);
       }
     } else {
       selected = [...state.tickets.values()]
         .filter((ticket) => ["ready", "in_progress"].includes(ticket.status))
         .filter((ticket) => !state.leases.has(ticket.ticket_id))
         .sort((a, b) => a.ticket_id.localeCompare(b.ticket_id))[0];
-      if (!selected) throw new MockToolFailure("no_ready_ticket", "nenhum ticket elegivel");
+      if (!selected) throw new MockToolFailure("no_ready_ticket", "no eligible ticket");
     }
     const ticketId = selected.ticket_id;
     const attempt = selected.attempts + 1;
@@ -381,9 +386,22 @@ export async function startMcpServer(options = {}) {
     };
   }
 
+  function checkAttempt(args, lease) {
+    const run = state.runs.find(item => item.ticket_id === args.ticket_id &&
+      item.status === "running" && item.attempt === lease?.attempt &&
+      item.durable_task_id === lease.durable_task_id);
+    if (args.expected_attempt !== undefined && args.expected_attempt !== lease?.attempt) {
+      throw new MockToolFailure("checkpoint_mismatch", "attempt mismatch");
+    }
+    if (args.expected_run_id !== undefined && args.expected_run_id !== run?.run_id) {
+      throw new MockToolFailure("lease_expired", "lease run inactive");
+    }
+    return run;
+  }
+
   function renewLease(args) {
     if (opts.workspaceRoot === "throw-transport") {
-      // hook de teste reservado
+      // reserved test hook
     }
     if (state.renewFailWith) {
       throw new MockToolFailure(state.renewFailWith.code, state.renewFailWith.message);
@@ -395,14 +413,15 @@ export async function startMcpServer(options = {}) {
       }
     }
     const lease = state.leases.get(args.ticket_id);
-    if (!lease) throw new MockToolFailure("not_found", `lease inexistente para ${args.ticket_id}`);
+    if (!lease) throw new MockToolFailure("not_found", `lease missing for ${args.ticket_id}`);
     if (lease.worker_id !== opts.workerId || lease.agent_id !== opts.agentId) {
-      throw new MockToolFailure("forbidden", "lease pertence a outro worker/agente");
+      throw new MockToolFailure("forbidden", "lease belongs to another worker/agent");
     }
     const now = isoNow();
     if (lease.expires_at <= now) {
-      throw new MockToolFailure("lease_expired", "lease expirado; faca claim novamente");
+      throw new MockToolFailure("lease_expired", "lease expired; claim again");
     }
+    checkAttempt(args, lease);
     const leaseSeconds = Number(args.lease_seconds ?? 300);
     lease.renewed_at = now;
     lease.expires_at = new Date(Date.now() + leaseSeconds * 1000).toISOString();
@@ -420,14 +439,16 @@ export async function startMcpServer(options = {}) {
   }
 
   function releaseLease(args) {
+    state.releaseHook?.(args);
     if (state.releaseFailWith) {
       throw new MockToolFailure(state.releaseFailWith.code, state.releaseFailWith.message);
     }
     const lease = state.leases.get(args.ticket_id);
-    if (!lease) throw new MockToolFailure("not_found", `lease inexistente para ${args.ticket_id}`);
+    if (!lease) throw new MockToolFailure("not_found", `lease missing for ${args.ticket_id}`);
     if (lease.worker_id !== opts.workerId || lease.agent_id !== opts.agentId) {
-      throw new MockToolFailure("forbidden", "lease pertence a outro worker/agente");
+      throw new MockToolFailure("forbidden", "lease belongs to another worker/agent");
     }
+    const run = checkAttempt(args, lease);
     const finalStatus = args.final_status ?? "completed";
     const now = isoNow();
     const ticket = state.tickets.get(args.ticket_id);
@@ -458,6 +479,8 @@ export async function startMcpServer(options = {}) {
       project_id: state.projectId,
       ticket_id: args.ticket_id,
       released: true,
+      run_id: run?.run_id,
+      attempt: lease.attempt,
       final_status: finalStatus,
       ticket_status: ticket?.status ?? null,
       runs_updated: updatedRuns,
@@ -465,16 +488,22 @@ export async function startMcpServer(options = {}) {
   }
 
   function openPr(args) {
+    state.openPrHook?.(args);
     if (state.openPrFailWith) {
       throw new MockToolFailure(state.openPrFailWith.code, state.openPrFailWith.message);
     }
     const ticket = state.tickets.get(args.ticket_id);
-    if (!ticket) throw new MockToolFailure("not_found", `ticket ${args.ticket_id} inexistente`);
+    if (!ticket) throw new MockToolFailure("not_found", `ticket ${args.ticket_id} does not exist`);
     if (!["in_progress", "changes_requested"].includes(ticket.status)) {
       throw new MockToolFailure(
         "invalid_state",
-        `ticket ${args.ticket_id} nao pode abrir PR no estado ${ticket.status}`,
+        `ticket ${args.ticket_id} cannot open PR in state ${ticket.status}`,
       );
+    }
+    checkAttempt(args, state.leases.get(args.ticket_id));
+    const head = resolveHead(args.branch);
+    if (args.expected_local_head !== undefined && args.expected_local_head !== head) {
+      throw new MockToolFailure("checkpoint_mismatch", "local checkpoint diverged");
     }
     const existing = state.prs.find(
       (pr) =>
@@ -482,27 +511,24 @@ export async function startMcpServer(options = {}) {
         pr.branch === args.branch &&
         pr.status === "open",
     );
-    if (existing) throw new MockToolFailure("conflict", "ja existe PR aberta para a branch");
+    if (existing) throw new MockToolFailure("conflict", "an open PR already exists for the branch");
     const now = isoNow();
     state.prSeq += 1;
     const pr = {
       project_id: state.projectId,
       pr_id: `PR-${String(state.prSeq).padStart(4, "0")}`,
-      author_agent_id: opts.agentId,
       ticket_id: args.ticket_id,
       branch: args.branch,
       title: args.title,
       description: args.description,
-      head_sha: resolveHead(args.branch),
+      head_sha: head,
+      author_agent_id: opts.agentId,
       status: "open",
       github_pr_url: null,
       github_pr_number: null,
       created_at: now,
       updated_at: now,
     };
-    if (args.expected_local_head && args.expected_local_head !== pr.head_sha) {
-      throw new MockToolFailure("checkpoint_mismatch", "head divergente");
-    }
     state.prs.push(pr);
     ticket.status = "in_review";
     ticket.updated_at = now;
@@ -510,7 +536,7 @@ export async function startMcpServer(options = {}) {
   }
 
   function listPrs(args) {
-    if (state.listPrsFailWith) throw new MockToolFailure("internal_error", "consulta indisponivel");
+    if (state.listPrsFailWith) throw new MockToolFailure("internal_error", "query unavailable");
     return state.prs
       .filter((pr) => pr.project_id === state.projectId)
       .filter((pr) => !args.status || pr.status === args.status)
@@ -542,6 +568,22 @@ export async function startMcpServer(options = {}) {
   }
 
   function callTool(name, args = {}) {
+    if (!args.request_id || !["release_lease", "post_chat"].includes(name)) {
+      return dispatch(name, args);
+    }
+    const saved = state.mutationRequests.get(args.request_id);
+    if (saved) {
+      if (saved.name !== name || !isDeepStrictEqual(saved.args, args)) {
+        throw new MockToolFailure("conflict", "request_id reused with different arguments");
+      }
+      return clone(saved.result);
+    }
+    const result = dispatch(name, args);
+    state.mutationRequests.set(args.request_id, clone({ name, args, result }));
+    return result;
+  }
+
+  function dispatch(name, args) {
     switch (name) {
       case "list_projects":
         return [
@@ -567,7 +609,7 @@ export async function startMcpServer(options = {}) {
         return listPrs(args);
       case "wait_for_ci": {
         const pr = state.prs.find(p => p.pr_id === args.pr_id);
-        if (!pr) throw new MockToolFailure("not_found", "PR inexistente");
+        if (!pr) throw new MockToolFailure("not_found", "PR not found");
         return { project_id: state.projectId, pr_id: pr.pr_id, head_sha: pr.head_sha,
           status: state.ciStatus ?? "pending" };
       }
@@ -576,7 +618,7 @@ export async function startMcpServer(options = {}) {
       case "post_chat":
         return postChat(args);
       default:
-        throw new MockToolFailure("unknown_tool", `tool nao suportada no mock: ${name}`);
+        throw new MockToolFailure("unknown_tool", `tool not supported in mock: ${name}`);
     }
   }
   state.callTool = callTool;
@@ -591,7 +633,7 @@ export async function startMcpServer(options = {}) {
         payload = JSON.parse(raw || "{}");
       } catch {
         res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "json invalido" }));
+        res.end(JSON.stringify({ error: "invalid json" }));
         return;
       }
       const auth = req.headers.authorization ?? "";
@@ -606,7 +648,7 @@ export async function startMcpServer(options = {}) {
           JSON.stringify({
             jsonrpc: "2.0",
             id: payload.id,
-            error: { code: -32001, message: "token invalido" },
+            error: { code: -32001, message: "invalid token" },
           }),
         );
         return;
@@ -637,7 +679,7 @@ export async function startMcpServer(options = {}) {
           JSON.stringify({
             jsonrpc: "2.0",
             id: payload.id,
-            error: { code: -32601, message: `metodo desconhecido: ${payload.method}` },
+            error: { code: -32601, message: `unknown method: ${payload.method}` },
           }),
         );
         return;
@@ -648,9 +690,11 @@ export async function startMcpServer(options = {}) {
       state.calls.push(call);
       try {
         const value = callTool(name, args);
-        if (name === "claim_ticket" && state.dropNextClaimResponse) {
-          state.dropNextClaimResponse = false;
-          call.error = { code: "dropped_response", message: "resposta derrubada no teste" };
+        if ((name === "claim_ticket" && state.dropNextClaimResponse) ||
+            (name === "release_lease" && state.dropNextReleaseResponse)) {
+          if (name === "claim_ticket") state.dropNextClaimResponse = false;
+          else state.dropNextReleaseResponse = false;
+          call.error = { code: "dropped_response", message: "response dropped in test" };
           res.destroy();
           return;
         }
@@ -708,9 +752,9 @@ function writeSse(res, chunks) {
 }
 
 /**
- * Servidor de modelo compativel com OpenAI streaming. `handler(body, requestIndex)`
- * retorna `{ text }`, `{ toolCalls: [{ name, arguments }] }`, `{ delayMs, ... }`
- * ou `{ httpError: { status, body } }`.
+ * OpenAI-compatible streaming model server. `handler(body, requestIndex)`
+ * returns `{ text }`, `{ toolCalls: [{ name, arguments }] }`, `{ delayMs, ... }`
+ * or `{ httpError: { status, body } }`.
  */
 export async function startModelServer({ handler }) {
   const requests = [];
@@ -731,7 +775,7 @@ export async function startModelServer({ handler }) {
       }
       if (req.url !== "/v1/chat/completions" || req.method !== "POST") {
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "nao encontrado" }));
+        res.end(JSON.stringify({ error: "not found" }));
         return;
       }
       let body;
@@ -739,7 +783,7 @@ export async function startModelServer({ handler }) {
         body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       } catch {
         res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "json invalido" }));
+        res.end(JSON.stringify({ error: "invalid json" }));
         return;
       }
       seq += 1;
@@ -761,7 +805,7 @@ export async function startModelServer({ handler }) {
         res.writeHead(spec.httpError.status ?? 500, {
           "content-type": "application/json",
         });
-        res.end(JSON.stringify(spec.httpError.body ?? { error: "falha simulada" }));
+        res.end(JSON.stringify(spec.httpError.body ?? { error: "simulated failure" }));
         return;
       }
       const base = {

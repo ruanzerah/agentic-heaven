@@ -1,10 +1,7 @@
 export const CODEMODE_TIMEOUT_MS = 60_000;
 const OPTIONS_PREFIX = "// @options:";
 
-// O Code Mode embutido le o prazo da primeira linha `// @options` e, sem ela,
-// vale o DEFAULT_TIMEOUT_MS de 300 s do pi-codemode. Forca o mesmo prazo de
-// 60 s do BoundedSandbox do Q, preservando um `max_output_tokens` valido.
-// A linha original e removida: o parser rejeita `@options` fora da linha 1.
+// Replace the first-line directive to enforce the Q timeout and keep valid token limits.
 export function confineCodemodeCode(code) {
   const source = typeof code === "string" ? code : "";
   const newline = source.indexOf("\n");
@@ -19,7 +16,7 @@ export function confineCodemodeCode(code) {
         maxOutputTokens = parsed.max_output_tokens;
       }
     } catch {
-      // Opcoes invalidas: o prazo do supervisor substitui a linha original.
+      // Use the supervisor timeout for malformed options.
     }
   }
   const options = { timeout_ms: CODEMODE_TIMEOUT_MS };
