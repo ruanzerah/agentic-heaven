@@ -23,3 +23,30 @@ O verificador consulta os nove jobs e compara o SHA do checkout de teste
 com o merge atual do GitHub. Ele não faz merge nem concede permissões.
 É uma verificação do operador; outros clientes e a interface do GitHub
 dependem das regras de proteção configuradas no servidor.
+
+## Executor local
+
+Os nove jobs usam a etiqueta `exodus-kvm` em PRs internas e na `main`.
+O controlador local inicia uma VM Ubuntu 24.04 descartável para cada job;
+dentro dela, um runner oficial efêmero é cadastrado com nome único,
+executa um único job e a VM é destruída. A VM tem Docker próprio e requer
+AppArmor, cgroups v2 e acesso HTTPS. O controlador consulta a fila
+enquanto a sessão do computador estiver ativa; os jobs aguardam quando
+não há runner online. O código temporário de cadastro fica em cache
+volátil (tmpfs) por até 50 minutos; numa VM, ele é copiado para um disco
+descartável, apagado na própria VM antes do job e removido do host ao
+fim da execução. O job nunca recebe acesso ao código. Nunca envie esse
+código em PRs. Falhas repetidas, inclusive VM morta antes de concluir o
+job, pausam o controlador para evitar laços.
+
+O controlador recusa iniciar se houver forks, mais de um colaborador ou
+algum job solicitando a etiqueta fora do workflow confiável, para que
+código não autorizado não dispute a VM. Mantenha o repositório privado
+com o dono como único colaborador; desativar **Allow forking** é
+recomendado.
+
+PRs de forks usam `ubuntu-24.04` hospedado pelo GitHub. Para voltar a
+esse executor também nas PRs internas e na `main`, defina a variável
+de repositório `EXODUS_HOSTED_CI=true` antes da execução. Esse caminho
+usa a franquia do GitHub. A etiqueta serve para roteamento: restrinja
+o cadastro ao repositório privado e revise mudanças de workflows.

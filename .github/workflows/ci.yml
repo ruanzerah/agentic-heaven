@@ -11,10 +11,14 @@ concurrency:
   group: infra-ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   native:
     if: &ready github.event_name == 'push' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    # Only same-repository PRs and main use the private Linux 24.04 VM.
+    runs-on: &runner ${{ (vars.EXODUS_HOSTED_CI == 'true' || github.event.pull_request.head.repo.fork == true) && 'ubuntu-24.04' || 'exodus-kvm' }}
     steps:
       - name: Checkout ${{ github.sha }}
         uses: actions/checkout@v4
@@ -39,7 +43,7 @@ jobs:
   phase-h:
     if: *ready
     # Use the same kernel environment as the orchestrator sandbox tests.
-    runs-on: ubuntu-24.04
+    runs-on: *runner
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +84,7 @@ jobs:
     if: *ready
     # 26.04 rejects the tmpfs remount in the unprivileged bubblewrap tests.
     # Keep byte and inode enforcement enabled on the 24.04 runner.
-    runs-on: ubuntu-24.04
+    runs-on: *runner
     defaults:
       run:
         working-directory: orchestrator
@@ -126,7 +130,7 @@ jobs:
 
   model-proxy:
     if: *ready
-    runs-on: ubuntu-latest
+    runs-on: *runner
     defaults:
       run:
         working-directory: model-proxy
@@ -140,7 +144,7 @@ jobs:
 
   worker:
     if: *ready
-    runs-on: ubuntu-latest
+    runs-on: *runner
     defaults:
       run:
         working-directory: worker
@@ -155,7 +159,7 @@ jobs:
 
   validator:
     if: *ready
-    runs-on: ubuntu-latest
+    runs-on: *runner
     defaults:
       run:
         working-directory: validator
@@ -169,7 +173,7 @@ jobs:
 
   reviewer:
     if: *ready
-    runs-on: ubuntu-latest
+    runs-on: *runner
     defaults:
       run:
         working-directory: reviewer
@@ -183,7 +187,7 @@ jobs:
 
   pm:
     if: *ready
-    runs-on: ubuntu-latest
+    runs-on: *runner
     defaults:
       run:
         working-directory: pm
@@ -197,7 +201,7 @@ jobs:
 
   openbot:
     if: *ready
-    runs-on: ubuntu-latest
+    runs-on: *runner
     defaults:
       run:
         working-directory: openbot
