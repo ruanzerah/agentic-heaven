@@ -4,6 +4,11 @@ import { confineCodemodeCode } from "./budget.js";
 
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
 const SEARCH_TOOLS = new Set(["ls", "find", "grep"]);
+// Code Mode passa pelo mesmo hook a cada chamada aninhada. Ferramentas de
+// projeto, inclusive recursos MCP, podem ter efeitos mesmo quando anunciam leitura.
+const AFTER_SUBMISSION = new Set([
+  "read", ...SEARCH_TOOLS, "codemode", "list_prs", "post_chat", "open_pr",
+]);
 
 // MCP credentials and publication stay in the supervisor.
 export default function worker(pi) {
@@ -50,7 +55,7 @@ export default function worker(pi) {
   // O supervisor entrega apenas o checkout; qualquer escape e bloqueado antes
   // da execucao (fail-safe: erro no filtro tambem bloqueia).
   pi.on("tool_call", async (event, ctx) => {
-    if (submitted && ["write", "edit", "bash"].includes(event.toolName)) {
+    if (submitted && !AFTER_SUBMISSION.has(event.toolName)) {
       return { block: true, reason: "checkout fechado para entrega da PR" };
     }
     if (event.toolName === "codemode" && event.input && typeof event.input === "object") {

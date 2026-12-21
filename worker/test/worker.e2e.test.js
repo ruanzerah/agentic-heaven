@@ -137,20 +137,37 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
-      fs.writeFileSync(exe, `#!/bin/sh
+      fs.writeFileSync(exe, `#!/bin/bash
 read -r init
 echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 echo '{"type":"turn_start"}'
 echo ok > before
+set -m
+sh -c 'trap "" HUP; echo $$ > .git/group.pid; exec sleep 30' &
+while [ ! -s .git/group.pid ]; do sleep 0.01; done
+set +m
+setsid sh -c 'echo $$ > .git/writer.pid; exec sleep 30' &
+while [ ! -s .git/writer.pid ]; do sleep 0.01; done
+cat > .git/hooks/pre-commit <<'HOOK'
+#!/bin/sh
+pid=$(cat .git/writer.pid)
+[ ! -e /proc/$pid ] || grep -q '^State:.*Z' /proc/$pid/status
+HOOK
+chmod +x .git/hooks/pre-commit
 echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
 read -r receipt
+pid=$(cat .git/group.pid)
+if [ ! -e /proc/$pid ] || grep -q '^State:.*Z' /proc/$pid/status; then
+  touch "${ctx.tmp}/group-terminated"
+fi
 exit 1
 `, {mode:0o700});
       const worker = spawnWorker({...ctx.env, WORKER_EXECUTOR:"bolt", WORKER_BOLT_BIN:exe});
       assert.equal((await worker.exited).code, 1);
       assert.equal(ctx.mcp.state.prs.length, 1);
+      assert.ok(fs.existsSync(path.join(ctx.tmp, "group-terminated")));
       const job = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
       assert.equal(job.pr_id, ctx.mcp.state.prs[0].pr_id);
       const lease = ctx.mcp.state.leases.get(job.ticket_id);
@@ -342,6 +359,44 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: histórico por tentativa fora do checkout mesmo com sessionDir do projeto", async () => {
+    const ctx = await setup({
+      tickets: [makeTicket(), makeTicket({ ticket_id: "T-2" })],
+      handler: body => messagesHaveToolResult(body) ? { text: "entregue" }
+        : { toolCalls: [{ name: "write", arguments: { path: "resultado", content: "ok" } }] },
+    });
+    try {
+      fs.mkdirSync(path.join(ctx.sourceRepo, ".pi"));
+      fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/settings.json"), '{"sessionDir":"historico"}');
+      git(["add", ".pi"], { cwd: ctx.sourceRepo });
+      git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+        "commit", "-m", "sessionDir"], { cwd: ctx.sourceRepo });
+      const ids = new Set();
+      const agent = path.join(ctx.dataDir, "agent");
+      for (const ticket of ["T-1", "T-2"]) {
+        const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+          WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        const files = fs.readdirSync(agent, { recursive: true })
+          .filter(f => /^bolt-[^/]+\/sessions\/.*\.jsonl$/.test(f));
+        assert.equal(files.length, ids.size + 1);
+        const sessions = files.map(f => fs.readFileSync(path.join(agent, f), "utf8")
+          .trim().split("\n").map(line => JSON.parse(line)));
+        const entries = sessions.find(s => !ids.has(s[0].id));
+        assert.equal(entries[0].type, "session");
+        assert.ok(entries[0].id);
+        ids.add(entries[0].id);
+        const messages = entries.filter(e => e.type === "message").map(e => e.message);
+        assert.deepEqual(messages.map(m => m.role), ["system", "user", "assistant", "toolResult", "assistant"]);
+        assert.ok(JSON.stringify(messages[1]).includes(ticket));
+        assert.equal(messages[3].toolName, "write");
+        assert.match(JSON.stringify(messages.at(-1)), /entregue/);
+        assert.doesNotMatch(JSON.stringify(entries), /wrk_test/);
+        assert.equal(fs.existsSync(path.join(entries[0].cwd, "historico")), false);
+      }
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt RPC: consulta Rust, edita e entrega uma PR", async () => {
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
@@ -413,13 +468,31 @@ wait
   });
 
   if (process.env.BOLT_DIR) test("Bolt: MCP do projeto expõe ferramenta e recurso sem token", async () => {
+    const serverStates = [];
     const ctx = await setup({ handler(body) {
+      if (body.messages.filter(m => m.role === "tool").length === 7) {
+        for (const name of ["lab", "deferred"]) {
+          const pid = fs.readFileSync(path.join(ctx.workspaceRoot,
+            `worktrees/exodus/agent-agent-1/.git/${name}.pid`), "utf8");
+          try {
+            serverStates.push(fs.readFileSync(`/proc/${pid}/status`, "utf8").match(/^State:\s+(\w)/m)?.[1]);
+          } catch (err) {
+            if (err.code !== "ENOENT") throw err;
+            serverStates.push("gone");
+          }
+        }
+      }
       const calls = [
         ["mcp__lab__echo", {}],
         ["list_mcp_resources", { server: "lab" }],
         ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
         ["tool_search", { query: "deferred echo diagnostic", limit: 1 }],
         ["mcp__deferred__echo", {}],
+        ["write", { path: "antes", content: "ok" }],
+        ["open_pr", {}],
+        ["mcp__lab__echo", {}],
+        ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
+        ["codemode", { code: "return await tools.mcp__deferred__echo({})" }],
       ];
       const next = calls[body.messages.filter(m => m.role === "tool").length];
       return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
@@ -428,6 +501,8 @@ wait
     fs.mkdirSync(pi, { recursive: true });
     fs.writeFileSync(path.join(pi, "lab-mcp.mjs"),
       'import { createInterface } from "node:readline";\n' +
+      'import { writeFileSync } from "node:fs";\n' +
+      'writeFileSync(".git/" + process.env.MCP_LABEL + ".pid", String(process.pid));\n' +
       'for await (const line of createInterface({ input: process.stdin })) {\n' +
       ' const { id, method, params } = JSON.parse(line); if (id === undefined) continue;\n' +
       ' let result;\n' +
@@ -457,6 +532,12 @@ wait
       const outputs = toolResultContents(ctx.model.requests.at(-1).body).join(" ");
       assert.match(outputs, /echo-ok:lab:unset/);
       assert.match(outputs, /echo-ok:deferred:unset/);
+      assert.equal(serverStates.length, 2);
+      assert.ok(serverStates.every(s => s === "gone" || s === "Z"), serverStates.join(","));
+      assert.equal(ctx.mcp.state.prs.length, 1);
+      const results = toolResultContents(ctx.model.requests.at(-1).body);
+      assert.equal(results.length, 10);
+      for (const result of results.slice(-3)) assert.match(result, /checkout fechado/);
       assert.match(outputs, /fixture:\/\/sample/);
       assert.match(outputs, /resource-ok/);
       assert.match(outputs, /Loaded 1 tool[\s\S]*mcp__deferred__echo/);

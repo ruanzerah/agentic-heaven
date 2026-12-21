@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project="phase-h-$$-$RANDOM"
+# Isolar os testes também de valores exportados no shell do operador.
+WORKER1_DB_PASSWORD="$(openssl rand -hex 24)"
+WORKER2_DB_PASSWORD="$(openssl rand -hex 24)"
+export WORKER1_DB_PASSWORD WORKER2_DB_PASSWORD
+export OPENBOT_ACCESS_TOKEN=ui-test
 parent=${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}
 export CI_CGROUP_ROOT="$parent/$project"
 cg() {
@@ -75,12 +80,21 @@ check pair
 if [[ -n ${BOLT_ARCHIVE:-} ]]; then
   bolt_tmp=$(mktemp -d)
   cp -- "$BOLT_ARCHIVE" "$bolt_tmp/bolt.tar.xz"
-  echo "2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
+  case "${BOLT_VARIANT:-default}" in
+    default)
+      bolt_dir=pi-bolt-linux-x64
+      bolt_sha=2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51 ;;
+    jit)
+      bolt_dir=pi-bolt-linux-x64-jit
+      bolt_sha=1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c ;;
+    *) echo "BOLT_VARIANT inválida" >&2; exit 1 ;;
+  esac
+  echo "$bolt_sha  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
   tar --no-same-owner -xf "$bolt_tmp/bolt.tar.xz" -C "$bolt_tmp"
   check bolt-start
   bolt_worker() {
     dc run --rm -T --no-deps -e WORKER_ONCE=1 -e WORKER_EXECUTOR=bolt \
-      -v "$bolt_tmp/pi-bolt-linux-x64:/opt/pi-bolt:ro" "worker-$1"
+      -v "$bolt_tmp/$bolt_dir:/opt/pi-bolt:ro" "worker-$1"
   }
   bolt_worker 1 &
   first=$!

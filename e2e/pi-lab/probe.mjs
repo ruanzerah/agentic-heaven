@@ -14,21 +14,35 @@ function launch(runtime, experiment) {
   const durable = experiment?.label === "checkpoint";
   const bridge = experiment?.label === "bridge";
   const extension = durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
+  // Lab AOT: the extension is compiled into the Bolt binary. The agent
+  // directory with its source must stay visible and writable for trust locks.
+  const aotAgentDir = process.env.PI_LAB_AOT === "1" && bolt ? process.env.PI_LAB_AGENT_DIR : undefined;
+  if (process.env.PI_LAB_AOT === "1" && bolt) {
+    if (!aotAgentDir) throw new Error("PI_LAB_AOT=1 requires PI_LAB_AGENT_DIR");
+    if (!experiment || experiment.label === "checkpoint" || experiment.label === "bridge") {
+      throw new Error("PI_LAB_AOT requires a fixture experiment (turn/codemode)");
+    }
+  }
   const mounts = { runtime: realpathSync(dir), trial: experiment?.dir && realpathSync(experiment.dir) };
   const { file, args, state, cleanup } = sandboxCommand();
   args.push(
     "--ro-bind", mounts.runtime, bolt ? "/runtime" : "/node_modules",
-    "--ro-bind", fileURLToPath(new URL(extension, import.meta.url)), "/lab.ts",
+    ...(aotAgentDir
+      ? ["--bind", realpathSync(aotAgentDir), realpathSync(aotAgentDir)]
+      : ["--ro-bind", fileURLToPath(new URL(extension, import.meta.url)), "/lab.ts"]),
     ...(durable || bridge ? ["--ro-bind", fileURLToPath(new URL("../../worker/node_modules", import.meta.url)), "/node_modules"] : []),
     ...(durable ? ["--ro-bind", fileURLToPath(new URL("../../worker/src/codemode.js", import.meta.url)), "/codemode.js"] : []),
     ...(bridge ? ["--ro-bind", fileURLToPath(new URL("./bridge.ts", import.meta.url)), "/bridge.ts"] : []),
     ...(mounts.trial ? ["--bind", mounts.trial, "/trial"] : []),
     ...(durable && experiment.id !== undefined ? ["--setenv", "TASK_ID", JSON.stringify(experiment.id)] : []),
     ...command, "--mode", "rpc", "--offline", "--no-mcp",
+    ...(aotAgentDir ? ["--agent-dir", realpathSync(aotAgentDir)] : []),
     ...(experiment?.dir && !durable && !bridge ? ["--session", "/trial/session.jsonl"] : ["--no-session"]),
     ...(experiment && !durable ? ["--model", "fixture/local"] : []),
-    "--no-context-files", "--no-skills", "--no-extensions",
-    "-e", "builtin:codemode", "-e", "builtin:tool-search", "-e", "/lab.ts",
+    "--no-context-files", "--no-skills",
+    ...(aotAgentDir ? [] : ["--no-extensions"]),
+    "-e", "builtin:codemode", "-e", "builtin:tool-search",
+    ...(aotAgentDir ? [] : ["-e", "/lab.ts"]),
     ...(bridge ? ["-e", "/bridge.ts"] : []),
     "--tools", experiment ? "+grep,+find,+ls,+codemode,+tool_search"
       : "read,write,edit,bash,grep,find,ls,codemode,tool_search",
