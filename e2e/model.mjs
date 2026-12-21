@@ -44,7 +44,7 @@ http.createServer(async (req, res) => {
   }
   const bolt = messages.filter(m => m.role === "user")
     .map(m => JSON.stringify(m.content).match(/Bolt RPC ([AB])\b/)?.[1]).find(Boolean);
-  if (bolt && tools?.map(t => t.function.name).sort().join() !== "bash,edit,find,grep,list_prs,ls,open_pr,post_chat,read,write") {
+  if (bolt && tools?.map(t => t.function.name).sort().join() !== "bash,codemode,edit,find,grep,list_prs,ls,open_pr,post_chat,read,tool_search,write") {
     return res.writeHead(400).end("unexpected Bolt tool profile");
   }
   const result = messages.find(m => m.role === "tool");
@@ -70,6 +70,7 @@ http.createServer(async (req, res) => {
     ["find", { pattern: "*.txt" }, "bolt.txt"],
     ["grep", { pattern: "BOLT_RPC" }, `BOLT_RPC_OK_${bolt}`],
     ["bash", { command: "printf BOLT_BASH_OK" }, "BOLT_BASH_OK"],
+    ["codemode", { code: 'return await tools.read({path:"bolt.txt"})' }, `BOLT_RPC_OK_${bolt}`],
     ["open_pr", { title: `Bolt imediato ${bolt}` }, "pr_id"],
   ];
   if (bolt) {
