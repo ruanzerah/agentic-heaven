@@ -49,8 +49,10 @@ o Rust fixa remetente e projeto, renova o lease e identifica cada envio
 pelo run e número sequencial. O orquestrador confere `expected_run_id` e
 lease na transação da mensagem. Um reenvio com o mesmo `request_id` e
 conteúdo recupera o recibo. Uma nova chamada do modelo é um novo envio.
-O perfil inclui `read`, `write`, `edit`, `bash`, `ls`, `find` e `grep`. O filtro
-valida também a raiz de cada busca (por padrão, o checkout). A imagem traz
+O perfil inclui `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`,
+`codemode` e `tool_search`. O filtro valida também a raiz de cada busca (por
+padrão, o checkout), inclusive nas chamadas aninhadas do Code Mode, que
+herdam o bloqueio de edição após `open_pr`. A imagem traz
 `fd-find` e `ripgrep` para o agente pesquisar sem baixar executáveis. O shell
 roda no checkout com `TERM=dumb`, `GIT_TERMINAL_PROMPT=0` e
 `GIT_CONFIG_NOSYSTEM=1`; o supervisor limpa o ambiente antes, sem token MCP.
