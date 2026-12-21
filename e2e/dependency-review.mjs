@@ -222,15 +222,31 @@ async function fetchFiles(number, accessToken) {
     .sort((a, b) => a.filename.localeCompare(b.filename));
 }
 
-async function prepare(reportPath) {
-  const read = token(process.env, "GITHUB_TOKEN");
+export function reviewAction(state, sha) {
+  const prior = botReview(state, sha);
+  if (!prior) return "analyze";
+  return prior.state === "APPROVED" && state.reviewDecision === "APPROVED" && aggregate(state) === "ok"
+    ? "retry" : "wait";
+}
+
+export async function selectCandidate(candidates, round = 0) {
+  const retries = [];
+  for await (const candidate of candidates) {
+    if (!candidate.prior) return candidate;
+    retries.push(candidate);
+  }
+  if (retries.length) return retries[round % retries.length];
+}
+
+async function* candidates(read) {
   const open = await call("pulls?state=open&base=main&per_page=100", {}, read);
   for (const p of open.filter(eligible)) {
     const snapshot = await inspect(p.number, read);
     if (!snapshot) continue;
-    const prior = botReview(await prState(p.number, read), snapshot.sha);
-    if (prior && prior.state !== "APPROVED") {
-      console.log(`PR #${p.number}: ${prior.state} review already published for ${snapshot.sha}; waiting for a new commit.`);
+    const state = await prState(p.number, read);
+    const prior = botReview(state, snapshot.sha);
+    if (reviewAction(state, snapshot.sha) === "wait") {
+      console.log(`PR #${p.number}: ${prior.state} review already published for ${snapshot.sha}; waiting for a new commit or review resolution.`);
       continue;
     }
     const files = await fetchFiles(p.number, read);
@@ -241,18 +257,26 @@ async function prepare(reportPath) {
       continue;
     }
     if ((await call(`pulls/${p.number}`, {}, read)).head.sha !== snapshot.sha) continue;
-    let report;
-    if (prior) {
-      report = { number: p.number, snapshot, filesDigest: digest(files), existingReview: prior.id };
-    } else {
-      const { event, body, comments } = parseReview(await ask(files, process.env), snapshot.sha, files);
-      report = { number: p.number, snapshot, filesDigest: digest(files), review: { event, body, comments } };
-    }
-    writeFileSync(reportPath, JSON.stringify(report), { flag: "wx", mode: 0o600 });
-    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "ready=true\n");
-    return;
+    yield { p, snapshot, files, prior };
   }
 }
+
+async function prepare(reportPath) {
+  const read = token(process.env, "GITHUB_TOKEN");
+  const selected = await selectCandidate(candidates(read), Number(process.env.GITHUB_RUN_NUMBER ?? 0));
+  if (!selected) return console.log("No eligible Dependabot review or merge retry.");
+  const { p, snapshot, files, prior } = selected;
+  let report;
+  if (prior) {
+    report = { number: p.number, snapshot, filesDigest: digest(files), existingReview: prior.id };
+  } else {
+    const { event, body, comments } = parseReview(await ask(files, process.env), snapshot.sha, files);
+    report = { number: p.number, snapshot, filesDigest: digest(files), review: { event, body, comments } };
+  }
+  writeFileSync(reportPath, JSON.stringify(report), { flag: "wx", mode: 0o600 });
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "ready=true\n");
+}
+
 
 async function merge(number, sha, write) {
   const current = await call(`pulls/${number}`, {}, write);
@@ -276,22 +300,14 @@ async function publish(reportPath) {
   checkFiles({ changed_files: report.snapshot.count }, files);
   if (digest(files) !== report.filesDigest) throw Error("Divergent diff");
   const state = await prState(report.number, read);
-  if ("existingReview" in report) {
-    if (!Number.isSafeInteger(report.existingReview)) throw Error("Invalid existing review");
-    const existing = state.reviews.find(r => r.id === report.existingReview &&
-      r.commit_id === report.snapshot.sha && r.user?.login === bot && r.state === "APPROVED");
-    if (!existing) throw Error("Approved review not found");
-    if (aggregate(state) !== "ok") throw Error("PR blocked by review or discussion");
+  const prior = botReview(state, report.snapshot.sha);
+  if ("existingReview" in report && (!Number.isSafeInteger(report.existingReview) ||
+      prior?.id !== report.existingReview)) throw Error("Approved review changed");
+  if (prior) {
+    if (reviewAction(state, report.snapshot.sha) !== "retry") throw Error("Review or discussion blocks merge");
     return merge(report.number, report.snapshot.sha, write);
   }
   const review = parseReview(JSON.stringify(report.review), report.snapshot.sha, files);
-  const prior = state.reviews.filter(r => r.commit_id === report.snapshot.sha && r.user?.login === bot);
-  if (prior.length) {
-    if (prior.some(r => r.state === "CHANGES_REQUESTED")) throw Error("Previous review requests changes");
-    if (!prior.some(r => r.state === "APPROVED")) throw Error("Review already published");
-    if (aggregate(state) !== "ok") throw Error("PR blocked by review or discussion");
-    return merge(report.number, report.snapshot.sha, write);
-  }
   let event = review.event;
   let body = review.body;
   if (event === "APPROVE" && aggregate(state) === "blocked") {
@@ -309,7 +325,7 @@ async function publish(reportPath) {
   if (event !== "APPROVE") return;
   const after = await inspect(report.number, read);
   if (JSON.stringify(after) !== JSON.stringify(report.snapshot) ||
-      aggregate(await prState(report.number, read)) !== "ok") throw Error("PR changed after the review");
+      reviewAction(await prState(report.number, read), report.snapshot.sha) !== "retry") throw Error("PR changed after the review");
   return merge(report.number, report.snapshot.sha, write);
 }
 
