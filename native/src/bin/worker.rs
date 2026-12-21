@@ -340,7 +340,8 @@ impl Worker {
         if j["executor"] == "bolt"
             && j.get("bolt_started").is_some()
             && j["delivery"].is_null()
-            && j.get("bolt_commit").is_none()
+            && (j.get("bolt_commit").is_none()
+                || j["bolt_commit"]["exports"].as_u64().unwrap_or(0) >= 3)
         {
             return Err(Reconciliation.into());
         }

@@ -382,6 +382,15 @@ impl WorkspaceManager {
         project_id: &str,
         branch: &str,
     ) -> Result<bool, WorkspaceError> {
+        self.fetch_bundle(project_id, branch, None)
+    }
+
+    pub(crate) fn fetch_bundle(
+        &self,
+        project_id: &str,
+        branch: &str,
+        checkpoint: Option<&str>,
+    ) -> Result<bool, WorkspaceError> {
         let bundle = self.incoming_bundle_path(project_id, branch)?;
         if !inbox_dir(&self.incoming, false)? || !inbox_dir(&self.incoming.join(project_id), true)?
         {
@@ -458,12 +467,40 @@ impl WorkspaceManager {
             ));
         }
         let tmp_str = tmp_path.to_string_lossy().to_string();
-        let refspec = format!("+refs/heads/{branch}:refs/heads/{branch}");
-        let result = git_output(
-            &cache,
-            &["fetch", "--no-tags", &tmp_str, &refspec],
-            &self.root,
-        );
+        let source = format!("refs/heads/{branch}");
+        let result = if let Some(expected) = checkpoint {
+            // Inspect the private copy. Fetch objects only; the transaction
+            // promotes the verified commit after validating the lease.
+            git_output(&cache, &["bundle", "list-heads", &tmp_str], &self.root).and_then(
+                |(ok, heads, _)| {
+                    if !ok || heads != format!("{expected} {source}") {
+                        return Ok((false, String::new(), "bundle checkpoint mismatch".into()));
+                    }
+                    git_output(
+                        &cache,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            &tmp_str,
+                            &source,
+                        ],
+                        &self.root,
+                    )
+                },
+            )
+        } else {
+            git_output(
+                &cache,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    &tmp_str,
+                    &format!("+{source}:{source}"),
+                ],
+                &self.root,
+            )
+        };
         let _ = fs::remove_file(&tmp_path);
         let (ok, _, stderr) = result?;
         if !ok {

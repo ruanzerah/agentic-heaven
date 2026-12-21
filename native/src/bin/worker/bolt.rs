@@ -178,9 +178,9 @@ impl Worker {
                     && head.len() == 40
                     && head.bytes().all(|c| c.is_ascii_hexdigit())
                     && j["bolt_commit"]["result"]["status"] == "done",
-                "invalid Bolt checkpoint"
+                Reconciliation
             );
-            self.git_step(node, j, project, &home, "bundle").await?;
+            self.export_checkpoint(node, j, project, &home).await?;
             Ok(j["bolt_commit"]["result"].clone())
         };
         let outcome = tokio::select! {
@@ -199,6 +199,22 @@ impl Worker {
             }
             other => other,
         }
+    }
+
+    async fn export_checkpoint(
+        &self,
+        node: &str,
+        j: &mut Value,
+        project: &Value,
+        home: &str,
+    ) -> Result<()> {
+        // Count before spawning so crashes and timeouts also consume the budget.
+        let attempts = j["bolt_commit"]["exports"].as_u64().unwrap_or(0);
+        ensure!(attempts < 3, Reconciliation);
+        j["bolt_commit"]["exports"] = json!(attempts + 1);
+        self.persist(j)?;
+        self.git_step(node, j, project, home, "bundle").await?;
+        Ok(())
     }
 
     async fn git_step(
@@ -227,6 +243,9 @@ impl Worker {
         let status = process.wait().await?;
         group.disarm();
         helpers.finish()?;
+        if status.code() == Some(42) {
+            return Err(Reconciliation.into());
+        }
         ensure!(status.success(), "Bolt Git helper failed");
         Ok(String::from_utf8(output)?)
     }
@@ -367,7 +386,7 @@ impl Worker {
                             let head = self.git_step(node, j, project, home, "commit").await?;
                             j["bolt_commit"] = json!({"head":head,"result":{"status":"done","answer":"Explicit Bolt delivery"}});
                             self.persist(j)?;
-                            self.git_step(node, j, project, home, "bundle").await?;
+                            self.export_checkpoint(node, j, project, home).await?;
                             verify_lease(j, &self.renew(m, j).await?)?;
                             j["delivery"] = j["bolt_commit"]["result"].clone();
                             self.persist(j)?;

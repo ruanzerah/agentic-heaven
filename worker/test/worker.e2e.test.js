@@ -99,6 +99,34 @@ read -r shutdown || :
 echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
 read -r receipt`;
 
+  for (const failure of ["missing checkout", "unavailable inbox"]) {
+    test(`Bolt daemon stops renewing after a persistent export failure: ${failure}`, async () => {
+      const ctx = await setup();
+      let daemon;
+      try {
+        fs.mkdirSync(ctx.sharedRoot, { recursive: true });
+        fs.writeFileSync(path.join(ctx.sharedRoot, "incoming"), "unavailable");
+        const env = fakePi(ctx);
+        const first = spawnWorker(env);
+        assert.equal((await first.exited).code, 1, first.stderr);
+        const state = () => JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
+        const head = state().bolt_commit.head;
+        if (failure === "missing checkout") fs.rmSync(path.join(ctx.workspaceRoot, "worktrees"), { recursive: true });
+        const before = ctx.mcp.calls("renew_lease").length;
+        daemon = spawnWorker({ ...env, WORKER_ONCE: "0" });
+        await waitFor(() => daemon.child.exitCode !== null || ctx.mcp.calls("renew_lease").length > before + 4);
+        assert.equal(daemon.child.exitCode, 1, daemon.stderr);
+        assert.match(daemon.stderr, /reconciliation required/);
+        assert.equal(state().bolt_commit.head, head);
+        assert.equal(fs.readFileSync(path.join(ctx.tmp, "starts"), "utf8"), "init\n");
+        assert.equal(ctx.mcp.calls("open_pr").length, 0);
+      } finally {
+        if (daemon?.child.exitCode === null) { daemon.kill(); await daemon.exited; }
+        await ctx.cleanup();
+      }
+    });
+  }
+
   for (const status of ["completed", "failed"]) {
     test(`Bolt regression: replay a lost ${status} release before taking the next ticket`, async () => {
       const ctx = await setup({ tickets: [makeTicket(), makeTicket({ ticket_id: "T-2" })] });

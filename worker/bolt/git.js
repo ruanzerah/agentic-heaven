@@ -31,8 +31,9 @@ if (action === "prepare") {
   // The agent controls HOME and the disposable clone. Replace local options
   // (including filters, signing commands and fsmonitor) while writers are stopped.
   const dir = path.join(cwd, ".git");
-  if (!fs.lstatSync(dir).isDirectory() || fs.existsSync(path.join(dir, "commondir"))) {
-    throw new Error("expected a self-contained checkout");
+  // Exit 42 tells the supervisor to stop retrying a divergent checkpoint.
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() || fs.existsSync(path.join(dir, "commondir"))) {
+    process.exit(42);
   }
   const clean = fs.mkdtempSync(path.join(dir, "publish-"));
   const configPath = path.join(clean, "config");
@@ -40,12 +41,12 @@ if (action === "prepare") {
   fs.renameSync(configPath, path.join(dir, "config"));
   fs.rmdirSync(clean);
   const home = "/dev/null";
-  if (await currentBranch({ cwd, home }) !== job.branch) throw new Error("branch mismatch");
+  if (await currentBranch({ cwd, home }) !== job.branch) process.exit(42);
   if (action === "commit") {
     const head = await commitAll({ cwd, home, message: `Implement ${job.ticket_id}: ${job.ticket.title}` });
     process.stdout.write(head);
   } else if (action === "bundle") {
-    if (await headSha({ cwd, home }) !== job.bolt_commit.head) throw new Error("HEAD mismatch");
+    if (await headSha({ cwd, home }) !== job.bolt_commit.head) process.exit(42);
     await exportBranchBundle({ cwd, home, sharedRoot: config.sharedRoot,
       projectId: config.projectId, branch: job.branch, expectedHead: job.bolt_commit.head });
   } else throw new Error("unknown git action");

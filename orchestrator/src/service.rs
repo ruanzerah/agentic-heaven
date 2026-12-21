@@ -2848,15 +2848,37 @@ impl OrchestratorService {
         })?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
-        let (head_sha, diff, conflict) =
-            match self.resolve_agent_branch(&repo_path, project_id, &branch, &ctx.agent_id)? {
-                Some((path, sha)) => {
-                    let diff = git_diff(&path, &base, &sha);
-                    let conflict = detect_merge_conflict(&path, &base, &sha);
-                    (sha, diff, conflict)
+        let staged = if let Some(expected) = checkpoint {
+            if !s(&project, "github_repo").is_empty() {
+                return Err(mismatch());
+            }
+            if let Some(wm) = self.agent_workspace(&ctx.agent_id)? {
+                let cache = wm.repo_cache_path(project_id).map_err(workspace_err)?;
+                if !wm
+                    .fetch_bundle(project_id, &branch, Some(expected))
+                    .map_err(workspace_err)?
+                {
+                    return Err(mismatch());
                 }
-                None => ("pending".to_string(), String::new(), false),
-            };
+                Some((cache.to_string_lossy().into_owned(), expected.to_owned()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (head_sha, diff, conflict) = match if staged.is_some() {
+            staged.clone()
+        } else {
+            self.resolve_agent_branch(&repo_path, project_id, &branch, &ctx.agent_id)?
+        } {
+            Some((path, sha)) => {
+                let diff = git_diff(&path, &base, &sha);
+                let conflict = detect_merge_conflict(&path, &base, &sha);
+                (sha, diff, conflict)
+            }
+            None => ("pending".to_string(), String::new(), false),
+        };
         if let Some(expected) = checkpoint {
             if expected != head_sha || !s(&project, "github_repo").is_empty() {
                 return Err(mismatch());
@@ -3040,6 +3062,12 @@ impl OrchestratorService {
             if let Some(map) = result.as_object_mut() {
                 map.insert("ci_id".to_string(), json!(ci_id));
                 map.insert("review_task".to_string(), review_task.unwrap_or(Value::Null));
+            }
+            if let Some((cache, sha)) = &staged {
+                // BEGIN IMMEDIATE serializes promotion against lease changes.
+                let status = safe_git_command(cache, &["update-ref", &format!("refs/heads/{branch}"), sha])
+                    .status().map_err(|_| mismatch())?;
+                if !status.success() { return Err(mismatch()); }
             }
             Ok((result, ci_id))
         })?;
