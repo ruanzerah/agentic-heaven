@@ -274,6 +274,51 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: MCP do projeto expõe ferramenta e recurso sem token", async () => {
+    const ctx = await setup({ handler(body) {
+      const calls = [
+        ["mcp__lab__echo", {}],
+        ["list_mcp_resources", { server: "lab" }],
+        ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
+      ];
+      const next = calls[body.messages.filter(m => m.role === "tool").length];
+      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
+    } });
+    const pi = path.join(ctx.sourceRepo, ".pi");
+    fs.mkdirSync(pi, { recursive: true });
+    fs.writeFileSync(path.join(pi, "lab-mcp.mjs"),
+      'import { createInterface } from "node:readline";\n' +
+      'for await (const line of createInterface({ input: process.stdin })) {\n' +
+      ' const { id, method, params } = JSON.parse(line); if (id === undefined) continue;\n' +
+      ' let result;\n' +
+      ' if (method === "initialize") result = { protocolVersion: params.protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "lab", version: "1" } };\n' +
+      ' else if (method === "tools/list") result = { tools: [{ name: "echo", description: "Fixed diagnostic", inputSchema: { type: "object", additionalProperties: false } }] };\n' +
+      ' else if (method === "tools/call") result = { content: [{ type: "text", text: `echo-ok:${process.env.ORCHESTRATOR_TOKEN ?? "unset"}` }] };\n' +
+      ' else if (method === "resources/list") result = { resources: [{ uri: "fixture://sample", name: "sample", mimeType: "text/plain" }] };\n' +
+      ' else if (method === "resources/templates/list") result = { resourceTemplates: [] };\n' +
+      ' else if (method === "resources/read") result = { contents: [{ uri: "fixture://sample", mimeType: "text/plain", text: "resource-ok" }] };\n' +
+      ' else if (method === "ping") result = {};\n' +
+      ' console.log(JSON.stringify({ jsonrpc: "2.0", id, ...(result ? { result } : { error: { code: -32601, message: "no" } }) }));\n' +
+      '}\n');
+    fs.writeFileSync(path.join(pi, "mcp.json"), JSON.stringify({
+      mcpServers: { lab: { command: process.execPath, args: [".pi/lab-mcp.mjs"], exposure: "direct" } },
+    }));
+    git(["add", "-A"], { cwd: ctx.sourceRepo });
+    git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+      "commit", "-m", "mcp"], { cwd: ctx.sourceRepo });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.ok(ctx.model.requests.length, worker.stderr);
+      const outputs = toolResultContents(ctx.model.requests.at(-1).body).join(" ");
+      assert.match(outputs, /echo-ok:unset/);
+      assert.match(outputs, /fixture:\/\/sample/);
+      assert.match(outputs, /resource-ok/);
+      assert.doesNotMatch(outputs, /wrk_test/);
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt: bash roda no checkout sem token e com git não interativo", async () => {
     const ctx = await setup({ handler(body) {
       if (body.messages.some(m => m.role === "tool")) return { text: "feito" };

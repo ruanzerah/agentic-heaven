@@ -113,8 +113,8 @@ impl Worker {
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
             .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
-            .args(["--approve","--mode","rpc","--offline","--no-session","--no-mcp",
-                "--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e"]).arg(extension)
+            .args(["--approve","--mode","rpc","--offline","--no-session",
+                "--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e","builtin:mcp","-e"]).arg(extension)
             .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("exodus/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
