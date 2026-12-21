@@ -65,9 +65,7 @@ disponíveis na conversa, além do perfil fixo de `--tools`; `tool_search`
 descobre e declara ferramentas MCP com exposição `deferred` para a chamada
 seguinte. `.pi/mcp.json` é
 código do projeto e seus comandos são executados automaticamente na
-inicialização da tentativa; um servidor MCP já em execução não é congelado
-pelo `open_pr` (o bloqueio de escrita do hook vale para as ferramentas do
-agente), portanto o repositório precisa ser confiável. `.pi/SYSTEM.md` e
+inicialização da tentativa, portanto o repositório precisa ser confiável. `.pi/SYSTEM.md` e
 `.pi/APPEND_SYSTEM.md` do projeto são neutralizados no hook, e `.pi/settings.json`
 vale no container. Antes do primeiro prompt o Rust exige que `get_state`
 confirme o provedor `exodus`, o alias, o nível de raciocínio do claim e
@@ -84,9 +82,15 @@ O container delimita o acesso do shell, como no Q.
 Ao iniciar `open_pr`, a extensão passa a aceitar somente `read`, `ls`, `find`,
 `grep`, `list_prs`, `post_chat`, `open_pr` e `codemode` com o mesmo filtro
 nas chamadas aninhadas. Novas chamadas a ferramentas e recursos MCP são
-bloqueadas. O filtro não suspende processos já iniciados. Enquanto a ferramenta aguarda,
-o supervisor confere o lease, prepara a entrega, publica e persiste o ID
-antes de devolvê-lo à conversa. Chamadas seguintes devolvem esse ID;
+bloqueadas. Antes de executar Git, o Rust suspende o Bolt e os descendentes
+da tentativa com `SIGSTOP`, incluindo servidores MCP, processos em outra
+sessão e órfãos adotados. Inspeciona as threads em `/proc`, usa `pidfd` para
+sinalizar e encerra os descendentes com `SIGKILL` antes do commit, confirmando
+a saída pelos descritores. O prazo é de dois segundos. Falha de inspeção ou
+sinalização interrompe a entrega. Serviços anteriores à tentativa ficam de fora.
+O supervisor confere o lease, prepara a entrega, publica e persiste o ID.
+Só o Bolt recebe `SIGCONT` para concluir a conversa. Isso pressupõe o volume privado do worker,
+sem escritores externos ou terceiros enviando `SIGCONT`. Chamadas seguintes devolvem esse ID;
 o finalizador confere a PR aberta e não recria uma PR já entregue.
 Sem pedido explícito, a entrega automática usa o bundle depois de encerrar
 o Bolt. O limite `WORKER_TIMEOUT_SECONDS` (padrão 7200) vale por execução do

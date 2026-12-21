@@ -135,20 +135,37 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
-      fs.writeFileSync(exe, `#!/bin/sh
+      fs.writeFileSync(exe, `#!/bin/bash
 read -r init
 echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 echo '{"type":"turn_start"}'
 echo ok > before
+set -m
+sh -c 'trap "" HUP; echo $$ > .git/group.pid; exec sleep 30' &
+while [ ! -s .git/group.pid ]; do sleep 0.01; done
+set +m
+setsid sh -c 'echo $$ > .git/writer.pid; exec sleep 30' &
+while [ ! -s .git/writer.pid ]; do sleep 0.01; done
+cat > .git/hooks/pre-commit <<'HOOK'
+#!/bin/sh
+pid=$(cat .git/writer.pid)
+[ ! -e /proc/$pid ] || grep -q '^State:.*Z' /proc/$pid/status
+HOOK
+chmod +x .git/hooks/pre-commit
 echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
 read -r receipt
+pid=$(cat .git/group.pid)
+if [ ! -e /proc/$pid ] || grep -q '^State:.*Z' /proc/$pid/status; then
+  touch "${ctx.tmp}/group-terminated"
+fi
 exit 1
 `, {mode:0o700});
       const worker = spawnWorker({...ctx.env, WORKER_EXECUTOR:"bolt", WORKER_BOLT_BIN:exe});
       assert.equal((await worker.exited).code, 1);
       assert.equal(ctx.mcp.state.prs.length, 1);
+      assert.ok(fs.existsSync(path.join(ctx.tmp, "group-terminated")));
       const job = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
       assert.equal(job.pr_id, ctx.mcp.state.prs[0].pr_id);
       const lease = ctx.mcp.state.leases.get(job.ticket_id);
@@ -344,7 +361,20 @@ wait
   });
 
   if (process.env.BOLT_DIR) test("Bolt: MCP do projeto expõe ferramenta e recurso sem token", async () => {
+    const serverStates = [];
     const ctx = await setup({ handler(body) {
+      if (body.messages.filter(m => m.role === "tool").length === 7) {
+        for (const name of ["lab", "deferred"]) {
+          const pid = fs.readFileSync(path.join(ctx.workspaceRoot,
+            `worktrees/exodus/agent-agent-1/.git/${name}.pid`), "utf8");
+          try {
+            serverStates.push(fs.readFileSync(`/proc/${pid}/status`, "utf8").match(/^State:\s+(\w)/m)?.[1]);
+          } catch (err) {
+            if (err.code !== "ENOENT") throw err;
+            serverStates.push("gone");
+          }
+        }
+      }
       const calls = [
         ["mcp__lab__echo", {}],
         ["list_mcp_resources", { server: "lab" }],
@@ -364,6 +394,8 @@ wait
     fs.mkdirSync(pi, { recursive: true });
     fs.writeFileSync(path.join(pi, "lab-mcp.mjs"),
       'import { createInterface } from "node:readline";\n' +
+      'import { writeFileSync } from "node:fs";\n' +
+      'writeFileSync(".git/" + process.env.MCP_LABEL + ".pid", String(process.pid));\n' +
       'for await (const line of createInterface({ input: process.stdin })) {\n' +
       ' const { id, method, params } = JSON.parse(line); if (id === undefined) continue;\n' +
       ' let result;\n' +
@@ -393,6 +425,8 @@ wait
       const outputs = toolResultContents(ctx.model.requests.at(-1).body).join(" ");
       assert.match(outputs, /echo-ok:lab:unset/);
       assert.match(outputs, /echo-ok:deferred:unset/);
+      assert.equal(serverStates.length, 2);
+      assert.ok(serverStates.every(s => s === "gone" || s === "Z"), serverStates.join(","));
       assert.equal(ctx.mcp.state.prs.length, 1);
       const results = toolResultContents(ctx.model.requests.at(-1).body);
       assert.equal(results.length, 10);
