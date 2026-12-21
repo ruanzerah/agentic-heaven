@@ -72,7 +72,7 @@ async function setup(options = {}) {
   };
 }
 
-test("validacao passa por fases, faz checkout exato e registra logs como artefatos", async () => {
+test("validation passes through phases, checks out exact head and registers logs as artifacts", async () => {
   const declared = {
     phases: [
       {
@@ -109,18 +109,18 @@ test("validacao passa por fases, faz checkout exato e registra logs como artefat
       ["pass", "pass", "pass", "pass"],
     );
     for (const phase of final.phases) {
-      assert.ok(phase.artifacts.length >= 1, `fase ${phase.name} sem artefato`);
+      assert.ok(phase.artifacts.length >= 1, `phase ${phase.name} without artifact`);
     }
-    assert.match(final.summary, /4\/4 fases pass/);
+    assert.match(final.summary, /4\/4 phases pass/);
     const kinds = ctx.mcp.state.artifacts.map((a) => a.kind).sort();
     assert.deepEqual(kinds, ["log", "log", "log", "log", "report"]);
     for (const artifact of ctx.mcp.state.artifacts) {
       assert.equal(artifact.validation_id, "VAL-0001");
       assert.equal(artifact.ticket_id, "T-1");
       assert.equal(artifact.pr_id, "PR-1");
-      assert.ok(fs.existsSync(artifact.path), `artefato ausente: ${artifact.path}`);
+      assert.ok(fs.existsSync(artifact.path), `artifact missing: ${artifact.path}`);
       const content = fs.readFileSync(artifact.path, "utf8");
-      assert.ok(!content.includes(TOKEN), "token vazou para artefato");
+      assert.ok(!content.includes(TOKEN), "token leaked into artifact");
     }
     const buildLog = fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8");
     assert.match(buildLog, /build-ok/);
@@ -131,7 +131,7 @@ test("validacao passa por fases, faz checkout exato e registra logs como artefat
     assert.ok(!buildLog.includes("LEAK-bar"));
     const luaLog = fs.readFileSync(ctx.mcp.state.artifacts[1].path, "utf8");
     assert.match(luaLog, /lua-ok/);
-    // Checkout temporario e limpo ao final (sem diretorio vazio residual).
+    // Temporary checkout is cleaned at the end (no leftover empty directory).
     assert.equal(
       fs.existsSync(path.join(ctx.workDir, "exodus")) &&
         fs.readdirSync(path.join(ctx.workDir, "exodus")).length > 0,
@@ -142,11 +142,11 @@ test("validacao passa por fases, faz checkout exato e registra logs como artefat
   }
 });
 
-test("falha interrompe as fases seguintes, marca skip e registra falha", async () => {
+test("failure interrupts following phases, marks skip and records failure", async () => {
   const validationConfig = {
     phases: [
-      { name: "build", kind: "build", cmd: "echo falhou >&2; exit 3" },
-      { name: "lua", kind: "lua", cmd: "echo nao-deve-rodar" },
+      { name: "build", kind: "build", cmd: "echo failed >&2; exit 3" },
+      { name: "lua", kind: "lua", cmd: "echo must-not-run" },
       { name: "smoke", kind: "smoke", cmd: "true" },
     ],
   };
@@ -166,22 +166,22 @@ test("falha interrompe as fases seguintes, marca skip e registra falha", async (
       ],
     );
     assert.match(final.phases[0].summary, /exit=3/);
-    assert.match(final.summary, /falha na fase build/);
+    assert.match(final.summary, /phase build failed/);
     const kinds = ctx.mcp.state.artifacts.map((a) => a.kind).sort();
     assert.deepEqual(kinds, ["log", "report"]);
     const log = fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8");
-    assert.match(log, /falhou/);
-    assert.ok(!log.includes("nao-deve-rodar"));
+    assert.match(log, /failed/);
+    assert.ok(!log.includes("must-not-run"));
     assert.equal(ctx.mcp.state.validations.get("VAL-0001").status, "fail");
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("timeout encerra o processo e falha a fase", async () => {
+test("timeout terminates process and fails phase", async () => {
   const validationConfig = {
     phases: [
-      { name: "longa", kind: "smoke", cmd: ["/bin/sleep", "10"], timeout_secs: 1 },
+      { name: "long", kind: "smoke", cmd: ["/bin/sleep", "10"], timeout_secs: 1 },
     ],
   };
   const ctx = await setup({ validationConfig });
@@ -191,10 +191,10 @@ test("timeout encerra o processo e falha a fase", async () => {
     const exit = await run.exited;
     const elapsed = Date.now() - started;
     assert.equal(exit.code, 0, run.stderr);
-    assert.ok(elapsed < 8000, `timeout demorou demais: ${elapsed}ms`);
+    assert.ok(elapsed < 8000, `timeout took too long: ${elapsed}ms`);
     const final = ctx.mcp.state.records.at(-1);
     assert.equal(final.status, "fail");
-    assert.match(final.phases[0].summary, /timeout apos 1s/);
+    assert.match(final.phases[0].summary, /timeout after 1s/);
     const log = fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8");
     assert.match(log, /timed_out: true/);
   } finally {
@@ -202,7 +202,7 @@ test("timeout encerra o processo e falha a fase", async () => {
   }
 });
 
-test("timeout visual encerra o WM junto com o harness", async () => {
+test("visual timeout terminates WM together with harness", async () => {
   const ctx = await setup({ validationConfig: { phases: [
     { name: "visual", kind: "visual", screenshots: false, timeout_secs: 2, cmd: "sleep 30" },
   ] } });
@@ -226,7 +226,7 @@ test("timeout visual encerra o WM junto com o harness", async () => {
   }
 });
 
-test("retomada apos SIGKILL limpa o checkout abandonado da validacao", async () => {
+test("resume after SIGKILL cleans abandoned validation checkout", async () => {
   const ctx = await setup({ validationConfig: { phases: [
     { name: "build", kind: "build", cmd: 'pwd > "$MARKER"; sleep 0.3' },
   ] } });
@@ -252,10 +252,10 @@ test("retomada apos SIGKILL limpa o checkout abandonado da validacao", async () 
   }
 });
 
-test("configuracao invalida falha fechado sem executar nada", async () => {
+test("invalid configuration fails closed without running anything", async () => {
   const validationConfig = {
     phases: [
-      { name: "escapa", kind: "smoke", cmd: "true", cwd: "../fora" },
+      { name: "escape", kind: "smoke", cmd: "true", cwd: "../outside" },
     ],
   };
   const ctx = await setup({ validationConfig });
@@ -267,7 +267,7 @@ test("configuracao invalida falha fechado sem executar nada", async () => {
     assert.equal(final.status, "fail");
     assert.equal(final.phases[0].name, "config");
     assert.equal(final.phases[0].status, "fail");
-    assert.match(final.summary, /cwd invalido/);
+    assert.match(final.summary, /invalid cwd/);
     const kinds = ctx.mcp.state.artifacts.map((a) => a.kind).sort();
     assert.deepEqual(kinds, ["report"]);
     assert.equal(ctx.mcp.state.claims.length, 1);
@@ -276,7 +276,7 @@ test("configuracao invalida falha fechado sem executar nada", async () => {
   }
 });
 
-test("head_sha ausente no cache confiavel falha no checkout", async () => {
+test("missing head_sha in trusted cache fails at checkout", async () => {
   const ctx = await setup({
     headSha: "0".repeat(40),
     validationConfig: {
@@ -292,19 +292,19 @@ test("head_sha ausente no cache confiavel falha no checkout", async () => {
     assert.equal(final.phases[0].name, "checkout");
     assert.equal(final.phases[0].status, "fail");
     assert.equal(final.phases[1].status, "skip");
-    assert.match(final.summary, /checkout confiavel/);
+    assert.match(final.summary, /trusted checkout/);
     const kinds = ctx.mcp.state.artifacts.map((a) => a.kind).sort();
     assert.deepEqual(kinds, ["log", "report"]);
     assert.match(
       fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8"),
-      /checkout confiavel/,
+      /trusted checkout/,
     );
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("fase visual usa harness (Xvfb/scrot) e registra screenshots validos", async () => {
+test("visual phase uses harness (Xvfb/scrot) and registers valid screenshots", async () => {
   const ctx = await setup({
     validationConfig: {
       phases: [
@@ -368,7 +368,7 @@ test("fase visual usa harness (Xvfb/scrot) e registra screenshots validos", asyn
     assert.equal(
       new Set(screenshots.map((s) => s.path)).size,
       3,
-      "screenshots devem ser arquivos distintos",
+      "screenshots must be distinct files",
     );
     const log = fs.readFileSync(
       ctx.mcp.state.artifacts.find((a) => a.kind === "log").path,
@@ -381,14 +381,14 @@ test("fase visual usa harness (Xvfb/scrot) e registra screenshots validos", asyn
   }
 });
 
-test("checkout_source relativo que escapa do sourceRoot falha fechado", async () => {
+test("relative checkout_source escaping sourceRoot fails closed", async () => {
   const ctx = await setup({
     mcpOptions: {
       checkoutSource: "../outside",
       checkoutSourceRelative: true,
     },
     validationConfig: {
-      phases: [{ name: "smoke", kind: "smoke", cmd: "echo nao-deve-rodar" }],
+      phases: [{ name: "smoke", kind: "smoke", cmd: "echo must-not-run" }],
     },
   });
   try {
@@ -398,15 +398,15 @@ test("checkout_source relativo que escapa do sourceRoot falha fechado", async ()
     const final = ctx.mcp.state.records.at(-1);
     assert.equal(final.status, "fail");
     assert.equal(final.phases[0].name, "checkout");
-    assert.match(final.summary, /checkout_source relativo invalido/);
+    assert.match(final.summary, /invalid relative checkout_source/);
     const log = fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8");
-    assert.ok(!log.includes("nao-deve-rodar"));
+    assert.ok(!log.includes("must-not-run"));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("processos em background da fase sao encerrados ao final", async () => {
+test("background processes from phase are terminated at the end", async () => {
   const pidFile = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "validator-bgpid-")),
     "bg.pid",
@@ -430,7 +430,7 @@ test("processos em background da fase sao encerrados ao final", async () => {
     const final = ctx.mcp.state.records.at(-1);
     assert.equal(final.status, "pass", JSON.stringify(final));
     const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
-    assert.ok(Number.isInteger(pid) && pid > 0, `pid invalido: ${pid}`);
+    assert.ok(Number.isInteger(pid) && pid > 0, `invalid pid: ${pid}`);
     let alive = true;
     for (let i = 0; i < 40; i += 1) {
       try {
@@ -441,7 +441,7 @@ test("processos em background da fase sao encerrados ao final", async () => {
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert.equal(alive, false, `processo background ${pid} sobreviveu a fase`);
+    assert.equal(alive, false, `background process ${pid} survived the phase`);
   } finally {
     fs.rmSync(path.dirname(pidFile), { recursive: true, force: true });
     await ctx.cleanup();

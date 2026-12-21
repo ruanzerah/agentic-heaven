@@ -12,8 +12,8 @@ function scrubSecret(text, secret) {
 }
 
 /**
- * Ambiente do filho que chama o model-proxy: lista fechada, sem token MCP,
- * sem chaves de provider/GitHub/admin e sem herdar process.env.
+ * Environment for the child that calls the model-proxy: closed list, without
+ * MCP token, without provider/GitHub/admin keys, and without inheriting process.env.
  */
 export function buildChildEnv(config) {
   return {
@@ -46,7 +46,7 @@ export async function callReviewModel({ claim, config, logger }) {
     logger,
   });
   if (result.timedOut) {
-    throw new ReviewerError(`filho do reviewer excedeu timeout de ${config.requestTimeoutMs}ms`, {
+    throw new ReviewerError(`reviewer child exceeded timeout of ${config.requestTimeoutMs}ms`, {
       code: "child_timeout",
     });
   }
@@ -56,7 +56,7 @@ export async function callReviewModel({ claim, config, logger }) {
       1200,
     );
     throw new ReviewerError(
-      `filho do reviewer falhou (exit=${result.code}${result.signal ? ` signal=${result.signal}` : ""}): ${detail || "sem detalhe"}`,
+      `reviewer child failed (exit=${result.code}${result.signal ? ` signal=${result.signal}` : ""}): ${detail || "no detail"}`,
       { code: "child_failed" },
     );
   }
@@ -82,7 +82,7 @@ export function buildReviewArgs({ claim, config, parsed }) {
 export async function runReviewTask({ claim, config, mcp, logger }) {
   const taskId = claim.task?.review_task_id ?? "";
   const prId = claim.pr?.pr_id ?? "";
-  logger.info("executando revisao independente", {
+  logger.info("running independent review", {
     review_task_id: taskId,
     pr_id: prId,
     head_sha: claim.head_sha,
@@ -92,7 +92,7 @@ export async function runReviewTask({ claim, config, mcp, logger }) {
     effort: claim.model_decision?.effort,
   });
   const parsed = await callReviewModel({ claim, config, logger });
-  logger.info("decisao do modelo obtida", {
+  logger.info("model decision obtained", {
     review_task_id: taskId,
     pr_id: prId,
     decision: parsed.decision,
@@ -107,7 +107,7 @@ export async function runReviewTask({ claim, config, mcp, logger }) {
       error instanceof McpToolError &&
       ["stale", "not_found", "invalid_state"].includes(error.code)
     ) {
-      logger.warn("review_pr nao aplicavel (task/PR obsoleta ou estado mudou)", {
+      logger.warn("review_pr not applicable (task/PR stale or state changed)", {
         review_task_id: taskId,
         pr_id: prId,
         code: error.code,
@@ -133,7 +133,7 @@ async function releaseOnFailure({ claim, config, mcp, logger, error }) {
   const attempt = Number(claim.task?.attempt ?? 1);
   const status = attempt >= config.maxAttempts ? "failed" : "pending";
   const reason = truncateText(scrubSecret(error?.message ?? String(error), config.reviewerToken), 900);
-  logger.warn("revisao falhou; liberando task", {
+  logger.warn("review failed; releasing task", {
     review_task_id: taskId,
     attempt,
     max_attempts: config.maxAttempts,
@@ -149,7 +149,7 @@ async function releaseOnFailure({ claim, config, mcp, logger, error }) {
       reason,
     });
   } catch (releaseError) {
-    logger.error("falha ao liberar review task apos erro", {
+    logger.error("failed to release review task after error", {
       review_task_id: taskId,
       code: releaseError?.code,
       error: truncateText(scrubSecret(releaseError?.message ?? String(releaseError), config.reviewerToken), 300),
@@ -167,9 +167,9 @@ async function releaseOnFailure({ claim, config, mcp, logger, error }) {
 }
 
 /**
- * Executa uma revisao reivindicada. Erros de autenticacao/escopo sao fatais;
- * falhas de modelo/parse/execucao devolvem a task para a fila (pending) e,
- * ao atingir REVIEWER_MAX_ATTEMPTS, encerram como failed.
+ * Runs a claimed review. Authentication/scope errors are fatal;
+ * model/parse/execution failures return the task to the queue (pending) and,
+ * upon reaching REVIEWER_MAX_ATTEMPTS, finish as failed.
  */
 export async function reviewClaimedTask({ claim, config, mcp, logger }) {
   try {

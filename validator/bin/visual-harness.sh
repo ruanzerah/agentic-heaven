@@ -1,20 +1,20 @@
 #!/bin/bash
-# Harness visual da infra (fora do repo do Exodus): sobe Xvfb + WM XFCE leve
-# (xfwm4), exporta DISPLAY, captura prints iniciais/finais via scrot e executa
-# o comando de cenario/assercoes do projeto. Cenarios podem chamar
-# $VALIDATOR_SCREENSHOT_HELPER <nome> para prints adicionais.
+# Visual infrastructure harness (outside the Exodus repo): starts Xvfb + lightweight XFCE WM
+# (xfwm4), exports DISPLAY, captures initial/final screenshots via scrot and runs
+# the project's scenario/assertion command. Scenarios can call
+# $VALIDATOR_SCREENSHOT_HELPER <name> for additional screenshots.
 set -u
 if [ "${1:-}" != "--" ]; then
-  echo "uso: visual-harness.sh -- <comando...>" >&2
+  echo "usage: visual-harness.sh -- <command...>" >&2
   exit 2
 fi
 shift
 if [ "$#" -eq 0 ]; then
-  echo "visual-harness: comando do cenario ausente" >&2
+  echo "visual-harness: scenario command missing" >&2
   exit 2
 fi
-: "${VALIDATOR_SCREENSHOT_DIR:?VALIDATOR_SCREENSHOT_DIR ausente}"
-: "${VALIDATOR_SCREENSHOT_HELPER:?VALIDATOR_SCREENSHOT_HELPER ausente}"
+: "${VALIDATOR_SCREENSHOT_DIR:?VALIDATOR_SCREENSHOT_DIR missing}"
+: "${VALIDATOR_SCREENSHOT_HELPER:?VALIDATOR_SCREENSHOT_HELPER missing}"
 screen="${VALIDATOR_VISUAL_SCREEN:-1280x800x24}"
 settle="${VALIDATOR_WM_SETTLE_SECS:-1}"
 screenshots="${VALIDATOR_SCREENSHOTS:-1}"
@@ -57,14 +57,14 @@ for _ in $(seq 1 100); do
     break
   fi
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then
-    echo "Xvfb encerrou antes de subir:" >&2
+    echo "Xvfb exited before starting:" >&2
     cat "$tmp/xvfb.log" >&2 || true
     exit 1
   fi
   sleep 0.05
 done
 if [ -z "$display" ]; then
-  echo "timeout aguardando Xvfb" >&2
+  echo "timeout waiting for Xvfb" >&2
   cat "$tmp/xvfb.log" >&2 || true
   exit 1
 fi
@@ -74,14 +74,14 @@ for _ in $(seq 1 100); do
     break
   fi
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then
-    echo "Xvfb morreu antes do display ficar pronto" >&2
+    echo "Xvfb died before display became ready" >&2
     cat "$tmp/xvfb.log" >&2 || true
     exit 1
   fi
   sleep 0.05
 done
 if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
-  echo "display $DISPLAY nao ficou pronto" >&2
+  echo "display $DISPLAY did not become ready" >&2
   exit 1
 fi
 
@@ -89,7 +89,7 @@ wm_cmd="${VALIDATOR_WM_CMD:-}"
 if [ -z "$wm_cmd" ]; then
   if command -v xfwm4 >/dev/null 2>&1; then
     if command -v dbus-run-session >/dev/null 2>&1; then
-      # xfwm4 usa Xfconf via D-Bus de sessao; o bus e privado do WM.
+      # xfwm4 uses Xfconf via session D-Bus; the bus is private to the WM.
       wm_cmd="dbus-run-session -- xfwm4"
     else
       wm_cmd="xfwm4"
@@ -97,7 +97,7 @@ if [ -z "$wm_cmd" ]; then
   fi
 fi
 if [ -n "$wm_cmd" ]; then
-  # O helper Rust encerra o grupo inteiro, inclusive se a limpeza travar.
+  # The Rust helper terminates the whole group, including if cleanup hangs.
   if [ "${VALIDATOR_GROUP_MANAGED:-0}" != 1 ] && command -v setsid >/dev/null 2>&1; then
     setsid bash -c "$wm_cmd" >"$tmp/wm.log" 2>&1 &
     wm_grouped=1
@@ -107,7 +107,7 @@ if [ -n "$wm_cmd" ]; then
   wm_pid=$!
   sleep "$settle"
   if ! kill -0 "$wm_pid" 2>/dev/null; then
-    echo "aviso: WM encerrou cedo" >&2
+    echo "warning: WM exited early" >&2
     cat "$tmp/wm.log" >&2 || true
     wm_pid=""
     wm_grouped=0
@@ -117,7 +117,7 @@ fi
 initial_rc=0
 if [ "$screenshots" = "1" ]; then
   if ! "$VALIDATOR_SCREENSHOT_HELPER" "00-initial" >/dev/null; then
-    echo "falha ao capturar screenshot inicial" >&2
+    echo "failed to capture initial screenshot" >&2
     initial_rc=1
   fi
 fi
@@ -128,7 +128,7 @@ status=$?
 final_rc=0
 if [ "$screenshots" = "1" ]; then
   if ! "$VALIDATOR_SCREENSHOT_HELPER" "99-final" >/dev/null; then
-    echo "falha ao capturar screenshot final" >&2
+    echo "failed to capture final screenshot" >&2
     final_rc=1
   fi
 fi

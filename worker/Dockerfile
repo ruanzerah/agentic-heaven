@@ -9,9 +9,9 @@ RUN --mount=type=cache,id=infra-cargo-registry,sharing=locked,target=/usr/local/
 
 FROM node:22-bookworm-slim
 
-# Runner do worker (Pi Durable) sem credenciais: recebe somente token escopado
-# do worker e MODEL_PROXY_URL. A imagem inclui o basico para clonar/editar e
-# validar o checkout do Exodus (git, bash, toolchain C/C++, cmake, lua5.1).
+# Worker runner (Pi Durable) without credentials: receives only the worker-scoped
+# token and MODEL_PROXY_URL. The image includes the basics to clone/edit and
+# validate the Exodus checkout (git, bash, C/C++ toolchain, cmake, lua5.1).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux \
@@ -34,8 +34,8 @@ RUN apt-get update \
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-# Apenas o filho Pi e os modulos que ele importa. O supervisor legado
-# continua como referencia para testes de compatibilidade fora da imagem.
+# Only the Pi child and the modules it imports. The legacy supervisor
+# remains as a reference for compatibility tests outside the image.
 COPY src/agent-child.js src/checkout.js src/codemode.js src/config.js \
     src/durable.js src/errors.js src/git.js src/log.js src/models.js \
     src/pr.js src/prompt.js src/tools.js ./src/
@@ -46,10 +46,10 @@ ENV NODE_ENV=production \
     WORKER_WORKSPACE_ROOT=/workspace \
     WORKER_DATA_DIR=/data
 
-# O supervisor roda como root com apenas SETUID/SETGID (compose) para
-# iniciar o processo do agente como uid/gid 10001 (infra), sem o token do
-# worker no ambiente/memoria do processo que executa comandos/modelo.
-# /data fica 0750 root:infra (state.json root 0600) e /data/agent pertence
-# ao uid/gid 10001 (0700), onde vivem durable.sqlite e HOME do agente.
+# The supervisor runs as root with only SETUID/SETGID (compose) to
+# start the agent process as uid/gid 10001 (infra), without the worker token
+# in the environment/memory of the process that runs commands/model.
+# /data is 0750 root:infra (state.json root 0600) and /data/agent belongs
+# to uid/gid 10001 (0700), where durable.sqlite and the agent HOME live.
 USER root
 ENTRYPOINT ["worker-start"]

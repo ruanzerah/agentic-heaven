@@ -21,14 +21,14 @@ pub fn required(key: &str) -> Result<String> {
     let v = var(key, "");
     ensure!(
         !v.is_empty() && !v.chars().any(char::is_whitespace),
-        "{key} e obrigatorio"
+        "{key} is required"
     );
     Ok(v)
 }
 pub fn num(key: &str, default: u64, min: u64, max: u64) -> u64 {
     let n = var(key, &default.to_string()).parse().unwrap_or(u64::MAX);
     if !(min..=max).contains(&n) {
-        eprintln!("{key} invalido");
+        eprintln!("{key} is invalid");
         std::process::exit(2)
     }
     n
@@ -49,7 +49,7 @@ pub fn log(msg: &str) {
     eprintln!("{}", json!({"msg":msg,"ts":chrono::Utc::now()}))
 }
 pub fn save(path: &Path, v: &Value) -> Result<()> {
-    let parent = path.parent().context("estado sem diretorio")?;
+    let parent = path.parent().context("state has no directory")?;
     let tmp = parent.join(format!(".state-{}", uuid::Uuid::new_v4()));
     let mut f = fs::OpenOptions::new()
         .create_new(true)
@@ -77,7 +77,7 @@ pub fn url(raw: &str) -> Result<String> {
             && u.password().is_none()
             && u.query().is_none()
             && u.fragment().is_none(),
-        "URL invalida"
+        "invalid URL"
     );
     Ok(raw.trim_end_matches('/').into())
 }
@@ -95,7 +95,7 @@ pub fn id(s: String) -> Result<String> {
             && s.as_bytes()[0].is_ascii_alphanumeric()
             && s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        "id invalido"
+        "invalid id"
     );
     Ok(s)
 }
@@ -134,7 +134,7 @@ pub fn child(role: &str, exe: &str) -> Command {
 pub async fn read_cap(mut r: impl tokio::io::AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     (&mut r).take(limit + 1).read_to_end(&mut out).await?;
-    ensure!(out.len() as u64 <= limit, "saida excedeu limite");
+    ensure!(out.len() as u64 <= limit, "output exceeded limit");
     Ok(out)
 }
 pub async fn communicate(mut cmd: Command, input: &[u8], ms: u64, limit: u64) -> Result<Vec<u8>> {
@@ -145,7 +145,7 @@ pub async fn communicate(mut cmd: Command, input: &[u8], ms: u64, limit: u64) ->
         stdin.write_all(input).await?;
         drop(stdin);
         let out = read_cap(stdout, limit).await?;
-        ensure!(p.wait().await?.success(), "filho falhou");
+        ensure!(p.wait().await?.success(), "child failed");
         Ok(out)
     })
     .await
@@ -214,9 +214,9 @@ impl Mcp {
         m.handshake().await?;
         Ok(m)
     }
-    /// Valida configuracao (projeto, URL e token) sem tocar no control plane.
-    /// Para supervisores que precisam expor UI/health mesmo com o servidor
-    /// temporariamente indisponivel; o handshake fica para `handshake`.
+    /// Validates configuration (project, URL and token) without touching the control plane.
+    /// For supervisors that need to expose UI/health even when the server is
+    /// temporarily unavailable; the handshake is left to `handshake`.
     pub fn configured(role: &str, token_key: &str) -> Result<Self> {
         let key = if role == "WORKER" {
             "PROJECT_ID".into()
@@ -224,7 +224,7 @@ impl Mcp {
             format!("{role}_PROJECT_ID")
         };
         let project = id(var(&key, "exodus"))?;
-        ensure!(project == project.to_ascii_lowercase(), "projeto invalido");
+        ensure!(project == project.to_ascii_lowercase(), "invalid project");
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(num(

@@ -26,7 +26,7 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
     req.on("data", (chunk) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error("body muito grande"));
+        reject(new Error("body too large"));
         req.destroy();
         return;
       }
@@ -51,7 +51,7 @@ export async function startMockMcp(options = {}) {
         pr_id: 12,
         head_sha: "abcdef1234567890",
         kind: "pr_merge",
-        summary: "PR #12 pronta",
+        summary: "PR #12 ready",
         status: "pending",
         created_at: "2026-12-19T00:00:00Z",
       },
@@ -60,7 +60,7 @@ export async function startMockMcp(options = {}) {
     tickets: options.tickets ?? [
       {
         ticket_id: "T-0001",
-        title: "Ticket em backlog",
+        title: "Ticket in backlog",
         description: "desc",
         status: "backlog",
         priority: "medium",
@@ -69,7 +69,7 @@ export async function startMockMcp(options = {}) {
       },
       {
         ticket_id: "T-0002",
-        title: "Ticket pronto",
+        title: "Ticket ready",
         description: "desc",
         status: "ready",
         priority: "high",
@@ -95,8 +95,8 @@ export async function startMockMcp(options = {}) {
             id: null,
             error: {
               code: -32001,
-              message: "token invalido",
-              data: { code: "unauthorized", message: "token invalido" },
+              message: "invalid token",
+              data: { code: "unauthorized", message: "invalid token" },
             },
           }),
         );
@@ -187,11 +187,11 @@ export async function startMockMcp(options = {}) {
       for (const approval of state.approvals) {
         if (!args.approval_ids.includes(approval.approval_id)) continue;
         if (approval.status !== "pending") {
-          send(toolError("invalid_state", "aprovacao nao esta pendente"));
+          send(toolError("invalid_state", "approval is not pending"));
           return;
         }
         if (approval.head_sha && args.decision === "approve" && approval.stale) {
-          send(toolError("conflict", "aprovacao obsoleta"));
+          send(toolError("conflict", "stale approval"));
           return;
         }
         approval.status = args.decision === "approve" ? "approved" : "rejected";
@@ -205,7 +205,7 @@ export async function startMockMcp(options = {}) {
     if (name === "update_ticket_status") {
       const ticket = state.tickets.find((t) => t.ticket_id === args.ticket_id);
       if (!ticket) {
-        send(toolError("not_found", "ticket nao encontrado"));
+        send(toolError("not_found", "ticket not found"));
         return;
       }
       ticket.status = args.status;
@@ -266,19 +266,19 @@ export async function startMockMcp(options = {}) {
             kind: "log",
             mime: "text/plain",
             encoding: "utf8",
-            content: "linha 01\n",
+            content: "line 01\n",
           }),
         );
         return;
       }
-      send(toolError("not_found", "artefato nao encontrado"));
+      send(toolError("not_found", "artifact not found"));
       return;
     }
     if (name === "get_pr_diff") {
       send(toolOk({ pr_id: args.pr_id, diff: "diff --git a/x b/x\n+ok\n" }));
       return;
     }
-    send(toolError("unknown_tool", `ferramenta desconhecida: ${name}`));
+    send(toolError("unknown_tool", `unknown tool: ${name}`));
   });
   await new Promise((resolve) => server.listen(options.port ?? 0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -307,7 +307,7 @@ export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessT
     const exit = once(child, "exit");
     const baseUrl = await Promise.race([
       once(child.stdout, "data").then(([data]) => data.toString().trim()),
-      exit.then(() => { throw Error("OpenBot saiu antes de escutar"); }),
+      exit.then(() => { throw Error("OpenBot exited before listening"); }),
     ]);
     return { baseUrl, async close() { child.kill(); await exit; } };
   }
@@ -332,8 +332,8 @@ export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessT
   try {
     await ownerClient.initialize();
   } catch {
-    // Control plane indisponivel no boot: o OpenBot segue servindo UI/health
-    // e tenta inicializar de novo na proxima chamada.
+    // Control plane unavailable at boot: OpenBot keeps serving UI/health
+    // and tries to initialize again on the next call.
   }
   const adapter = createOpenBotAdapter({
     mcpClient: ownerClient,

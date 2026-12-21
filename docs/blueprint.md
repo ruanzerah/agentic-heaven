@@ -1,181 +1,180 @@
-# Agentic Heaven — roteiro de implementação
+# Agentic Heaven — implementation roadmap
 
-## Objetivo
+## Objective
 
-Infra de agentes com 1 worker e fila de tickets, 1 reviewer e 1 PM/Brainstormer,
-harness Pi-Bolt, orquestrador MCP e perfil inicial `exodus`,
-validacao deterministica, model-proxy e continuidade duravel para tickets longos.
-O cliente web proprio (nome interno `openbot`) evolui para Agentic Heaven Workspace,
-sem dependencia do app Android de terceiros. As fases R–AO descrevem a evolucao
-planejada; a fase Q documenta o runtime entregue.
+Agent infrastructure with 1 worker and a ticket queue, 1 reviewer and 1 PM/Brainstormer,
+Pi-Bolt harness, MCP orchestrator and initial `exodus` profile,
+deterministic validation, model-proxy and durable continuity for long tickets.
+The own web client (internal name `openbot`) evolves into Agentic Heaven Workspace,
+without dependency on third-party Android apps. Phases R–AO describe the planned
+evolution; phase Q documents the delivered runtime.
 
-## Decisao do dono — 2026-12-21 (simplificacao do worker)
+## Owner decision — 2026-12-21 (worker simplification)
 
-- **Um unico worker** com **fila de tickets** no orquestrador (FIFO/prioridade),
-  análoga às filas de validação, review e merge. Nao ha segundo worker.
-- O worker e **um agente com o harness Pi-Bolt completo**: todas as ferramentas
-  de codigo, Code Mode, `tool_search`, MCP, comandos, hooks, contexto, skills,
-  sessoes, modelos e niveis de raciocinio.
-- **Pi Durable** e a camada de continuidade desse mesmo agente (sessao,
-  checkpoints, retomada da mesma tentativa sem repetir efeitos), nao outro
+- **A single worker** with a **ticket queue** in the orchestrator (FIFO/priority),
+  analogous to the validation, review and merge queues. There is no second worker.
+- The worker is **an agent with the full Pi-Bolt harness**: all code
+  tools, Code Mode, `tool_search`, MCP, commands, hooks, context, skills,
+  sessions, models and reasoning levels.
+- **Pi Durable** is the continuity layer of that same agent (session,
+  checkpoints, resuming the same attempt without repeating effects), not another
   executor.
-- **Pacotes/extensoes do harness** (skills, plugins, ferramentas, perfis,
-  templates e temas) entram pelo catalogo aprovado/marketplace: quarentena +
-  ClamAV, origem/assinatura/hash, compatibilidade, versao fixada, permissao
-  minima, ativacao por papel/projeto, auditoria, atualizacao testada e
-  rollback; o agente solicita, o Rust autoriza/instala/ativa.
-- **Somente Linux**: o alvo e exclusivamente Linux; sem suporte, testes ou
-  requisitos de Windows/PowerShell.
-- O supervisor Rust e minimo: token MCP escopado, lease, mediacao de acoes
-  externas, coleta de bundle e finalizacao; nao limita as ferramentas do harness.
-- O runner validado da fase Q permanece apenas como fallback temporario ate a
-  retomada duravel do Bolt estar provada; depois deixa de ser caminho paralelo.
-- Arquitetura alvo detalhada em [`arquitetura-desejada.md`](arquitetura-desejada.md).
-- Referencias historicas a dois workers e a dois executores nas secoes das
-  fases A–S registram o runtime validado ate aqui; o alvo atual e o descrito
-  nesta secao.
+- **Harness packages/extensions** (skills, plugins, tools, profiles,
+  templates and themes) enter through the approved catalog/marketplace: quarantine +
+  ClamAV, origin/signature/hash, compatibility, pinned version, minimum
+  permission, activation by role/project, audit, tested update and
+  rollback; the agent requests, Rust authorizes/installs/activates.
+- **Linux only**: the target is exclusively Linux; no support, tests or
+  requirements for Windows/PowerShell.
+- The Rust supervisor is minimal: scoped MCP token, lease, mediation of external
+  actions, bundle collection and finalization; it does not limit the harness tools.
+- The validated phase Q runner remains only as a temporary fallback until
+  Bolt's durable resumption is proven; afterward it ceases to be a parallel path.
+- Detailed target architecture in [`desired-architecture.md`](desired-architecture.md).
+- Historical references to two workers and two executors in the sections for
+  phases A–S record the runtime validated so far; the current target is the one described
+  in this section.
 
-## Repositorios
+## Repositories
 
-- `ruanzerah/exodus` — produto: codigo, `AGENTS.md`, `docs/tickets/`, testes do
-  Exodus (incluindo cenarios/assercoes de validacao visual).
-- `ruanzerah/agentic-heaven` (este projeto) — orquestrador, workers,
-  reviewer, validator, model-proxy, prompts, compose/Dockerfiles, testes da infra
-  e runner de validacao.
+- `ruanzerah/exodus` — product: code, `AGENTS.md`, `docs/tickets/`, Exodus tests
+  (including visual validation scenarios/assertions).
+- `ruanzerah/agentic-heaven` (this project) — orchestrator, workers,
+  reviewer, validator, model-proxy, prompts, compose/Dockerfiles, infra tests
+  and validation runner.
 
-## Papeis
+## Roles
 
-| Papel | Onde vive | Pode |
+| Role | Where it lives | Can |
 |---|---|---|
-| PM / Brainstormer | OpenBot (chat) | criar/editar tickets, ler repo (read-only), acompanhar status; nao implementa nem revisa |
-| Worker (unico) | container proprio | puxa o proximo ticket `ready` da fila; ve checkout do Exodus, banco e servidor de dev; implementa, commita, abre PR |
-| Reviewer | contexto limpo proprio | revisar PR de outro agente; nunca o proprio trabalho |
-| Validator | runner deterministico | build, testes Lua, server-side, visual (Xvfb+XFCE+scrot), smoke; gera artefatos |
-| Operador | OpenBot/CLI | aprovar/rejeitar PRs; gate humano de ready quando modo manual |
+| PM / Brainstormer | OpenBot (chat) | create/edit tickets, read repo (read-only), track status; does not implement or review |
+| Worker (single) | own container | pull the next `ready` ticket from the queue; sees Exodus checkout, database and dev server; implements, commits, opens PR |
+| Reviewer | own clean context | review another agent's PR; never its own work |
+| Validator | deterministic runner | build, Lua tests, server-side, visual (Xvfb+XFCE+scrot), smoke; generates artifacts |
+| Operator | OpenBot/CLI | approve/reject PRs; manual-mode human ready gate |
 
-Workers nao acessam segredos da infra, chave do GitHub App, chaves de provider
-ou credenciais de outros containers.
+Workers do not access infra secrets, GitHub App key, provider keys
+or credentials of other containers.
 
 ## Control plane
 
 - Rust (`orchestrator/`) + SQLite WAL + MCP HTTP/JSON-RPC.
-- Sem socket Docker no orquestrador; containers conectam via MCP.
-- Tabelas de dominio escopadas por `project_id`; apenas `exodus` registrado em
-  producao, mas o desenho continua agnostico de projeto.
-- **Leases + runs duraveis** no orquestrador: `claim_ticket`, `renew_lease`,
+- No Docker socket in the orchestrator; containers connect via MCP.
+- Domain tables scoped by `project_id`; only `exodus` registered in
+  production, but the design remains project-agnostic.
+- **Leases + durable runs** in the orchestrator: `claim_ticket`, `renew_lease`,
   `release_lease`, `agent_runs`, `attempts`, `durable_task_id`.
-- **Fila de tickets**: tickets `ready` sao reivindicados em FIFO/prioridade
-  pelo worker unico via `claim_ticket` atomico/idempotente; `release_lease`
-  com falha devolve para `ready`, enquanto crash ou lease expirado abandona o
-  run e remove o lease, mantendo o ticket `in_progress` reivindicavel por
+- **Ticket queue**: `ready` tickets are claimed in FIFO/priority
+  by the single worker via atomic/idempotent `claim_ticket`; `release_lease`
+  with failure returns to `ready`, while crash or expired lease abandons the
+  run and removes the lease, keeping the ticket `in_progress` claimable by
   `claim_ticket`.
-- **Aprovacoes**: vinculadas a `pr_id + head_sha`; novo push -> `stale`. Fila
-  nao bloqueia despacho de outros tickets. `decide_approval` aceita lote.
-  `human_approval_required` (padrao `true`; desligavel por projeto) faz o merge
-  gate exigir aprovacao valida.
-- **Ready modes**: `auto` (PM cria/promove ready) ou `manual` (operador promove).
-- **Fila de revisao + merge queue** (Fase F): `review_tasks` com claim
-  atomico/resume/lease, contexto limpo e decisao de modelo registrada; push
-  invalida tarefas pendentes/reivindicadas; `merge_queue` sequencial que
-  revalida PR/head/gate e aplica somente o `head_sha` aprovado, com
-  rebase/re-review obrigatorios em conflito. `auto_merge` e opt-in por projeto
-  (default `false`); aprovacao humana continua controlada pelo usuario.
-- **Smoke falho** cria ticket de hotfix e mensagem `EMERGENCY MEETING` no chat.
+- **Approvals**: linked to `pr_id + head_sha`; new push -> `stale`. Queue
+  does not block dispatch of other tickets. `decide_approval` accepts a batch.
+  `human_approval_required` (default `true`; can be turned off per project) makes the merge
+  gate require a valid approval.
+- **Ready modes**: `auto` (PM creates/promotes ready) or `manual` (operator promotes).
+- **Review queue + merge queue** (Phase F): `review_tasks` with atomic claim/resume/lease, clean context and recorded model decision; push
+  invalidates pending/claimed tasks; sequential `merge_queue` that
+  revalidates PR/head/gate and applies only the approved `head_sha`, with
+  mandatory rebase/re-review on conflict. `auto_merge` is opt-in per project
+  (default `false`); human approval remains user-controlled.
+- **Failed smoke** creates a hotfix ticket and an `EMERGENCY MEETING` message in chat.
 - **CI sandbox** (`orchestrator/src/ci.rs` + `orchestrator/src/cgroup.rs`):
-  copia descartavel em tmpfs de um checkout root-owned exportado do cache para
-  o `head_sha` observado (o checkout entra read-only em `/ci-src` e e copiado
-  para `/workspace`), ambiente sanitizado, bubblewrap sem rede/rootfs
-  read-only/sem `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
-  + **cgroup v2 dedicado por execucao** (`memory.max`, `memory.swap.max=0`,
-  `memory.oom.group=1`, `pids.max`, `cpu.max` 1 CPU + orcamento de CPU por
-  `cpu.stat`) + tmpfs com quota de bytes/inodes (`max_disk_mb`,
-  `max_disk_files`) para `/`, `/dev`, `/workspace`, `/ci-home` e `/tmp` +
-  timeout que mata o cgroup e o grupo inteiro; falha fechado se `bwrap` ou o
-  cgroup delegado nao funcionar. `deploy/setup-ci-cgroup.sh` prepara o cgroup
-  no host/CI; `deploy/seccomp-bubblewrap.json` adiciona ao perfil default do
-  Docker somente os syscalls de namespace/mount usados pelo sandbox.
+  disposable tmpfs copy of a root-owned checkout exported from the cache to
+  the observed `head_sha` (the checkout enters read-only at `/ci-src` and is copied
+  to `/workspace`), sanitized environment, bubblewrap without network/rootfs
+  read-only/without `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
+  + **dedicated cgroup v2 per run** (`memory.max`, `memory.swap.max=0`,
+  `memory.oom.group=1`, `pids.max`, `cpu.max` 1 CPU + CPU budget per
+  `cpu.stat`) + tmpfs with byte/inode quota (`max_disk_mb`,
+  `max_disk_files`) for `/`, `/dev`, `/workspace`, `/ci-home` and `/tmp` +
+  timeout that kills the cgroup and the entire group; fails closed if `bwrap` or the
+  delegated cgroup does not work. `deploy/setup-ci-cgroup.sh` prepares the cgroup
+  on the host/CI; `deploy/seccomp-bubblewrap.json` adds to Docker's default profile
+  only the namespace/mount syscalls used by the sandbox.
 
-## Pi-Bolt + Pi Durable (Fase D — concluida)
+## Pi-Bolt + Pi Durable (Phase D — complete)
 
-- **Spike (concluido)**: Pi-Bolt foi avaliado em modo headless (CLI JSON/RPC);
-  o `pi-durable` foi validado com storage SQLite, provider custom apontando
-  para o model-proxy, `CodingTools`, tools proprias e `SIGKILL` no meio de um
-  `bash` longo. `harness.resume()` retomou a mesma conversa/task, o tool
-  interrompido nao foi reexecutado (contador de efeito = 1) e o modelo recebeu
-  o resultado `interrupted`, concluindo em seguida.
-- **Decisao**: o runner usa Pi Durable diretamente (fallback do blueprint),
-  porque a retomada de sessao do Pi-Bolt nao garante ausencia de efeitos
-  duplicados em tool calls. `durable_task_id` e estavel por tentativa;
-  conversa Pi Durable (`/data/agent/durable.sqlite`) e por ticket/tentativa, com
-  `requestId` deterministico e dedup de submissao. Nova tentativa
-  (`changes_requested`) abre nova conversa com contexto limpo; crash retoma a
-  mesma conversa.
-- **Runner** (`worker/`): tools `CodingTools` + `open_pr`/`post_chat`, lease
-  keeper com renovacao/abort em perda, finalizer idempotente (garante PR e
-  libera lease `completed`; falha libera `failed` devolvendo a `ready`),
-  recuperacao de estado `state.json` + SQLite apos crash/SIGTERM, re-claim
-  explicito com `ticket_id`/`durable_task_id` quando lease expirou e
-  encerramento idempotente se o ticket ja saiu de `in_progress`.
-- **Isolamento supervisor/agente**: supervisor root read-only (`SETUID`/`SETGID`)
-  detem o token escopado, MCP, lease e `state.json` (`0600` em `/data` `0750`);
-  processo filho do agente roda como uid/gid `10001` via
-  `setpriv --clear-groups`, ambiente sanitizado sem token/segredos, executando
-  `CodingTools`/git/commit e pedindo `open_pr`/`list_prs`/`post_chat` por pipe
-  com allowlist e campos de job forcados pelo supervisor. `/data/agent`
-  pertence ao uid/gid `10001` (`0700`) e guarda `durable.sqlite`, `home`
-  (git global com `safe.directory=*` e `core.sharedRepository=group`) e o
-  contexto local do job.
-- **Claim idempotente**: worker persiste `pending_claim`/`claim_key` antes de
-  `claim_ticket` e reusa a mesma chave em retry/reinicio; orchestrator mantem
-  `claim_requests` para devolver o mesmo ticket/lease/run/decision enquanto o
-  lease esta ativo (conflito para outro worker/agente; chave removida ao
-  liberar o lease ou trocar a chave daquele ticket).
-- **Compose**: workers sem credenciais de provider/GitHub no processo do
-  agente, token proprio escopado apenas no supervisor, rootfs read-only,
-  `cap_drop: ALL` + `SETUID`/`SETGID`; volume compartilhado
-  `orchestrator-workspace` (`/data/workspace` no orchestrator, `/workspace-src:ro`
-  nos workers). Cada autor entrega bundles em volume proprio `/workspace-shared`,
-  montado em `/inboxes/<agent_id>` no orchestrator.
-- **Fronteira git do control plane**: o worker exporta a branch como bundle
-  atomico em `incoming/<project>/<branch>.bundle` (mode `660`); o orchestrator
-  valida o arquivo (regular, sem symlink, <= 512 MiB), copia para o cache
-  root-owned e roda todo fetch/diff/merge-tree/merge/push com ambiente e config
-  isolados (`HOME=/nonexistent`, config global/system neutra,
-  `--no-ext-diff --no-textconv --no-color`). Ele nunca executa git em
-  worktree/checkout gravavel pelo agente, eliminando RCE via `diff.external`,
-  filters, `textconv`, hooks ou `uploadpack.packObjectsHook` com credenciais do
-  GitHub App.
-- Orquestrador guarda o estado do trabalho (ticket, lease, PR, aprovacoes);
-  Pi Durable guarda o estado da execucao longa; git e a rede de seguranca do
-  codigo (commits incrementais).
+- **Spike (complete)**: Pi-Bolt was evaluated in headless mode (JSON/RPC CLI);
+  `pi-durable` was validated with SQLite storage, custom provider pointing
+  to model-proxy, `CodingTools`, own tools and `SIGKILL` in the middle of a
+  long `bash`. `harness.resume()` resumed the same conversation/task, the interrupted tool
+  was not re-executed (effect counter = 1) and the model received
+  the `interrupted` result, then concluding.
+- **Decision**: the runner uses Pi Durable directly (blueprint fallback),
+  because Pi-Bolt session resumption does not guarantee absence of duplicate
+  effects in tool calls. `durable_task_id` is stable per attempt;
+  Pi Durable conversation (`/data/agent/durable.sqlite`) is per ticket/attempt, with
+  deterministic `requestId` and submission dedup. New attempt
+  (`changes_requested`) opens a new conversation with clean context; crash resumes the
+  same conversation.
+- **Runner** (`worker/`): `CodingTools` tools + `open_pr`/`post_chat`, lease
+  keeper with renewal/abort on loss, idempotent finalizer (guarantees PR and
+  releases lease `completed`; failure releases `failed` returning the ticket to `ready`),
+  state recovery `state.json` + SQLite after crash/SIGTERM, explicit re-claim
+  with `ticket_id`/`durable_task_id` when the lease expired and
+  idempotent shutdown if the ticket already left `in_progress`.
+- **Supervisor/agent isolation**: read-only root supervisor (`SETUID`/`SETGID`)
+  holds the scoped token, MCP, lease and `state.json` (`0600` in `/data` `0750`);
+  agent child process runs as uid/gid `10001` via
+  `setpriv --clear-groups`, sanitized environment without token/secrets, executing
+  `CodingTools`/git/commit and requesting `open_pr`/`list_prs`/`post_chat` over a pipe
+  with allowlist and job fields enforced by the supervisor. `/data/agent`
+  belongs to uid/gid `10001` (`0700`) and holds `durable.sqlite`, `home`
+  (global git with `safe.directory=*` and `core.sharedRepository=group`) and the job's local
+  context.
+- **Idempotent claim**: worker persists `pending_claim`/`claim_key` before
+  `claim_ticket` and reuses the same key on retry/restart; orchestrator keeps
+  `claim_requests` to return the same ticket/lease/run/decision while the
+  lease is active (conflict for another worker/agent; key removed when
+  releasing the lease or changing that ticket's key).
+- **Compose**: workers without provider/GitHub credentials in the agent process,
+  own scoped token only in the supervisor, read-only rootfs,
+  `cap_drop: ALL` + `SETUID`/`SETGID`; shared volume
+  `orchestrator-workspace` (`/data/workspace` in the orchestrator, `/workspace-src:ro`
+  in the workers). Each author delivers bundles in its own `/workspace-shared` volume,
+  mounted at `/inboxes/<agent_id>` in the orchestrator.
+- **Control plane git boundary**: the worker exports the branch as an atomic bundle
+  at `incoming/<project>/<branch>.bundle` (mode `660`); the orchestrator
+  validates the file (regular, no symlink, <= 512 MiB), copies it to the root-owned
+  cache and runs every fetch/diff/merge-tree/merge/push with isolated environment and config
+  (`HOME=/nonexistent`, neutral global/system config,
+  `--no-ext-diff --no-textconv --no-color`). It never runs git in a
+  worktree/checkout writable by the agent, eliminating RCE via `diff.external`,
+  filters, `textconv`, hooks or `uploadpack.packObjectsHook` with GitHub App
+  credentials.
+- Orchestrator holds the work state (ticket, lease, PR, approvals);
+  Pi Durable holds the long execution state; git is the code safety net
+  (incremental commits).
 
-## Model proxy e rule engine (Fase C)
+## Model proxy and rule engine (Phase C)
 
-- Gateway unico em container separado; agentes so recebem `MODEL_PROXY_URL`.
-- Implementado em `native/src/bin/model-proxy.rs` e `native/src/bin/proxy/`: rotas
-  `/v1/chat/completions` e `/v1/responses`, aliases com fallback/effort,
-  adaptadores chat<->responses (streaming SSE + tools), headers/UA por provider,
-  rate-limit e concorrencia por provider, retry/fallback, API admin com token,
-  sync de catalogo com preservacao do ultimo catalogo bom, uso/custo por
-  alias/provider e budget com reserva estimada antes da fila/revalidacao,
-  bloqueio de modelos sem pricing completo (402 `pricing_missing`),
-  `stream_options.include_usage` e estimativa reservada quando falta uso,
-  cobranca conservadora em desconexao/falha de streaming (inclusive antes dos
-  headers do cliente) e em falha ambigua de transporte sem retry nem fallback
-  (encerra a requisicao), parser SSE com LF/CRLF, concorrencia valendo sem RPM
-  e retida ate o fim do streaming, fila de rate limit limitada por
-  quantidade/bytes (429 `queue_full`, remocao de clientes desconectados) e
-  bloqueio 402 `budget_exhausted` exceto no alias de downgrade (o
-  `ignore_budget` do rule engine e local e nao contorna o proxy).
-- Rule engine local e deterministico no orquestrador (`rule_engine.rs`) escolhe
-  alias + effort por papel, dificuldade, tentativas/falhas, tamanho do diff,
-  area, validacao visual, override manual/politica do projeto, disponibilidade
-  e budget lidos de `/admin/status`. Toda decisao vai para `decisions` via
-  `select_model`/`claim_ticket` e pode ser consultada com `list_decisions`.
+- Single gateway in a separate container; agents only receive `MODEL_PROXY_URL`.
+- Implemented in `native/src/bin/model-proxy.rs` and `native/src/bin/proxy/`: routes
+  `/v1/chat/completions` and `/v1/responses`, aliases with fallback/effort,
+  chat<->responses adapters (SSE streaming + tools), headers/UA per provider,
+  rate limit and concurrency per provider, retry/fallback, admin API with token,
+  catalog sync preserving the last good catalog, usage/cost per
+  alias/provider and budget with estimated reservation before queue/revalidation,
+  blocking models without complete pricing (402 `pricing_missing`),
+  `stream_options.include_usage` and reserved estimate when usage is missing,
+  conservative charge on disconnect/streaming failure (including before the
+  client headers) and on ambiguous transport failure without retry or fallback
+  (ends the request), SSE parser with LF/CRLF, concurrency in effect without RPM
+  and retained until the end of streaming, rate limit queue bounded by
+  quantity/bytes (429 `queue_full`, removal of disconnected clients) and
+  402 `budget_exhausted` blocking except on the downgrade alias (the
+  rule engine's `ignore_budget` is local and does not bypass the proxy).
+- Local deterministic rule engine in the orchestrator (`rule_engine.rs`) chooses
+  alias + effort per role, difficulty, attempts/failures, diff size,
+  area, visual validation, manual override/project policy, availability
+  and budget read from `/admin/status`. Every decision goes to `decisions` via
+  `select_model`/`claim_ticket` and can be queried with `list_decisions`.
 
-## GitHub App (Fase B)
+## GitHub App (Phase B)
 
-App existente `app-exodus-bot` com as permissoes ja ajustadas pelo dono:
+Existing App `app-exodus-bot` with permissions already adjusted by the owner:
 
 - Metadata: read
 - Actions: read/write
@@ -185,386 +184,385 @@ App existente `app-exodus-bot` com as permissoes ja ajustadas pelo dono:
 - Pull requests: read/write
 - Workflows: read/write
 
-Sem Administration, Secrets, Environments, Members ou Organization.
-Credenciais do App ficam fora do git e fora dos workers; somente a infra gera
-installation tokens de curta duracao. Acoes: clone/fetch, push de branch, abrir/
-atualizar PR, checks/status, comentarios, leitura de reviews/aprovacoes e merge.
+No Administration, Secrets, Environments, Members or Organization.
+App credentials stay outside git and outside workers; only the infra generates
+short-lived installation tokens. Actions: clone/fetch, branch push, open/
+update PR, checks/status, comments, reading reviews/approvals and merge.
 
-Implementado (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
-- JWT RS256 + installation token com cache em memoria; credenciais lidas apenas
-  no control plane (`GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
+Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
+- RS256 JWT + installation token with in-memory cache; credentials read only
+  in the control plane (`GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
   `GITHUB_APP_PRIVATE_KEY_B64`/`GITHUB_APP_PRIVATE_KEY`).
-- Git HTTPS autenticado via `RemoteAuth` (`http.<scope>.extraheader` no ambiente
-  do processo git), sem token em URL, remote, config persistido ou argumentos.
-- `open_pr` publica branch + abre/atualiza PR + check run inicial; `tick`
-  publica novos heads e mantem o check run da CI; `review_pr` espelha comentario;
-  `merge-pr` faz merge pela API com `sha` esperado e sincroniza a base.
-- `sync-repo --github-repo`, `github-sync-pr [--from-remote]` e
-  `github-pr-status` cobrem clone/fetch/push, sync bidirecional e leitura de
-  reviews/checks. Projeto com `github_repo` falha fechado sem credenciais;
-  projeto sem `github_repo` permanece local-only.
+- Authenticated HTTPS Git via `RemoteAuth` (`http.<scope>.extraheader` in the git
+  process environment), without token in URL, remote, persisted config or arguments.
+- `open_pr` publishes branch + opens/updates PR + initial check run; `tick`
+  publishes new heads and keeps the CI check run; `review_pr` mirrors a comment;
+  `merge-pr` merges via the API with expected `sha` and syncs the base.
+- `sync-repo --github-repo`, `github-sync-pr [--from-remote]` and
+  `github-pr-status` cover clone/fetch/push, bidirectional sync and reading
+  reviews/checks. A project with `github_repo` fails closed without credentials;
+  a project without `github_repo` remains local-only.
 
-## Validacao (Fase E — concluida)
+## Validation (Phase E — complete)
 
-- Deterministica, separada dos agentes e fora do repo do Exodus.
-- Etapas: build, testes Lua puros, testes server-side, visual (Xvfb + XFCE leve +
-  scrot; cenarios/assercoes no Exodus, harness/runner na infra) e smoke.
-- `validation_config` por projeto (JSON estrito): `required` e lista ordenada
-  de fases `{name, kind: build|lua|server|visual|smoke, cmd, cwd?,
-  timeout_secs?, env?, screenshots?}`. `claim_validation` atomico retoma a
-  propria validacao running e devolve o cache confiavel (`checkout_source` +
-  `checkout_source_relative`), nunca worktree de worker; merge gate exige
-  ultima validacao `pass` para o `head_sha` atual quando ha validacao
-  pendente/running/falha ou `required=true` sem validacao.
-- Runner (`native/src/bin/validator.rs`) com separacao supervisor root
-  (token MCP apenas no pai) e filhos uid/gid `10001` via
-  `setpriv --clear-groups`; clone/checkout exato do `head_sha` em `/work` a
-  partir do cache read-only; fases com timeout kill de grupo, logs truncados
-  e falha interrompe/marca `skip`; `record_validation` so pelo validator dono
-  do claim e sem reescrever resultado terminal.
-- Visual: harness da infra `visual-harness.sh` sobe Xvfb + `xfwm4`, expoe
-  `DISPLAY`, captura `00-initial`/`99-final` e helper de screenshots; PNGs
-  regulares sao validados (assinatura/dimensoes/hash) e registrados como
-  `screenshot` (`image/png`, metadata). Relatorio final
-  `validation-report.json` e logs registrados como artefatos ligados a
-  ticket/PR/validacao.
-- Compose `validator`: rootfs read-only, `cap_drop: ALL` + `SETUID`/`SETGID`,
-  sem chaves de provider/GitHub/admin, cache read-only em `/workspace-src`,
-  volumes `validator-work`/`validator-artifacts` (uid/gid `10001`), token
-  `VALIDATOR_TOKEN` proprio.
+- Deterministic, separated from the agents and outside the Exodus repo.
+- Steps: build, pure Lua tests, server-side tests, visual (Xvfb + lightweight XFCE +
+  scrot; scenarios/assertions in Exodus, harness/runner in the infra) and smoke.
+- `validation_config` per project (strict JSON): `required` and ordered list
+  of phases `{name, kind: build|lua|server|visual|smoke, cmd, cwd?,
+  timeout_secs?, env?, screenshots?}`. Atomic `claim_validation` resumes its
+  own running validation and returns the trusted cache (`checkout_source` +
+  `checkout_source_relative`), never a worker worktree; merge gate requires
+  last validation `pass` for the current `head_sha` when there is a pending/running/failed validation or `required=true` without validation.
+- Runner (`native/src/bin/validator.rs`) with root supervisor separation
+  (MCP token only in the parent) and uid/gid `10001` children via
+  `setpriv --clear-groups`; exact clone/checkout of `head_sha` in `/work` from
+  the read-only cache; phases with group kill timeout, truncated logs
+  and failure interrupts/marks `skip`; `record_validation` only by the validator owning
+  the claim and without rewriting a terminal result.
+- Visual: infra harness `visual-harness.sh` starts Xvfb + `xfwm4`, exposes
+  `DISPLAY`, captures `00-initial`/`99-final` and a screenshot helper; regular PNGs
+  are validated (signature/dimensions/hash) and registered as
+  `screenshot` (`image/png`, metadata). Final report
+  `validation-report.json` and logs registered as artifacts linked to
+  ticket/PR/validation.
+- Compose `validator`: read-only rootfs, `cap_drop: ALL` + `SETUID`/`SETGID`,
+  without provider/GitHub/admin keys, read-only cache at `/workspace-src`,
+  volumes `validator-work`/`validator-artifacts` (uid/gid `10001`), own
+  `VALIDATOR_TOKEN`.
 
-## Reviewer independente e merge queue (Fase F — concluida)
+## Independent reviewer and merge queue (Phase F — complete)
 
-- **Reviewer** (`native/src/bin/reviewer.rs`): supervisor root read-only
-  guarda `REVIEWER_TOKEN` (papel `reviewer`, sem fallback para token master);
-  cada tentativa cria filho novo como uid/gid `10001` via
-  `setpriv --clear-groups` com ambiente fechado (`MODEL_PROXY_URL` etc, sem
-  token/credenciais) que chama o model-proxy com `model`/`reasoning_effort` da
-  decisao registrada. O supervisor valida JSON estrito
-  (`decision`/`summary`/`comments`), chama `review_pr` com `review_task_id` e
-  devolve a task para `pending`/`failed` em falha. Nunca revisa PR do proprio
-  autor.
-- **Fila de revisao**: `open_pr`/`push_observed` criam `review_tasks`;
-  `claim_review` e atomico (lease/resume/own-first, exclui autor, marca stale
-  por PR fechado/head alterado, registra decisao `reviewer|reviewer-deep` em
-  `decisions` e devolve task/PR/ticket/diff/CI/validacoes/artefatos);
-  `release_review` devolve ou falha; `review_pr` aceita `review_task_id` e
-  conclui a task; novo push invalida tarefas e entradas da merge queue antigas.
-- **Aprovacoes + merge queue**: fila de aprovacao nao bloqueia outros tickets;
-  `decide_approval` em lote; aprovacoes ligadas a `pr_id+head_sha` viram
-  `stale` em novo push. `enqueue_merge` (admin) exige gate valido e e
-  idempotente por `(pr_id, head_sha)`; `process_merge_queue` processa FIFO,
-  revalida gate/head/PR aberta e chama o merge real, marcando `merged`,
-  `stale` ou `blocked` sem travar as entradas seguintes; entradas `processing`
-  com lease vencido (300s) voltam para `queued` somente em `process_merge_queue`
-  sob o lock do projeto e sao revalidadas, o lease e renovado durante o merge,
-  um flock por projeto cerca o processamento ativo e as mutacoes que
-  invalidam/enfileiram entradas e o merge manual (`merge_pr`/`merge_pr_git`)
-  tambem serializam no mesmo lock, a posse e reconferida antes do merge e a
-  finalizacao exige o `claim_token` dono; a fila aguarda qualquer `processing`
-  valido (sequencial). `auto_merge=true`
-  enfileira automaticamente apos o gate passar e `tick` processa a fila
-  (default `false`: enfileiramento/processamento explicitos).
-- **Compose/CI**: servico `reviewer` isolado (rootfs read-only, sem chaves de
-  provider/GitHub/admin, `SETUID`/`SETGID`, volume `/work` uid/gid `10001`);
-  testes Rust `phase_f` e `reviewer` (`npm test`) no CI.
+- **Reviewer** (`native/src/bin/reviewer.rs`): read-only root supervisor
+  holds `REVIEWER_TOKEN` (`reviewer` role, no fallback to master token);
+  each attempt creates a new child as uid/gid `10001` via
+  `setpriv --clear-groups` with a closed environment (`MODEL_PROXY_URL` etc., without
+  token/credentials) that calls model-proxy with `model`/`reasoning_effort` from the
+  recorded decision. The supervisor validates strict JSON
+  (`decision`/`summary`/`comments`), calls `review_pr` with `review_task_id` and
+  returns the task to `pending`/`failed` on failure. Never reviews the PR of its own
+  author.
+- **Review queue**: `open_pr`/`push_observed` create `review_tasks`;
+  `claim_review` is atomic (lease/resume/own-first, excludes author, marks stale
+  by closed PR/changed head, records `reviewer|reviewer-deep` decision in
+  `decisions` and returns task/PR/ticket/diff/CI/validations/artifacts);
+  `release_review` returns or fails; `review_pr` accepts `review_task_id` and
+  completes the task; new push invalidates tasks and old merge queue entries.
+- **Approvals + merge queue**: approval queue does not block other tickets;
+  `decide_approval` in batches; approvals linked to `pr_id+head_sha` become
+  `stale` on new push. `enqueue_merge` (admin) requires a valid gate and is
+  idempotent per `(pr_id, head_sha)`; `process_merge_queue` processes FIFO,
+  revalidates gate/head/open PR and calls the real merge, marking `merged`,
+  `stale` or `blocked` without blocking the following entries; `processing` entries
+  with an expired lease (300s) return to `queued` only in `process_merge_queue`
+  under the project lock and are revalidated, the lease is renewed during the merge,
+  a per-project flock surrounds active processing and the mutations that
+  invalidate/enqueue entries, and manual merge (`merge_pr`/`merge_pr_git`)
+  also serialize on the same lock, ownership is rechecked before the merge and
+  finalization requires the owning `claim_token`; the queue waits for any valid
+  `processing` entry (sequential). `auto_merge=true`
+  automatically enqueues after the gate passes and `tick` processes the queue
+  (default `false`: explicit enqueueing/processing).
+- **Compose/CI**: isolated `reviewer` service (read-only rootfs, without
+  provider/GitHub/admin keys, `SETUID`/`SETGID`, `/work` volume uid/gid `10001`);
+  Rust tests `phase_f` and `reviewer` (`npm test`) in CI.
 
-## PM/Brainstormer e OpenBot (Fase G)
+## PM/Brainstormer and OpenBot (Phase G)
 
-- **PM/Brainstormer** (`pm/`): container proprio com token papel `pm`; conversa
-  com o dono apenas pelo chat do control plane, le o repo read-only via MCP
-  (`list_files`/`read_file`/`search_code`), cria/edita tickets e acompanha
-  status; nao implementa, nao revisa e nao aprova. Contexto limpo por turno:
-  supervisor root guarda o token e chama o model-proxy por um filho novo
-  uid/gid `10001` via `setpriv --clear-groups` com ambiente fechado. Decisao
-  de modelo/effort registrada via `select_model` (`role=pm`, `stage=plan`;
-  `planner_baseline`/`planner_retry`). Estado de cursor/turno persistido em
-  volume root 0700; mutacoes usam `request_id` idempotente para retomar apos
-  crash sem duplicar.
-- **OpenBot** (`openbot/`): container proprio, cliente mobile do dono. Uso:
-  conversar com PM/Brainstormer, ver status/artefatos/prints e
-  aprovar/rejeitar PRs na fila, e promover ticket `backlog -> ready` no modo
-  manual. Integracao via adaptador fino sobre MCP com token `owner` fechado
-  (aprovacoes, gate manual, chat como owner, leitura de status/artefatos); se
-  cair, tickets/git/control plane continuam.
+- **PM/Brainstormer** (`pm/`): own container with `pm` role token; converses
+  with the owner only via the control plane chat, reads the repo read-only via MCP
+  (`list_files`/`read_file`/`search_code`), creates/edits tickets and tracks
+  status; does not implement, review or approve. Clean context per turn:
+  root supervisor holds the token and calls model-proxy through a new child
+  uid/gid `10001` via `setpriv --clear-groups` with a closed environment. Model/effort
+  decision recorded via `select_model` (`role=pm`, `stage=plan`;
+  `planner_baseline`/`planner_retry`). Cursor/turn state persisted in a
+  0700 root volume; mutations use idempotent `request_id` to resume after
+  crash without duplicating.
+- **OpenBot** (`openbot/`): own container, owner's mobile client. Usage:
+  chat with PM/Brainstormer, view status/artifacts/screenshots and
+  approve/reject PRs in the queue, and promote `backlog -> ready` tickets in manual
+  mode. Integration via a thin adapter over MCP with a closed `owner` token
+  (approvals, manual gate, chat as owner, reading status/artifacts); if it
+  goes down, tickets/git/control plane continue.
 
-## Limpeza operacional
+## Operational cleanup
 
-- Subcomando `orchestrator cleanup` (dry-run por padrao; `--apply` executa) com
-  allowlist: temporarios/cgroups `orchestrator-ci-*`, logs antigos de CI,
-  caches incrementais do cargo e caches descartaveis dos repositorios
-  registrados (ex.: Exodus `build/`, `client-exodus/`, `generated/`, `engine/`,
-  `tmp/`, `logs/`, `__pycache__/`, `*.pyc`), sempre preservando arquivos
-  versionados, symlinks e dados do usuario. Pode rodar por cron/timer no host ou
-  no container.
+- `orchestrator cleanup` subcommand (dry-run by default; `--apply` executes) with
+  allowlist: `orchestrator-ci-*` temporaries/cgroups, old CI logs,
+  incremental cargo caches and disposable caches of registered repositories
+  (e.g. Exodus `build/`, `client-exodus/`, `generated/`, `engine/`,
+  `tmp/`, `logs/`, `__pycache__/`, `*.pyc`), always preserving versioned
+  files, symlinks and user data. It can run via cron/timer on the host or
+  in the container.
 
 ## Deploy
 
-- Local primeiro (`deploy/docker-compose.yml`), com volumes e servicos isolados.
-- Desenho dos containers permite subir o mesmo compose em VPS depois, trocando
-  apenas bindings/segredos/dominio.
-- Worker 1 primeiro; `bash e2e/run.sh` valida ate o merge local com modelo
-  simulado e depois executa dois workers concorrentes. Perfil `second` ativa
-  worker 2 e seu MariaDB; `/workspace`, `/data`, banco e Xvfb sao privados.
+- Local first (`deploy/docker-compose.yml`), with isolated volumes and services.
+- Container design lets the same compose run on a VPS later, changing
+  only bindings/secrets/domain.
+- Worker 1 first; `bash e2e/run.sh` validates through local merge with a simulated
+  model and then runs two concurrent workers. Profile `second` enables
+  worker 2 and its MariaDB; `/workspace`, `/data`, database and Xvfb are private.
 
-## Ordem de implementacao
+## Implementation order
 
-- [x] Fase A — repo, orquestrador Rust adaptado, schema e MCP + testes.
-- [x] Fase B — adaptador GitHub App.
-- [x] Fase C — model-proxy + sync de catalogo + rule engine.
-- [x] Fase D — spike/integracao Pi-Bolt + Pi Durable e runner do worker.
-- [x] Fase E — validator deterministico + artefatos.
-- [x] Fase F — reviewer completo + fila de aprovacao + merge queue.
-- [x] Fase G — OpenBot + PM.
-- [x] Fase H — 1 worker ponta a ponta; depois 2 workers.
+- [x] Phase A — repo, adapted Rust orchestrator, schema and MCP + tests.
+- [x] Phase B — GitHub App adapter.
+- [x] Phase C — model-proxy + catalog sync + rule engine.
+- [x] Phase D — Pi-Bolt + Pi Durable spike/integration and worker runner.
+- [x] Phase E — deterministic validator + artifacts.
+- [x] Phase F — complete reviewer + approval queue + merge queue.
+- [x] Phase G — OpenBot + PM.
+- [x] Phase H — 1 worker end to end; then 2 workers.
 
-## Migracao hibrida (I–Q)
+## Hybrid migration (I–Q)
 
-Objetivo: servicos e supervisores em Rust, Node apenas no filho Pi Durable.
-JavaScript do browser e testes de compatibilidade ficam fora dos processos
-privilegiados. Cada fase requer testes, revisao independente e commit proprio.
-Preservar formatos persistidos e contratos MCP/HTTP; manter a imagem anterior
-ate passar os testes de equivalencia. Para rollback, parar o novo supervisor
-antes de restaurar a imagem anterior, preservando os volumes e identidades.
+Objective: services and supervisors in Rust, Node only in the Pi Durable child.
+Browser JavaScript and compatibility tests remain outside privileged
+processes. Each phase requires tests, independent review and its own commit.
+Preserve persisted formats and MCP/HTTP contracts; keep the previous image
+until the equivalence tests pass. For rollback, stop the new supervisor
+before restoring the previous image, preserving volumes and identities.
 
-- [x] I — Code Mode no Pi Durable: QuickJS, ferramentas da conversa, sem acesso
-  direto a modelos; testar chamadas compostas e retomada sem repetir efeitos.
-- [x] J — Base Rust compartilhada e reviewer: MCP, autenticacao, filho isolado,
-  decisao estrita, retry, PR obsoleta e gate do E2E.
-- [x] K — PM em Rust: preservar cursor, acoes e resposta pendentes, escopo
-  fechado, replay com request_id e mensagens de falha.
-- [x] L — OpenBot em Rust: manter UI, API, autenticacao, limites e entrega
-  segura de artefatos. Testar com PM e papel owner.
-- [x] M — Supervisor do worker em Rust: IPC limitado com Pi Durable,
-  claims, leases, renovacao, recuperacao e finalizacao idempotente.
-- [x] N — Validator em Rust: checkout por SHA, fases, isolamento de processos,
-  limites, logs, relatorios, screenshots e limpeza.
-- [x] O — Model proxy em Rust: configuracao, providers, aliases, catalogo,
-  persistencia, segredos e administracao. Manter o proxy atual ate P.
-- [x] P — Trafego do proxy: chat/responses, SSE, fallback, cancelamento,
-  limites, reservas e cobranca; trocar a imagem apos testes de paridade.
-- [x] Q — Consolidacao: retirar implementacoes substituidas das imagens, medir recursos,
-  executar suites e fluxo de um e dois workers nas imagens finais.
+- [x] I — Code Mode in Pi Durable: QuickJS, conversation tools, no direct
+  access to models; test composed calls and resumption without repeating effects.
+- [x] J — Shared Rust base and reviewer: MCP, authentication, isolated child,
+  strict decision, retry, stale PR and E2E gate.
+- [x] K — PM in Rust: preserve cursor, pending actions and response, closed scope,
+  replay with request_id and failure messages.
+- [x] L — OpenBot in Rust: keep UI, API, authentication, limits and safe
+  artifact delivery. Test with PM and owner role.
+- [x] M — Worker supervisor in Rust: limited IPC with Pi Durable,
+  claims, leases, renewal, recovery and idempotent finalization.
+- [x] N — Validator in Rust: checkout by SHA, phases, process isolation,
+  limits, logs, reports, screenshots and cleanup.
+- [x] O — Model proxy in Rust: configuration, providers, aliases, catalog,
+  persistence, secrets and administration. Keep the current proxy until P.
+- [x] P — Proxy traffic: chat/responses, SSE, fallback, cancellation,
+  limits, reservations and charging; swap the image after parity tests.
+- [x] Q — Consolidation: remove superseded implementations from images, measure resources,
+  run suites and one and two worker flows on the final images.
 
-O Code Mode usa a extensao oficial `@earendil-works/pi-durable/codemode`
-e seu diario de execucao. O executavel Pi-Bolt continua fora do caminho de
-retomada; duas sessoes concorrentes sobre o mesmo ticket poderiam duplicar
-efeitos. Aceleracao e consumo devem ser medidos separadamente do tempo do modelo.
+Code Mode uses the official extension `@earendil-works/pi-durable/codemode`
+and its execution journal. The Pi-Bolt executable remains outside the
+resumption path; two concurrent sessions on the same ticket could duplicate
+effects. Acceleration and consumption must be measured separately from model time.
 
-### Registro de execucao — 2026-12-19
+### Execution record — 2026-12-19
 
-As caixas acima representam fases publicadas. A implementacao local pode
-estar adiantada em relacao a revisao. Antes de cada publicacao: conferir o
-diff da fase, executar testes, obter revisao independente, tratar achados,
-revalidar e publicar somente a arvore aprovada.
+The boxes above represent published phases. The local implementation may
+be ahead of review. Before each publication: check the
+phase diff, run tests, obtain independent review, handle findings,
+revalidate and publish only the approved tree.
 
-| Fase | Evidencia local | Publicacao |
+| Phase | Local evidence | Publication |
 |---|---|---|
-| I | 25 testes do worker, incluindo SIGKILL e loop infinito; `start()` limita o tempo restante desde o inicio persistido | Aprovada e publicada em `b21d795` |
-| J | Base MCP e reviewer; 12 testes de compatibilidade e E2E de revisao/merge | `7192fcd` |
-| K | PM com estado persistente e acoes idempotentes; 18 testes | `3b32ceb` |
-| L | OpenBot com API autenticada, entrega de PNG e inicializacao sem MCP; 14 testes | `b18eee9` |
-| M | Supervisor Rust e filho Pi; 27 testes, incluindo retomada, transferencia de lease e credenciais | `0489241` |
-| N | Validator; 10 testes, incluindo timeout visual e limpeza de checkout apos SIGKILL | `8bdd728` |
-| O | Proxy Rust com administracao, catalogo, trafego, SSE, limites e cobranca; 26 testes de compatibilidade e rollback | `e90f001` |
-| P | Compose troca para o proxy Rust; E2E de um e dois workers com provedor simulado | `0c0b53f` |
-| Q | E2E: `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK`; medicao de `/admin/status` no README | Commit de consolidacao `phase-q` |
+| I | 25 worker tests, including SIGKILL and infinite loop; `start()` limits remaining time from the persisted start | Approved and published in `b21d795` |
+| J | MCP base and reviewer; 12 compatibility tests and review/merge E2E | `7192fcd` |
+| K | PM with persistent state and idempotent actions; 18 tests | `3b32ceb` |
+| L | OpenBot with authenticated API, PNG delivery and startup without MCP; 14 tests | `b18eee9` |
+| M | Rust supervisor and Pi child; 27 tests, including resumption, lease transfer and credentials | `0489241` |
+| N | Validator; 10 tests, including visual timeout and checkout cleanup after SIGKILL | `8bdd728` |
+| O | Rust proxy with administration, catalog, traffic, SSE, limits and charging; 26 compatibility and rollback tests | `e90f001` |
+| P | Compose switches to the Rust proxy; one and two worker E2E with simulated provider | `0c0b53f` |
+| Q | E2E: `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK`; `/admin/status` measurement in README | Consolidation commit `phase-q` |
 
-Validacao conjunta: 15 testes do crate `native` e 107 testes de compatibilidade
-em seis suites, com os binarios selecionados por variaveis de ambiente. Parte
-dos testes unitarios e fixtures de ambiente ainda exercitam a referencia JS.
-As imagens de producao dispensam essa referencia; manter os testes ate portar
-as assercoes restantes. O E2E usa Git sintetico, MariaDB e displays privados.
-Nao valida compilacao do produto Exodus, provedores reais nem GitHub remoto.
+Joint validation: 15 tests of the `native` crate and 107 compatibility tests
+in six suites, with binaries selected by environment variables. Part
+of the unit tests and environment fixtures still exercise the JS reference.
+Production images dispense with that reference; keep the tests until porting
+the remaining assertions. The E2E uses synthetic Git, MariaDB and private displays.
+It does not validate product Exodus compilation, real providers or remote GitHub.
 
-Verificacao das seis imagens: binarios instalados, sem os supervisores JS.
-Apenas o worker contem Node (22.24.0) e o filho Pi. O E2E passou novamente
-apos limitar os arquivos JS copiados para a imagem do worker. Os healthchecks
-do proxy e OpenBot passaram no Compose.
+Verification of the six images: installed binaries, without the JS supervisors.
+Only the worker contains Node (22.24.0) and the Pi child. The E2E passed again
+after limiting the JS files copied into the worker image. The proxy and OpenBot
+healthchecks passed in Compose.
 
-Para localizar a consolidacao: `git log -1 --fixed-strings --grep='(phase-q)'`.
-Em caso de rollback, reconstruir a imagem do commit anterior a troca do
-servico e parar a imagem atual antes de reutilizar os volumes.
+To locate the consolidation: `git log -1 --fixed-strings --grep='(phase-q)'`.
+On rollback, rebuild the image from the commit before the service switch and
+stop the current image before reusing the volumes.
 
-## Agentic Heaven Workspace — fases R a AO
+## Agentic Heaven Workspace — phases R to AO
 
-### Requisitos permanentes
+### Permanent requirements
 
-- **Partes críticas sempre em Rust.** O orquestrador, os supervisores e os
-  serviços Rust controlam autenticação, segredos, permissões, sandbox, execução
-  de processos, leases, persistência das decisões, recuperação de efeitos
-  externos, orçamento, instalação de pacotes, validação, aprovações e merges.
-  Também cabe ao Rust validar arquivos, chamadas de ferramentas e operações de
-  voz. O navegador e o processo Pi isolado podem solicitar ações; o Rust
-  autoriza e aplica os limites, inclusive para chamadas indiretas via Code Mode.
-- Pi-Bolt é o harness completo do agente no alvo (ferramentas, Code Mode,
-  MCP, comandos, hooks, contexto, skills, sessões, modelos e raciocínio).
-  Durable mantém a continuidade do mesmo agente. Um único executor por
-  tentativa; sem caminho paralelo definitivo. Manter o fallback validado apenas
-  até provar recuperação, compatibilidade e isolamento do harness alvo.
-  Preservar contexto novo por papel/tarefa/tentativa e reabrir só a mesma
-  tentativa.
-- Operação local por padrão. **Sem virtualização aninhada** em desenvolvimento,
-  CI ou VPS. Execução remota opcional, sem exigir KVM, Docker Desktop ou VMM.
-  A plataforma deve funcionar com o navegador fechado.
-- Registrar evidências, limitações e revisão independente antes de cada
-  commit/publicação. Concluir uma fase só após validar os critérios abaixo.
+- **Critical parts always in Rust.** The orchestrator, the supervisors and the
+  Rust services control authentication, secrets, permissions, sandbox, process
+  execution, leases, decision persistence, recovery of external effects,
+  budget, package installation, validation, approvals and merges.
+  Rust is also responsible for validating files, tool calls and voice
+  operations. The browser and the isolated Pi process may request actions; Rust
+  authorizes and applies the limits, including for indirect calls via Code Mode.
+- Pi-Bolt is the agent's full harness in the target (tools, Code Mode,
+  MCP, commands, hooks, context, skills, sessions, models and reasoning).
+  Durable keeps the continuity of the same agent. A single executor per
+  attempt; no definitive parallel path. Keep the validated fallback only
+  until proving recovery, compatibility and isolation of the target harness.
+  Preserve fresh context per role/task/attempt and reopen only the same
+  attempt.
+- Local operation by default. **No nested virtualization** in development,
+  CI or VPS. Optional remote execution, without requiring KVM, Docker Desktop or VMM.
+  The platform must work with the browser closed.
+- Record evidence, limitations and independent review before each
+  commit/publication. Complete a phase only after validating the criteria below.
 
-### Runtime e ferramentas
+### Runtime and tools
 
-- [ ] **R.1 — Laboratório Pi.** [Ensaios e resultados](../e2e/pi-lab/README.md).
-  Comparar Pi, Bolt RPC e integração Durable, incluindo Chord e referências do
-  P4. Avaliar extensão, processo separado e build AOT personalizado. Medir
-  inicialização, RSS, CPU, streaming, ferramentas, duas sessões e recuperação
-  após SIGKILL com provedor local simulado. Documentar a escolha e o rollback.
-- [ ] **R.2 — Sandboxes.** Comparar o isolamento Linux atual (runc, seccomp,
-  namespaces, cgroups e Bubblewrap da CI) com alternativas em espaço de usuário
-  como gVisor/runsc em modo systrap. Descartar opções que exigem VM aninhada.
-  Verificar limites de rede, arquivos, segredos, processos e memoria; medir
-  impacto em AOT, compilação, MariaDB, Xvfb e execução do worker único.
-  [Inventário inicial e cenários](sandbox-r2.md).
-- [ ] **S — Pi-Bolt.** [Candidato do worker](bolt-worker.md). Supervisor Rust
-  minimo, harness Pi-Bolt completo (ferramentas, Code Mode, MCP, comandos,
-  hooks, contexto, skills, sessões, modelos e raciocínio; paridade detalhada
-  na fase U), fila de tickets, cancelamento e fallback temporario até T.
-  Validar falha de inicialização, perda de lease e encerramento de toda a
-  árvore de processos.
-- [ ] **T — Durable.** Checkpoints, sinais, espera por CI ou resposta humana
-  com prazo, retomada e reconciliação do harness Pi-Bolt completo. Repetir só
-  operações seguras; provar que falhas e reinícios não duplicam PR, cobrança
-  local ou comando destrutivo; depois retirar o fallback anterior.
-- [ ] **U — Paridade Pi.** Testar execução de read, write, edit, bash, grep,
-  find, ls, codemode, tool_search, recursos e ferramentas MCP. Alvo exclusivo
-  Linux (sem Windows/PowerShell). Incluir comandos, hooks, contexto, sessões,
-  modelos, níveis de raciocínio e inventário por versão, plataforma e papel.
+- [ ] **R.1 — Pi lab.** [Trials and results](../e2e/pi-lab/README.md).
+  Compare Pi, Bolt RPC and Durable integration, including Chord and the P4
+  references. Evaluate extension, separate process and custom AOT build. Measure
+  startup, RSS, CPU, streaming, tools, two sessions and recovery
+  after SIGKILL with a simulated local provider. Document the choice and rollback.
+- [ ] **R.2 — Sandboxes.** Compare the current Linux isolation (runc, seccomp,
+  namespaces, cgroups and CI Bubblewrap) with user-space alternatives
+  such as gVisor/runsc in systrap mode. Discard options that require a nested VM.
+  Verify network, file, secret, process and memory limits; measure
+  impact on AOT, compilation, MariaDB, Xvfb and single-worker execution.
+  [Initial inventory and scenarios](sandbox-r2.md).
+- [ ] **S — Pi-Bolt.** [Worker candidate](bolt-worker.md). Minimal Rust
+  supervisor, full Pi-Bolt harness (tools, Code Mode, MCP, commands,
+  hooks, context, skills, sessions, models and reasoning; detailed parity
+  in phase U), ticket queue, cancellation and temporary fallback until T.
+  Validate initialization failure, lease loss and termination of the entire
+  process tree.
+- [ ] **T — Durable.** Checkpoints, signals, waiting for CI or a human response
+  with a deadline, resumption and reconciliation of the full Pi-Bolt harness. Repeat only
+  safe operations; prove that failures and restarts do not duplicate a PR, local
+  charge or destructive command; then remove the previous fallback.
+- [ ] **U — Pi parity.** Test execution of read, write, edit, bash, grep,
+  find, ls, codemode, tool_search, resources and MCP tools. Linux-only
+  target (no Windows/PowerShell). Include commands, hooks, context, sessions,
+  models, reasoning levels and inventory per version, platform and role.
 
-#### Fase U.4 — Generalização e múltiplos projetos
+#### Phase U.4 — Generalization and multiple projects
 
-Depois da paridade U, antes das subtarefas V. Preservar os identificadores
-das fases e as referências das PRs existentes. Entregar em etapas verificáveis:
+After U parity, before V subtasks. Preserve phase identifiers
+and existing PR references. Deliver in verifiable steps:
 
-- [ ] **U.4a — Perfis.** Extrair nomes, prompts, comandos de build, testes,
-  requisitos de banco, servidor, Lua e validação visual para perfis versionados.
-  O núcleo funciona com um repositório Linux vazio de configurações do jogo;
-  o perfil Exodus continua passando nos testes atuais. Comandos e permissões
-  exigem aprovação do operador, sem confiar na configuração de uma PR.
-- [ ] **U.4b — Cadastro.** Implementar criação, edição, seleção e arquivamento
-  por `project_id` no Workspace e MCP. Mostrar o projeto ativo antes de criar
-  tickets, aprovar, revisar ou fazer merge. Migrar bancos e volumes legados
-  com backup, simulação e restauração documentados.
-- [ ] **U.4c — Isolamento.** Validar no Rust cada combinação de projeto,
-  identidade, papel e recurso. Separar tokens, redes, cache de fontes,
-  checkouts, bancos, logs, artefatos, configurações MCP, pacotes e sessões
-  Durable. Restringir cada instalação GitHub ao repo autorizado. Aplicar
-  orçamento e limites por projeto no proxy.
-- [ ] **U.4d — Fila única.** Um worker processa um ticket por vez, com
-  prioridade, desempate FIFO e proteção contra espera indefinida. Encerrar
-  processos e limpar contexto antes da troca de projeto. Ao recuperar um
-  lease, validar projeto e tentativa e reconciliar efeitos externos.
-- [ ] **U.4e — Aceite.** Executar dois projetos independentes, um deles
-  sem Exodus, com IDs de tickets iguais. Testar negação de acesso cruzado
-  em MCP, Git, arquivos, ferramentas, custos e UI. Alternar tickets, matar
-  e retomar o worker, comprovar ausência de PR e cobrança duplicadas,
-  restaurar o backup e registrar evidências de revisão independente.
+- [ ] **U.4a — Profiles.** Extract names, prompts, build commands, tests,
+  database requirements, server, Lua and visual validation into versioned profiles.
+  The core works with an empty Linux repository without game configurations;
+  the Exodus profile still passes the current tests. Commands and permissions
+  require operator approval, without trusting a PR's configuration.
+- [ ] **U.4b — Registration.** Implement creation, editing, selection and archiving
+  by `project_id` in the Workspace and MCP. Show the active project before creating
+  tickets, approving, reviewing or merging. Migrate legacy databases and volumes
+  with documented backup, simulation and restoration.
+- [ ] **U.4c — Isolation.** Validate in Rust every combination of project,
+  identity, role and resource. Separate tokens, networks, source cache,
+  checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
+  sessions. Restrict each GitHub installation to the authorized repo. Apply
+  budget and limits per project in the proxy.
+- [ ] **U.4d — Single queue.** One worker processes one ticket at a time, with
+  priority, FIFO tie-breaking and protection against indefinite waiting. Terminate
+  processes and clean context before switching projects. When recovering a
+  lease, validate project and attempt and reconcile external effects.
+- [ ] **U.4e — Acceptance.** Run two independent projects, one of them
+  without Exodus, with equal ticket IDs. Test denial of cross access
+  in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
+  and resume the worker, prove absence of duplicate PR and charge,
+  restore the backup and record independent review evidence.
 
-#### Continuação do runtime
+#### Runtime continuation
 
-- [ ] **V — Subtarefas.** Grafo ao vivo, filhos supervisionados, cotas herdadas,
-  cancelamento e retomada. Manter o worker único isolado e reviewer independente.
-- [ ] **W — Extensibilidade.** Pacotes, perfis, skills, templates, temas e
-  plugins do catálogo aprovado, com versões fixadas, permissões mínimas e
-  instalação isolada após revisão.
-- [ ] **X — Catálogo Pi e Bolt.** Indexar o catálogo público, pacotes OpenSec,
-  npm e fontes Git autorizadas. Exigir quarentena + ClamAV, origem/assinatura/
-  hash e limites de extração; separar descoberta, compatibilidade (RPC/web,
-  Durable, JIT/AOT), aprovação, ativação por papel/projeto, auditoria e reversão.
-- [ ] **Y — Ferramentas especializadas.** Pesquisa e leitura web, PDFs,
-  navegador e LSP. Validar fontes, limites de saída e proteção de credenciais.
+- [ ] **V — Subtasks.** Live graph, supervised children, inherited quotas,
+  cancellation and resumption. Keep the single worker isolated and an independent reviewer.
+- [ ] **W — Extensibility.** Packages, profiles, skills, templates, themes and
+  plugins from the approved catalog, with pinned versions, minimal permissions and
+  isolated installation after review.
+- [ ] **X — Pi and Bolt catalog.** Index the public catalog, OpenSec packages,
+  npm and authorized Git sources. Require quarantine + ClamAV, origin/signature/
+  hash and extraction limits; separate discovery, compatibility (RPC/web,
+  Durable, JIT/AOT), approval, activation by role/project, audit and rollback.
+- [ ] **Y — Specialized tools.** Web search and reading, PDFs,
+  browser and LSP. Validate sources, output limits and credential protection.
 
-### Site e comunicação
+### Site and communication
 
-- [ ] **Z — Web/PWA própria.** Instalar e aplicar a skill `modern-web-guidance`
-  antes do frontend. Testar HTTPS local, autenticação, reconexão, teclado,
-  acessibilidade WCAG 2.2 AA e layouts para celular, tablet e computador.
-- [ ] **AA.1 — Conversas.** Streaming, anexos, histórico paginado, árvore de
-  sessões, compactação, direcionamento durante execução e fila de mensagens.
-- [ ] **AA.2 — STT.** Botão de microfone, permissão explícita, tocar ou
-  segurar, indicador de gravação, silêncio, cancelamento e edição antes de
-  enviar. Descartar áudio por padrão. Manter texto disponível sem permissão.
-- [ ] **AA.3 — TTS do PM/Brainstormer.** Ouvir resposta ou resumo, escolher
-  voz e velocidade, pausar e interromper. Omitir código e logs longos da fala.
-- [ ] **AA.4 — Conversa fluida.** Alternância de turnos, interrupção da fala
-  pelo usuário, controle de eco e retorno ao texto em falha ou desconexão.
-  Exigir confirmação visual autenticada para decisões críticas.
-- [ ] **AB — Acompanhamento.** Eventos, ferramentas, subtarefas, diffs e
-  terminal controlado. Reconectar sem perder progresso nem revelar segredos.
-- [ ] **AC — Gestão.** Tickets, planos, decisões, revisão e fila de merges
-  vinculada ao SHA e diff aprovados.
-- [ ] **AD — Importação pelo site.** Quarentena, ClamAV, limites de extração,
-  anexos por conversa/ticket e bloqueio se a verificação falhar.
-- [ ] **AE — Marketplace visual.** Pesquisa, filtros, perfis, instalação,
-  atualizações, diagnóstico de compatibilidade e rollback.
+- [ ] **Z — Own Web/PWA.** Install and apply the `modern-web-guidance` skill
+  before the frontend. Test local HTTPS, authentication, reconnection, keyboard,
+  WCAG 2.2 AA accessibility and layouts for phone, tablet and computer.
+- [ ] **AA.1 — Conversations.** Streaming, attachments, paginated history, session
+  tree, compaction, steering during execution and message queue.
+- [ ] **AA.2 — STT.** Microphone button, explicit permission, tap or
+  hold, recording indicator, silence, cancellation and editing before
+  sending. Discard audio by default. Keep text available without permission.
+- [ ] **AA.3 — PM/Brainstormer TTS.** Hear the response or summary, choose
+  voice and speed, pause and stop. Omit code and long logs from speech.
+- [ ] **AA.4 — Fluid conversation.** Turn taking, speech interruption
+  by the user, echo control and fallback to text on failure or disconnect.
+  Require authenticated visual confirmation for critical decisions.
+- [ ] **AB — Tracking.** Events, tools, subtasks, diffs and
+  controlled terminal. Reconnect without losing progress or revealing secrets.
+- [ ] **AC — Management.** Tickets, plans, decisions, review and merge queue
+  linked to the approved SHA and diff.
+- [ ] **AD — Import via the site.** Quarantine, ClamAV, extraction limits,
+  attachments per conversation/ticket and blocking if verification fails.
+- [ ] **AE — Visual marketplace.** Search, filters, profiles, installation,
+  updates, compatibility diagnosis and rollback.
 
-#### Seleção de voz nas fases AA.2–AA.4
+#### Voice selection in phases AA.2–AA.4
 
-Reavaliar as tecnologias disponíveis no início dessas fases. Priorizar
-execução local gratuita em CPU com licença MIT. Registrar separadamente
-licença, versão e origem do motor, pesos, vozes e dependências; exigir aprovação
-para exceções. Nenhuma API paga obrigatória nem envio externo por padrão.
-Comparar com os mesmos áudios PT-BR autorizados (fala natural, ruído, pausas,
-nomes de arquivos, OTClient, TFS, Lua e Rust). Medir erros de palavras e termos
-técnicos, naturalidade avaliada pelo usuário, cortes indevidos, memória,
-CPU, tamanho, tempo até primeira transcrição e primeiro áudio, latência de
-troca de turno e interrupção (mediana e p95). Medir também com o worker
-ativo. Documentar a escolha por hardware e o modo de descarregar modelos.
+Re-evaluate the available technologies at the start of these phases. Prioritize
+free local execution on CPU with an MIT license. Record license, version and origin
+of the engine, weights, voices and dependencies separately; require approval
+for exceptions. No mandatory paid API and no external sending by default.
+Compare with the same authorized PT-BR audios (natural speech, noise, pauses,
+file names, OTClient, TFS, Lua and Rust). Measure errors in words and technical
+terms, naturalness evaluated by the user, improper cuts, memory,
+CPU, size, time to first transcription and first audio, turn-switching latency
+and interruption (median and p95). Also measure with the worker active.
+Document the choice per hardware and how to unload models.
 
-### Administração e entrega
+### Administration and delivery
 
-- [ ] **AF — Provedores.** URL e chave no painel; validar destino, autenticação,
-  listar modelos, testar e ativar sem expor chaves aos agentes. Exibir a cadeia
-  de alternativas por perfil de IA e alertar se faltar uma segunda opção
-  compatível e autorizada pelo orçamento. Testar indisponibilidade antes da
-  seleção e falha durante a chamada separadamente. O Validator determinístico
-  independe dos modelos.
-- [ ] **AG — Preços.** Identificar modelo-base e capacidades, registrar fonte
-  oficial, data e confiança. Separar referência, tarifa contratada, custo
-  estimado e preço desconhecido.
-- [ ] **AG.1 — Fallback global em Rust.** Depois dos destinos do perfil e
-  dos perfis alternativos, procurar em todo o catálogo autorizado para o
-  papel. Aplicar permissões, privacidade, protocolo, ferramentas, modalidade,
-  contexto restante e teto de custo antes de ordenar por qualidade medida,
-  saúde, latência, preço e capacidade disponível. Desempate determinístico.
-  Cobrir PM/Brainstormer, workers, reviewer e chamadas opcionais de IA do
-  validator; manter os testes determinísticos independentes de inferência.
-  Limitar tentativas e duração, deduplicar destinos entre perfis e registrar
-  a causa e o custo por tentativa sem conteúdo privado. Respeitar overrides
-  restritivos e orçamento inclusive no último nível.
-- [ ] **AG.2 — Saúde e retomada em Rust.** Circuit breaker por destino e
-  provedor, com espera limitada, `Retry-After` e sondagem controlada antes
-  da readmissão. Distinguir falha transitória de configuração inválida e
-  erro do pedido. Sem opção elegível, persistir a espera, liberar recursos,
-  notificar o operador e revalidar lease e orçamento ao retomar. Testar
-  indisponibilidade total e recuperação, concorrência e reinício. Não repetir
-  automaticamente efeitos ambíguos nem concatenar streams de modelos distintos;
-  exigir reconciliação após saída parcial ou possível cobrança.
-- [ ] **AH — Avaliações.** Comparar qualidade, custo e tempo nas mesmas tarefas
-  do Exodus; alterações de roteamento dependem de decisão do operador.
-- [ ] **AI — Visual.** Comparar screenshots, resultados e artefatos do Validator.
-- [ ] **AJ — Observabilidade.** Correlacionar ticket, tentativa, modelo,
-  ferramentas e consumo sem contabilizar duas vezes.
-- [ ] **AK — Versões.** Monitorar Pi-Bolt, versão-base Pi, Durable e extensões.
-- [ ] **AL — Atualizações.** Verificar assinatura, testar imagem candidata e
-  rollback, preservar tarefas ativas e solicitar aprovação antes da troca.
-- [ ] **AM — Desempenho.** Comparar CPU, RSS, armazenamento, tokens e concorrência.
-- [ ] **AN — E2E real.** Exodus, GitHub, provedores autorizados, dispositivos
-  móveis e voz, incluindo desconexão e recuperação.
-- [ ] **AO — VPS opcional.** Validar migração, HTTPS, backups, restauração e
-  acesso remoto mantendo a implantação local independente.
+- [ ] **AF — Providers.** URL and key in the panel; validate destination, authentication,
+  list models, test and activate without exposing keys to agents. Display the
+  fallback chain per AI profile and alert if a second option compatible
+  and authorized by the budget is missing. Test unavailability before
+  selection and failure during the call separately. The deterministic Validator
+  is independent of models.
+- [ ] **AG — Pricing.** Identify base model and capabilities, record official
+  source, date and confidence. Separate reference, contracted rate, estimated cost
+  and unknown price.
+- [ ] **AG.1 — Global fallback in Rust.** After the profile targets and
+  alternative profiles, search the entire catalog authorized for the
+  role. Apply permissions, privacy, protocol, tools, modality,
+  remaining context and cost ceiling before ordering by measured quality,
+  health, latency, price and available capacity. Deterministic tie-breaking.
+  Cover PM/Brainstormer, workers, reviewer and optional validator AI calls;
+  keep deterministic tests independent of inference.
+  Limit attempts and duration, deduplicate targets across profiles and record
+  the cause and cost per attempt without private content. Respect restrictive
+  overrides and budget even at the last level.
+- [ ] **AG.2 — Health and resumption in Rust.** Circuit breaker per target and
+  provider, with bounded wait, `Retry-After` and controlled probing before
+  readmission. Distinguish transient failure from invalid configuration and
+  request error. With no eligible option, persist the wait, release resources,
+  notify the operator and revalidate lease and budget on resumption. Test
+  total unavailability and recovery, concurrency and restart. Do not repeat
+  ambiguous effects automatically nor concatenate streams from different models;
+  require reconciliation after partial output or possible charge.
+- [ ] **AH — Evaluations.** Compare quality, cost and time on the same Exodus
+  tasks; routing changes depend on operator decision.
+- [ ] **AI — Visual.** Compare screenshots, results and Validator artifacts.
+- [ ] **AJ — Observability.** Correlate ticket, attempt, model,
+  tools and consumption without double counting.
+- [ ] **AK — Versions.** Monitor Pi-Bolt, Pi base version, Durable and extensions.
+- [ ] **AL — Updates.** Verify signature, test candidate image and
+  rollback, preserve active tasks and request approval before the switch.
+- [ ] **AM — Performance.** Compare CPU, RSS, storage, tokens and concurrency.
+- [ ] **AN — Real E2E.** Exodus, GitHub, authorized providers, mobile
+  devices and voice, including disconnect and recovery.
+- [ ] **AO — Optional VPS.** Validate migration, HTTPS, backups, restoration and
+  remote access while keeping local deployment independent.
 
-### Registro de execução R–AO
+### Execution record R–AO
 
-| Etapa | Evidência local de 2026-12-20 | Estado |
+| Stage | Local evidence from 2026-12-20 | Status |
 |---|---|---|
-| R.1 | 8 testes de laboratório, incluindo duas sessões por runtime, Code Mode, sinais, SIGKILL e recibo Rust. Candidato: extensão no Bolt oficial. | Aguardando revisão independente |
-| R.2 | Inventário Docker/Compose e ensaio Bubblewrap sem KVM. | Em avaliação |
-| Roteamento (base da fase C) | Teste Rust de indisponibilidade por papel; 7 testes da fase C e 26 do proxy passaram. A seleção global AG.1 e o circuito AG.2 seguem pendentes. | Aguardando revisão independente |
+| R.1 | 8 lab tests, including two sessions per runtime, Code Mode, signals, SIGKILL and Rust receipt. Candidate: extension in official Bolt. | Awaiting independent review |
+| R.2 | Docker/Compose inventory and Bubblewrap trial without KVM. | Under evaluation |
+| Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |

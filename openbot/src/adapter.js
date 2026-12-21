@@ -3,7 +3,7 @@ import { OwnerMcpClient } from "./mcp.js";
 
 function requireString(value, field, { min = 1, max = 20000 } = {}) {
   if (typeof value !== "string" || value.trim().length < min || value.length > max) {
-    throw new OpenBotError(`${field} invalido`, { code: "validation_error", status: 400 });
+    throw new OpenBotError(`${field} invalid`, { code: "validation_error", status: 400 });
   }
   return value.trim();
 }
@@ -11,15 +11,15 @@ function requireString(value, field, { min = 1, max = 20000 } = {}) {
 function optionalString(value, field, { max = 200 } = {}) {
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value !== "string" || value.length > max) {
-    throw new OpenBotError(`${field} invalido`, { code: "validation_error", status: 400 });
+    throw new OpenBotError(`${field} invalid`, { code: "validation_error", status: 400 });
   }
   return value;
 }
 
 /**
- * Adaptador entre a UI mobile (OpenBot) e o control plane MCP. O OpenBot e
- * apenas cliente: nao guarda estado de dominio, nao processa PRs e nao e
- * necessario para tickets/git/control plane continuarem funcionando.
+ * Adapter between the mobile UI (OpenBot) and the MCP control plane. OpenBot
+ * is only a client: it does not keep domain state, does not process PRs, and
+ * is not required for tickets/git/control plane to keep working.
  */
 export function validateDecideArgs(args = {}) {
   const approvalIds = args.approval_ids;
@@ -29,11 +29,11 @@ export function validateDecideArgs(args = {}) {
     approvalIds.length > 100 ||
     !approvalIds.every((id) => typeof id === "string" && id.trim() !== "" && id.length <= 64)
   ) {
-    throw new OpenBotError("approval_ids invalido", { code: "validation_error", status: 400 });
+    throw new OpenBotError("invalid approval_ids", { code: "validation_error", status: 400 });
   }
   const decision = args.decision;
   if (decision !== "approve" && decision !== "reject") {
-    throw new OpenBotError('decision deve ser "approve" ou "reject"', {
+    throw new OpenBotError('decision must be "approve" or "reject"', {
       code: "validation_error",
       status: 400,
     });
@@ -41,7 +41,7 @@ export function validateDecideArgs(args = {}) {
   let note = "";
   if (args.note !== undefined && args.note !== null) {
     if (typeof args.note !== "string" || args.note.length > 4000) {
-      throw new OpenBotError("note invalido", { code: "validation_error", status: 400 });
+      throw new OpenBotError("invalid note", { code: "validation_error", status: 400 });
     }
     note = args.note.trim();
   }
@@ -111,7 +111,7 @@ export function createOpenBotAdapter({ mcpClient, projectId, agentId = "owner" }
     async getChat(sinceId = 0) {
       const since = Number(sinceId);
       if (!Number.isInteger(since) || since < 0) {
-        throw new OpenBotError("since_id invalido", { code: "validation_error", status: 400 });
+        throw new OpenBotError("invalid since_id", { code: "validation_error", status: 400 });
       }
       const result = await call("read_chat", { since_id: since });
       return Array.isArray(result) ? result : [];
@@ -142,7 +142,7 @@ export function createOpenBotAdapter({ mcpClient, projectId, agentId = "owner" }
     async promoteTicket(ticketId, reason = "") {
       const id = requireString(ticketId, "ticket_id", { max: 64 });
       if (typeof reason !== "string" || reason.length > 4000) {
-        throw new OpenBotError("reason invalido", { code: "validation_error", status: 400 });
+        throw new OpenBotError("invalid reason", { code: "validation_error", status: 400 });
       }
       return call("update_ticket_status", {
         ticket_id: id,

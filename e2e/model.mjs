@@ -1,6 +1,6 @@
 import http from "node:http";
 
-// Executado pelo CodingTools dentro de cada worker, inclusive na rodada dupla.
+// Executed by CodingTools inside each worker, including during the dual round.
 const command = `set -eu
 test "$(id -u)" = 10001
 test -z "\${ORCHESTRATOR_TOKEN:-}"
@@ -51,7 +51,7 @@ http.createServer(async (req, res) => {
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   }
   send({ role: "assistant" });
-  if (result) send({ content: "Verificado." });
+  if (result) send({ content: "Verified." });
   else send({ tool_calls: [{ index: 0, id: "call_1", type: "function",
     function: { name: "bash", arguments: JSON.stringify({ command }) } }] });
   send({}, result ? "stop" : "tool_calls");

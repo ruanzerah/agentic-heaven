@@ -179,7 +179,7 @@ impl Drop for Charge {
         u["updated_at"] = json!(chrono::Utc::now());
         if save(&self.app.dir.join("usage.json"), u).is_err() {
             s.failed = true;
-            log("falha ao persistir uso")
+            log("failed to persist usage")
         }
     }
 }
@@ -203,7 +203,7 @@ impl Stream {
                 self.eof = true;
                 self.buffer.extend_from_slice(b"\n\n")
             }
-            ensure!(self.buffer.len() <= 16 << 20, "evento grande");
+            ensure!(self.buffer.len() <= 16 << 20, "event too large");
             let mut out = String::new();
             let mut start = 0;
             for (i, b) in self.buffer.iter().enumerate() {
@@ -241,7 +241,7 @@ impl Stream {
             if self.eof {
                 ensure!(
                     self.translation.as_ref().unwrap().done,
-                    "stream interrompido"
+                    "stream interrupted"
                 );
                 if !self.translation.as_ref().unwrap().failed {
                     self.charge.complete();

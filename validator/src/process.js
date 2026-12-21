@@ -11,11 +11,11 @@ export function findSetpriv() {
 
 export function childProcessSpec(argv, config) {
   if (!Array.isArray(argv) || argv.length === 0) {
-    throw new Error("argv vazio");
+    throw new Error("empty argv");
   }
   for (const part of argv) {
     if (typeof part !== "string" || part.includes("\u0000")) {
-      throw new Error("argv invalido");
+      throw new Error("invalid argv");
     }
   }
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -54,9 +54,9 @@ function normalizeEnv(env, fallbackPath = BASE_PATH) {
 }
 
 /**
- * Roda um comando como uid/gid de fase (10001) quando o supervisor e root,
- * com ambiente explicito (nunca herda process.env do supervisor, que guarda o
- * token MCP). Mata o grupo de processos inteiro em timeout.
+ * Runs a command as the phase uid/gid (10001) when the supervisor is root,
+ * with an explicit environment (never inherits the supervisor's process.env, which holds
+ * the MCP token). Kills the entire process group on timeout.
  */
 export function runChild({
   argv,
@@ -110,7 +110,7 @@ export function runChild({
     let settled = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      logger?.warn?.("comando filho excedeu timeout; encerrando grupo", {
+      logger?.warn?.("child command exceeded timeout; terminating group", {
         argv: argv.slice(0, 4),
         timeoutMs,
       });
@@ -120,7 +120,7 @@ export function runChild({
         try {
           child.kill("SIGTERM");
         } catch {
-          // processo ja saiu
+          // process already exited
         }
       }
       killTimer = setTimeout(() => {
@@ -130,7 +130,7 @@ export function runChild({
           try {
             child.kill("SIGKILL");
           } catch {
-            // processo ja saiu
+            // process already exited
           }
         }
       }, 2000);
@@ -153,20 +153,20 @@ export function runChild({
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      reject(new Error(`falha ao executar ${argv[0]}: ${error?.message ?? error}`, { cause: error }));
+      reject(new Error(`failed to execute ${argv[0]}: ${error?.message ?? error}`, { cause: error }));
     });
     child.on("close", (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      // O comando principal pode ter saido deixando descendentes no grupo
-      // (ex.: `sleep 999 >/dev/null 2>&1 & exit 0`). O grupo e sempre limpo
-      // ao final da fase para nao vazar processos entre validacoes.
+      // The main command may have exited leaving descendants in the group
+      // (e.g. `sleep 999 >/dev/null 2>&1 & exit 0`). The group is always cleaned
+      // at the end of the phase to avoid leaking processes between validations.
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {
-        // grupo ja vazio
+        // group already empty
       }
       resolve({
         code: typeof code === "number" ? code : null,
@@ -181,7 +181,7 @@ export function runChild({
   });
 }
 
-/** Cria diretorio (e pais) como uid de fase. */
+/** Creates a directory (and parents) as the phase uid. */
 export async function childMkdir(config, dir, logger) {
   const result = await runChild({
     argv: ["/bin/mkdir", "-p", "--", dir],
@@ -192,18 +192,18 @@ export async function childMkdir(config, dir, logger) {
     logger,
   });
   if (result.code !== 0) {
-    throw new Error(`mkdir falhou (${dir}): ${result.stderr.trim() || result.code}`);
+    throw new Error(`mkdir failed (${dir}): ${result.stderr.trim() || result.code}`);
   }
   return result;
 }
 
-/** Remove recursivamente como uid de fase (evita root sem DAC_OVERRIDE em dirs alheios). */
+/** Recursively removes as the phase uid (avoids root without DAC_OVERRIDE on foreign dirs). */
 export async function childRemove(config, target, { root, logger }) {
-  if (!root) throw new Error("childRemove exige root");
+  if (!root) throw new Error("childRemove requires root");
   const base = path.resolve(root);
   const abs = path.resolve(target);
   if (abs === base || !abs.startsWith(`${base}${path.sep}`)) {
-    throw new Error(`childRemove recusou alvo fora de ${base}: ${target}`);
+    throw new Error(`childRemove rejected target outside ${base}: ${target}`);
   }
   const result = await runChild({
     argv: ["/bin/rm", "-rf", "--", abs],
@@ -214,11 +214,11 @@ export async function childRemove(config, target, { root, logger }) {
     logger,
   });
   if (result.code !== 0) {
-    throw new Error(`rm falhou (${abs}): ${result.stderr.trim() || result.code}`);
+    throw new Error(`rm failed (${abs}): ${result.stderr.trim() || result.code}`);
   }
 }
 
-/** Grava arquivo como uid de fase com umask 022 (legivel pelo supervisor root). */
+/** Writes a file as the phase uid with umask 022 (readable by the root supervisor). */
 export async function childWriteFile(config, filePath, content, logger) {
   const result = await runChild({
     argv: [
@@ -236,6 +236,6 @@ export async function childWriteFile(config, filePath, content, logger) {
     logger,
   });
   if (result.code !== 0) {
-    throw new Error(`escrita falhou (${filePath}): ${result.stderr.trim() || result.code}`);
+    throw new Error(`write failed (${filePath}): ${result.stderr.trim() || result.code}`);
   }
 }

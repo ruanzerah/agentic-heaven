@@ -8,9 +8,9 @@ import { WorkerRunner } from "./runner.js";
 import { WorkerError, isAuthError } from "./errors.js";
 
 function prepareDataLayout(config) {
-  // O state.json do supervisor fica em /data (root 0600) e nao pode ser
-  // tocado pelo processo do agente (uid/gid 10001). O agente usa somente
-  // /data/agent (0700), pre-criado na imagem e pertencente ao uid/gid dele.
+  // The supervisor's state.json lives in /data (root 0600) and cannot be
+  // touched by the agent process (uid/gid 10001). The agent only uses
+  // /data/agent (0700), pre-created in the image and owned by its uid/gid.
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o750 });
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
   if (!isRoot) return;
@@ -20,23 +20,23 @@ function prepareDataLayout(config) {
   const stat = fs.statSync(agentDir);
   if (stat.uid !== config.childUid || stat.gid !== config.childGid) {
     throw new Error(
-      `diretorio do agente ${agentDir} pertence a ${stat.uid}:${stat.gid}; ` +
-        `esperado ${config.childUid}:${config.childGid}`,
+      `agent directory ${agentDir} is owned by ${stat.uid}:${stat.gid}; ` +
+        `expected ${config.childUid}:${config.childGid}`,
     );
   }
-  // O supervisor root nao tem CAP_FOWNER/CHOWN: /data/agent e pre-criado na
-  // imagem pertencente ao uid/gid do agente; apenas validamos que nao esta
-  // mais aberto que 0700.
+  // The root supervisor does not have CAP_FOWNER/CHOWN: /data/agent is pre-created in
+  // the image and owned by the agent uid/gid; we only validate that it is not
+  // more open than 0700.
   if ((stat.mode & 0o077) !== 0) {
     throw new Error(
-      `diretorio do agente ${agentDir} com permissoes amplas (${(stat.mode & 0o777).toString(8)}); esperado 700`,
+      `agent directory ${agentDir} has overly broad permissions (${(stat.mode & 0o777).toString(8)}); expected 700`,
     );
   }
 }
 
 async function main() {
-  // Arquivos do checkout ficam legiveis pelo grupo infra (orchestrator); dados
-  // privados (state.json, home) usam modos explicitos mais restritos.
+  // Checkout files are readable by the infra group (orchestrator); private
+  // data (state.json, home) uses stricter explicit modes.
   process.umask(0o007);
   let config;
   try {
@@ -46,7 +46,7 @@ async function main() {
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "configuracao invalida",
+        msg: "invalid configuration",
         error: error?.message ?? String(error),
       })}\n`,
     );
@@ -59,7 +59,7 @@ async function main() {
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "layout de dados invalido",
+        msg: "invalid data layout",
         error: error?.message ?? String(error),
       })}\n`,
     );
@@ -85,7 +85,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     runner.signalShutdown();
-    logger.info("sinal de encerramento recebido; finalizando com estado preservado", {
+    logger.info("shutdown signal received; finishing with state preserved", {
       signal,
     });
   };
@@ -97,13 +97,13 @@ async function main() {
     return code;
   } catch (error) {
     if (isAuthError(error)) {
-      logger.error("autenticacao rejeitada no orquestrador", {
+      logger.error("authentication rejected by the orchestrator", {
         error: error.message,
       });
     } else if (error instanceof WorkerError) {
-      logger.error("worker falhou", { error: error.message, fatal: error.fatal });
+      logger.error("worker failed", { error: error.message, fatal: error.fatal });
     } else {
-      logger.error("worker falhou", {
+      logger.error("worker failed", {
         error: error?.stack ?? error?.message ?? String(error),
       });
     }
@@ -120,7 +120,7 @@ main()
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "erro nao tratado no worker",
+        msg: "unhandled error in worker",
         error: error?.stack ?? error?.message ?? String(error),
       })}\n`,
     );

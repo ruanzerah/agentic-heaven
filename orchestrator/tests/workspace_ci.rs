@@ -66,7 +66,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {args:?} falhou: {}",
+        "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -101,7 +101,7 @@ fn worker_bundle_import_is_safe_and_rejects_untrusted_inputs() {
     use std::os::unix::fs::symlink;
 
     let fx = fixture();
-    // Cria uma branch com um commit novo no repo fonte e exporta um bundle.
+    // Creates a branch with a new commit in the source repo and exports a bundle.
     git(&fx.repo, &["checkout", "-b", "feat/T-0001"]);
     fs::write(fx.repo.join("app.txt"), "v2\n").unwrap();
     git(&fx.repo, &["commit", "-am", "change app"]);
@@ -126,7 +126,7 @@ fn worker_bundle_import_is_safe_and_rejects_untrusted_inputs() {
     let wt = state.join("worktrees").join("project-a");
     assert!(wt.is_dir());
     let mode = fs::metadata(&incoming).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(mode & 0o2770, 0o2770, "modo inesperado: {mode:o}");
+    assert_eq!(mode & 0o2770, 0o2770, "unexpected mode: {mode:o}");
 
     let bundle = wm.incoming_bundle_path("project-a", "feat/T-0001").unwrap();
     fs::write(&bundle, fs::read(&bundle_src).unwrap()).unwrap();
@@ -135,34 +135,34 @@ fn worker_bundle_import_is_safe_and_rejects_untrusted_inputs() {
         git(&cache, &["rev-parse", "refs/heads/feat/T-0001"]),
         branch_sha
     );
-    assert!(bundle.exists(), "bundle nao deve ser removido com corrida");
+    assert!(bundle.exists(), "bundle must not be removed due to a race");
 
-    // Symlink nunca e seguido.
+    // Symlinks are never followed.
     fs::remove_file(&bundle).unwrap();
     symlink(&bundle_src, &bundle).unwrap();
     let err = wm
         .import_worker_bundle("project-a", "feat/T-0001")
         .unwrap_err();
-    assert!(err.0.contains("symlink"), "erro inesperado: {}", err.0);
+    assert!(err.0.contains("symlink"), "unexpected error: {}", err.0);
     assert!(!err.0.is_empty());
 
-    // Diretorio no lugar do arquivo e rejeitado.
+    // A directory in place of the file is rejected.
     fs::remove_file(&bundle).unwrap();
     fs::create_dir(&bundle).unwrap();
     let err = wm
         .import_worker_bundle("project-a", "feat/T-0001")
         .unwrap_err();
-    assert!(err.0.contains("regular"), "erro inesperado: {}", err.0);
+    assert!(err.0.contains("regular"), "unexpected error: {}", err.0);
     fs::remove_dir(&bundle).unwrap();
 
-    // Bundle vazio e rejeitado sem deixar temporario.
+    // An empty bundle is rejected without leaving a temporary file.
     fs::write(&bundle, b"").unwrap();
     let err = wm
         .import_worker_bundle("project-a", "feat/T-0001")
         .unwrap_err();
-    assert!(err.0.contains("vazio"), "erro inesperado: {}", err.0);
+    assert!(err.0.contains("empty"), "unexpected error: {}", err.0);
 
-    // Bundle acima do limite e rejeitado antes da leitura.
+    // A bundle over the limit is rejected before reading.
     {
         let f = fs::File::create(&bundle).unwrap();
         f.set_len(512 * 1024 * 1024 + 1).unwrap();
@@ -170,9 +170,9 @@ fn worker_bundle_import_is_safe_and_rejects_untrusted_inputs() {
     let err = wm
         .import_worker_bundle("project-a", "feat/T-0001")
         .unwrap_err();
-    assert!(err.0.contains("limite"), "erro inesperado: {}", err.0);
+    assert!(err.0.contains("limit"), "unexpected error: {}", err.0);
 
-    // Branch invalida/escapando do diretorio e recusada na montagem do caminho.
+    // An invalid branch / one escaping the directory is refused when building the path.
     assert!(wm.incoming_bundle_path("project-a", "../escape").is_err());
     assert!(wm.incoming_bundle_path("project-a", "main").is_err());
 }
@@ -180,7 +180,7 @@ fn worker_bundle_import_is_safe_and_rejects_untrusted_inputs() {
 #[test]
 fn ci_checkout_exports_branch_from_trusted_cache() {
     let fx = fixture();
-    // Branch da PR com conteudo diferente de main.
+    // PR branch with content different from main.
     git(&fx.repo, &["checkout", "-b", "feat/T-0002"]);
     fs::write(fx.repo.join("app.txt"), "branch-v2\n").unwrap();
     git(&fx.repo, &["commit", "-am", "branch change"]);
@@ -215,15 +215,15 @@ fn ci_checkout_exports_branch_from_trusted_cache() {
     assert_eq!(
         git(Path::new(&cache), &["rev-parse", "--abbrev-ref", "HEAD"]),
         "main",
-        "o cache confiavel nao pode mudar de branch para a CI"
+        "the trusted cache must not switch branches for CI"
     );
 
-    // Head divergente e recusado e o diretorio temporario e removido.
+    // A divergent head is refused and the temporary directory is removed.
     let bogus = "0".repeat(40);
     let err = wm
         .export_branch_checkout("project-a", "feat/T-0002", &bogus)
         .unwrap_err();
-    assert!(err.0.contains("head observado"), "erro: {}", err.0);
+    assert!(err.0.contains("observed head"), "error: {}", err.0);
     let leftovers: Vec<_> = fs::read_dir(state.join("ci-checkouts").join("project-a"))
         .unwrap()
         .flatten()
@@ -241,7 +241,7 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
     let path = cache_repo(&wm, &fx, "project-a");
 
-    std::env::set_var("BANSOS_KEY", "deve-sumir");
+    std::env::set_var("BANSOS_KEY", "should-disappear");
     let ok = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": "test -f app.txt && echo ci-ok"}),
@@ -251,7 +251,7 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     .unwrap();
     assert_eq!(ok["status"], "pass");
     assert!(ok["logs"].as_str().unwrap().contains("ci-ok"));
-    assert!(!ok["logs"].as_str().unwrap().contains("deve-sumir"));
+    assert!(!ok["logs"].as_str().unwrap().contains("should-disappear"));
     let env_check = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": "test -z \"$BANSOS_KEY\" && echo env-clean"}),
@@ -261,10 +261,10 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     .unwrap();
     assert_eq!(env_check["status"], "pass");
     assert!(env_check["logs"].as_str().unwrap().contains("env-clean"));
-    // Extra env so passa CI_/PROJECT_ID.
+    // Extra env only passes through CI_/PROJECT_ID.
     let mut extra = HashMap::new();
     extra.insert("CI_FOO".to_string(), "bar".to_string());
-    extra.insert("SECRET".to_string(), "nao".to_string());
+    extra.insert("SECRET".to_string(), "no".to_string());
     let extra_check = run_ci_unconfined_for_tests(
         &path,
         &json!({"cmd": "test \"$CI_FOO\" = bar && test -z \"$SECRET\" && echo extra-ok"}),
@@ -279,26 +279,26 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     assert_eq!(fail["status"], "fail");
     assert_eq!(fail["exit_code"], 7);
     assert!(fail["logs"].as_str().unwrap().contains("boom"));
-    // Lista de argumentos tambem e aceita.
+    // An argument list is also accepted.
     let list = run_ci_unconfined_for_tests(
         &path,
-        &json!({"cmd": ["/bin/sh", "-c", "echo lista-ok"]}),
+        &json!({"cmd": ["/bin/sh", "-c", "echo list-ok"]}),
         None,
         None,
     )
     .unwrap();
     assert_eq!(list["status"], "pass");
-    assert!(list["logs"].as_str().unwrap().contains("lista-ok"));
-    // Sem comando: passa sem executar nada.
+    assert!(list["logs"].as_str().unwrap().contains("list-ok"));
+    // No command: passes without executing anything.
     let empty = run_ci_unconfined_for_tests(&path, &json!({}), None, None).unwrap();
     assert_eq!(empty["status"], "pass");
-    // Timeout mata o processo e retorna 124.
+    // Timeout kills the process and returns 124.
     let timeout_started = std::time::Instant::now();
     let timeout =
         run_ci_unconfined_for_tests(&path, &json!({"cmd": "sleep 5"}), Some(1), None).unwrap();
     assert!(
         timeout_started.elapsed() < std::time::Duration::from_secs(3),
-        "timeout demorou demais"
+        "timeout took too long"
     );
     assert_eq!(timeout["status"], "fail");
     assert_eq!(timeout["timed_out"], true);
@@ -307,7 +307,7 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
         .as_str()
         .unwrap()
         .contains("TIMEOUT after 1s"));
-    // Descendente em segundo plano que segura os pipes nao trava a CI.
+    // A background descendant holding the pipes does not hang CI.
     let bg_started = std::time::Instant::now();
     let bg = run_ci_unconfined_for_tests(
         &path,
@@ -319,13 +319,13 @@ fn ci_runs_in_clean_copy_with_sanitized_env() {
     assert!(bg_started.elapsed() < std::time::Duration::from_secs(3));
     assert_eq!(bg["status"], "pass");
     assert!(bg["logs"].as_str().unwrap().contains("bg-ok"));
-    // A copia de CI nao altera o checkout original.
+    // The CI copy does not modify the original checkout.
     assert!(!Path::new(&path)
         .parent()
         .unwrap()
         .join("ci-artifact")
         .exists());
-    let _ = fs::remove_file(fx.base.join("nao-existe"));
+    let _ = fs::remove_file(fx.base.join("does-not-exist"));
     std::env::remove_var("BANSOS_KEY");
 }
 
@@ -342,7 +342,7 @@ fn repo_sync_pull_and_push_keep_origin_fast_forward() {
     assert!(cache.join(".git").is_dir());
     assert_eq!(fs::read_to_string(cache.join("app.txt")).unwrap(), "v1\n");
 
-    // Simula o merge gate integrando um commit no cache.
+    // Simulates the merge gate integrating a commit into the cache.
     fs::write(cache.join("app.txt"), "v2\n").unwrap();
     git(
         &cache,
@@ -362,7 +362,7 @@ fn repo_sync_pull_and_push_keep_origin_fast_forward() {
     assert_eq!(git(&fx.repo, &["rev-parse", "HEAD"]), merge_sha);
     assert_eq!(fs::read_to_string(fx.repo.join("app.txt")).unwrap(), "v2\n");
 
-    // Commit externo na origem avanca e o proximo pull atualiza o cache.
+    // An external commit advances the origin and the next pull updates the cache.
     fs::write(fx.repo.join("app.txt"), "v3\n").unwrap();
     git(&fx.repo, &["commit", "-am", "origin v3"]);
     let origin_head = git(&fx.repo, &["rev-parse", "HEAD"]);
@@ -393,7 +393,7 @@ fn bwrap_available() -> bool {
 fn require_bwrap() {
     assert!(
         bwrap_available(),
-        "bubblewrap indisponivel: a CI de producao exige o sandbox (instale bubblewrap e permita user namespaces)"
+        "bubblewrap unavailable: production CI requires the sandbox (install bubblewrap and allow user namespaces)"
     );
 }
 
@@ -430,7 +430,7 @@ fn wait_marker_gone(marker: &str) {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("processo marcado {marker} sobreviveu ao encerramento do sandbox");
+    panic!("marked process {marker} survived sandbox shutdown");
 }
 
 fn python_available() -> bool {
@@ -448,16 +448,16 @@ fn ci_sandbox_hides_control_plane_and_limits_writes() {
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
     let path = cache_repo(&wm, &fx, "project-a");
     let secret = fx.base.join("control-plane-secret.txt");
-    fs::write(&secret, "segredo").unwrap();
-    std::env::set_var("BANSOS_KEY", "deve-sumir");
+    fs::write(&secret, "secret").unwrap();
+    std::env::set_var("BANSOS_KEY", "should-disappear");
     let script = format!(
         "test -f app.txt && test -f /workspace/app.txt \
          && test ! -e {} && test ! -e /data && test ! -e /home && test ! -e /root \
          && test ! -e /run && test ! -e /proc && test ! -e /sys \
          && test -z \"$BANSOS_KEY\" \
-         && if touch /usr/escape 2>/dev/null; then echo escrita-proibida-falhou; exit 9; fi \
-         && if touch /etc/escape 2>/dev/null; then echo escrita-etc-falhou; exit 10; fi \
-         && if bash -c ': >/dev/udp/192.0.2.1/53' 2>/dev/null; then echo rede-vazou; exit 11; fi \
+         && if touch /usr/escape 2>/dev/null; then echo write-usr-failed; exit 9; fi \
+         && if touch /etc/escape 2>/dev/null; then echo write-etc-failed; exit 10; fi \
+         && if bash -c ': >/dev/udp/192.0.2.1/53' 2>/dev/null; then echo network-leaked; exit 11; fi \
          && echo ok > $HOME/local && test -f $HOME/local \
          && echo ok > /workspace/local && test -f /workspace/local \
          && echo sandbox-ok",
@@ -467,7 +467,7 @@ fn ci_sandbox_hides_control_plane_and_limits_writes() {
     std::env::remove_var("BANSOS_KEY");
     assert_eq!(
         result["status"], "pass",
-        "sandbox falhou: {}",
+        "sandbox failed: {}",
         result["logs"]
     );
     assert!(result["logs"].as_str().unwrap().contains("sandbox-ok"));
@@ -480,7 +480,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     let wm = WorkspaceManager::new(&fx.base.join("state").to_string_lossy()).unwrap();
     let path = cache_repo(&wm, &fx, "project-a");
 
-    // Os limites declarados na configuracao aparecem no processo da CI.
+    // The limits declared in the configuration appear in the CI process.
     let limits = run_ci(
         &path,
         &json!({
@@ -497,14 +497,14 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert_eq!(limits["status"], "pass", "logs: {}", limits["logs"]);
     let out = limits["logs"].as_str().unwrap();
-    assert!(out.contains("131072"), "ulimit -v esperado 131072KB: {out}");
+    assert!(out.contains("131072"), "expected ulimit -v 131072KB: {out}");
     assert!(out.lines().any(|l| l.trim() == "7"), "ulimit -t: {out}");
-    assert!(out.contains("10240"), "ulimit -f esperado 10240: {out}");
+    assert!(out.contains("10240"), "expected ulimit -f 10240: {out}");
     assert!(out.contains("64"), "ulimit -n: {out}");
     assert_eq!(limits["limits"]["memory_mb"], 128);
     assert!(out.contains("RLIMITS"));
 
-    // RLIMIT_CPU: loop infinito e morto pelo limite de CPU (nao pelo timeout).
+    // RLIMIT_CPU: an infinite loop is killed by the CPU limit (not the timeout).
     let cpu_started = std::time::Instant::now();
     let cpu = run_ci(
         &path,
@@ -515,13 +515,13 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert!(
         cpu_started.elapsed() < std::time::Duration::from_secs(5),
-        "limite de CPU nao encerrou a CI: {}",
+        "CPU limit did not terminate CI: {}",
         cpu["logs"]
     );
     assert_eq!(cpu["status"], "fail", "logs: {}", cpu["logs"]);
     assert_eq!(cpu["timed_out"], false);
 
-    // Arquivo maior que max_file_mb e rejeitado pelo kernel.
+    // A file larger than max_file_mb is rejected by the kernel.
     let fsize = run_ci(
         &path,
         &json!({"cmd": "dd if=/dev/zero of=big bs=1024 count=2048 2>/dev/null && echo SHOULD_NOT_FINISH", "max_file_mb": 1}),
@@ -531,7 +531,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert_eq!(fsize["status"], "fail", "logs: {}", fsize["logs"]);
 
-    // Tmpfs do sandbox e limitado: nao da para encher /tmp sem limite.
+    // The sandbox tmpfs is bounded: /tmp cannot be filled without limit.
     let tmpfs = run_ci(
         &path,
         &json!({
@@ -546,7 +546,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert_eq!(tmpfs["status"], "fail", "logs: {}", tmpfs["logs"]);
 
-    // Descendente em segundo plano que segura os pipes nao trava a CI.
+    // A background descendant holding the pipes does not hang CI.
     let bg_started = std::time::Instant::now();
     let bg = run_ci(
         &path,
@@ -558,7 +558,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     assert!(bg_started.elapsed() < std::time::Duration::from_secs(3));
     assert_eq!(bg["status"], "pass");
 
-    // Timeout encerra o sandbox inteiro, inclusive descendentes em background.
+    // Timeout shuts down the entire sandbox, including background descendants.
     let marker = format!("ci-timeout-marker-{}", random_hex(8));
     let cmd = format!("python3 -c 'import time; time.sleep(30)' {marker} & wait");
     let timeout_started = std::time::Instant::now();
@@ -572,7 +572,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
         return;
     }
 
-    // RLIMIT_AS: alocacao maior que memory_mb falha.
+    // RLIMIT_AS: an allocation larger than memory_mb fails.
     let single_mem = run_ci(
         &path,
         &json!({
@@ -585,8 +585,8 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert_eq!(single_mem["status"], "fail", "logs: {}", single_mem["logs"]);
 
-    // Limite agregado: dois processos que juntos passam de memory_mb sao
-    // encerrados pelo watchdog (mesmo cada um abaixo do RLIMIT_AS individual).
+    // Aggregate limit: two processes that together exceed memory_mb are
+    // terminated by the watchdog (even if each is below its individual RLIMIT_AS).
     let agg_started = std::time::Instant::now();
     let agg = run_ci(
         &path,
@@ -600,7 +600,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert!(
         agg_started.elapsed() < std::time::Duration::from_secs(6),
-        "watchdog de memoria demorou demais: {}",
+        "memory watchdog took too long: {}",
         agg["logs"]
     );
     assert_eq!(agg["status"], "fail", "logs: {}", agg["logs"]);
@@ -610,8 +610,8 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
         .unwrap()
         .contains("RESOURCE LIMIT EXCEEDED (memory"));
 
-    // RLIMIT_NPROC: limite de processos impede fork em massa e o sandbox e
-    // encerrado sem deixar descendentes.
+    // RLIMIT_NPROC: the process limit prevents mass forking and the sandbox is
+    // terminated without leaving descendants.
     let fork_marker = format!("ci-fork-marker-{}", random_hex(8));
     let fork_cmd = format!(
         "python3 -c 'import os,time,sys\np=[]\ntry:\n while True:\n  pid=os.fork()\n  if pid==0:\n   time.sleep(10)\n   os._exit(0)\n  p.append(pid)\nexcept OSError:\n print(\"FORK_LIMIT\", len(p))\nsys.exit(0)' {fork_marker}"
@@ -626,7 +626,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     .unwrap();
     assert!(
         fork_started.elapsed() < std::time::Duration::from_secs(5),
-        "teste de NPROC demorou demais: {}",
+        "NPROC test took too long: {}",
         fork["logs"]
     );
     assert_eq!(fork["status"], "pass", "logs: {}", fork["logs"]);
@@ -637,8 +637,8 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     );
     wait_marker_gone(&fork_marker);
 
-    // CPU agregado: dois processos que juntos passam de cpu_secs sao
-    // encerrados pelo cgroup antes de cada um atingir o RLIMIT_CPU.
+    // Aggregate CPU: two processes that together exceed cpu_secs are
+    // terminated by the cgroup before either reaches RLIMIT_CPU.
     let agg_cpu = run_ci(
         &path,
         &json!({
@@ -653,7 +653,7 @@ fn ci_resource_limits_are_applied_and_kill_whole_sandbox() {
     assert_eq!(agg_cpu["timed_out"], false, "logs: {}", agg_cpu["logs"]);
     assert_eq!(
         agg_cpu["cpu_exceeded"], true,
-        "limite agregado de CPU nao foi aplicado: {}",
+        "aggregate CPU limit was not applied: {}",
         agg_cpu["logs"]
     );
 }
@@ -698,7 +698,7 @@ h=$(count_files "$HOME" h); echo HOME_FILES=$h; test "$h" -lt 2000
     assert!(logs.contains("HOME_FILES="), "logs: {logs}");
     assert_eq!(result["limits"]["max_disk_mb"], 32);
     assert_eq!(result["limits"]["max_disk_files"], 1024);
-    // O checkout original nunca foi montado gravavel nem alterado.
+    // The original checkout was never mounted writable nor modified.
     assert!(!Path::new(&path).join("big").exists());
     assert!(!Path::new(&path).join("w0").exists());
 }
@@ -753,13 +753,13 @@ fn fetch_remote_branch_fetches_branch_over_http() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(ready, "servidor HTTP local nao subiu");
+    assert!(ready, "local HTTP server did not start");
 
     let url = format!("http://127.0.0.1:{port}");
     let fetched = wm.fetch_remote_branch("project-a", "feat/T-0001", &url, None);
     let _ = server.kill();
     let _ = server.wait();
-    let sha = fetched.expect("fetch da branch remota via HTTP");
+    let sha = fetched.expect("fetch of remote branch over HTTP");
     assert_eq!(sha, remote_sha);
     assert_eq!(
         git(&cache, &["rev-parse", "refs/heads/feat/T-0001"]),

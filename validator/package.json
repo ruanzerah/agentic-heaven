@@ -2,7 +2,7 @@
   "name": "@infra-exodus/validator",
   "version": "0.1.0",
   "private": true,
-  "description": "Runner deterministico de validacao (build, Lua, server-side, visual, smoke) com artefatos",
+  "description": "Deterministic validation runner (build, Lua, server-side, visual, smoke) with artifacts",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"

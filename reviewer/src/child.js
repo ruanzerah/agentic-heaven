@@ -30,12 +30,12 @@ async function main() {
   try {
     request = JSON.parse(raw);
   } catch {
-    fail("requisicao invalida (JSON)");
+    fail("invalid request (JSON)");
   }
-  if (!request || typeof request !== "object") fail("requisicao invalida");
+  if (!request || typeof request !== "object") fail("invalid request");
   const proxyUrl = String(request.proxy_url ?? "").replace(/\/+$/, "");
-  if (!proxyUrl) fail("proxy_url ausente");
-  if (typeof request.model !== "string" || request.model.trim() === "") fail("model ausente");
+  if (!proxyUrl) fail("missing proxy_url");
+  if (typeof request.model !== "string" || request.model.trim() === "") fail("missing model");
   const endpoint = `${proxyUrl}/chat/completions`;
   const body = {
     model: request.model,
@@ -53,22 +53,22 @@ async function main() {
       signal: AbortSignal.timeout(Number(request.timeout_ms) || 180_000),
     });
   } catch (error) {
-    fail(`falha de rede no model-proxy: ${error?.message ?? error}`);
+    fail(`network failure at model-proxy: ${error?.message ?? error}`);
   }
   const text = await response.text();
   if (!response.ok) {
     const snippet = text.replace(/\s+/g, " ").trim().slice(0, 500);
-    fail(`model-proxy respondeu HTTP ${response.status}: ${snippet}`);
+    fail(`model-proxy responded HTTP ${response.status}: ${snippet}`);
   }
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    fail("model-proxy retornou JSON invalido");
+    fail("model-proxy returned invalid JSON");
   }
   const content = extractContent(data);
   if (typeof content !== "string" || content.trim() === "") {
-    fail("model-proxy retornou sem conteudo de mensagem");
+    fail("model-proxy returned no message content");
   }
   process.stdout.write(`${JSON.stringify({ ok: true, content })}\n`);
 }

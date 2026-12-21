@@ -30,7 +30,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {args:?} falhou: {}",
+        "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -61,10 +61,10 @@ fn setup() -> Fixture {
     std::env::set_var("ORCHESTRATOR_WORKSPACE_ROOT", &workspace);
     let wm = WorkspaceManager::new(&workspace.to_string_lossy()).unwrap();
     let cache = wm.repo_cache_path("exodus").unwrap();
-    // Popula o cache confiavel com o repo fonte (sem usar worktrees).
+    // Populates the trusted cache with the source repo (without using worktrees).
     fs::create_dir_all(&cache).unwrap();
     git(&cache, &["init", "--bare"]);
-    // Usa sync_repo_pull para o estado base e depois busca a branch feat/t1.
+    // Uses sync_repo_pull for the base state and then fetches the feat/t1 branch.
     wm.sync_repo_pull("exodus", &source.to_string_lossy(), "main")
         .unwrap();
     git(
@@ -135,7 +135,7 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
                 "project_id": "exodus",
                 "payload": {
                     "type": "feature",
-                    "title": "validacao",
+                    "title": "validation",
                     "description": "d",
                     "acceptance_criteria": ["ok"],
                     "depends_on": [],
@@ -203,10 +203,10 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
     );
     assert_eq!(claimed["validation"]["status"], "running");
 
-    // Repo confiavel permanece no cache e nao aparece em worktrees.
+    // The trusted repo remains in the cache and does not appear in worktrees.
     assert_eq!(git(&cache, &["rev-parse", "refs/heads/feat/t1"]), pr_sha);
-    // Validacao sem cache confiavel falha fechado em vez de cair no repo_path
-    // potencialmente gravavel.
+    // Validation without a trusted cache fails closed instead of falling back
+    // to the potentially writable repo_path.
     let other_repo = f.base.join("other-source");
     fs::create_dir_all(&other_repo).unwrap();
     git(&other_repo, &["init", "-b", "main"]);
@@ -264,8 +264,9 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
             &json!({"project_id": "other", "ticket_id": other_ticket["ticket_id"]}),
         )
         .unwrap();
-    // Sem branch no cache a PR abre com head pendente; request_validation
-    // recusa antes; criamos um head observado direto para exercitar claim.
+    // Without a branch in the cache the PR opens with a pending head;
+    // request_validation refuses earlier; we create an observed head directly
+    // to exercise claim.
     let other_pr = f
         .service
         .call_tool(

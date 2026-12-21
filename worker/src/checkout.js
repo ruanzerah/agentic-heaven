@@ -49,8 +49,8 @@ export function resolveSourceRepo(project, config) {
     if (isGitRepository(candidate)) return candidate;
   }
   throw new WorkerError(
-    `repositorio fonte do projeto ${config.projectId} nao esta visivel ao worker ` +
-      `(candidatos: ${candidates.join(", ") || "nenhum"})`,
+    `source repository for project ${config.projectId} is not visible to the worker ` +
+      `(candidates: ${candidates.join(", ") || "none"})`,
     { fatal: true },
   );
 }
@@ -60,7 +60,7 @@ export async function prepareCheckoutForJob(
   { fresh, config, project, home, logger },
 ) {
   if (!project) {
-    throw new WorkerError("projeto ausente para preparar checkout", { fatal: true });
+    throw new WorkerError("missing project to prepare checkout", { fatal: true });
   }
   const sourceRepo = resolveSourceRepo(project, config);
   const dest = worktreePath(config.workspaceRoot, config.projectId, config.agentId);
@@ -71,7 +71,7 @@ export async function prepareCheckoutForJob(
       if (branch === job.branch) {
         return { checkoutDir: dest, sourceRepo, reused: true };
       }
-      logger?.warn("checkout retomado esta em branch diferente; recriando", {
+      logger?.warn("resumed checkout is on a different branch; recreating", {
         ticket_id: job.ticket_id,
         expected_branch: job.branch,
         current_branch: branch,

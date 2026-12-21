@@ -1,19 +1,19 @@
 #!/bin/sh
-# Helper deterministico de screenshot do harness visual (roda no Xvfb).
+# Deterministic screenshot helper for the visual harness (runs on Xvfb).
 set -eu
 name="${1:-}"
 if [ -z "$name" ]; then
-  echo "uso: validator-screenshot <nome>" >&2
+  echo "usage: validator-screenshot <name>" >&2
   exit 2
 fi
 case "$name" in
   *[!A-Za-z0-9._-]*|.*)
-    echo "nome de screenshot invalido: $name" >&2
+    echo "invalid screenshot name: $name" >&2
     exit 2
     ;;
 esac
-dir="${VALIDATOR_SCREENSHOT_DIR:?VALIDATOR_SCREENSHOT_DIR ausente}"
-: "${DISPLAY:?DISPLAY ausente}"
+dir="${VALIDATOR_SCREENSHOT_DIR:?VALIDATOR_SCREENSHOT_DIR missing}"
+: "${DISPLAY:?DISPLAY missing}"
 mkdir -p "$dir"
 case "$name" in
   *.png) out="$dir/$name" ;;
@@ -22,12 +22,12 @@ esac
 umask 022
 rm -f -- "$out"
 if ! command -v scrot >/dev/null 2>&1; then
-  echo "scrot nao encontrado no PATH" >&2
+  echo "scrot not found in PATH" >&2
   exit 1
 fi
 scrot -o "$out"
 if [ ! -s "$out" ]; then
-  echo "scrot nao gerou arquivo: $out" >&2
+  echo "scrot did not produce file: $out" >&2
   exit 1
 fi
 printf '%s\n' "$out"

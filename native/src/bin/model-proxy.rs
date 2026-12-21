@@ -87,12 +87,12 @@ fn priced(v: &Value) -> bool {
 }
 fn provider(mut p: Value) -> Result<Value> {
     let name = text(&p, "id").trim().to_owned();
-    ensure!(valid_id(&name), "provider invalido");
+    ensure!(valid_id(&name), "invalid provider");
     p["id"] = json!(name);
     let base = url(text(&p, "base_url"))?;
     ensure!(
         base.starts_with("https://") || flag("MODEL_PROXY_ALLOW_INSECURE_HTTP"),
-        "HTTPS obrigatorio"
+        "HTTPS required"
     );
     p["base_url"] = json!(base);
     if p["wire"].is_null() {
@@ -104,31 +104,31 @@ fn provider(mut p: Value) -> Result<Value> {
     }
     ensure!(
         matches!(text(&p, "wire"), "chat" | "responses" | "auto"),
-        "wire invalido"
+        "invalid wire"
     );
     ensure!(
         p["pricing"].is_null() || priced(&p["pricing"]),
-        "pricing incompleto"
+        "incomplete pricing"
     );
     ensure!(
         p["max_concurrent"].is_null()
             || p["max_concurrent"]
                 .as_u64()
                 .is_some_and(|n| (1..=1000000).contains(&n)),
-        "concorrencia invalida"
+        "invalid concurrency"
     );
     ensure!(
         p["rate_limit_rpm"].is_null()
             || p["rate_limit_rpm"]
                 .as_f64()
                 .is_some_and(|f| f == 0.0 || (0.001..=1e9).contains(&f)),
-        "rpm invalido"
+        "invalid rpm"
     );
     let key = text(&p, "api_key_env");
     ensure!(
         !key.starts_with("MODEL_PROXY_")
             && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-        "env invalido"
+        "invalid env"
     );
     if !p["headers"].is_null() {
         for (k, v) in p["headers"].as_object().context("headers")? {
@@ -147,7 +147,7 @@ fn provider(mut p: Value) -> Result<Value> {
                         | "trailer"
                         | "keep-alive"
                 ),
-                "header proibido"
+                "forbidden header"
             );
             reqwest::header::HeaderValue::from_str(v.as_str().context("header")?)?;
         }
@@ -179,7 +179,7 @@ fn target(s: &str) -> Result<Value> {
     let (provider, model) = s.split_once('/').context("target")?;
     ensure!(
         !provider.trim().is_empty() && !model.trim().is_empty(),
-        "target vazio"
+        "empty target"
     );
     Ok(json!({"provider":provider.trim(),"model":model.trim()}))
 }
@@ -188,7 +188,7 @@ fn alias(v: &Value, providers: &HashMap<String, Value>) -> Result<Value> {
         .as_array()
         .or(v["targets"].as_array())
         .context("targets")?;
-    ensure!((1..=32).contains(&list.len()), "targets invalidos");
+    ensure!((1..=32).contains(&list.len()), "invalid targets");
     let mut targets = vec![];
     for t in list {
         let mut t = if let Some(s) = t.as_str() {
@@ -204,15 +204,15 @@ fn alias(v: &Value, providers: &HashMap<String, Value>) -> Result<Value> {
         ensure!(
             providers.contains_key(text(&t, "provider"))
                 && (1..=256).contains(&text(&t, "model").trim().len()),
-            "target invalido"
+            "invalid target"
         );
         ensure!(
             t["wire"].is_null() || matches!(text(&t, "wire"), "chat" | "responses"),
-            "wire invalido"
+            "invalid wire"
         );
         ensure!(
             t["pricing"].is_null() || priced(&t["pricing"]),
-            "pricing incompleto"
+            "incomplete pricing"
         );
         let mut clean = json!({});
         for k in ["provider", "model", "effort", "wire", "pricing"] {
@@ -300,7 +300,7 @@ fn request(app: &Gateway, p: &Value, path: &str) -> reqwest::RequestBuilder {
 async fn collect(mut r: reqwest::Response) -> Result<Vec<u8>> {
     let mut bytes = vec![];
     while let Some(b) = r.chunk().await? {
-        ensure!(bytes.len() + b.len() <= 32 << 20, "resposta grande");
+        ensure!(bytes.len() + b.len() <= 32 << 20, "response too large");
         bytes.extend_from_slice(&b)
     }
     Ok(bytes)
@@ -314,7 +314,7 @@ async fn sync(app: &Gateway) -> Result<Value> {
         }
         let missing_key = key(&p).is_empty();
         let fetched: Result<Vec<Value>> = async {
-            ensure!(!missing_key, "chave ausente");
+            ensure!(!missing_key, "missing key");
             let r = request(app, &p, "/models")
                 .timeout(Duration::from_millis(num(
                     "MODEL_PROXY_CATALOG_TIMEOUT_MS",
@@ -358,7 +358,7 @@ async fn sync(app: &Gateway) -> Result<Value> {
             &c["providers"][&name]["updated_at"]
         };
         c["providers"][&name] = json!({
-            "ok":ok, "error":(!ok).then_some(if missing_key { "chave ausente" } else { "catalogo indisponivel" }),
+            "ok":ok, "error":(!ok).then_some(if missing_key { "missing key" } else { "catalog unavailable" }),
             "updated_at":updated, "model_count":models.len(), "models":models
         });
         c["updated_at"] = now;
@@ -607,7 +607,7 @@ fn load_gateway() -> Result<App> {
         .context("aliases")?
     {
         let name = name.trim();
-        ensure!(valid_id(name), "alias invalido");
+        ensure!(valid_id(name), "invalid alias");
         aliases[name] = alias(v, &providers)?
     }
     save(
@@ -621,7 +621,7 @@ fn load_gateway() -> Result<App> {
     )?;
     ensure!(
         catalog["models"].is_array() && catalog["providers"].is_object(),
-        "catalogo invalido"
+        "invalid catalog"
     );
     let usage = load(
         &dir.join("usage.json"),
@@ -629,10 +629,10 @@ fn load_gateway() -> Result<App> {
     )?;
     ensure!(
         usage["cost_usd"].as_f64().is_some_and(|n| n >= 0.),
-        "uso invalido"
+        "invalid usage"
     );
     let limit: f64 = var("MODEL_PROXY_BUDGET_USD", "0").parse()?;
-    ensure!(limit.is_finite() && limit >= 0., "budget invalido");
+    ensure!(limit.is_finite() && limit >= 0., "invalid budget");
     Ok(Arc::new(Gateway {
         dir,
         admin: var("MODEL_PROXY_ADMIN_TOKEN", ""),

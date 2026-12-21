@@ -1,19 +1,19 @@
-//! Rotina administrativa de limpeza de caches, temporarios e sobras.
+//! Administrative routine for cleaning caches, temporaries and leftovers.
 //!
-//! A limpeza e sempre por allowlist e pensada para rodar com seguranca em
-//! rotina (cron/timer) ou sob demanda:
-//! - temporarios `orchestrator-ci-*` no temp dir do sistema;
-//! - cgroups `orchestrator-ci-*` esquecidos por crash do orchestrator;
-//! - logs antigos em `workspace/ci-logs`;
-//! - caches descartaveis dentro dos repositorios registrados (ex.: Exodus):
+//! Cleanup is always allowlist-based and designed to run safely on a
+//! schedule (cron/timer) or on demand:
+//! - `orchestrator-ci-*` temporaries in the system temp dir;
+//! - `orchestrator-ci-*` cgroups forgotten after an orchestrator crash;
+//! - old logs in `workspace/ci-logs`;
+//! - disposable caches inside registered repositories (e.g. Exodus):
 //!   `build/`, `client-exodus/`, `client-local/`, `generated/`, `engine/`,
 //!   `tmp/`, `logs/`, `.cache/`, `node_modules/`, `__pycache__/`, `*.pyc`,
-//!   `compile_commands.json`, `CMakeCache.txt` e diretorios de build CMake
-//!   aninhados, sempre pulando arquivos versionados no git e symlinks;
-//! - caches incrementais/tmp do `orchestrator/target` (o target inteiro so
-//!   com `--include-infra-target`).
+//!   `compile_commands.json`, `CMakeCache.txt` and nested CMake build
+//!   directories, always skipping git-tracked files and symlinks;
+//! - incremental/tmp caches of `orchestrator/target` (the whole target only
+//!   with `--include-infra-target`).
 //!
-//! Por padrao o comando apenas relata (`dry_run`); `--apply` executa.
+//! By default the command only reports (`dry_run`); `--apply` executes.
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -27,7 +27,7 @@ use crate::cgroup::{self, CGROUP_RUN_PREFIX};
 
 pub const CI_TEMP_PREFIX: &str = "orchestrator-ci-";
 
-/// Diretorios de cache descartavel na raiz de um repositorio de projeto.
+/// Disposable cache directories at the root of a project repository.
 pub const REPO_CACHE_DIRS: [&str; 10] = [
     "build",
     "client-exodus",
@@ -41,7 +41,7 @@ pub const REPO_CACHE_DIRS: [&str; 10] = [
     "logs",
 ];
 
-/// Arquivos gerados na raiz do repositorio que sao apenas cache de build.
+/// Generated files at the repository root that are only build cache.
 pub const REPO_CACHE_FILES: [&str; 2] = ["compile_commands.json", "CMakeCache.txt"];
 
 #[derive(Debug, Clone)]
@@ -121,7 +121,7 @@ impl Report {
                     "reason": reason,
                 }));
             }
-            Err(e) => self.error(category, path, format!("falha ao remover: {e}")),
+            Err(e) => self.error(category, path, format!("failed to remove: {e}")),
         }
     }
 }
@@ -191,13 +191,13 @@ fn cleanup_temp_dirs(options: &CleanupOptions, report: &mut Report) {
             continue;
         };
         if meta.file_type().is_symlink() {
-            report.skip("temp", &path, "symlink ignorado");
+            report.skip("temp", &path, "ignored symlink");
             continue;
         }
         if !old_enough(&path, options.min_age) {
             continue;
         }
-        report.remove_normal("temp", &path, "temporario de CI esquecido");
+        report.remove_normal("temp", &path, "forgotten CI temporary");
     }
 }
 
@@ -211,7 +211,7 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
                     "category": "cgroup",
                     "path": Value::Null,
                     "action": "skipped",
-                    "reason": format!("cgroup v2 delegado indisponivel: {e}"),
+                    "reason": format!("delegated cgroup v2 unavailable: {e}"),
                 }));
                 return;
             }
@@ -220,11 +220,11 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            report.skip("cgroup", &root, "cgroup root nao existe");
+            report.skip("cgroup", &root, "cgroup root does not exist");
             return;
         }
         Err(_) => {
-            report.error("cgroup", &root, "nao consegui ler o cgroup root");
+            report.error("cgroup", &root, "could not read the cgroup root");
             return;
         }
     };
@@ -252,13 +252,14 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
             .map(|text| !text.trim().is_empty())
             .unwrap_or(false);
         if has_procs {
-            // Um cgroup com processos pode ser uma CI legitima ainda em
-            // andamento (o timeout pode ser maior que min_age). A rotina nunca
-            // envia kill automaticamente; so remove cgroups vazios/abandonados.
+            // A cgroup with processes may be legitimate CI still in
+            // progress (the timeout may be greater than min_age). The routine
+            // never sends kill automatically; it only removes empty/abandoned
+            // cgroups.
             report.skip(
                 "cgroup",
                 &path,
-                "cgroup com processos; pode ser CI ativa; nao removido",
+                "cgroup has processes; may be active CI; not removed",
             );
             continue;
         }
@@ -269,7 +270,7 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
                 "action": "would_remove",
                 "bytes": 0,
                 "entries": 0,
-                "reason": "cgroup de CI esquecido vazio",
+                "reason": "empty forgotten CI cgroup",
             }));
             continue;
         }
@@ -280,9 +281,9 @@ fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
                 "action": "removed",
                 "bytes": 0,
                 "entries": 0,
-                "reason": "cgroup de CI esquecido",
+                "reason": "forgotten CI cgroup",
             })),
-            Err(e) => report.error("cgroup", &path, format!("falha ao remover cgroup: {e}")),
+            Err(e) => report.error("cgroup", &path, format!("failed to remove cgroup: {e}")),
         }
     }
 }
@@ -318,7 +319,7 @@ fn cleanup_ci_logs(options: &CleanupOptions, report: &mut Report) {
     }
     candidates.sort();
     for path in candidates {
-        report.remove_normal("ci-log", &path, "log de CI antigo");
+        report.remove_normal("ci-log", &path, "old CI log");
     }
 }
 
@@ -329,13 +330,13 @@ fn cleanup_infra(options: &CleanupOptions, report: &mut Report) {
     let target = infra.join("orchestrator").join("target");
     if options.include_infra_target && target.is_dir() {
         if old_enough(&target, options.min_age) {
-            report.remove_normal("infra-target", &target, "build cache do orchestrator");
+            report.remove_normal("infra-target", &target, "orchestrator build cache");
         }
     } else {
         for rel in ["tmp", "debug/incremental", "release/incremental"] {
             let path = target.join(rel);
             if path.is_dir() && old_enough(&path, options.min_age) {
-                report.remove_normal("infra-cache", &path, "cache incremental/tmp do cargo");
+                report.remove_normal("infra-cache", &path, "cargo incremental/tmp cache");
             }
         }
     }
@@ -343,7 +344,7 @@ fn cleanup_infra(options: &CleanupOptions, report: &mut Report) {
 
 fn git_tracked_files(root: &Path) -> Result<HashSet<String>, String> {
     if !root.join(".git").exists() {
-        return Err("repo root nao e um repositorio git (arquivo .git ausente)".into());
+        return Err("repo root is not a git repository (.git file missing)".into());
     }
     let out = Command::new("git")
         .arg("-C")
@@ -360,10 +361,10 @@ fn git_tracked_files(root: &Path) -> Result<HashSet<String>, String> {
         .env("GIT_CONFIG_KEY_0", "safe.directory")
         .env("GIT_CONFIG_VALUE_0", "*")
         .output()
-        .map_err(|e| format!("falha ao executar git: {e}"))?;
+        .map_err(|e| format!("failed to run git: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "git ls-files falhou: {}",
+            "git ls-files failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
@@ -402,7 +403,7 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
         report.error(
             "repo-cache",
             root,
-            "repo root nao existe ou nao e diretorio",
+            "repo root does not exist or is not a directory",
         );
         return;
     }
@@ -412,7 +413,7 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
             report.error(
                 "repo-cache",
                 root,
-                format!("falha ao resolver repo root: {e}"),
+                format!("failed to resolve repo root: {e}"),
             );
             return;
         }
@@ -434,7 +435,7 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
             continue;
         };
         if meta.file_type().is_symlink() {
-            report.skip("repo-cache", &path, "symlink ignorado");
+            report.skip("repo-cache", &path, "ignored symlink");
             continue;
         }
         if !meta.is_dir() {
@@ -446,11 +447,11 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
             report.skip(
                 "repo-cache",
                 &path,
-                "diretorio contem arquivos versionados; nao removido",
+                "directory contains tracked files; not removed",
             );
             continue;
         }
-        candidates.push((path, format!("cache descartavel {name}/")));
+        candidates.push((path, format!("disposable cache {name}/")));
     }
 
     for name in REPO_CACHE_FILES {
@@ -459,7 +460,7 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
             continue;
         };
         if meta.file_type().is_symlink() {
-            report.skip("repo-cache", &path, "symlink ignorado");
+            report.skip("repo-cache", &path, "ignored symlink");
             continue;
         }
         if !meta.is_file() {
@@ -467,15 +468,15 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
         }
         let rel = name.to_string();
         if has_tracked(&tracked, &rel) {
-            report.skip("repo-cache", &path, "arquivo versionado; nao removido");
+            report.skip("repo-cache", &path, "tracked file; not removed");
             continue;
         }
-        candidates.push((path, format!("artefato de build {name}")));
+        candidates.push((path, format!("build artifact {name}")));
     }
 
-    // Varredura recursiva (sem seguir symlinks) para __pycache__, *.pyc/*.pyo
-    // e builds CMake aninhados. Diretorios de cache da raiz ja tratados nao
-    // sao percorridos; .git nunca e tocado.
+    // Recursive scan (without following symlinks) for __pycache__, *.pyc/*.pyo
+    // and nested CMake builds. Root cache directories already handled are not
+    // traversed; .git is never touched.
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -507,15 +508,15 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
                             report.skip(
                                 "repo-cache",
                                 &path,
-                                "diretorio contem arquivos versionados; nao removido",
+                                "directory contains tracked files; not removed",
                             );
                         } else {
                             candidates.push((
                                 path,
                                 if is_pycache {
-                                    "cache Python __pycache__".to_string()
+                                    "Python cache __pycache__".to_string()
                                 } else {
-                                    "build CMake aninhado".to_string()
+                                    "nested CMake build".to_string()
                                 },
                             ));
                         }
@@ -528,7 +529,7 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
                     if has_tracked(&tracked, &rel) {
                         continue;
                     }
-                    candidates.push((path, "bytecode Python compilado".to_string()));
+                    candidates.push((path, "compiled Python bytecode".to_string()));
                 }
             }
         }
@@ -540,7 +541,7 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
     }
 }
 
-/// Executa a rotina de limpeza e devolve o relatorio JSON.
+/// Runs the cleanup routine and returns the JSON report.
 pub fn run_cleanup(options: &CleanupOptions) -> Value {
     let mut report = Report::new(options.apply);
     cleanup_temp_dirs(options, &mut report);

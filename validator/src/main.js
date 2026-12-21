@@ -32,7 +32,7 @@ export async function runValidator({ config, logger, mcp, isStopped = () => fals
       if (claim?.claimed === true) {
         processed += 1;
         failedRounds = 0;
-        logger.info("validacao reivindicada", {
+        logger.info("validation claimed", {
           validation_id: claim.validation?.validation_id,
           resumed: claim.resumed === true,
           head_sha: claim.head_sha,
@@ -44,7 +44,7 @@ export async function runValidator({ config, logger, mcp, isStopped = () => fals
           mcp,
           logger,
         });
-        logger.info("validacao concluida", {
+        logger.info("validation completed", {
           validation_id: claim.validation?.validation_id,
           passed: result.passed,
           summary: result.summary,
@@ -56,7 +56,7 @@ export async function runValidator({ config, logger, mcp, isStopped = () => fals
       if (config.once) return { processed, stopped: false };
     } catch (error) {
       failedRounds += 1;
-      logger.error("erro no ciclo do validator", {
+      logger.error("error in validator loop", {
         error: error?.message ?? String(error),
         code: error?.code,
         auth_error: isAuthError(error),
@@ -66,8 +66,8 @@ export async function runValidator({ config, logger, mcp, isStopped = () => fals
         throw error;
       }
       if (isAuthError(error)) {
-        // Token invalido/escopado errado nao melhora em retry local; deixa o
-        // container reiniciar/receber config nova sem loop quente.
+        // Invalid/wrong-scope token does not improve with local retry; let the
+        // container restart/receive new config without a hot loop.
         throw error;
       }
     }
@@ -104,7 +104,7 @@ async function main() {
     mcp,
     isStopped: () => stopped,
   });
-  logger.info("validator encerrado", { processed: outcome.processed });
+  logger.info("validator stopped", { processed: outcome.processed });
 }
 
 const isEntry =
@@ -116,7 +116,7 @@ if (isEntry) {
       `${JSON.stringify({
         ts: new Date().toISOString(),
         level: "error",
-        msg: "validator falhou",
+        msg: "validator failed",
         error: error?.message ?? String(error),
         code: error?.code,
       })}\n`,

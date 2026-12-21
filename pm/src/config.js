@@ -14,11 +14,11 @@ function optional(env, key) {
 function parseIntInRange(key, raw, fallback, min, max) {
   if (raw === undefined) return fallback;
   if (!/^[0-9]+$/.test(raw)) {
-    throw new Error(`${key} invalido: ${raw}`);
+    throw new Error(`${key} invalid: ${raw}`);
   }
   const value = Number.parseInt(raw, 10);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new Error(`${key} fora do intervalo ${min}..${max}: ${raw}`);
+    throw new Error(`${key} out of range ${min}..${max}: ${raw}`);
   }
   return value;
 }
@@ -29,21 +29,21 @@ function parseBool(raw, fallback = false) {
 }
 
 export function normalizeModelProxyUrl(raw) {
-  if (!raw) throw new Error("MODEL_PROXY_URL e obrigatorio");
+  if (!raw) throw new Error("MODEL_PROXY_URL is required");
   let url;
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(`MODEL_PROXY_URL invalido: ${raw}`);
+    throw new Error(`MODEL_PROXY_URL invalid: ${raw}`);
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error(`MODEL_PROXY_URL deve usar http/https: ${raw}`);
+    throw new Error(`MODEL_PROXY_URL must use http/https: ${raw}`);
   }
   if (url.username || url.password) {
-    throw new Error("MODEL_PROXY_URL nao pode conter credenciais");
+    throw new Error("MODEL_PROXY_URL must not contain credentials");
   }
   if (url.search || url.hash) {
-    throw new Error("MODEL_PROXY_URL nao pode conter query ou fragmento");
+    throw new Error("MODEL_PROXY_URL must not contain a query or fragment");
   }
   let pathname = url.pathname.replace(/\/+$/, "");
   if (pathname === "") pathname = "/v1";
@@ -53,15 +53,15 @@ export function normalizeModelProxyUrl(raw) {
 }
 
 function requireUrl(key, raw) {
-  if (!raw) throw new Error(`${key} e obrigatorio`);
+  if (!raw) throw new Error(`${key} is required`);
   let parsed;
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`${key} invalido: ${raw}`);
+    throw new Error(`${key} invalid: ${raw}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`${key} deve usar http/https: ${raw}`);
+    throw new Error(`${key} must use http/https: ${raw}`);
   }
   return raw;
 }
@@ -72,16 +72,16 @@ export function loadConfig(env = process.env) {
     optional(env, "ORCHESTRATOR_MCP_URL"),
   );
   const token = optional(env, "PM_TOKEN");
-  if (!token) throw new Error("PM_TOKEN e obrigatorio");
-  if (/\s/.test(token)) throw new Error("PM_TOKEN invalido");
+  if (!token) throw new Error("PM_TOKEN is required");
+  if (/\s/.test(token)) throw new Error("PM_TOKEN invalid");
 
   const projectId = optional(env, "PM_PROJECT_ID") ?? "exodus";
   if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`PM_PROJECT_ID invalido: ${projectId}`);
+    throw new Error(`PM_PROJECT_ID invalid: ${projectId}`);
   }
   const agentId = optional(env, "PM_AGENT_ID") ?? "pm-exodus";
   if (!SAFE_AGENT_ID.test(agentId)) {
-    throw new Error(`PM_AGENT_ID invalido: ${agentId}`);
+    throw new Error(`PM_AGENT_ID invalid: ${agentId}`);
   }
   const modelProxyUrl = normalizeModelProxyUrl(
     optional(env, "MODEL_PROXY_URL") ?? "http://model-proxy:4000/v1",

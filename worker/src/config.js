@@ -16,7 +16,7 @@ const THINKING_LEVELS = new Set([
 function required(env, key) {
   const value = env[key];
   if (typeof value !== "string" || value.trim() === "") {
-    throw new Error(`variavel de ambiente obrigatoria ausente: ${key}`);
+    throw new Error(`required environment variable missing: ${key}`);
   }
   return value.trim();
 }
@@ -33,17 +33,17 @@ function parseBool(value) {
   const normalized = value.toLowerCase();
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
   if (["0", "false", "no", "off"].includes(normalized)) return false;
-  throw new Error(`valor booleano invalido: ${value}`);
+  throw new Error(`invalid boolean value: ${value}`);
 }
 
 function parseIntInRange(name, value, fallback, min, max) {
   if (value === undefined) return fallback;
   if (!/^-?\d+$/.test(value)) {
-    throw new Error(`${name} deve ser inteiro: ${value}`);
+    throw new Error(`${name} must be an integer: ${value}`);
   }
   const parsed = Number.parseInt(value, 10);
   if (parsed < min || parsed > max) {
-    throw new Error(`${name} fora do intervalo [${min}, ${max}]: ${parsed}`);
+    throw new Error(`${name} out of range [${min}, ${max}]: ${parsed}`);
   }
   return parsed;
 }
@@ -53,13 +53,13 @@ function parseUrl(name, raw) {
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(`${name} invalida: ${raw}`);
+    throw new Error(`${name} is not a valid URL: ${raw}`);
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error(`${name} deve usar http/https: ${raw}`);
+    throw new Error(`${name} must use http/https: ${raw}`);
   }
   if (url.username || url.password) {
-    throw new Error(`${name} nao pode conter credenciais`);
+    throw new Error(`${name} cannot contain credentials`);
   }
   return url;
 }
@@ -67,7 +67,7 @@ function parseUrl(name, raw) {
 export function normalizeModelProxyUrl(raw) {
   const url = parseUrl("MODEL_PROXY_URL", raw);
   if (url.search || url.hash) {
-    throw new Error("MODEL_PROXY_URL nao pode conter query ou fragmento");
+    throw new Error("MODEL_PROXY_URL cannot contain a query or fragment");
   }
   let pathname = url.pathname.replace(/\/+$/, "");
   if (pathname === "") pathname = "/v1";
@@ -78,21 +78,21 @@ export function normalizeModelProxyUrl(raw) {
 
 export function validateProjectId(value) {
   if (!PROJECT_ID_PATTERN.test(value)) {
-    throw new Error(`PROJECT_ID invalido: ${value}`);
+    throw new Error(`invalid PROJECT_ID: ${value}`);
   }
   return value;
 }
 
 export function validateAgentId(value) {
   if (!AGENT_ID_PATTERN.test(value)) {
-    throw new Error(`AGENT_ID invalido: ${value}`);
+    throw new Error(`invalid AGENT_ID: ${value}`);
   }
   return value;
 }
 
 export function validateWorkerId(value) {
   if (typeof value !== "string" || value.length === 0 || value.length > 128) {
-    throw new Error("WORKER_ID invalido");
+    throw new Error("invalid WORKER_ID");
   }
   return value;
 }
@@ -120,8 +120,8 @@ export function loadConfig(env = process.env) {
   const workspaceRoot = path.resolve(
     optional(env, "WORKER_WORKSPACE_ROOT") ?? "/workspace",
   );
-  // Volume de entrega compartilhado somente com o control plane.
-  // Fora do Compose, a raiz unica continua sendo o padrao.
+  // Delivery volume shared only with the control plane.
+  // Outside Compose, the single root remains the default.
   const sharedRoot = path.resolve(
     optional(env, "WORKER_SHARED_ROOT") ?? workspaceRoot,
   );
@@ -131,7 +131,7 @@ export function loadConfig(env = process.env) {
   const once = parseBool(optional(env, "WORKER_ONCE"));
   const ticketId = optional(env, "WORKER_TICKET_ID");
   if (ticketId !== undefined && ticketId.length > TICKET_ID_MAX) {
-    throw new Error(`WORKER_TICKET_ID excede ${TICKET_ID_MAX} caracteres`);
+    throw new Error(`WORKER_TICKET_ID exceeds ${TICKET_ID_MAX} characters`);
   }
 
   const leaseSeconds = parseIntInRange(
