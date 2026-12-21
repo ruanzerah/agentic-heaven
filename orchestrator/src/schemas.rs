@@ -2,6 +2,7 @@ use serde_json::{json, Map, Value};
 
 pub const PROJECT_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,62}$";
 pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
+const LOCAL_HEAD_PATTERN: &str = "^[0-9a-f]{40}$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
 pub const TOOL_NAMES: [&str; 39] = [
@@ -363,6 +364,10 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string"},
                 "branch": {"type": "string", "pattern": BRANCH_PATTERN},
+                "expected_local_head": {"type": "string", "pattern": LOCAL_HEAD_PATTERN},
+                "bolt_checkpoint": {"type": "boolean"},
+                "expected_attempt": {"type": "integer", "minimum": 1},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "title": {"type": "string", "maxLength": 300},
                 "description": {"type": "string", "maxLength": 20000}
             }
@@ -480,7 +485,10 @@ pub fn schema_for(name: &str) -> Option<Value> {
             "properties": {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
-                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600}
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+                "expected_attempt": {"type": "integer", "minimum": 1},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "begin_bolt": {"type": "boolean"}
             }
         }),
         "release_lease" => json!({
@@ -491,6 +499,12 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "final_status": {"enum": ["completed", "failed"]},
+                "expected_attempt": {"type": "integer", "minimum": 1},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                },
                 "note": {"type": "string", "maxLength": 4000}
             }
         }),
@@ -791,6 +805,12 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
                 && value
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
+        }
+        LOCAL_HEAD_PATTERN => {
+            value.len() == 40
+                && value
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         }
         BRANCH_PATTERN => {
             let Some(rest) = value.strip_prefix("feat/") else {
