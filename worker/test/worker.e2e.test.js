@@ -74,13 +74,44 @@ test("Code Mode combina ferramentas dentro da conversa duravel", async () => {
 });
 
 if (process.env.WORKER_BIN && process.getuid() !== 0) {
+  test("Bolt: recusa nível de raciocínio divergente antes do prompt", async () => {
+    const ctx = await setup();
+    try {
+      const exe = path.join(ctx.tmp, "fake-pi");
+      fs.writeFileSync(exe, `#!/bin/sh
+read -r init
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"low","messageCount":0}}'
+if read -r task; then touch prompt-recebido; fi
+`, { mode: 0o700 });
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.equal(ctx.mcp.state.runs[0].status, "failed");
+      assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/prompt-recebido")), false);
+      assert.equal(ctx.model.requests.length, 0);
+    } finally { await ctx.cleanup(); }
+  });
+
+  if (process.env.BOLT_DIR) for (const effort of ["low", "medium", "high"]) {
+    test(`Bolt: envia nível de raciocínio ${effort} ao proxy`, async () => {
+      const ctx = await setup({
+        modelDecision: () => ({ model_alias: "worker-fast", effort }),
+        handler: () => ({ text: "fim" }),
+      });
+      try {
+        const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+          WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        assert.equal(ctx.model.requests[0]?.body.reasoning_effort, effort, worker.stderr);
+      } finally { await ctx.cleanup(); }
+    });
+  }
   test("Bolt: resposta interrompida nao reinicia no Q nem renova indefinidamente", async () => {
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:open_pr"}'
@@ -106,7 +137,7 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 echo '{"type":"turn_start"}'
@@ -150,7 +181,7 @@ exit 1
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 sleep 1
