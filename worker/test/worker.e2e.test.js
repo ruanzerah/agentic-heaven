@@ -245,6 +245,35 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
+  if (process.env.BOLT_DIR) test("Bolt: carrega skills do projeto e rejeita skills globais", async () => {
+    const ctx = await setup({ handler() { return { text: "fim" }; } });
+    const skillDir = path.join(ctx.sourceRepo, ".pi/skills/demo");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"),
+      "---\nname: demo\ndescription: Skill do projeto\n---\nDEMO_SKILL_CONTENT\n");
+    git(["add", "-A"], { cwd: ctx.sourceRepo });
+    git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+      "commit", "-m", "skill"], { cwd: ctx.sourceRepo });
+    const globalDir = path.join(ctx.dataDir, "agent/home/pi/skills/global");
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.writeFileSync(path.join(globalDir, "SKILL.md"),
+      "---\nname: global\ndescription: OUTSIDE_SKILL\n---\nOUTSIDE_SKILL\n");
+    fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/APPEND_SYSTEM.md"), "OUTSIDE_APPEND");
+    fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/SYSTEM.md"), "OUTSIDE_SYSTEM");
+    git(["add", "-A"], { cwd: ctx.sourceRepo });
+    git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+      "commit", "-m", "system override"], { cwd: ctx.sourceRepo });
+    try {
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      const system = ctx.model.requests[0].body.messages.find(m => m.role === "system");
+      assert.match(JSON.stringify(system?.content), /Skill do projeto/);
+      assert.doesNotMatch(JSON.stringify(system?.content), /OUTSIDE_SKILL|OUTSIDE_APPEND|OUTSIDE_SYSTEM/);
+      assert.match(JSON.stringify(system?.content), /running inside Pi-Bolt/);
+    } finally { await ctx.cleanup(); }
+  });
+
   if (process.env.BOLT_DIR) test("Bolt: bash roda no checkout sem token e com git não interativo", async () => {
     const ctx = await setup({ handler(body) {
       if (body.messages.some(m => m.role === "tool")) return { text: "feito" };

@@ -51,9 +51,14 @@ conteúdo recupera o recibo. Uma nova chamada do modelo é um novo envio.
 O perfil inclui `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`,
 `codemode` e `tool_search`. O filtro valida também a raiz de cada busca (por
 padrão, o checkout), inclusive nas chamadas aninhadas do Code Mode, que
-herdam o bloqueio de edição após `open_pr`. Context files (`AGENTS.md`) entram no system prompt somente quando pertencem
-ao checkout; o hook remove instruções lidas de diretórios ancestrais ou
-globais antes do envio. O Code Mode recebe `// @options: {"timeout_ms":
+herdam o bloqueio de edição após `open_pr`. Context files (`AGENTS.md`) e skills entram no system prompt somente quando
+pertencem ao checkout; o hook remove instruções lidas de diretórios
+ancestrais ou globais antes do envio. O projeto é confiado explicitamente
+(`--approve`) para carregar `.pi/skills`; `--no-extensions` e `--no-mcp`
+continuam fechando extensões e servidores de terceiros. `.pi/SYSTEM.md` e
+`.pi/APPEND_SYSTEM.md` do projeto são neutralizados no hook, e `.pi/settings.json`
+fica restrito ao container e ao estado validado pelo supervisor (modelo e
+perfil de ferramentas). O Code Mode recebe `// @options: {"timeout_ms":
 60000}` forçado (preservando `max_output_tokens`); o Q usa 64 MiB de memória
 no sandbox, o built-in do Bolt usa 256 MiB — divergência de limite registrada.
 A imagem traz
