@@ -7,8 +7,8 @@ generalization and multi-project support are planned in
 [phase U.4](docs/blueprint.md#phase-u4--generalization-and-multiple-projects).
 
 [Architecture](docs/desired-architecture.md) · [Roadmap](docs/blueprint.md) ·
-[Profiles](docs/profiles.md) · [CI](docs/ci.md) · [Security](SECURITY.md) ·
-[MIT License](LICENSE)
+[Profiles](docs/profiles.md) · [U.4b upgrade and backup](docs/upgrades/u4b.md) ·
+[CI](docs/ci.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
 
 The starting point of this `main` is phase R with security fixes.
 Phases S (Pi-Bolt), T (recovery) and U (parity) have their own branches.
@@ -597,51 +597,71 @@ limits in [docs/bolt-worker.md](docs/bolt-worker.md) and
 
 - Own container, only operator UI/mobile adapter; if it goes down,
   tickets/git/control plane keep working. Env: `ORCHESTRATOR_MCP_URL`,
-  `OWNER_TOKEN` (required, `owner` role), `OPENBOT_PROJECT_ID`,
-  `OPENBOT_ACCESS_TOKEN` required outside loopback (default `127.0.0.1`).
+  `OPENBOT_WORKSPACE_TOKEN` (workspace operator token, `wop_` prefix, for
+  multi-project Workspace mode) or legacy `OWNER_TOKEN` (`owner` role) plus
+  `OPENBOT_PROJECT_ID`, `OPENBOT_ACCESS_TOKEN` required outside loopback
+  (default `127.0.0.1`). Workspace mode takes precedence and does not use a
+  fixed project; each request selects an explicit `project_id`.
   The UI keeps the token in memory until the page reloads or the user leaves
   (only `Authorization: Bearer` or `x-openbot-token` headers; never in a query
   string), `OPENBOT_BIND`, `OPENBOT_PORT` (default `8080`), `OPENBOT_LOG_LEVEL`.
-- The Rust backend validates inputs, restricts the owner token tools
+  The browser stores only the selected `project_id` in `localStorage`, never
+  the token.
+- The Rust backend validates inputs, restricts the owner/workspace token tools
   and exposes mobile UI (`public/index.html`) and API:
-  `GET /health`, `GET /api/status` (counters + tickets/PRs),
-  `GET/POST /api/chat` (as `owner`, with `request_id`), `GET /api/approvals`,
-  `POST /api/approvals/decide` (batch approve/reject + note),
-  `POST /api/tickets/:id/ready`, `GET /api/tickets`, `GET /api/prs`,
-  `GET /api/prs/:id/diff`, `GET /api/artifacts` and
-  `GET /api/artifacts/:id[/content]` (PNG screenshots served with safe mime,
+  `GET /health`, `GET /api/status` (counters + tickets/PRs + `project` and
+  `workspace_mode`), `GET /api/chat`/`POST /api/chat` (as `owner`, with
+  `request_id`), `GET /api/approvals`, `POST /api/approvals/decide` (batch
+  approve/reject + note), `POST /api/tickets/:id/ready`, `GET /api/tickets`,
+  `GET /api/prs`, `GET /api/prs/:id/diff`, `GET /api/artifacts`,
+  `GET /api/artifacts/:id[/content]`, and project lifecycle endpoints
+  `GET /api/projects?status=active|archived`, `GET /api/project?project_id=...`,
+  `POST /api/projects`, `PATCH /api/projects/:id` and
+  `POST /api/projects/:id/archive`. Domain routes require explicit `project_id`
+  in workspace mode (HTTP 400 when missing) and mutations return
+  `X-OpenBot-Project`. The UI shows a persistent active-project banner, uses
+  native `<dialog>` confirmations before ticket/approval/review/merge actions
+  and project mutations, and makes archived projects read-only.
+  `GET /api/artifacts/:id/content` serves PNG screenshots with safe mime,
   decoded base64, `X-Content-Type-Options: nosniff` and sandbox CSP; mimes
-  outside safe images fall back to text/octet). Control plane errors become
+  outside safe images fall back to text/octet. Control plane errors become
   401/403/404/409/400/502 (orchestrator JSON-RPC `-32001` becomes 401; tool
-  `forbidden` becomes 403) without taking OpenBot down; control plane down at boot does not
-  prevent `/health`/UI.
-- **Tests** (`openbot/test/`): config/token, closed MCP surface,
-  decide validation, HTTP auth, incremental chat as owner, batch approvals
-  and invalid states, manual ticket promotion, text/PNG artifacts,
-  control plane unavailable (502) and invalid token (401 without leakage).
+  `forbidden`/`forbidden_tool` becomes 403) without taking OpenBot down;
+  control plane down at boot does not prevent `/health`/UI.
+- **Tests** (`openbot/test/`): config/token (legacy and workspace mode), closed
+  MCP surfaces, project CRUD/archive validation, explicit project scoping and
+  response headers, decide validation, HTTP auth, incremental chat as owner,
+  batch approvals and invalid states, manual ticket promotion, text/PNG
+  artifacts, control plane unavailable (502) and invalid token (401 without
+  leakage).
 
-### MCP surface (39 tools + 3 PM read-only)
+### MCP surface (47 tools + 3 PM read-only)
 
-Global: `register_project`, `list_projects`, `update_project`, `create_ticket`,
-`get_tickets`, `update_ticket`, `update_ticket_status`, `read_chat`,
-`post_chat`, `open_pr`, `list_prs`, `get_pr_diff`, `wait_for_ci`, `review_pr`,
-`log_private_note`, `claim_ticket`, `renew_lease`, `release_lease`,
-`list_agent_runs`, `request_approval`, `list_approvals`, `decide_approval`,
-`request_validation`, `claim_validation`, `record_validation`,
-`list_validations`, `register_artifact`, `list_artifacts`, `read_artifact`,
-`record_decision`, `list_decisions`, `select_model`, `request_review`,
-`claim_review`, `release_review`, `list_review_tasks`, `enqueue_merge`,
-`list_merge_queue`, `process_merge_queue`.
+Global: `register_project`, `list_projects`, `get_project`, `update_project`,
+`archive_project`, `register_profile`, `list_profiles`, `get_profile`,
+`approve_profile`, `select_project_profile`, `archive_profile`,
+`create_ticket`, `get_tickets`, `update_ticket`, `update_ticket_status`,
+`read_chat`, `post_chat`, `open_pr`, `list_prs`, `get_pr_diff`, `wait_for_ci`,
+`review_pr`, `log_private_note`, `claim_ticket`, `renew_lease`,
+`release_lease`, `list_agent_runs`, `request_approval`, `list_approvals`,
+`decide_approval`, `request_validation`, `claim_validation`,
+`record_validation`, `list_validations`, `register_artifact`,
+`list_artifacts`, `read_artifact`, `record_decision`, `list_decisions`,
+`select_model`, `request_review`, `claim_review`, `release_review`,
+`list_review_tasks`, `enqueue_merge`, `list_merge_queue`,
+`process_merge_queue`.
 
 `pm` role only: `list_files`, `read_file`, `search_code` (read-only, restricted
 to the project's `repo_path`).
 
 Roles closed on the server: `pm` (tickets, read-only repo, chat, status,
 artifacts, `select_model`), `owner` (OpenBot: approvals, manual `ready` gate,
-chat as `owner`, status/artifacts), `worker`, `reviewer`, `validator` and
-`admin`. `update_ticket` is admin/PM; `read_artifact` is admin/PM/owner. PM/operator
-mutations (`create_ticket`, `update_ticket`, `update_ticket_status`,
-`post_chat`) accept idempotent `request_id`.
+chat as `owner`, status/artifacts), `workspace_operator` (project
+registration/editing/archiving plus owner-scoped domain tools by explicit
+`project_id`, with archived projects read-only), `worker`, `reviewer`,
+`validator` and `admin`. `update_ticket` is admin/PM; `read_artifact` is
+admin/PM/owner. PM/operator mutations (`create_ticket`, `update_ticket`,
+`update_ticket_status`, `post_chat`) accept idempotent `request_id`.
 
 Input schemas are strict (`additionalProperties: false`). Administrative tools
 require an admin token; each role only sees its own `project_id`.
@@ -671,9 +691,21 @@ $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id pm-1 --agent-
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id w-1 --agent-id worker-1 --role worker
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id r-1 --agent-id reviewer-1 --role reviewer
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id val-1 --agent-id validator-1 --role validator
-# Operator/OpenBot (Phase G)
+# Operator/OpenBot (Phase G, legacy fixed-project mode)
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id owner --agent-id owner --role owner
+# Workspace operator token (Phase U.4b, multi-project Workspace/OpenBot)
+$BIN --db "$DB" issue-workspace-operator-token --operator-id owner
 ```
+
+The workspace operator token starts with `wop_` and is stored only as a hash.
+Set it as `OPENBOT_WORKSPACE_TOKEN` to let Workspace select, create, edit and
+archive projects by `project_id`; rotate it with the same command and
+`--operator-id`, or revoke it with `revoke-workspace-operator-token
+--operator-id owner`. List/get/archive projects from the CLI with `--token`,
+for example `list-projects --status active`, `get-project --project-id exodus`
+and `archive-project --project-id exodus --confirm-project-id exodus`.
+Backups and the legacy migration runbook are in
+[docs/upgrades/u4b.md](docs/upgrades/u4b.md).
 
 ### 3. Register the Exodus project
 
@@ -796,11 +828,14 @@ both containers. After starting the compose, the worker waits for `ready` ticket
 in a loop (use `WORKER_ONCE=1` for a single round).
 
 Phase G adds `pm` and `openbot` to the compose: `pm` uses `PM_TOKEN` (`pm` role),
-state in `pm-state` (`/state`, root 0700) and `pm-work` volume; `openbot` uses `OWNER_TOKEN`
-(`owner` role), listens on `127.0.0.1:8089:8080`
-(adjust `OPENBOT_HOST_PORT`), requires `OPENBOT_ACCESS_TOKEN` in Compose and is
-only UI/adapter (stores no state; can stop without affecting the control
-plane). The compose mounts `validator-artifacts` read-only at `/artifacts` in
+state in `pm-state` (`/state`, root 0700) and `pm-work` volume; `openbot` uses
+`OPENBOT_WORKSPACE_TOKEN` for multi-project Workspace mode (or legacy
+`OWNER_TOKEN` as `owner` with `OPENBOT_PROJECT_ID`), listens on
+`127.0.0.1:8089:8080` (adjust `OPENBOT_HOST_PORT`), requires
+`OPENBOT_ACCESS_TOKEN` in Compose and is only UI/adapter (stores no state; can
+stop without affecting the control plane). Database and named-volume backup,
+restore simulation and legacy migration are documented in
+[docs/upgrades/u4b.md](docs/upgrades/u4b.md). The compose mounts `validator-artifacts` read-only at `/artifacts` in
 `orchestrator` and sets `ORCHESTRATOR_ARTIFACTS_ROOT=/artifacts` for
 `read_artifact`/screenshots in OpenBot/PM; PM reads the repo exclusively via MCP (`list_files`/`read_file`/
 `search_code`), without mounting the workspace.

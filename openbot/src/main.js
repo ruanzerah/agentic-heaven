@@ -2,7 +2,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
 import { createLogger } from "./log.js";
-import { McpClient, OwnerMcpClient } from "./mcp.js";
+import {
+  McpClient,
+  OwnerMcpClient,
+  OWNER_MCP_TOOLS,
+  WORKSPACE_OPERATOR_MCP_TOOLS,
+} from "./mcp.js";
 import { createOpenBotAdapter } from "./adapter.js";
 import { createOpenBotServer } from "./server.js";
 import { OpenBotError } from "./errors.js";
@@ -11,14 +16,21 @@ async function main() {
   const config = loadConfig(process.env);
   const logger = createLogger({
     level: config.logLevel,
-    base: { component: "openbot", project_id: config.projectId },
+    base: {
+      component: "openbot",
+      ...(config.workspaceMode ? {} : { project_id: config.projectId }),
+    },
   });
+  const token = config.workspaceMode ? config.workspaceToken : config.ownerToken;
   const rawClient = new McpClient({
     url: config.mcpUrl,
-    token: config.ownerToken,
+    token,
     timeoutMs: config.mcpTimeoutMs,
   });
-  const ownerClient = new OwnerMcpClient({ client: rawClient });
+  const ownerClient = new OwnerMcpClient({
+    client: rawClient,
+    allowed: config.workspaceMode ? WORKSPACE_OPERATOR_MCP_TOOLS : OWNER_MCP_TOOLS,
+  });
   try {
     await ownerClient.initialize();
   } catch (error) {
@@ -34,6 +46,7 @@ async function main() {
     mcpClient: ownerClient,
     projectId: config.projectId,
     agentId: config.agentId,
+    workspaceMode: config.workspaceMode,
   });
   const server = createOpenBotServer({
     adapter,

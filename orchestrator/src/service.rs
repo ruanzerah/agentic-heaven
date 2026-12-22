@@ -1986,6 +1986,135 @@ impl OrchestratorService {
         Ok(token)
     }
 
+    /// Issues (or rotates) the workspace operator token. This credential is
+    /// limited to project lifecycle and owner-scoped domain tools via the
+    /// closed `workspace_operator` role surface; it is never an admin token.
+    pub fn issue_workspace_operator_token(
+        &self,
+        operator_id: &str,
+    ) -> Result<(String, Value), OrchestratorError> {
+        if operator_id.is_empty()
+            || operator_id.len() > 63
+            || !operator_id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            || !(operator_id.as_bytes()[0].is_ascii_lowercase()
+                || operator_id.as_bytes()[0].is_ascii_digit())
+        {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "invalid operator_id (use ^[a-z0-9][a-z0-9-]{0,62}$)",
+                400,
+            ));
+        }
+        let token = format!("wop_{}", random_hex(32));
+        let digest = token_hash(&token);
+        let now = now_utc();
+        let rotated = self.db.with_tx(|conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM workspace_operators WHERE operator_id = ?1",
+                    params![operator_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let rotated = existing.is_some();
+            if rotated {
+                conn.execute(
+                    "UPDATE workspace_operators SET token_hash = ?1, status = 'active', revoked_at = NULL WHERE operator_id = ?2",
+                    params![digest, operator_id],
+                )
+                .map_err(db_err)?;
+            } else {
+                conn.execute(
+                    "INSERT INTO workspace_operators(operator_id, token_hash, status, created_at, revoked_at) VALUES(?1, ?2, 'active', ?3, NULL)",
+                    params![operator_id, digest, now],
+                )
+                .map_err(db_err)?;
+            }
+            self.workspace_audit(
+                conn,
+                operator_id,
+                if rotated {
+                    "rotate_workspace_operator_token"
+                } else {
+                    "issue_workspace_operator_token"
+                },
+                Some(operator_id),
+                &json!({"rotated": rotated}),
+            )?;
+            Ok(rotated)
+        })?;
+        Ok((
+            token,
+            json!({
+                "operator_id": operator_id,
+                "status": "active",
+                "rotated": rotated,
+            }),
+        ))
+    }
+
+    pub fn revoke_workspace_operator_token(
+        &self,
+        operator_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        let now = now_utc();
+        self.db.with_tx(|conn| {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM workspace_operators WHERE operator_id = ?1",
+                    params![operator_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(status) = exists else {
+                return Err(OrchestratorError::new(
+                    "not_found",
+                    format!("workspace operator not found: {operator_id}"),
+                    404,
+                ));
+            };
+            if status != "revoked" {
+                conn.execute(
+                    "UPDATE workspace_operators SET status = 'revoked', revoked_at = ?1 WHERE operator_id = ?2",
+                    params![now, operator_id],
+                )
+                .map_err(db_err)?;
+                self.workspace_audit(
+                    conn,
+                    operator_id,
+                    "revoke_workspace_operator_token",
+                    Some(operator_id),
+                    &json!({}),
+                )?;
+            }
+            Ok(json!({
+                "operator_id": operator_id,
+                "status": "revoked",
+                "already_revoked": status == "revoked",
+            }))
+        })
+    }
+
+    fn workspace_audit(
+        &self,
+        conn: &Connection,
+        operator_id: &str,
+        action: &str,
+        resource_id: Option<&str>,
+        details: &Value,
+    ) -> Result<(), OrchestratorError> {
+        conn.execute(
+            "INSERT INTO workspace_audit_log(operator_id, action, resource_id, details_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![operator_id, action, resource_id, dumps(details), now_utc()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn issue_worker_token(
         &self,
         project_id: &str,
@@ -2004,7 +2133,14 @@ impl OrchestratorService {
         let token = format!("wrk_{project_id}_{}", random_hex(32));
         let digest = token_hash(&token);
         self.db.with_tx(|conn| {
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
+            if project["status"].as_str() != Some("active") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "cannot issue tokens for an archived project",
+                    409,
+                ));
+            }
             conn.execute(
                 "INSERT INTO workers(project_id, worker_id, agent_id, token_hash, role, worktree_path, status, created_at) \
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7) \
@@ -2050,6 +2186,23 @@ impl OrchestratorService {
                     agent_id: "admin".to_string(),
                     worker_id: None,
                     role: "admin".to_string(),
+                });
+            }
+            let workspace_operator: Option<String> = conn
+                .query_row(
+                    "SELECT operator_id FROM workspace_operators \
+                     WHERE token_hash = ?1 AND status = 'active'",
+                    params![digest],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(operator_id) = workspace_operator {
+                return Ok(AuthContext {
+                    project_id: None,
+                    agent_id: operator_id,
+                    worker_id: None,
+                    role: "workspace_operator".to_string(),
                 });
             }
             let row = conn
@@ -2271,12 +2424,12 @@ impl OrchestratorService {
     /// Human operator via OpenBot (role owner) or admin: approvals and manual
     /// ready gate. Always combined with require_project/require_pm.
     fn require_operator(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
-        if ctx.is_admin() || ctx.role == "owner" {
+        if ctx.is_admin() || ctx.role == "owner" || ctx.role == "workspace_operator" {
             Ok(())
         } else {
             Err(OrchestratorError::new(
                 "forbidden",
-                "operation exclusive to operator/admin or owner (OpenBot)",
+                "operation exclusive to operator/admin, workspace operator or owner (OpenBot)",
                 403,
             ))
         }
@@ -2289,6 +2442,11 @@ impl OrchestratorService {
         if role == "admin" {
             return true;
         }
+        let role = if role == "workspace_operator" {
+            "owner"
+        } else {
+            role
+        };
         match name {
             "update_ticket" | "list_files" | "read_file" | "search_code" => {
                 matches!(role, "pm")
@@ -2333,9 +2491,33 @@ impl OrchestratorService {
                     | "read_file"
                     | "search_code"
             ),
+            "workspace_operator" => matches!(
+                name,
+                "list_projects"
+                    | "get_project"
+                    | "register_project"
+                    | "update_project"
+                    | "archive_project"
+                    | "get_tickets"
+                    | "update_ticket_status"
+                    | "read_chat"
+                    | "post_chat"
+                    | "list_prs"
+                    | "get_pr_diff"
+                    | "wait_for_ci"
+                    | "list_approvals"
+                    | "decide_approval"
+                    | "list_validations"
+                    | "list_review_tasks"
+                    | "list_merge_queue"
+                    | "list_artifacts"
+                    | "read_artifact"
+                    | "list_decisions"
+            ),
             "owner" => matches!(
                 name,
                 "list_projects"
+                    | "get_project"
                     | "get_tickets"
                     | "update_ticket_status"
                     | "read_chat"
@@ -2370,9 +2552,25 @@ impl OrchestratorService {
         if ctx.is_admin() {
             return Ok(());
         }
+        if ctx.role == "workspace_operator"
+            && matches!(
+                name,
+                "register_project" | "update_project" | "archive_project" | "get_project"
+            )
+        {
+            // Project lifecycle remains possible even when an owner profile
+            // restricts domain tools; selection/editing/archiving is the
+            // workspace operator role itself.
+            return Ok(());
+        }
+        let effective_role = if ctx.role == "workspace_operator" {
+            "owner"
+        } else {
+            ctx.role.as_str()
+        };
         let arg_project = args.get("project_id").and_then(Value::as_str);
         if let Some(project_id) = arg_project {
-            if ctx.project_id.as_deref() != Some(project_id) {
+            if ctx.role != "workspace_operator" && ctx.project_id.as_deref() != Some(project_id) {
                 return Ok(());
             }
         }
@@ -2390,7 +2588,7 @@ impl OrchestratorService {
             }
             let permitted = match project["effective_profile"].get("permissions") {
                 None | Some(Value::Null) => None,
-                Some(Value::Object(permissions)) => match permissions.get(&ctx.role) {
+                Some(Value::Object(permissions)) => match permissions.get(effective_role) {
                     None => None,
                     Some(Value::Array(list)) => Some(list.clone()),
                     Some(_) => {
@@ -2398,7 +2596,7 @@ impl OrchestratorService {
                             "internal_error",
                             format!(
                                 "approved profile permissions for role {} are malformed",
-                                ctx.role
+                                effective_role
                             ),
                             500,
                         ));
@@ -2421,7 +2619,7 @@ impl OrchestratorService {
                         "profile_forbidden",
                         format!(
                             "tool {name} not allowed by approved profile for role {}",
-                            ctx.role
+                            effective_role
                         ),
                         403,
                     ));
@@ -2436,7 +2634,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
         project_id: &str,
     ) -> Result<(), OrchestratorError> {
-        if ctx.is_admin() {
+        if ctx.is_admin() || ctx.role == "workspace_operator" {
             return Ok(());
         }
         if ctx.project_id.as_deref() != Some(project_id) {
@@ -2447,6 +2645,47 @@ impl OrchestratorService {
             ));
         }
         Ok(())
+    }
+
+    fn require_project_manager(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
+        if ctx.is_admin() || ctx.role == "workspace_operator" {
+            Ok(())
+        } else {
+            Err(OrchestratorError::new(
+                "forbidden",
+                "project management requires admin or workspace operator",
+                403,
+            ))
+        }
+    }
+
+    fn ensure_project_active(&self, project_id: &str) -> Result<(), OrchestratorError> {
+        if project_id.is_empty() {
+            return Ok(());
+        }
+        self.db.with_conn(|conn| {
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM projects WHERE project_id = ?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            match status.as_deref() {
+                None => Err(OrchestratorError::new(
+                    "not_found",
+                    format!("project not found: {project_id}"),
+                    404,
+                )),
+                Some("active") => Ok(()),
+                Some(status) => Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!("project {project_id} is {status} and read-only"),
+                    409,
+                )),
+            }
+        })
     }
 
     fn next_prefixed(
@@ -2530,7 +2769,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("register_project", args)?;
-        self.require_admin(ctx)?;
+        self.require_project_manager(ctx)?;
         let project_id = s(args, "project_id");
         let repo_path = s(args, "repo_path");
         let smoke_test_cmd = s(args, "smoke_test_cmd");
@@ -2617,7 +2856,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("update_project", args)?;
-        self.require_admin(ctx)?;
+        self.require_project_manager(ctx)?;
         let project_id = s(args, "project_id");
         let mut changed: Vec<&str> = Vec::new();
         for key in [
@@ -2644,6 +2883,13 @@ impl OrchestratorService {
         }
         self.db.with_tx(|conn| {
             let current = self.project(conn, project_id)?;
+            if current["status"].as_str() != Some("active") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "archived project is read-only; restore or register a new project_id",
+                    409,
+                ));
+            }
             let ci_config = args
                 .get("ci_config")
                 .cloned()
@@ -3018,8 +3264,9 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("list_projects", args)?;
+        let status_filter = args.get("status").and_then(Value::as_str);
         self.db.with_conn(|conn| {
-            let projects: Vec<Value> = if ctx.is_admin() {
+            let mut projects: Vec<Value> = if ctx.is_admin() || ctx.role == "workspace_operator" {
                 let mut stmt = conn
                     .prepare("SELECT * FROM projects ORDER BY project_id")
                     .map_err(db_err)?;
@@ -3037,10 +3284,127 @@ impl OrchestratorService {
                     .map_err(db_err)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
             };
+            if let Some(status) = status_filter {
+                projects.retain(|project| project["status"].as_str() == Some(status));
+            }
             for project in &projects {
                 self.validate_project_profile(conn, project)?;
             }
             Ok(Value::Array(projects))
+        })
+    }
+
+    pub fn get_project(&self, args: &Value, ctx: &AuthContext) -> Result<Value, OrchestratorError> {
+        self.check("get_project", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        self.db.with_conn(|conn| self.project(conn, project_id))
+    }
+
+    pub fn archive_project(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("archive_project", args)?;
+        self.require_project_manager(ctx)?;
+        let project_id = s(args, "project_id");
+        let confirm = s(args, "confirm_project_id");
+        if confirm != project_id {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "confirm_project_id must exactly match project_id",
+                400,
+            ));
+        }
+        self.db.with_tx(|conn| {
+            let project = self.project(conn, project_id)?;
+            if project["status"].as_str() == Some("archived") {
+                return Ok(project);
+            }
+            if project["status"].as_str() != Some("active") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!("project {project_id} is not active"),
+                    409,
+                ));
+            }
+            let count = |sql: &str| -> Result<i64, OrchestratorError> {
+                conn.query_row(sql, params![project_id], |r| r.get(0))
+                    .map_err(db_err)
+            };
+            let mut blocking: Vec<(&str, i64)> = Vec::new();
+            for (label, sql) in [
+                (
+                    "active_leases",
+                    "SELECT COUNT(*) FROM leases WHERE project_id = ?1",
+                ),
+                (
+                    "active_tickets",
+                    "SELECT COUNT(*) FROM tickets WHERE project_id = ?1 AND status IN ('in_progress','in_review','changes_requested','blocked')",
+                ),
+                (
+                    "open_prs",
+                    "SELECT COUNT(*) FROM prs WHERE project_id = ?1 AND status = 'open'",
+                ),
+                (
+                    "pending_merge_queue",
+                    "SELECT COUNT(*) FROM merge_queue WHERE project_id = ?1 AND status IN ('queued','processing')",
+                ),
+                (
+                    "pending_review_tasks",
+                    "SELECT COUNT(*) FROM review_tasks WHERE project_id = ?1 AND status IN ('pending','claimed')",
+                ),
+                (
+                    "pending_validations",
+                    "SELECT COUNT(*) FROM validations WHERE project_id = ?1 AND status IN ('pending','running')",
+                ),
+                (
+                    "running_agent_runs",
+                    "SELECT COUNT(*) FROM agent_runs WHERE project_id = ?1 AND status = 'running'",
+                ),
+            ] {
+                let value = count(sql)?;
+                if value > 0 {
+                    blocking.push((label, value));
+                }
+            }
+            if !blocking.is_empty() {
+                let summary = blocking
+                    .iter()
+                    .map(|(label, value)| format!("{label}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!("project has in-flight work and cannot be archived: {summary}"),
+                    409,
+                ));
+            }
+            let now = now_utc();
+            conn.execute(
+                "UPDATE projects SET status = 'archived', updated_at = ?1 WHERE project_id = ?2",
+                params![now, project_id],
+            )
+            .map_err(db_err)?;
+            let revoked_workers = conn
+                .execute(
+                    "UPDATE workers SET status = 'revoked' WHERE project_id = ?1 AND status = 'active'",
+                    params![project_id],
+                )
+                .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "archive_project",
+                Some(project_id),
+                &json!({
+                    "previous_status": "active",
+                    "revoked_workers": revoked_workers,
+                }),
+            )?;
+            self.project(conn, project_id)
         })
     }
 
@@ -9391,9 +9755,7 @@ impl OrchestratorService {
     fn tool_requires_admin(name: &str) -> bool {
         matches!(
             name,
-            "register_project"
-                | "update_project"
-                | "register_profile"
+            "register_profile"
                 | "list_profiles"
                 | "get_profile"
                 | "approve_profile"
@@ -9406,6 +9768,35 @@ impl OrchestratorService {
                 | "record_decision"
                 | "enqueue_merge"
                 | "process_merge_queue"
+        )
+    }
+
+    /// Tools that only read project data and remain available on archived
+    /// projects. Every other project-scoped tool requires the project to be
+    /// active (checked before dispatch).
+    fn tool_is_read_only(name: &str) -> bool {
+        matches!(
+            name,
+            "list_projects"
+                | "get_project"
+                | "get_tickets"
+                | "read_chat"
+                | "get_pr_diff"
+                | "wait_for_ci"
+                | "list_prs"
+                | "list_approvals"
+                | "list_validations"
+                | "list_review_tasks"
+                | "list_merge_queue"
+                | "list_artifacts"
+                | "read_artifact"
+                | "list_decisions"
+                | "list_profiles"
+                | "get_profile"
+                | "list_agent_runs"
+                | "list_files"
+                | "read_file"
+                | "search_code"
         )
     }
 
@@ -9439,10 +9830,25 @@ impl OrchestratorService {
         }
         self.enforce_profile_permissions(ctx, name, arguments)?;
         self.check(name, arguments)?;
+        if !Self::tool_is_read_only(name)
+            && !matches!(
+                name,
+                "register_project" | "update_project" | "archive_project"
+            )
+        {
+            if let Some(project_id) = arguments.get("project_id").and_then(Value::as_str) {
+                if !project_id.is_empty() {
+                    self.require_project(ctx, project_id)?;
+                    self.ensure_project_active(project_id)?;
+                }
+            }
+        }
         match name {
             "register_project" => self.register_project(arguments, ctx),
             "list_projects" => self.list_projects(arguments, ctx),
+            "get_project" => self.get_project(arguments, ctx),
             "update_project" => self.update_project(arguments, ctx),
+            "archive_project" => self.archive_project(arguments, ctx),
             "register_profile" => self.register_profile(arguments, ctx),
             "list_profiles" => self.list_profiles(arguments, ctx),
             "get_profile" => self.get_profile(arguments, ctx),

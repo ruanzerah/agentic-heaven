@@ -506,10 +506,11 @@ and existing PR references. Deliver in verifiable steps:
   the Exodus profile still passes the current tests. Commands and permissions
   require operator approval, without trusting a PR's configuration.
   See [docs/profiles.md](profiles.md).
-- [ ] **U.4b — Registration.** Implement creation, editing, selection and archiving
+- [x] **U.4b — Registration.** Implement creation, editing, selection and archiving
   by `project_id` in the Workspace and MCP. Show the active project before creating
   tickets, approving, reviewing or merging. Migrate legacy databases and volumes
-  with documented backup, simulation and restoration.
+  with documented backup, simulation and restoration. See
+  [docs/upgrades/u4b.md](upgrades/u4b.md).
 - [ ] **U.4c — Isolation.** Validate in Rust every combination of project,
   identity, role and resource. Separate tokens, networks, source cache,
   checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
@@ -632,5 +633,6 @@ Document the choice per hardware and how to unload models.
 | T.1–T.5 | Local delivery by SHA, cross-worker repeat blocking, CI wait with Pi Durable, local charge and checkout of another UID's repo. 41 worker tests. | `a9654b8`, `785e2fa`, `12d2b2a`, `8b8345e`; interruptions before recording the commit require reconciliation |
 | T — recovery/CI wait | PR #3: Durable CI wait and terminal cleanup as uid 10001, startup sweep skipping non-file entries. 77 worker tests with `WORKER_BIN`; 30 in JS reference mode. | Merged in `2d889c4` |
 | U.1–U.2 | Local commands, hooks, reasoning, sessions, context files, skills, tools and MCP resources; production profile classified in [docs/bolt-worker.md](bolt-worker.md) (extension commands owner-deferred as in Q). 23 tests in Bubblewrap and 23 in systrap. | Branch `feat/phase-u-parity` (PR #4); [Linux matrix](../e2e/pi-lab/README.md) |
-| U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, Exodus preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Branch `feat/phase-u4a-profiles`; review fixes applied, awaiting re-review |
+| U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, Exodus preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
+| U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket/approval/review/merge actions; archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Branch `feat/phase-u4b-registration`; awaiting review |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |

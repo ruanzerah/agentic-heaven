@@ -5,10 +5,12 @@ pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 const LOCAL_HEAD_PATTERN: &str = "^[0-9a-f]{40}$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 45] = [
+pub const TOOL_NAMES: [&str; 47] = [
     "register_project",
     "list_projects",
+    "get_project",
     "update_project",
+    "archive_project",
     "register_profile",
     "list_profiles",
     "get_profile",
@@ -61,9 +63,11 @@ pub fn tool_description(name: &str) -> &'static str {
     match name {
         "register_project" => "Registers a multi-tenant project in the global workspace (admin).",
         "list_projects" => {
-            "Lists projects visible to the token (admin: all; worker: its own)."
+            "Lists projects visible to the token (admin/workspace operator: all, optionally filtered by status; worker: its own)."
         }
-        "update_project" => "Updates project configuration (admin): ready mode, human approval, CI, GitHub repo.",
+        "get_project" => "Returns one project by project_id (admin/workspace operator, or its own project token).",
+        "update_project" => "Updates active project configuration (admin/workspace operator): ready mode, human approval, CI, GitHub repo.",
+        "archive_project" => "Archives an active project by project_id after confirming project_id (admin/workspace operator). Archived projects are read-only.",
         "register_profile" => "Registers a versioned project profile as pending approval (admin).",
         "list_profiles" => "Lists versioned project profiles with status/profile filters (admin).",
         "get_profile" => "Returns a versioned project profile (admin).",
@@ -332,7 +336,26 @@ pub fn schema_for(name: &str) -> Option<Value> {
         "list_projects" => json!({
             "type": "object",
             "additionalProperties": false,
-            "properties": {}
+            "properties": {
+                "status": {"enum": ["active", "archived"]}
+            }
+        }),
+        "get_project" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN}
+            }
+        }),
+        "archive_project" => json!({
+            "type": "object",
+            "required": ["project_id", "confirm_project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "confirm_project_id": {"type": "string", "pattern": PROJECT_PATTERN}
+            }
         }),
         "update_project" => json!({
             "type": "object",

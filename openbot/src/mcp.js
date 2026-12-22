@@ -12,6 +12,7 @@ const CLIENT_INFO = { name: "infra-exodus-openbot", version: "0.1.0" };
 /// chat as owner, status/artifacts. Never implements/reviews/administers.
 export const OWNER_MCP_TOOLS = new Set([
   "list_projects",
+  "get_project",
   "get_tickets",
   "update_ticket_status",
   "read_chat",
@@ -27,6 +28,16 @@ export const OWNER_MCP_TOOLS = new Set([
   "list_artifacts",
   "read_artifact",
   "list_decisions",
+]);
+
+/// Closed surface for a workspace operator token: owner domain tools plus
+/// project registration/editing/archiving. Still never administers profiles,
+/// tickets, reviews or merges.
+export const WORKSPACE_OPERATOR_MCP_TOOLS = new Set([
+  ...OWNER_MCP_TOOLS,
+  "register_project",
+  "update_project",
+  "archive_project",
 ]);
 
 function extractErrorPayload(result) {
@@ -190,7 +201,7 @@ export class OwnerMcpClient {
     if (!this.allowed.has(name)) {
       throw new OpenBotError(`MCP tool not allowed for OpenBot: ${name}`, {
         code: "forbidden_tool",
-        status: 500,
+        status: 403,
       });
     }
     return this.client.callTool(name, args);

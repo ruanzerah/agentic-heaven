@@ -15,13 +15,17 @@
   html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
   body { display: flex; flex-direction: column; min-height: 100dvh; }
+  .skip-link { position: absolute; left: 8px; top: -80px; z-index: 20; background: var(--accent);
+    color: #082f49; padding: 10px 14px; border-radius: 8px; font-weight: 600; }
+  .skip-link:focus { top: 8px; }
+  .topbar { position: sticky; top: 0; z-index: 5; }
   header { padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 5; }
+    display: flex; align-items: center; justify-content: space-between; }
   header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; }
   header button { background: transparent; color: var(--accent); border: 1px solid var(--border);
     border-radius: 8px; padding: 6px 10px; font-size: 12px; }
   nav { display: flex; gap: 4px; padding: 8px; overflow-x: auto; background: var(--panel);
-    border-bottom: 1px solid var(--border); position: sticky; top: 49px; z-index: 4; }
+    border-bottom: 1px solid var(--border); }
   nav button { flex: 0 0 auto; background: transparent; color: var(--muted); border: 1px solid transparent;
     border-radius: 999px; padding: 8px 14px; font-size: 13px; }
   nav button.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
@@ -30,7 +34,7 @@
   .view.active { display: block; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 12px; margin-bottom: 10px; }
-  .card h3 { margin: 0 0 6px; font-size: 14px; }
+  .card h3, .card h2 { margin: 0 0 6px; font-size: 14px; }
   .muted { color: var(--muted); font-size: 12px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px;
@@ -39,16 +43,33 @@
   .badge.warn { color: #f59e0b; border-color: rgba(245,158,11,.4); }
   pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
     white-space: pre-wrap; word-break: break-word; }
+  button { cursor: pointer; font: inherit; min-height: 44px; }
   button.primary { background: var(--accent); color: #082f49; border: none; border-radius: 8px;
     padding: 10px 14px; font-weight: 600; font-size: 13px; }
   button.ok { background: var(--ok); color: #052e16; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; }
-  button.danger { background: var(--danger); color: #450a0a; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; }
+  button.danger { background: var(--danger); color: #2a0606; border: none; border-radius: 8px; padding: 8px 12px; font-weight: 600; }
   button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 8px 12px; font-size: 12px; }
   input, textarea, select { width: 100%; background: var(--bg); color: var(--text);
-    border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 14px; }
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    font: inherit; font-size: max(1rem, 1em); }
+  input:not([type="checkbox"]), textarea, select { min-height: 48px; }
+  input[type="checkbox"] { width: 24px; height: 24px; accent-color: var(--accent); }
+  input:is(:user-invalid, .user-invalid-fallback), textarea:is(:user-invalid, .user-invalid-fallback),
+  select:is(:user-invalid, .user-invalid-fallback) { border-color: var(--danger); }
   textarea { resize: vertical; min-height: 64px; }
   label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+  .hint { display: block; font-size: 11px; color: var(--muted); margin: 0 0 4px; }
+  .checkbox-label { display: flex; gap: 8px; align-items: center; margin: 0; color: var(--text);
+    font-size: 13px; min-height: 44px; }
+  .visually-hidden:where(:not(:focus-within, :active)) {
+    position: absolute !important; clip-path: inset(50%) !important; overflow: hidden !important;
+    width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important;
+    border: 0 !important; white-space: nowrap !important;
+  }
+  :where(a, button, input, textarea, select, [tabindex]):focus-visible {
+    outline: 3px solid var(--accent); outline-offset: 2px;
+  }
   .chat-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
   .msg { max-width: 88%; padding: 8px 12px; border-radius: 12px; font-size: 14px;
     white-space: pre-wrap; word-break: break-word; }
@@ -70,22 +91,55 @@
   .empty { color: var(--muted); text-align: center; padding: 24px 0; font-size: 13px; }
   .login { max-width: 420px; margin: 40px auto; padding: 16px; }
   .hidden { display: none !important; }
+  .banner { position: sticky; top: 0; z-index: 3; margin: 0 0 10px; padding: 10px 12px;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel);
+    font-size: 13px; font-weight: 600; }
+  .banner.ok { border-color: rgba(34,197,94,.5); color: var(--ok); }
+  .banner.warn { border-color: rgba(245,158,11,.6); background: #3b2a10; color: #fbbf24; }
+  .banner.error { border-color: rgba(239,68,68,.6); background: #3b1212; color: #fca5a5; }
+  .project-note { margin: 0 0 10px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .inline-error { color: #fca5a5; font-size: 12px; margin-top: 6px; min-height: 0; }
+  dialog { width: min(92vw, 440px); max-height: 85dvh; overflow-y: auto; background: var(--panel);
+    color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+  dialog:modal { overscroll-behavior: contain; }
+  dialog::backdrop {
+    background: rgba(2, 6, 23, .7);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+  dialog h1 { margin: 0 0 8px; font-size: 1rem; }
+  .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+  .project-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .project-card.selected { border-color: var(--accent); }
+  .field-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  @media (max-width: 520px) { .field-row { grid-template-columns: 1fr; } }
+  @media (pointer: coarse) { button, nav button, .checkbox-label { min-height: 48px; } }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 </style>
 </head>
 <body>
-<header>
-  <h1>Exodus OpenBot</h1>
-  <button id="logout" class="hidden">logout</button>
-</header>
-<nav id="tabs">
-  <button data-view="chat" class="active">Chat</button>
-  <button data-view="status">Status</button>
-  <button data-view="approvals">Approvals</button>
-  <button data-view="tickets">Tickets</button>
-  <button data-view="artifacts">Artifacts</button>
-</nav>
-<main>
+<a href="#main" class="skip-link">Skip to main content</a>
+<div class="topbar">
+  <header>
+    <h1>Exodus OpenBot</h1>
+    <button id="logout" type="button" class="hidden">logout</button>
+  </header>
+  <nav id="tabs" aria-label="Main views">
+    <button type="button" data-view="chat" class="active" aria-current="page">Chat</button>
+    <button type="button" data-view="status">Status</button>
+    <button type="button" data-view="approvals">Approvals</button>
+    <button type="button" data-view="tickets">Tickets</button>
+    <button type="button" data-view="artifacts">Artifacts</button>
+    <button type="button" data-view="projects">Projects</button>
+  </nav>
+</div>
+<main id="main" tabindex="-1">
+  <div id="active-project" class="banner" role="status" aria-live="polite">No project selected</div>
+  <div id="project-note" class="muted project-note" aria-live="polite"></div>
+  <div id="project-action-status" class="visually-hidden" role="status" aria-live="polite"></div>
   <section id="view-chat" class="view active">
+    <div id="chat-error" class="inline-error" role="alert"></div>
     <div id="chat-list" class="chat-list"></div>
   </section>
 
@@ -102,13 +156,14 @@
   <section id="view-tickets" class="view">
     <div class="card">
       <div class="row">
+        <label for="ticket-filter" class="visually-hidden">Filter tickets by status</label>
         <select id="ticket-filter" style="flex:1">
           <option value="">All statuses</option>
           <option>backlog</option><option>ready</option><option>in_progress</option>
           <option>in_review</option><option>changes_requested</option>
           <option>blocked</option><option>done</option>
         </select>
-        <button id="ticket-refresh" class="ghost">Refresh</button>
+        <button id="ticket-refresh" type="button" class="ghost">Refresh</button>
       </div>
     </div>
     <div id="tickets-list"></div>
@@ -117,49 +172,233 @@
   <section id="view-artifacts" class="view">
     <div class="card">
       <div class="row">
+        <label for="artifact-filter" class="visually-hidden">Filter artifacts by type</label>
         <select id="artifact-filter" style="flex:1">
           <option value="">All types</option>
           <option>screenshot</option><option>log</option><option>report</option>
           <option>diff</option><option>other</option>
         </select>
-        <button id="artifact-refresh" class="ghost">Refresh</button>
+        <button id="artifact-refresh" type="button" class="ghost">Refresh</button>
       </div>
     </div>
     <div id="artifacts-list"></div>
   </section>
 
+  <section id="view-projects" class="view">
+    <div id="legacy-project-note" class="card hidden"></div>
+    <div class="card">
+      <div class="row">
+        <label for="project-status-filter" class="visually-hidden">Filter projects by status</label>
+        <select id="project-status-filter" style="flex:1">
+          <option value="">All projects</option>
+          <option value="active" selected>Active</option>
+          <option value="archived">Archived</option>
+        </select>
+        <button id="project-refresh" type="button" class="ghost">Refresh</button>
+      </div>
+      <div id="projects-error" class="inline-error" role="alert"></div>
+    </div>
+    <div id="projects-list"></div>
+    <div id="project-create-card" class="card hidden">
+      <form id="project-create-form" aria-labelledby="project-create-title">
+        <h2 id="project-create-title">Create project</h2>
+        <div id="project-create-error" class="inline-error" role="alert"></div>
+        <label for="create-project-id">Project id (required)</label>
+        <span id="create-project-id-hint" class="hint">Lowercase letters, digits and dashes; max 63 characters.</span>
+        <input id="create-project-id" name="project_id" type="text" placeholder="my-project"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+          required maxlength="63" pattern="[a-z0-9][a-z0-9-]{0,62}"
+          aria-describedby="create-project-id-hint">
+        <label for="create-repo-path">Repo path (required)</label>
+        <input id="create-repo-path" name="repo_path" type="text" placeholder="/srv/repos/my-project"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        <div class="field-row">
+          <div>
+            <label for="create-smoke-test-cmd">Smoke test command (optional)</label>
+            <input id="create-smoke-test-cmd" name="smoke_test_cmd" type="text" placeholder="npm test" autocomplete="off">
+          </div>
+          <div>
+            <label for="create-required-approvals">Required approvals (1-5)</label>
+            <input id="create-required-approvals" name="required_approvals" type="number"
+              inputmode="numeric" min="1" max="5" step="1" value="1" required>
+          </div>
+        </div>
+        <label for="create-ci-config">CI config (JSON object, required)</label>
+        <textarea id="create-ci-config" name="ci_config" spellcheck="false" required>{}</textarea>
+        <div class="field-row">
+          <div>
+            <label for="create-ticket-ready-mode">Ticket ready mode (optional)</label>
+            <select id="create-ticket-ready-mode" name="ticket_ready_mode">
+              <option value="manual">manual</option>
+              <option value="auto">auto</option>
+            </select>
+          </div>
+          <div>
+            <label for="create-github-repo">GitHub repo (optional)</label>
+            <input id="create-github-repo" name="github_repo" type="text" placeholder="owner/repo"
+              autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="create-human-approval" name="human_approval_required" type="checkbox" checked>
+          <label for="create-human-approval" class="checkbox-label">Human approval required</label>
+          <input id="create-auto-merge" name="auto_merge" type="checkbox">
+          <label for="create-auto-merge" class="checkbox-label">Auto merge</label>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button id="project-create-submit" type="submit" class="primary">Create project</button>
+        </div>
+      </form>
+    </div>
+    <div id="project-edit-card" class="card hidden">
+      <form id="project-edit-form" aria-labelledby="edit-project-title">
+        <h2 id="edit-project-title">Edit project <span id="edit-project-id" class="mono"></span></h2>
+        <div id="project-edit-error" class="inline-error" role="alert"></div>
+        <div class="field-row">
+          <div>
+            <label for="edit-smoke-test-cmd">Smoke test command (optional)</label>
+            <input id="edit-smoke-test-cmd" name="smoke_test_cmd" type="text" autocomplete="off">
+          </div>
+          <div>
+            <label for="edit-required-approvals">Required approvals (1-5)</label>
+            <input id="edit-required-approvals" name="required_approvals" type="number"
+              inputmode="numeric" min="1" max="5" step="1" required>
+          </div>
+        </div>
+        <label for="edit-ci-config">CI config (JSON object, required)</label>
+        <textarea id="edit-ci-config" name="ci_config" spellcheck="false" required></textarea>
+        <div class="field-row">
+          <div>
+            <label for="edit-model-policy">Model policy (JSON object, required)</label>
+            <textarea id="edit-model-policy" name="model_policy" spellcheck="false" required></textarea>
+          </div>
+          <div>
+            <label for="edit-validation-config">Validation config (JSON object, required)</label>
+            <textarea id="edit-validation-config" name="validation_config" spellcheck="false" required></textarea>
+          </div>
+        </div>
+        <div class="field-row">
+          <div>
+            <label for="edit-ticket-ready-mode">Ticket ready mode (optional)</label>
+            <select id="edit-ticket-ready-mode" name="ticket_ready_mode">
+              <option value="manual">manual</option>
+              <option value="auto">auto</option>
+            </select>
+          </div>
+          <div>
+            <label for="edit-github-repo">GitHub repo (optional)</label>
+            <input id="edit-github-repo" name="github_repo" type="text"
+              autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="edit-human-approval" name="human_approval_required" type="checkbox">
+          <label for="edit-human-approval" class="checkbox-label">Human approval required</label>
+          <input id="edit-auto-merge" name="auto_merge" type="checkbox">
+          <label for="edit-auto-merge" class="checkbox-label">Auto merge</label>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button id="project-edit-submit" type="submit" class="primary">Save changes</button>
+          <button id="project-edit-cancel" type="button" class="ghost">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
   <section id="view-login" class="view">
     <div class="login">
       <div class="card">
-        <h3>Operator access</h3>
-        <p class="muted">Enter the OpenBot access token (if configured). It stays only in this browser.</p>
-        <label for="access-token">Token</label>
-        <input id="access-token" type="password" autocomplete="off" placeholder="OPENBOT_ACCESS_TOKEN">
-        <div class="row" style="margin-top:12px">
-          <button id="login-btn" class="primary">Sign in</button>
-        </div>
-        <div id="login-error" class="error"></div>
+        <form id="login-form" aria-labelledby="login-title">
+          <h2 id="login-title">Operator access</h2>
+          <p class="muted">Enter the OpenBot access token (if configured). It stays only in this browser.</p>
+          <label for="access-token">Token</label>
+          <input id="access-token" name="access_token" type="password" autocomplete="current-password" placeholder="OPENBOT_ACCESS_TOKEN">
+          <div class="row" style="margin-top:12px">
+            <button id="login-btn" type="submit" class="primary">Sign in</button>
+          </div>
+          <div id="login-error" class="error" role="alert"></div>
+        </form>
       </div>
     </div>
   </section>
 </main>
 <div id="composer" class="composer hidden">
+  <label for="chat-input" class="visually-hidden">Message to the PM</label>
   <textarea id="chat-input" placeholder="Message to the PM..."></textarea>
-  <button id="chat-send" class="primary">Send</button>
+  <button id="chat-send" type="button" class="primary">Send</button>
 </div>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message" closedby="closerequest">
+  <form id="confirm-form" method="dialog">
+    <h1 id="confirm-title">Confirm action</h1>
+    <div id="confirm-message"></div>
+    <div id="confirm-typed-wrap" class="hidden">
+      <label for="confirm-typed-input">Type the project id exactly to confirm</label>
+      <input id="confirm-typed-input" type="text" autocomplete="off" autocorrect="off"
+        autocapitalize="none" spellcheck="false">
+    </div>
+    <div id="confirm-error" class="inline-error" role="alert"></div>
+    <div class="dialog-actions">
+      <button id="confirm-cancel" type="submit" value="cancel" class="ghost">Cancel</button>
+      <button id="confirm-ok" type="submit" value="confirm" class="primary">Confirm</button>
+    </div>
+  </form>
+</dialog>
 <script>
 (() => {
   // Remove credentials persisted by previous versions.
   try { localStorage.removeItem("openbot_token"); } catch {}
+  const SELECTED_PROJECT_KEY = "openbot.selectedProjectId";
   let token = "";
   let currentView = "chat";
+  let workspaceMode = false;
+  let selectedProjectId = null;
+  let selectedProjectStatus = null;
+  let knownProjects = [];
+  let editingProjectId = null;
   let chatMessages = [];
   let chatSince = 0;
   let chatTimer = null;
   let lastRequestId = null;
+  let requestEpoch = 0;
+  let epochController = new AbortController();
+  let booted = false;
 
   const $ = (id) => document.getElementById(id);
-  const views = ["chat", "status", "approvals", "tickets", "artifacts", "login"];
+  const views = ["chat", "status", "approvals", "tickets", "artifacts", "projects", "login"];
+
+  function storedProjectId() {
+    try { return localStorage.getItem(SELECTED_PROJECT_KEY) || null; } catch { return null; }
+  }
+  function persistProjectId(id) {
+    try {
+      if (id) localStorage.setItem(SELECTED_PROJECT_KEY, id);
+      else localStorage.removeItem(SELECTED_PROJECT_KEY);
+    } catch {}
+  }
+  function withProject(path) {
+    if (!workspaceMode || !selectedProjectId) return path;
+    return `${path}${path.includes("?") ? "&" : "?"}project_id=${encodeURIComponent(selectedProjectId)}`;
+  }
+  function withProjectBody(body = {}) {
+    if (!workspaceMode || !selectedProjectId) return body;
+    return { ...body, project_id: selectedProjectId };
+  }
+  function isArchivedSelected() {
+    return Boolean(selectedProjectId) && selectedProjectStatus === "archived";
+  }
+  function canMutateDomain() {
+    return Boolean(selectedProjectId) && selectedProjectStatus === "active";
+  }
+  function beginEpoch() {
+    requestEpoch += 1;
+    epochController.abort();
+    epochController = new AbortController();
+    return requestEpoch;
+  }
+  function showInlineError(id, message) {
+    const node = $(id);
+    if (node) node.textContent = message || "";
+  }
 
   function showView(name) {
     currentView = name;
@@ -167,8 +406,15 @@
     $("tabs").classList.toggle("hidden", name === "login");
     $("composer").classList.toggle("hidden", name !== "chat");
     for (const btn of $("tabs").querySelectorAll("button")) {
-      btn.classList.toggle("active", btn.dataset.view === name);
+      const active = btn.dataset.view === name;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     }
+    const title = name === "login"
+      ? "Sign in"
+      : name.charAt(0).toUpperCase() + name.slice(1);
+    document.title = `${title} | Exodus OpenBot`;
   }
 
   async function api(path, options = {}) {
@@ -177,15 +423,25 @@
     if (options.body !== undefined) headers["content-type"] = "application/json";
     let response;
     try {
-      response = await fetch(path, { ...options, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) });
+      response = await fetch(path, {
+        ...options,
+        headers,
+        signal: options.signal ?? epochController.signal,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      });
     } catch (error) {
+      if (error?.name === "AbortError") {
+        const aborted = new Error("Request cancelled");
+        aborted.aborted = true;
+        throw aborted;
+      }
       throw new Error("Network failure: control plane/OpenBot unreachable");
     }
     const text = await response.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { error: { message: text } }; }
     if (!response.ok) {
-      if (response.status === 401 && path !== "/api/status") {
+      if (response.status === 401 && !path.startsWith("/api/status")) {
         showView("login");
       }
       const message = data?.error?.message || `HTTP ${response.status}`;
@@ -202,15 +458,115 @@
     for (const [key, value] of Object.entries(attrs)) {
       if (key === "class") node.className = value;
       else if (key === "text") node.textContent = value;
+      else if (key === "disabled") node.disabled = Boolean(value);
       else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
       else if (key === "dataset") Object.assign(node.dataset, value);
       else if (value !== undefined && value !== null) node.setAttribute(key, value);
+    }
+    if (["input", "select", "textarea"].includes(tag) && !node.hasAttribute("aria-invalid")) {
+      node.setAttribute("aria-invalid", "false");
     }
     for (const child of children) {
       if (child === null || child === undefined) continue;
       node.append(child instanceof Node ? child : document.createTextNode(String(child)));
     }
     return node;
+  }
+
+  function announce(message) {
+    const region = $("project-action-status");
+    if (region) region.textContent = message || "";
+  }
+
+  function applyProjectStateUi() {
+    const banner = $("active-project");
+    const note = $("project-note");
+    banner.classList.remove("ok", "warn", "error");
+    if (!selectedProjectId) {
+      banner.setAttribute("role", "status");
+      banner.setAttribute("aria-live", "polite");
+      banner.textContent = "No project selected";
+      note.textContent = workspaceMode
+        ? "Open the Projects tab to select an active project or create one."
+        : "";
+    } else {
+      const status = selectedProjectStatus || "active";
+      banner.textContent = `Active project: ${selectedProjectId} \u00b7 ${status}`;
+      if (status === "archived") {
+        banner.setAttribute("role", "alert");
+        banner.setAttribute("aria-live", "assertive");
+        banner.classList.add("warn");
+        note.textContent = "Archived project is read-only. Select an active project in the Projects tab to make changes.";
+      } else {
+        banner.setAttribute("role", "status");
+        banner.setAttribute("aria-live", "polite");
+        banner.classList.add("ok");
+        note.textContent = "";
+      }
+    }
+    const canDomain = canMutateDomain();
+    $("chat-input").disabled = !canDomain;
+    $("chat-send").disabled = !canDomain;
+    $("chat-input").placeholder = canDomain ? "Message to the PM..." : "Select an active project to chat";
+    $("project-create-card").classList.toggle("hidden", !workspaceMode);
+    $("project-edit-card").classList.toggle("hidden", !workspaceMode || !editingProjectId);
+    const legacyNote = $("legacy-project-note");
+    legacyNote.classList.toggle("hidden", workspaceMode);
+    if (!workspaceMode) {
+      legacyNote.textContent = selectedProjectId
+        ? `Legacy mode: fixed project ${selectedProjectId}. Project registration/editing is available only in workspace mode.`
+        : "Legacy mode: fixed project.";
+    }
+  }
+
+  function confirmAction({ title, message, confirmLabel = "Confirm", danger = false, requireTyping = null }) {
+    return new Promise((resolve) => {
+      const dialog = $("confirm-dialog");
+      const messageBox = $("confirm-message");
+      const typedWrap = $("confirm-typed-wrap");
+      const typedInput = $("confirm-typed-input");
+      const okButton = $("confirm-ok");
+      const cancelButton = $("confirm-cancel");
+      $("confirm-title").textContent = title;
+      $("confirm-error").textContent = "";
+      messageBox.textContent = "";
+      const lines = Array.isArray(message) ? message : [message];
+      for (const line of lines) {
+        if (line) messageBox.append(el("div", { text: String(line), style: "margin:4px 0" }));
+      }
+      messageBox.append(el("div", {
+        class: "mono",
+        style: "margin-top:8px",
+        text: `Active project: ${selectedProjectId || "(none selected)"}`,
+      }));
+      if (requireTyping) {
+        typedWrap.classList.remove("hidden");
+        typedInput.value = "";
+        typedInput.placeholder = requireTyping;
+      } else {
+        typedWrap.classList.add("hidden");
+        typedInput.value = "";
+      }
+      okButton.textContent = confirmLabel;
+      okButton.className = danger ? "danger" : "primary";
+      okButton.disabled = Boolean(requireTyping);
+      const onTyped = () => { okButton.disabled = typedInput.value !== requireTyping; };
+      const onClose = () => {
+        const confirmed = dialog.returnValue === "confirm";
+        dialog.returnValue = "";
+        typedInput.removeEventListener("input", onTyped);
+        dialog.removeEventListener("close", onClose);
+        resolve(confirmed);
+      };
+      typedInput.addEventListener("input", onTyped);
+      dialog.addEventListener("close", onClose);
+      for (const control of [typedInput, okButton, cancelButton]) control.removeAttribute("autofocus");
+      if (requireTyping) typedInput.setAttribute("autofocus", "");
+      else if (danger) cancelButton.setAttribute("autofocus", "");
+      else okButton.setAttribute("autofocus", "");
+      dialog.returnValue = "";
+      dialog.showModal();
+    });
   }
 
   function shortTime(value) {
@@ -240,44 +596,66 @@
 
   async function refreshChat({ incremental = true } = {}) {
     if (currentView !== "chat") return;
+    if (workspaceMode && !selectedProjectId) return;
+    const epoch = requestEpoch;
     try {
-      const messages = await api(`/api/chat?since_id=${incremental ? chatSince : 0}`);
+      const messages = await api(withProject(`/api/chat?since_id=${incremental ? chatSince : 0}`));
+      if (epoch !== requestEpoch) return;
       if (!incremental) { chatMessages = []; chatSince = 0; }
       for (const m of messages) {
         if (!chatMessages.some((x) => x.message_id === m.message_id)) chatMessages.push(m);
         if (typeof m.message_id === "number" && m.message_id > chatSince) chatSince = m.message_id;
       }
       renderChat();
+      showInlineError("chat-error", "");
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
       if (error.status === 401) showView("login");
+      else showInlineError("chat-error", `Error loading chat: ${error.message}`);
     }
   }
 
   async function sendChat() {
+    if (!canMutateDomain()) return;
     const input = $("chat-input");
     const message = input.value.trim();
     if (!message) return;
     const button = $("chat-send");
     button.disabled = true;
+    const epoch = requestEpoch;
     try {
       const requestId = `openbot:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-      await api("/api/chat", { method: "POST", body: { message, request_id: requestId } });
+      lastRequestId = requestId;
+      await api(withProject("/api/chat"), {
+        method: "POST",
+        body: withProjectBody({ message, request_id: requestId }),
+      });
+      if (epoch !== requestEpoch) return;
       input.value = "";
+      showInlineError("chat-error", "");
       await refreshChat({ incremental: true });
     } catch (error) {
-      alert(`Failed to send: ${error.message}`);
+      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.status === 401) showView("login");
+      else showInlineError("chat-error", `Failed to send: ${error.message}`);
     } finally {
-      button.disabled = false;
-      input.focus();
+      button.disabled = !canMutateDomain();
+      if (canMutateDomain()) input.focus();
     }
   }
 
   async function loadStatus() {
+    if (workspaceMode && !selectedProjectId) return;
     const grid = $("status-grid");
     const ticketsBox = $("status-tickets");
     const prsBox = $("status-prs");
+    const epoch = requestEpoch;
     try {
-      const data = await api("/api/status");
+      const data = await api(withProject("/api/status"));
+      if (epoch !== requestEpoch) return;
+      if (typeof data.workspace_mode === "boolean") workspaceMode = data.workspace_mode;
+      if (data.project?.status) selectedProjectStatus = data.project.status;
+      applyProjectStateUi();
       grid.textContent = "";
       const counts = [
         ["tickets", "Tickets"], ["open_prs", "Open PRs"],
@@ -293,7 +671,7 @@
       ticketsBox.textContent = "";
       const active = (data.tickets || []).filter((t) => t.status !== "done").slice(0, 20);
       ticketsBox.append(el("div", { class: "card" }, [
-        el("h3", { text: `Active tickets (${active.length})` }),
+        el("h2", { text: `Active tickets (${active.length})` }),
         ...(active.length ? active.map((t) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
           el("span", { class: "mono", text: t.ticket_id }),
           el("span", { class: "badge", text: t.status }),
@@ -303,7 +681,7 @@
       prsBox.textContent = "";
       const prs = (data.prs || []).slice(0, 20);
       prsBox.append(el("div", { class: "card" }, [
-        el("h3", { text: `PRs (${prs.length})` }),
+        el("h2", { text: `PRs (${prs.length})` }),
         ...(prs.length ? prs.map((pr) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
           el("span", { class: "mono", text: `#${pr.pr_number ?? pr.pr_id}` }),
           el("span", { class: "badge", text: pr.status }),
@@ -311,80 +689,106 @@
         ])) : [el("div", { class: "muted", text: "No PRs." })]),
       ]));
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
       grid.textContent = "";
       grid.append(el("div", { class: "card", style: "grid-column:1/-1" }, [
-        el("div", { class: "error", text: `Error loading status: ${error.message}` }),
+        el("div", { class: "error", role: "alert", text: `Error loading status: ${error.message}` }),
       ]));
     }
   }
 
   async function loadApprovals() {
+    if (workspaceMode && !selectedProjectId) return;
     const box = $("approvals-list");
+    const epoch = requestEpoch;
     try {
-      const approvals = await api("/api/approvals?status=pending");
+      const approvals = await api(withProject("/api/approvals?status=pending"));
+      if (epoch !== requestEpoch) return;
       box.textContent = "";
       if (!approvals.length) {
         box.append(el("div", { class: "empty", text: "No pending approvals." }));
         return;
       }
       const selected = new Set();
-      async function decideSelected(decision) {
-        if (selected.size === 0) return;
+      async function decide(ids, decision, note) {
+        if (!canMutateDomain()) return;
+        if (!ids.length) return;
+        const ok = await confirmAction({
+          title: decision === "approve" ? "Approve selected" : "Reject selected",
+          message: `${decision === "approve" ? "Approve" : "Reject"} ${ids.length} approval(s): ${ids.join(", ")}`,
+          confirmLabel: decision === "approve" ? "Approve" : "Reject",
+          danger: decision === "reject",
+        });
+        if (!ok) return;
         try {
-          await api("/api/approvals/decide", {
+          await api(withProject("/api/approvals/decide"), {
             method: "POST",
-            body: { approval_ids: [...selected], decision, note: "" },
+            body: withProjectBody({ approval_ids: ids, decision, note: note || "" }),
           });
           await loadApprovals();
-        } catch (error) { alert(error.message); }
+        } catch (error) {
+          if (error.status === 401) showView("login");
+          else box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
+        }
       }
       const batchBar = el("div", { class: "row", style: "margin-bottom:10px" }, [
-        el("button", { class: "ok", text: "Approve selected", onclick: () => decideSelected("approve") }),
-        el("button", { class: "danger", text: "Reject selected", onclick: () => decideSelected("reject") }),
+        el("button", { class: "ok", type: "button", text: "Approve selected", disabled: !canMutateDomain(),
+          onclick: () => decide([...selected], "approve", "") }),
+        el("button", { class: "danger", type: "button", text: "Reject selected", disabled: !canMutateDomain(),
+          onclick: () => decide([...selected], "reject", "") }),
       ]);
       box.append(batchBar);
       for (const a of approvals) {
-        const note = el("input", { type: "text", placeholder: "Optional note" });
+        const noteId = `approval-note-${String(a.approval_id).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+        const note = el("input", {
+          id: noteId,
+          type: "text",
+          placeholder: "Optional note",
+          autocomplete: "off",
+          disabled: !canMutateDomain(),
+        });
         box.append(el("div", { class: "card" }, [
           el("div", { class: "row" }, [
-            el("input", { type: "checkbox", style: "width:18px;height:18px;flex:0 0 auto", onchange: (event) => {
-              if (event.target.checked) selected.add(a.approval_id); else selected.delete(a.approval_id);
-            } }),
+            el("input", {
+              type: "checkbox",
+              style: "width:24px;height:24px;flex:0 0 auto",
+              "aria-label": `Select approval ${a.approval_id}`,
+              disabled: !canMutateDomain(),
+              onchange: (event) => {
+                if (event.target.checked) selected.add(a.approval_id); else selected.delete(a.approval_id);
+              },
+            }),
             el("span", { class: "mono", text: a.approval_id }),
             el("span", { class: "badge warn", text: a.kind || "approval" }),
             el("span", { class: "badge", text: `PR #${a.pr_id}` }),
           ]),
           el("div", { class: "muted", style: "margin:6px 0", text: `head ${String(a.head_sha || "").slice(0, 12)} · ${shortTime(a.created_at)}` }),
           a.summary ? el("div", { class: "mono", text: a.summary }) : null,
-          el("label", { text: "Note for the decision log" }),
+          el("label", { for: noteId, text: "Note for the decision log" }),
           note,
           el("div", { class: "row", style: "margin-top:10px" }, [
-            el("button", { class: "ok", text: "Approve", onclick: async () => {
-              try {
-                await api("/api/approvals/decide", { method: "POST", body: { approval_ids: [a.approval_id], decision: "approve", note: note.value } });
-                await loadApprovals();
-              } catch (error) { alert(error.message); }
-            } }),
-            el("button", { class: "danger", text: "Reject", onclick: async () => {
-              try {
-                await api("/api/approvals/decide", { method: "POST", body: { approval_ids: [a.approval_id], decision: "reject", note: note.value } });
-                await loadApprovals();
-              } catch (error) { alert(error.message); }
-            } }),
+            el("button", { class: "ok", type: "button", text: "Approve", "aria-label": `Approve approval ${a.approval_id}`, disabled: !canMutateDomain(), onclick: () => decide([a.approval_id], "approve", note.value) }),
+            el("button", { class: "danger", type: "button", text: "Reject", "aria-label": `Reject approval ${a.approval_id}`, disabled: !canMutateDomain(), onclick: () => decide([a.approval_id], "reject", note.value) }),
           ]),
         ]));
       }
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.status === 401) { showView("login"); return; }
       box.textContent = "";
-      box.append(el("div", { class: "card" }, [el("div", { class: "error", text: error.message })]));
+      box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
     }
   }
 
   async function loadTickets() {
+    if (workspaceMode && !selectedProjectId) return;
     const box = $("tickets-list");
     const status = $("ticket-filter").value;
+    const epoch = requestEpoch;
     try {
-      const tickets = await api(`/api/tickets${status ? `?status=${encodeURIComponent(status)}` : ""}`);
+      const query = status ? `?status=${encodeURIComponent(status)}` : "";
+      const tickets = await api(withProject(`/api/tickets${query}`));
+      if (epoch !== requestEpoch) return;
       box.textContent = "";
       if (!tickets.length) {
         box.append(el("div", { class: "empty", text: "No tickets." }));
@@ -393,11 +797,22 @@
       for (const t of tickets) {
         const actions = [];
         if (t.status === "backlog") {
-          actions.push(el("button", { class: "primary", text: "Promote to ready", onclick: async () => {
+          actions.push(el("button", { class: "primary", type: "button", text: "Promote to ready", "aria-label": `Promote ticket ${t.ticket_id} to ready`, disabled: !canMutateDomain(), onclick: async () => {
+            const ok = await confirmAction({
+              title: "Promote ticket to ready",
+              message: `Promote ${t.ticket_id} (${t.title || "ticket"}) to ready?`,
+              confirmLabel: "Promote to ready",
+            });
+            if (!ok) return;
             try {
-              await api(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`, { method: "POST", body: { reason: "promoted by the operator via OpenBot" } });
+              await api(withProject(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`), {
+                method: "POST",
+                body: withProjectBody({ reason: "promoted by the operator via OpenBot" }),
+              });
               await loadTickets();
-            } catch (error) { alert(error.message); }
+            } catch (error) {
+              box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
+            }
           } }));
         }
         box.append(el("div", { class: "card" }, [
@@ -406,23 +821,29 @@
             el("span", { class: `badge ${t.status === "done" ? "ok" : ""}`, text: t.status }),
             el("span", { class: "badge", text: t.priority || "medium" }),
           ]),
-          el("h3", { style: "margin-top:8px", text: t.title }),
+          el("h2", { style: "margin-top:8px", text: t.title }),
           el("div", { class: "muted art", text: (t.description || "").slice(0, 500) }),
           el("div", { class: "muted", style: "margin-top:6px", text: `depends_on: ${(t.depends_on || []).join(", ") || "none"} · attempts: ${t.attempts ?? 0}` }),
           actions.length ? el("div", { class: "row", style: "margin-top:10px" }, actions) : null,
         ]));
       }
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.status === 401) { showView("login"); return; }
       box.textContent = "";
-      box.append(el("div", { class: "card" }, [el("div", { class: "error", text: error.message })]));
+      box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
     }
   }
 
   async function loadArtifacts() {
+    if (workspaceMode && !selectedProjectId) return;
     const box = $("artifacts-list");
     const kind = $("artifact-filter").value;
+    const epoch = requestEpoch;
     try {
-      const artifacts = await api(`/api/artifacts${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`);
+      const query = kind ? `?kind=${encodeURIComponent(kind)}` : "";
+      const artifacts = await api(withProject(`/api/artifacts${query}`));
+      if (epoch !== requestEpoch) return;
       box.textContent = "";
       if (!artifacts.length) {
         box.append(el("div", { class: "empty", text: "No artifacts recorded." }));
@@ -442,16 +863,18 @@
         if (isImage) {
           const img = el("img", { class: "thumb", alt: a.kind || "screenshot", loading: "lazy" });
           children.push(img);
-          // Fetch with Authorization (no token in URL) and display via local blob.
-          fetch(`/api/artifacts/${encodeURIComponent(a.artifact_id)}/content`, {
+          const contentUrl = withProject(`/api/artifacts/${encodeURIComponent(a.artifact_id)}/content`);
+          const fetchEpoch = requestEpoch;
+          fetch(contentUrl, {
             headers: token ? { authorization: `Bearer ${token}` } : {},
+            signal: epochController.signal,
           })
             .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`HTTP ${response.status}`))))
-            .then((blob) => { img.src = URL.createObjectURL(blob); })
+            .then((blob) => { if (fetchEpoch === requestEpoch) img.src = URL.createObjectURL(blob); })
             .catch(() => { img.alt = "failed to load screenshot"; });
         } else {
           children.push(el("div", { class: "row", style: "margin-top:8px" }, [
-            el("button", { class: "ghost", text: "View content", onclick: async (event) => {
+            el("button", { class: "ghost", type: "button", text: "View content", "aria-label": `View content of artifact ${a.artifact_id}`, onclick: async (event) => {
               const target = event.target;
               try {
                 if (target.dataset.open === "1") {
@@ -460,21 +883,352 @@
                   target.textContent = "View content";
                   return;
                 }
-                const detail = await api(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`);
+                const detail = await api(withProject(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`));
                 const pre = el("pre", { class: "art", style: "margin-top:8px;max-height:260px;overflow:auto", text: String(detail.content ?? "").slice(0, 20000) });
                 target.closest(".card").append(pre);
                 target._pre = pre;
                 target.dataset.open = "1";
                 target.textContent = "Hide content";
-              } catch (error) { alert(error.message); }
+              } catch (error) { box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message })); }
             } }),
           ]));
         }
         box.append(el("div", { class: "card" }, children));
       }
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.status === 401) { showView("login"); return; }
       box.textContent = "";
-      box.append(el("div", { class: "card" }, [el("div", { class: "error", text: error.message })]));
+      box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
+    }
+  }
+
+  function renderProjectsList() {
+    const box = $("projects-list");
+    box.textContent = "";
+    if (!knownProjects.length) {
+      box.append(el("div", { class: "empty", text: "No projects found." }));
+      return;
+    }
+    for (const p of knownProjects) {
+      const isSelected = p.project_id === selectedProjectId;
+      const status = p.status || "active";
+      const actions = [
+        el("button", {
+          class: isSelected ? "ghost" : "primary",
+          type: "button",
+          text: isSelected ? "Selected" : "Select",
+          "aria-label": `${isSelected ? "Selected" : "Select"} project ${p.project_id}`,
+          disabled: isSelected,
+          onclick: () => selectProject(p.project_id, status),
+        }),
+      ];
+      if (workspaceMode && status === "active") {
+        actions.push(el("button", { class: "ghost", type: "button", text: "Edit", "aria-label": `Edit project ${p.project_id}`, onclick: () => openEditProject(p) }));
+        actions.push(el("button", { class: "danger", type: "button", text: "Archive", "aria-label": `Archive project ${p.project_id}`, onclick: () => archiveProject(p) }));
+      }
+      box.append(el("div", { class: `card project-card${isSelected ? " selected" : ""}` }, [
+        el("div", { class: "row" }, [
+          el("span", { class: "mono", text: p.project_id }),
+          el("span", { class: `badge ${status === "archived" ? "warn" : "ok"}`, text: status }),
+          el("span", { class: "muted art", text: p.repo_path || "" }),
+        ]),
+        el("div", { class: "muted", style: "margin-top:6px", text: `approvals: ${p.required_approvals ?? 1} · smoke: ${p.smoke_test_cmd || "(none)"} · github: ${p.github_repo || "(none)"}` }),
+        el("div", { class: "project-actions" }, actions),
+      ]));
+    }
+  }
+
+  async function loadProjects() {
+    const box = $("projects-list");
+    const epoch = requestEpoch;
+    try {
+      const filter = $("project-status-filter").value;
+      const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
+      const projects = await api(`/api/projects${query}`);
+      if (epoch !== requestEpoch) return;
+      knownProjects = Array.isArray(projects) ? projects : [];
+      showInlineError("projects-error", "");
+      if (!workspaceMode) {
+        // Legacy mode only ever shows the single fixed project from config.
+        const fixed = knownProjects.find((p) => p.project_id === selectedProjectId);
+        knownProjects = [
+          fixed || {
+            project_id: selectedProjectId,
+            repo_path: "",
+            status: selectedProjectStatus || "active",
+          },
+        ];
+      }
+      renderProjectsList();
+      applyProjectStateUi();
+    } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.status === 401) { showView("login"); return; }
+      showInlineError("projects-error", `Error loading projects: ${error.message}`);
+    }
+  }
+
+  function resetChatState() {
+    if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
+    chatMessages = [];
+    chatSince = 0;
+    lastRequestId = null;
+    renderChat();
+    startChatTimer();
+  }
+
+  async function selectProject(projectId, statusHint) {
+    if (!workspaceMode && selectedProjectId && projectId !== selectedProjectId) return;
+    const project = knownProjects.find((p) => p.project_id === projectId);
+    selectedProjectId = projectId;
+    selectedProjectStatus = statusHint || project?.status || "active";
+    persistProjectId(projectId);
+    const epoch = beginEpoch();
+    resetChatState();
+    applyProjectStateUi();
+    renderProjectsList();
+    if (!workspaceMode) { await loadStatus(); return; }
+    try {
+      const projectData = await api(withProject("/api/project"));
+      if (epoch !== requestEpoch) return;
+      selectedProjectStatus = projectData?.status || selectedProjectStatus;
+      const known = knownProjects.find((p) => p.project_id === selectedProjectId);
+      if (known && projectData?.status) known.status = projectData.status;
+      applyProjectStateUi();
+      renderProjectsList();
+    } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.status === 401) { showView("login"); return; }
+      if (error.status === 404) {
+        selectedProjectId = null;
+        selectedProjectStatus = null;
+        persistProjectId(null);
+        applyProjectStateUi();
+        const active = knownProjects.find((p) => (p.status || "active") === "active");
+        if (active) return selectProject(active.project_id, active.status || "active");
+        return;
+      }
+    }
+    if (currentView === "status") loadStatus();
+    if (currentView === "approvals") loadApprovals();
+    if (currentView === "tickets") loadTickets();
+    if (currentView === "artifacts") loadArtifacts();
+    if (currentView === "chat") refreshChat({ incremental: false });
+  }
+
+  function openEditProject(project) {
+    if (!workspaceMode || (project.status || "active") !== "active") return;
+    editingProjectId = project.project_id;
+    $("edit-project-id").textContent = project.project_id;
+    $("edit-smoke-test-cmd").value = project.smoke_test_cmd || "";
+    $("edit-required-approvals").value = String(project.required_approvals ?? 1);
+    $("edit-ci-config").value = JSON.stringify(project.ci_config ?? {}, null, 2);
+    $("edit-model-policy").value = JSON.stringify(project.model_policy ?? {}, null, 2);
+    $("edit-validation-config").value = JSON.stringify(project.validation_config ?? {}, null, 2);
+    $("edit-ticket-ready-mode").value = project.ticket_ready_mode === "auto" ? "auto" : "manual";
+    $("edit-github-repo").value = project.github_repo || "";
+    $("edit-human-approval").checked = project.human_approval_required !== false;
+    $("edit-auto-merge").checked = project.auto_merge === true;
+    showInlineError("project-edit-error", "");
+    applyProjectStateUi();
+    $("project-edit-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function clearFieldError(errorBoxId, formId) {
+    showInlineError(errorBoxId, "");
+    const form = formId ? $(formId) : null;
+    if (!form) return;
+    for (const field of form.querySelectorAll("input, select, textarea")) {
+      if (field.dataset.errorBox !== errorBoxId) continue;
+      delete field.dataset.errorBox;
+      delete field.dataset.customInvalid;
+      const ids = (field.getAttribute("aria-describedby") || "")
+        .split(/\s+/)
+        .filter((id) => id && id !== errorBoxId);
+      if (ids.length) field.setAttribute("aria-describedby", ids.join(" "));
+      else field.removeAttribute("aria-describedby");
+      if (!field.matches(":user-invalid")) {
+        field.setAttribute("aria-invalid", "false");
+        flaggedInvalid.delete(field);
+      }
+    }
+  }
+
+  function showFormError(errorBoxId, message, field) {
+    showInlineError(errorBoxId, message);
+    if (!field) return;
+    field.dataset.errorBox = errorBoxId;
+    field.dataset.customInvalid = "true";
+    field.setAttribute("aria-invalid", "true");
+    flaggedInvalid.add(field);
+    const ids = (field.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    if (!ids.includes(errorBoxId)) ids.push(errorBoxId);
+    field.setAttribute("aria-describedby", ids.join(" "));
+    field.focus();
+  }
+
+  function parseJsonObject(raw, label, fieldId, errorBoxId) {
+    const field = fieldId ? $(fieldId) : null;
+    const fail = (message) => {
+      const error = new Error(message);
+      if (field) {
+        field.dataset.errorBox = errorBoxId;
+        field.dataset.customInvalid = "true";
+        field.setAttribute("aria-invalid", "true");
+        flaggedInvalid.add(field);
+        error.field = field;
+      }
+      throw error;
+    };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw || "{}");
+    } catch {
+      fail(`${label} must be valid JSON`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      fail(`${label} must be a JSON object`);
+    }
+    if (field) {
+      field.setAttribute("aria-invalid", "false");
+      flaggedInvalid.delete(field);
+    }
+    return parsed;
+  }
+
+  async function createProject() {
+    if (!workspaceMode) return;
+    const errorBox = "project-create-error";
+    const submit = $("project-create-submit");
+    if (submit.disabled) return;
+    clearFieldError(errorBox, "project-create-form");
+    submit.disabled = true;
+    try {
+      const body = {
+        project_id: $("create-project-id").value.trim(),
+        repo_path: $("create-repo-path").value.trim(),
+        smoke_test_cmd: $("create-smoke-test-cmd").value,
+        required_approvals: Number($("create-required-approvals").value),
+        ci_config: parseJsonObject($("create-ci-config").value, "CI config", "create-ci-config", errorBox),
+        ticket_ready_mode: $("create-ticket-ready-mode").value,
+        human_approval_required: $("create-human-approval").checked,
+        auto_merge: $("create-auto-merge").checked,
+      };
+      const githubRepo = $("create-github-repo").value.trim();
+      if (githubRepo) body.github_repo = githubRepo;
+      const confirmed = await confirmAction({
+        title: `Create project ${body.project_id}`,
+        message: [
+          `Register project ${body.project_id} at ${body.repo_path}?`,
+          `approvals: ${body.required_approvals} · ci: ${JSON.stringify(body.ci_config)}`,
+        ],
+        confirmLabel: "Create project",
+      });
+      if (!confirmed) return;
+      const created = await api("/api/projects", { method: "POST", body });
+      $("create-project-id").value = "";
+      $("create-repo-path").value = "";
+      $("create-smoke-test-cmd").value = "";
+      $("create-required-approvals").value = "1";
+      $("create-ci-config").value = "{}";
+      $("create-ticket-ready-mode").value = "manual";
+      $("create-github-repo").value = "";
+      $("create-human-approval").checked = true;
+      $("create-auto-merge").checked = false;
+      $("project-status-filter").value = "active";
+      await loadProjects();
+      const id = typeof created?.project_id === "string" ? created.project_id : body.project_id;
+      if (id) {
+        await selectProject(id, "active");
+        announce(`Project ${id} created and selected.`);
+      }
+    } catch (error) {
+      showFormError(errorBox, error.message, error.field);
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  async function saveEditProject() {
+    if (!editingProjectId || !workspaceMode) return;
+    const errorBox = "project-edit-error";
+    const submit = $("project-edit-submit");
+    if (submit.disabled) return;
+    clearFieldError(errorBox, "project-edit-form");
+    submit.disabled = true;
+    try {
+      const body = {
+        smoke_test_cmd: $("edit-smoke-test-cmd").value,
+        required_approvals: Number($("edit-required-approvals").value),
+        ci_config: parseJsonObject($("edit-ci-config").value, "CI config", "edit-ci-config", errorBox),
+        model_policy: parseJsonObject($("edit-model-policy").value, "Model policy", "edit-model-policy", errorBox),
+        validation_config: parseJsonObject($("edit-validation-config").value, "Validation config", "edit-validation-config", errorBox),
+        ticket_ready_mode: $("edit-ticket-ready-mode").value,
+        github_repo: $("edit-github-repo").value,
+        human_approval_required: $("edit-human-approval").checked,
+        auto_merge: $("edit-auto-merge").checked,
+      };
+      const editingId = editingProjectId;
+      const confirmed = await confirmAction({
+        title: `Save changes to ${editingId}`,
+        message: [
+          `Update project ${editingId}?`,
+          `approvals: ${body.required_approvals} · auto merge: ${body.auto_merge ? "on" : "off"}`,
+        ],
+        confirmLabel: "Save changes",
+      });
+      if (!confirmed) return;
+      const updated = await api(`/api/projects/${encodeURIComponent(editingId)}`, {
+        method: "PATCH",
+        body,
+      });
+      editingProjectId = null;
+      await loadProjects();
+      announce(`Project ${editingId} updated.`);
+      if (updated?.project_id && updated.project_id === selectedProjectId) {
+        selectedProjectStatus = updated.status || selectedProjectStatus;
+        applyProjectStateUi();
+        if (currentView === "status") loadStatus();
+      }
+    } catch (error) {
+      showFormError(errorBox, error.message, error.field);
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  async function archiveProject(project) {
+    if (!workspaceMode || (project.status || "active") !== "active") return;
+    const ok = await confirmAction({
+      title: `Archive project ${project.project_id}`,
+      message: [
+        `Archive project ${project.project_id}?`,
+        "Archived projects become read-only and stop accepting new work.",
+      ],
+      confirmLabel: "Archive project",
+      danger: true,
+      requireTyping: project.project_id,
+    });
+    if (!ok) return;
+    try {
+      const archived = await api(`/api/projects/${encodeURIComponent(project.project_id)}/archive`, {
+        method: "POST",
+        body: { confirm_project_id: project.project_id },
+      });
+      const wasSelected = selectedProjectId === project.project_id;
+      showInlineError("projects-error", "");
+      announce(`Project ${project.project_id} archived.`);
+      await loadProjects();
+      if (wasSelected) {
+        selectedProjectStatus = archived?.status || "archived";
+        persistProjectId(project.project_id);
+        applyProjectStateUi();
+        renderProjectsList();
+        if (currentView === "chat") refreshChat({ incremental: false });
+      }
+    } catch (error) {
+      showInlineError("projects-error", error.message);
     }
   }
 
@@ -486,6 +1240,7 @@
     if (name === "approvals") loadApprovals();
     if (name === "tickets") loadTickets();
     if (name === "artifacts") loadArtifacts();
+    if (name === "projects") loadProjects();
   }
 
   for (const btn of $("tabs").querySelectorAll("button")) {
@@ -499,37 +1254,149 @@
   $("ticket-filter").addEventListener("change", loadTickets);
   $("artifact-refresh").addEventListener("click", loadArtifacts);
   $("artifact-filter").addEventListener("change", loadArtifacts);
+  $("project-refresh").addEventListener("click", loadProjects);
+  $("project-status-filter").addEventListener("change", loadProjects);
+  $("project-create-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    createProject();
+  });
+  $("project-edit-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveEditProject();
+  });
+  $("project-edit-cancel").addEventListener("click", () => {
+    editingProjectId = null;
+    showInlineError("project-edit-error", "");
+    applyProjectStateUi();
+  });
   $("logout").addEventListener("click", () => {
     token = "";
     $("logout").classList.add("hidden");
     showView("login");
   });
-  $("login-btn").addEventListener("click", async () => {
+  $("login-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = $("login-btn");
+    if (submit.disabled) return;
     token = $("access-token").value.trim();
     $("access-token").value = "";
     $("login-error").textContent = "";
+    submit.disabled = true;
     try {
-      await api("/api/status");
+      await initialize();
+      booted = true;
       $("logout").classList.remove("hidden");
       switchView("chat");
     } catch (error) {
       token = "";
       $("login-error").textContent = error.message;
+    } finally {
+      submit.disabled = false;
     }
   });
 
+  // Keep aria-invalid synchronized with :user-invalid so screen readers hear the
+  // field state only after the user has interacted with it.
+  const flaggedInvalid = new WeakSet();
+  const syncAriaInvalid = (field) => {
+    if (!field?.matches?.("input, select, textarea")) return;
+    if (field.matches(":user-invalid")) {
+      field.setAttribute("aria-invalid", "true");
+      flaggedInvalid.add(field);
+    } else if (flaggedInvalid.has(field) || field.getAttribute("aria-invalid") !== "true") {
+      field.setAttribute("aria-invalid", "false");
+      flaggedInvalid.delete(field);
+    }
+  };
+  document.querySelectorAll("input, select, textarea").forEach((field) => {
+    if (!field.hasAttribute("aria-invalid")) field.setAttribute("aria-invalid", "false");
+  });
+  document.addEventListener("blur", (event) => syncAriaInvalid(event.target), true);
+  document.addEventListener("input", (event) => {
+    const field = event.target;
+    if (field?.dataset?.customInvalid === "true") {
+      const errorBoxId = field.dataset.errorBox;
+      if (errorBoxId) {
+        showInlineError(errorBoxId, "");
+        const ids = (field.getAttribute("aria-describedby") || "")
+          .split(/\s+/)
+          .filter((id) => id && id !== errorBoxId);
+        if (ids.length) field.setAttribute("aria-describedby", ids.join(" "));
+        else field.removeAttribute("aria-describedby");
+      }
+      delete field.dataset.customInvalid;
+    }
+    syncAriaInvalid(field);
+  });
+  document.addEventListener("change", (event) => syncAriaInvalid(event.target), true);
+  document.addEventListener("invalid", (event) => syncAriaInvalid(event.target), true);
+  document.addEventListener("reset", (event) => {
+    setTimeout(() => [...(event.target.elements || [])].forEach((field) => syncAriaInvalid(field)));
+  }, true);
+
+  async function initialize() {
+    let status = null;
+    let workspace = null;
+    try {
+      status = await api("/api/status");
+    } catch (error) {
+      if (error.status === 401) throw error;
+      if (error.status === 400 && error.code === "validation_error") workspace = true;
+      else if (error.status === 403) workspace = true;
+      else throw error;
+    }
+    if (status) {
+      workspaceMode = status.workspace_mode === true;
+      selectedProjectId = typeof status.project_id === "string" ? status.project_id : null;
+      selectedProjectStatus = status.project?.status || "active";
+      applyProjectStateUi();
+      return;
+    }
+    // Workspace mode: no fixed project. Load projects, then restore an existing
+    // selection from localStorage or fall back to the first active project.
+    workspaceMode = workspace === true;
+    let projects = [];
+    try {
+      projects = await api("/api/projects");
+    } catch (error) {
+      if (error.status === 401) throw error;
+      projects = [];
+    }
+    const all = Array.isArray(projects) ? projects : [];
+    knownProjects = all;
+    const stored = storedProjectId();
+    let chosen = stored ? all.find((p) => p.project_id === stored) : null;
+    // A stored project id is restored only while it still exists and is active;
+    // otherwise fall back to the first active project.
+    if (!chosen || (chosen.status || "active") === "archived") {
+      chosen = all.find((p) => (p.status || "active") === "active") || null;
+    }
+    if (chosen) {
+      selectedProjectId = chosen.project_id;
+      selectedProjectStatus = chosen.status || "active";
+      persistProjectId(selectedProjectId);
+    } else {
+      selectedProjectId = null;
+      selectedProjectStatus = null;
+      persistProjectId(null);
+    }
+    applyProjectStateUi();
+    renderProjectsList();
+  }
+
   async function boot() {
     try {
-      await api("/api/status");
+      await initialize();
+      booted = true;
       $("logout").classList.toggle("hidden", !token);
+      applyProjectStateUi();
+      renderProjectsList();
       switchView("chat");
     } catch (error) {
       if (error.status === 401) showView("login");
-      else { $("logout").classList.add("hidden"); switchView("chat"); }
+      else { $("logout").classList.add("hidden"); showView("chat"); }
     }
-    chatTimer = setInterval(() => {
-      if (currentView === "chat" && !document.hidden) refreshChat({ incremental: true });
-    }, 3000);
+    startChatTimer();
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && currentView === "chat") refreshChat({ incremental: true });
     });

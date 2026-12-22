@@ -29,6 +29,30 @@ CREATE TABLE IF NOT EXISTS projects (
   updated_at TEXT NOT NULL
 );
 
+-- Workspace operator credentials (Phase U.4b): trusted console tokens allowed
+-- to manage projects (create/edit/archive/select) and act as owner inside an
+-- explicitly selected project_id. Stored only as token hashes.
+CREATE TABLE IF NOT EXISTS workspace_operators (
+  operator_id TEXT PRIMARY KEY CHECK (
+    length(operator_id) BETWEEN 1 AND 63
+    AND operator_id GLOB '[a-z0-9]*'
+    AND operator_id NOT GLOB '*[^a-z0-9-]*'
+  ),
+  token_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workspace_audit_log (
+  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  operator_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  resource_id TEXT,
+  details_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS profiles (
   project_id TEXT NOT NULL,
   profile_id TEXT NOT NULL CHECK (

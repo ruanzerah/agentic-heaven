@@ -12,8 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "usage: orchestrator [--db PATH] <command> [options]\n\
-Commands: init | issue-admin-token | issue-worker-token | register-project | serve |\n\
-          call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |
+Commands: init | issue-admin-token | issue-worker-token | issue-workspace-operator-token |\n\
+          revoke-workspace-operator-token | register-project | list-projects | get-project |\n\
+          archive-project | backup-db --out-dir DIR | verify-backup --file FILE |\n\
+          simulate-restore --file FILE [--work-dir DIR] |\n\
+          restore-backup --file FILE [--target DB] [--replace] [--dry-run] |\n\
+          serve | call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |
           request-review | claim-review | release-review | list-review-tasks |
           enqueue-merge | list-merge-queue | process-merge-queue |\n\
           smoke-run | standup | next-ready | sync-repo |\n\
@@ -316,6 +320,39 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
     if cmd == "cleanup" {
         return dispatch_cleanup(args, db_path);
     }
+    // Backup/restore commands run before OrchestratorService::new so they do
+    // not create or migrate a database path as a side effect.
+    if cmd == "backup-db" {
+        let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+        let out_dir = req(&opts, "out-dir")?;
+        return orchestrator::backup::create_sqlite_backup(db_path, &out_dir);
+    }
+    if cmd == "verify-backup" {
+        let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+        let file = req(&opts, "file")?;
+        return orchestrator::backup::verify_backup(&file);
+    }
+    if cmd == "simulate-restore" {
+        let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+        let file = req(&opts, "file")?;
+        let work_dir = opts.get("work-dir").map(|s| s.as_str());
+        return orchestrator::backup::simulate_restore(&file, work_dir);
+    }
+    if cmd == "restore-backup" {
+        let (opts, flags) = parse_opts(args, &["replace", "dry-run"]).map_err(usage_err)?;
+        let file = req(&opts, "file")?;
+        let target = opts
+            .get("target")
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| db_path.to_string());
+        return orchestrator::backup::restore_backup(
+            &file,
+            &target,
+            flags.contains("replace"),
+            flags.contains("dry-run"),
+        );
+    }
     let service = OrchestratorService::new(db_path)?;
     match cmd {
         "init" => Ok(json!({"db": db_path, "status": "initialized"})),
@@ -323,6 +360,54 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let _ = parse_opts(args, &[]).map_err(usage_err)?;
             let token = service.issue_admin_token()?;
             Ok(json!({"token": token}))
+        }
+        "issue-workspace-operator-token" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let operator_id = req(&opts, "operator-id")?;
+            let (token, meta) = service.issue_workspace_operator_token(&operator_id)?;
+            Ok(json!({
+                "operator_id": operator_id,
+                "status": meta["status"],
+                "rotated": meta["rotated"],
+                "token": token,
+            }))
+        }
+        "revoke-workspace-operator-token" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let operator_id = req(&opts, "operator-id")?;
+            service.revoke_workspace_operator_token(&operator_id)
+        }
+        "list-projects" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let mut args_json = json!({});
+            if let Some(status) = opts.get("status") {
+                args_json["status"] = json!(status);
+            }
+            service.call_tool(&ctx, "list_projects", &args_json)
+        }
+        "get-project" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            service.call_tool(&ctx, "get_project", &json!({"project_id": project_id}))
+        }
+        "archive-project" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let token = token_opt(&opts)?;
+            let ctx = service.authenticate(Some(&token))?;
+            let project_id = req(&opts, "project-id")?;
+            let confirm_project_id = req(&opts, "confirm-project-id")?;
+            service.call_tool(
+                &ctx,
+                "archive_project",
+                &json!({
+                    "project_id": project_id,
+                    "confirm_project_id": confirm_project_id,
+                }),
+            )
         }
         "issue-worker-token" => {
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
@@ -436,12 +521,6 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             } else {
                 service.merge_pr_git(&ctx, &project_id, &pr_id)
             }
-        }
-        "list-projects" => {
-            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
-            let token = token_opt(&opts)?;
-            let ctx = service.authenticate(Some(&token))?;
-            service.call_tool(&ctx, "list_projects", &json!({}))
         }
         "list-prs" => {
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
