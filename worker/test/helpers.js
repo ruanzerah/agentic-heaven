@@ -186,6 +186,9 @@ export async function startMcpServer(options = {}) {
     dropNextReleaseResponse: false,
     claimRequests: new Map(),
     dropNextClaimResponse: false,
+    ciStatus: null,
+    ciResponses: [],
+    dropNextWaitCiResponse: false,
   };
   for (const ticket of opts.tickets) {
     state.tickets.set(ticket.ticket_id, clone(ticket));
@@ -610,8 +613,9 @@ export async function startMcpServer(options = {}) {
       case "wait_for_ci": {
         const pr = state.prs.find(p => p.pr_id === args.pr_id);
         if (!pr) throw new MockToolFailure("not_found", "PR not found");
+        const next = state.ciResponses.length > 0 ? state.ciResponses.shift() : null;
         return { project_id: state.projectId, pr_id: pr.pr_id, head_sha: pr.head_sha,
-          status: state.ciStatus ?? "pending" };
+          status: state.ciStatus ?? "pending", ...(next ?? {}) };
       }
       case "get_tickets":
         return getTickets(args);
@@ -691,9 +695,11 @@ export async function startMcpServer(options = {}) {
       try {
         const value = callTool(name, args);
         if ((name === "claim_ticket" && state.dropNextClaimResponse) ||
-            (name === "release_lease" && state.dropNextReleaseResponse)) {
+            (name === "release_lease" && state.dropNextReleaseResponse) ||
+            (name === "wait_for_ci" && state.dropNextWaitCiResponse)) {
           if (name === "claim_ticket") state.dropNextClaimResponse = false;
-          else state.dropNextReleaseResponse = false;
+          else if (name === "release_lease") state.dropNextReleaseResponse = false;
+          else state.dropNextWaitCiResponse = false;
           call.error = { code: "dropped_response", message: "response dropped in test" };
           res.destroy();
           return;

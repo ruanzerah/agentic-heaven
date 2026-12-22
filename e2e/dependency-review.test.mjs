@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { eligible, checkFiles, parseReview, ask, protectedMain, trustedPush, trustedCommits, botReview, alreadyMerged, aggregate, digest } from "./dependency-review.mjs";
+import { reviewAction, selectCandidate, eligible, checkFiles, parseReview, ask, protectedMain, trustedPush, trustedCommits, botReview, alreadyMerged, aggregate, digest } from "./dependency-review.mjs";
 import { readFileSync } from "node:fs";
 
 const head = "a".repeat(40);
@@ -128,4 +128,18 @@ test("HTTPS only, without redirecting credentials or including the GitHub token 
   assert.equal(await ask(files, config, mock), JSON.stringify(verdict));
   await assert.rejects(ask(files, { ...config, REVIEW_BASE_URL: "http://example.org" }, mock));
   await assert.rejects(ask(files, config, async () => Response.json({ choices: [{ finish_reason: "length" }] })));
+});
+
+test("skip blocked retries and prioritize unreviewed PRs over previous approvals", async () => {
+  const approval = { id: 11, commit_id: "head", state: "APPROVED", user: { login: "app-exodus-bot[bot]" } };
+  const state = { reviews: [approval], reviewDecision: "APPROVED" };
+  assert.equal(reviewAction(state, "head"), "retry");
+  assert.equal(reviewAction({ ...state, threads: [{ isResolved: false }] }, "head"), "wait");
+  assert.equal(reviewAction({ ...state, reviewDecision: "REVIEW_REQUIRED" }, "head"), "wait");
+  assert.equal(reviewAction({ reviews: [{ ...approval, state: "DISMISSED" }] }, "head"), "analyze");
+  async function* candidates() {
+    yield { number: 1, prior: approval };
+    yield { number: 2 };
+  }
+  assert.equal((await selectCandidate(candidates())).number, 2);
 });
