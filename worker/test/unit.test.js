@@ -24,7 +24,7 @@ import {
   validateBranch,
   worktreePath,
 } from "../src/git.js";
-import { extractAnswerText, truncateText } from "../src/prompt.js";
+import { buildSystemPrompt, extractAnswerText, truncateText } from "../src/prompt.js";
 import { buildPrPayload, releaseLease } from "../src/pr.js";
 import { McpToolError } from "../src/errors.js";
 import {
@@ -41,6 +41,30 @@ const BASE_ENV = {
   AGENT_ID: "agent-1",
   ORCHESTRATOR_TOKEN: "wrk_test",
 };
+
+test("prompt: uses approved profile prompt/commands and generic defaults without game config", () => {
+  const job = { ticket_id: "T-1", branch: "feat/t1", ticket: { title: "x" } };
+  const fallback = buildSystemPrompt(job);
+  assert.match(fallback, /implementation worker for a software project/);
+  assert.doesNotMatch(fallback, /Exodus/);
+
+  const profile = {
+    prompts: { worker: "Custom worker prompt for the project." },
+    commands: {
+      build: "make build",
+      test: ["npm", "test"],
+      lint: "npm run lint",
+      ci: "make ci",
+    },
+  };
+  const text = buildSystemPrompt(job, profile);
+  assert.match(text, /^Custom worker prompt for the project\./);
+  assert.match(text, /- build: make build/);
+  assert.match(text, /- test: npm test/);
+  assert.match(text, /- lint: npm run lint/);
+  assert.match(text, /- ci: make ci/);
+  assert.doesNotMatch(text, /Exodus/);
+});
 
 test("config: loads defaults and normalizes proxy URL", () => {
   const cfg = loadConfig({ ...BASE_ENV });

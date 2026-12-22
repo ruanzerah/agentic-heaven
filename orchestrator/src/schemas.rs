@@ -5,10 +5,16 @@ pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 const LOCAL_HEAD_PATTERN: &str = "^[0-9a-f]{40}$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 39] = [
+pub const TOOL_NAMES: [&str; 45] = [
     "register_project",
     "list_projects",
     "update_project",
+    "register_profile",
+    "list_profiles",
+    "get_profile",
+    "approve_profile",
+    "select_project_profile",
+    "archive_profile",
     "create_ticket",
     "get_tickets",
     "update_ticket",
@@ -58,6 +64,16 @@ pub fn tool_description(name: &str) -> &'static str {
             "Lists projects visible to the token (admin: all; worker: its own)."
         }
         "update_project" => "Updates project configuration (admin): ready mode, human approval, CI, GitHub repo.",
+        "register_profile" => "Registers a versioned project profile as pending approval (admin).",
+        "list_profiles" => "Lists versioned project profiles with status/profile filters (admin).",
+        "get_profile" => "Returns a versioned project profile (admin).",
+        "approve_profile" => "Approves a pending versioned project profile for operator use (admin).",
+        "select_project_profile" => {
+            "Selects an approved profile version as the project's effective profile snapshot (admin)."
+        }
+        "archive_profile" => {
+            "Archives a profile version so it can no longer be approved or selected (admin)."
+        }
         "create_ticket" => "Creates a structured ticket; ready status requires auto mode (PM) or admin.",
         "get_tickets" => "Lists the project's tickets with an optional filter.",
         "update_ticket" => "Edits the content of a ticket not yet started (backlog/ready/blocked; admin or PM).",
@@ -190,6 +206,108 @@ pub fn validation_config_schema() -> Value {
     })
 }
 
+fn profile_command_schema() -> Value {
+    json!({
+        "oneOf": [
+            {"type": "string", "minLength": 1, "maxLength": 8192},
+            {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {"type": "string", "minLength": 1, "maxLength": 2048}
+            }
+        ]
+    })
+}
+
+fn profile_tool_list_schema() -> Value {
+    let mut known: Vec<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
+    known.extend(PM_TOOL_NAMES.iter().map(|s| s.to_string()));
+    json!({
+        "type": "array",
+        "maxItems": 128,
+        "items": {"enum": known}
+    })
+}
+
+fn database_env_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": 16,
+        "items": {
+            "enum": [
+                "WORKER_DB_HOST",
+                "WORKER_DB_PORT",
+                "WORKER_DB_NAME",
+                "WORKER_DB_USER",
+                "WORKER_DB_PASSWORD"
+            ]
+        }
+    })
+}
+
+/// Versioned project profile body. Commands, validation phases, database
+/// requirements, prompts and permission surfaces are only effective after an
+/// operator approves the version and selects it for a project.
+pub fn profile_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["display_name"],
+        "additionalProperties": false,
+        "properties": {
+            "display_name": {"type": "string", "minLength": 1, "maxLength": 200},
+            "prompts": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "worker": {"type": "string", "minLength": 1, "maxLength": 12000},
+                    "reviewer": {"type": "string", "minLength": 1, "maxLength": 12000},
+                    "pm": {"type": "string", "minLength": 1, "maxLength": 12000}
+                }
+            },
+            "commands": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "build": profile_command_schema(),
+                    "test": profile_command_schema(),
+                    "lint": profile_command_schema(),
+                    "smoke": profile_command_schema(),
+                    "ci": profile_command_schema()
+                }
+            },
+            "database": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "required": {"type": "boolean"},
+                    "engine": {"type": "string", "maxLength": 64},
+                    "env": database_env_schema()
+                }
+            },
+            "validation": validation_config_schema(),
+            "permissions": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "worker": profile_tool_list_schema(),
+                    "reviewer": profile_tool_list_schema(),
+                    "pm": profile_tool_list_schema(),
+                    "validator": profile_tool_list_schema(),
+                    "owner": profile_tool_list_schema()
+                }
+            }
+        }
+    })
+}
+
+fn profile_ref_schema() -> Value {
+    json!({
+        "type": "string",
+        "pattern": PROJECT_PATTERN
+    })
+}
+
 /// Strict JSON schema (additionalProperties: false) for each MCP tool.
 pub fn schema_for(name: &str) -> Option<Value> {
     let schema = match name {
@@ -231,6 +349,67 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "model_policy": model_policy_schema(),
                 "validation_config": validation_config_schema(),
                 "auto_merge": {"type": "boolean"}
+            }
+        }),
+        "register_profile" => json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version", "profile"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000},
+                "profile": profile_schema()
+            }
+        }),
+        "list_profiles" => json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "status": {"enum": ["pending", "approved", "archived"]}
+            }
+        }),
+        "get_profile" => json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
+        "approve_profile" => json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
+        "select_project_profile" => json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
+        "archive_profile" => json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
             }
         }),
         "create_ticket" => json!({
@@ -891,6 +1070,27 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
             return Err(ValidationError(format!("{path}: must be {expected_const}")));
         }
     }
+    if let Some(Value::Array(options)) = schema_obj.get("oneOf") {
+        let matches = options
+            .iter()
+            .filter(|option| validate(option, value, path).is_ok())
+            .count();
+        if matches != 1 {
+            return Err(ValidationError(format!(
+                "{path}: must match exactly one allowed shape"
+            )));
+        }
+    }
+    if let Some(Value::Array(options)) = schema_obj.get("anyOf") {
+        if !options
+            .iter()
+            .any(|option| validate(option, value, path).is_ok())
+        {
+            return Err(ValidationError(format!(
+                "{path}: must match at least one allowed shape"
+            )));
+        }
+    }
     if let Some(Value::Array(options)) = schema_obj.get("enum") {
         if !options.iter().any(|opt| opt == value) {
             return Err(ValidationError(format!(
@@ -929,6 +1129,16 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
         }
     }
     if let Some(map) = value.as_object() {
+        if let Some(min) = schema_obj.get("minProperties").and_then(Value::as_i64) {
+            if (map.len() as i64) < min {
+                return Err(ValidationError(format!("{path}: minimum {min} properties")));
+            }
+        }
+        if let Some(max) = schema_obj.get("maxProperties").and_then(Value::as_i64) {
+            if (map.len() as i64) > max {
+                return Err(ValidationError(format!("{path}: maximum {max} properties")));
+            }
+        }
         let props = schema_obj.get("properties").and_then(Value::as_object);
         if let Some(Value::Array(required)) = schema_obj.get("required") {
             for req in required {
@@ -957,6 +1167,20 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
                 return Err(ValidationError(format!(
                     "{path}: disallowed fields: {names}"
                 )));
+            }
+        }
+        if let Some(extra_schema) = schema_obj
+            .get("additionalProperties")
+            .filter(|value| value.is_object())
+        {
+            let allowed: Vec<&String> = props.map(|p| p.keys().collect()).unwrap_or_default();
+            let mut keys: Vec<&String> = map
+                .keys()
+                .filter(|key| !allowed.iter().any(|a| *a == *key))
+                .collect();
+            keys.sort();
+            for key in keys {
+                validate(extra_schema, &map[key], &format!("{path}.{key}"))?;
             }
         }
         if let Some(props) = props {

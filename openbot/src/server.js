@@ -71,7 +71,9 @@ function mapError(error) {
   if (error?.name === "McpToolError") {
     const status =
       error.code === "not_found" ? 404 :
-      error.code === "forbidden" || error.code === "cross_project" ? 403 :
+      error.code === "forbidden" ||
+      error.code === "cross_project" ||
+      error.code === "profile_forbidden" ? 403 :
       error.code === "conflict" || error.code === "invalid_state" ? 409 :
       error.code === "validation_error" ? 400 : 502;
     return { status, code: error.code ?? "tool_error", message: error.message };

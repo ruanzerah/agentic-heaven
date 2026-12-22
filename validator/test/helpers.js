@@ -105,7 +105,12 @@ export async function startMockMcp(options = {}) {
         base_branch: "main",
         head_sha: found.head_sha,
         pr_head_sha: found.head_sha,
-        validation_config: clone(found.validation_config ?? options.validationConfig ?? {}),
+        validation_config: clone(
+          options.claimValidationConfig ??
+            found.validation_config ??
+            options.validationConfig ??
+            {},
+        ),
       };
     }
     if (name === "record_validation") {

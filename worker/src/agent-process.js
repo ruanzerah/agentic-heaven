@@ -409,6 +409,7 @@ export class AgentProcess {
           project: {
             project_id: this.project?.project_id ?? this.config.projectId,
             repo_path: this.project?.repo_path ?? "",
+            effective_profile: this.project?.effective_profile ?? null,
           },
           fresh: this.fresh === true,
         });

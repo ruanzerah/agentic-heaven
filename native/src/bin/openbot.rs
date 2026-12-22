@@ -27,7 +27,7 @@ impl IntoResponse for Error {
         let Failure(mut code, mut msg) = self.0;
         let status = match code.as_str() {
             "unauthorized" => 401,
-            "forbidden" | "cross_project" => 403,
+            "forbidden" | "cross_project" | "profile_forbidden" => 403,
             "validation_error" => 400,
             "not_found" => 404,
             "conflict" | "invalid_state" => 409,
@@ -279,4 +279,19 @@ async fn main() -> anyhow::Result<()> {
     println!("http://{}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_forbidden_maps_to_403() {
+        let response = Error(Failure(
+            "profile_forbidden".into(),
+            "profile denies tool".into(),
+        ))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
 }

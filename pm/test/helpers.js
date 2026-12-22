@@ -48,6 +48,7 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
 export async function startMockMcp(options = {}) {
   const state = {
     projectId: options.projectId ?? "exodus",
+    effectiveProfile: options.effectiveProfile ?? null,
     expectedToken: options.token ?? null,
     chat: (options.chat ?? []).map(clone),
     calls: [],
@@ -137,6 +138,17 @@ export async function startMockMcp(options = {}) {
     const args = payload.params?.arguments ?? {};
     state.calls.push({ name, args: clone(args) });
 
+    if (name === "list_projects") {
+      send(
+        toolOk([
+          {
+            project_id: state.projectId,
+            effective_profile: state.effectiveProfile,
+          },
+        ]),
+      );
+      return;
+    }
     if (name === "read_chat") {
       const since = Number(args.since_id ?? 0);
       send(toolOk(state.chat.filter((m) => m.message_id > since)));

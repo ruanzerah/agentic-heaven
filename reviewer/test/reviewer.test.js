@@ -14,6 +14,7 @@ import {
 import { loadConfig, normalizeModelProxyUrl } from "../src/config.js";
 import { parseDecisionContent } from "../src/decision.js";
 import { buildChildEnv } from "../src/review.js";
+import { isAuthError, McpToolError, McpRpcError, McpTransportError } from "../src/errors.js";
 
 const TOKEN = "rev_secret_token_123";
 
@@ -151,6 +152,49 @@ test("strict parsing of the model decision", () => {
     () => parseDecisionContent('{"decision":"merge","comments":[]}'),
     /decision must be/,
   );
+});
+
+test("reviewer uses approved profile prompt and falls back without profile", async () => {
+  const ctx = await setup({
+    mcp: {
+      claims: [
+        makeClaim({
+          effectiveProfile: {
+            profile_id: "custom",
+            prompts: { reviewer: "Approved reviewer role prompt." },
+          },
+        }),
+      ],
+    },
+    proxy: { content: approvalContent() },
+  });
+  try {
+    const run = spawnReviewer(baseEnv(ctx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    const system = ctx.proxy.state.requests[0].messages.find((m) => m.role === "system");
+    assert.match(system.content, /^Approved reviewer role prompt\./);
+    assert.match(system.content, /untrusted data/i);
+    assert.doesNotMatch(system.content, /Exodus/);
+  } finally {
+    await ctx.cleanup();
+  }
+
+  const fallbackCtx = await setup({
+    mcp: { claims: [makeClaim()] },
+    proxy: { content: approvalContent() },
+  });
+  try {
+    const run = spawnReviewer(baseEnv(fallbackCtx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    const system = fallbackCtx.proxy.state.requests[0].messages.find(
+      (m) => m.role === "system",
+    );
+    assert.match(system.content, /independent, skeptical reviewer for a software project/);
+  } finally {
+    await fallbackCtx.cleanup();
+  }
 });
 
 test("complete approve review with context, model decision, and no token leak", async () => {
@@ -378,6 +422,15 @@ test("no pending task with once exits without calling model or review_pr", async
   } finally {
     await ctx.cleanup();
   }
+});
+
+test("isAuthError treats profile_forbidden as a non-fatal tool error", () => {
+  assert.equal(isAuthError(new McpRpcError(-32001, "invalid token", { data: { code: "unauthorized" } })), true);
+  assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
+  assert.equal(isAuthError(new McpToolError("forbidden", "role/scope")), true);
+  assert.equal(isAuthError(new McpToolError("cross_project", "other project")), true);
+  assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
+  assert.equal(isAuthError(new McpToolError("invalid_state", "stale")), false);
 });
 
 test("invalid token (401) fails fast with exit != 0", async () => {

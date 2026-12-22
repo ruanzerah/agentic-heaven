@@ -11,6 +11,7 @@ import {
   startMockMcp,
   VALIDATOR_ROOT,
 } from "./helpers.js";
+import { isAuthError, McpToolError, McpRpcError, McpTransportError } from "../src/errors.js";
 
 const TOKEN = "val_secret_token_123";
 
@@ -35,6 +36,9 @@ async function setup(options = {}) {
     validations: [validation],
     repoPath: repo.repo,
     branch: repo.branch,
+    ...(options.claimValidationConfig
+      ? { claimValidationConfig: options.claimValidationConfig }
+      : {}),
     ...(options.mcpOptions ?? {}),
   });
   const env = {
@@ -137,6 +141,44 @@ test("validation passes through phases, checks out exact head and registers logs
         fs.readdirSync(path.join(ctx.workDir, "exodus")).length > 0,
       false,
     );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("isAuthError treats profile_forbidden as a non-fatal tool error", () => {
+  assert.equal(isAuthError(new McpRpcError(-32001, "invalid token", { data: { code: "unauthorized" } })), true);
+  assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
+  assert.equal(isAuthError(new McpToolError("forbidden", "role/scope")), true);
+  assert.equal(isAuthError(new McpToolError("cross_project", "other project")), true);
+  assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
+  assert.equal(isAuthError(new McpToolError("invalid_state", "stale")), false);
+});
+
+test("validator executes the effective validation_config returned by the claim", async () => {
+  const ctx = await setup({
+    validationConfig: {
+      phases: [{ name: "legacy", kind: "build", cmd: "exit 9" }],
+    },
+    claimValidationConfig: {
+      required: true,
+      phases: [
+        { name: "profile-build", kind: "build", cmd: "echo effective-profile-phase" },
+      ],
+    },
+  });
+  try {
+    const run = spawnValidator(ctx.env);
+    const exit = await run.exited;
+    assert.equal(exit.code, 0, run.stderr);
+    const final = ctx.mcp.state.records.at(-1);
+    assert.equal(final.status, "pass");
+    assert.deepEqual(
+      final.phases.map((phase) => phase.name),
+      ["profile-build"],
+    );
+    const log = fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8");
+    assert.match(log, /effective-profile-phase/);
   } finally {
     await ctx.cleanup();
   }
