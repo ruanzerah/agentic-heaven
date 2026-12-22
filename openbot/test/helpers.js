@@ -37,10 +37,32 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
   });
 }
 
+function defaultProjects(projectId) {
+  return [
+    {
+      project_id: projectId,
+      repo_path: `/repos/${projectId}`,
+      ci_config: { checks: ["test"] },
+      smoke_test_cmd: "npm test",
+      required_approvals: 1,
+      ticket_ready_mode: "manual",
+      human_approval_required: true,
+      github_repo: "ruanzerah/agentic-heaven",
+      model_policy: {},
+      validation_config: {},
+      auto_merge: false,
+      status: "active",
+      created_at: "2026-12-19T00:00:00Z",
+      updated_at: "2026-12-19T00:00:00Z",
+    },
+  ];
+}
+
 export async function startMockMcp(options = {}) {
   const state = {
     projectId: options.projectId ?? "exodus",
     expectedToken: options.token ?? null,
+    projects: options.projects ? clone(options.projects) : defaultProjects(options.projectId ?? "exodus"),
     calls: [],
     chat: [],
     nextChatId: 1,
@@ -143,36 +165,135 @@ export async function startMockMcp(options = {}) {
       send(toolError(state.toolError.code, state.toolError.message));
       return;
     }
+    const projectOf = (item) => item.project_id ?? state.projectId;
+    const scoped = (items) =>
+      args.project_id === undefined
+        ? items
+        : items.filter((item) => projectOf(item) === args.project_id);
+    if (name === "list_projects") {
+      let projects = state.projects;
+      if (args.status) projects = projects.filter((p) => p.status === args.status);
+      send(toolOk(projects));
+      return;
+    }
+    if (name === "get_project") {
+      const project = state.projects.find((p) => p.project_id === args.project_id);
+      if (!project) {
+        send(toolError("not_found", `project not found: ${args.project_id}`));
+        return;
+      }
+      send(toolOk(project));
+      return;
+    }
+    if (name === "register_project") {
+      if (state.projects.some((p) => p.project_id === args.project_id)) {
+        send(toolError("conflict", "project_id already registered"));
+        return;
+      }
+      const now = "2026-12-19T00:00:00Z";
+      const project = {
+        project_id: args.project_id,
+        repo_path: args.repo_path,
+        ci_config: args.ci_config ?? {},
+        smoke_test_cmd: args.smoke_test_cmd ?? "",
+        required_approvals: args.required_approvals ?? 1,
+        ticket_ready_mode: args.ticket_ready_mode ?? "manual",
+        human_approval_required: args.human_approval_required ?? true,
+        github_repo: args.github_repo ?? "",
+        model_policy: args.model_policy ?? {},
+        validation_config: args.validation_config ?? {},
+        auto_merge: args.auto_merge ?? false,
+        status: "active",
+        created_at: now,
+        updated_at: now,
+      };
+      state.projects.push(project);
+      send(toolOk(project));
+      return;
+    }
+    if (name === "update_project") {
+      const project = state.projects.find((p) => p.project_id === args.project_id);
+      if (!project) {
+        send(toolError("not_found", `project not found: ${args.project_id}`));
+        return;
+      }
+      if (project.status !== "active") {
+        send(toolError("invalid_state", "archived project is read-only; restore or register a new project_id"));
+        return;
+      }
+      for (const key of [
+        "ci_config",
+        "smoke_test_cmd",
+        "required_approvals",
+        "ticket_ready_mode",
+        "human_approval_required",
+        "github_repo",
+        "model_policy",
+        "validation_config",
+        "auto_merge",
+      ]) {
+        if (args[key] !== undefined) project[key] = args[key];
+      }
+      project.updated_at = "2026-12-20T00:00:00Z";
+      send(toolOk(project));
+      return;
+    }
+    if (name === "archive_project") {
+      const project = state.projects.find((p) => p.project_id === args.project_id);
+      if (!project) {
+        send(toolError("not_found", `project not found: ${args.project_id}`));
+        return;
+      }
+      if (args.confirm_project_id !== args.project_id) {
+        send(toolError("validation_error", "confirm_project_id must exactly match project_id"));
+        return;
+      }
+      if (project.status === "archived") {
+        send(toolOk(project));
+        return;
+      }
+      if (project.status !== "active") {
+        send(toolError("invalid_state", `project ${args.project_id} is not active`));
+        return;
+      }
+      project.status = "archived";
+      project.updated_at = "2026-12-20T00:00:00Z";
+      send(toolOk(project));
+      return;
+    }
     if (name === "get_tickets") {
-      let tickets = state.tickets;
+      let tickets = scoped(state.tickets);
       if (args.filter?.status) tickets = tickets.filter((t) => t.status === args.filter.status);
       if (args.filter?.id) tickets = tickets.filter((t) => t.ticket_id === args.filter.id);
       send(toolOk(tickets));
       return;
     }
     if (name === "list_prs") {
-      send(
-        toolOk([
-          { pr_id: 12, pr_number: 12, title: "PR 12", status: "open", head_sha: "abc" },
-          { pr_id: 11, pr_number: 11, title: "PR 11", status: "merged", head_sha: "def" },
-        ]),
-      );
+      const prs = [
+        { project_id: state.projectId, pr_id: 12, pr_number: 12, title: "PR 12", status: "open", head_sha: "abc" },
+        { project_id: state.projectId, pr_id: 11, pr_number: 11, title: "PR 11", status: "merged", head_sha: "def" },
+      ];
+      send(toolOk(scoped(prs)));
       return;
     }
     if (name === "list_approvals") {
-      let approvals = state.approvals;
+      let approvals = scoped(state.approvals);
       if (args.status) approvals = approvals.filter((a) => a.status === args.status);
       send(toolOk(approvals));
       return;
     }
     if (name === "read_chat") {
       const since = Number(args.since_id ?? 0);
-      send(toolOk(state.chat.filter((m) => m.message_id > since)));
+      send(
+        toolOk(
+          state.chat.filter((m) => projectOf(m) === args.project_id && m.message_id > since),
+        ),
+      );
       return;
     }
     if (name === "post_chat") {
       const message = {
-        project_id: state.projectId,
+        project_id: args.project_id ?? state.projectId,
         message_id: state.nextChatId++,
         sender: args.sender,
         message: args.message,
@@ -186,6 +307,10 @@ export async function startMockMcp(options = {}) {
       const applied = [];
       for (const approval of state.approvals) {
         if (!args.approval_ids.includes(approval.approval_id)) continue;
+        if (args.project_id !== undefined && projectOf(approval) !== args.project_id) {
+          send(toolError("cross_project", "approval belongs to another project"));
+          return;
+        }
         if (approval.status !== "pending") {
           send(toolError("invalid_state", "approval is not pending"));
           return;
@@ -208,6 +333,10 @@ export async function startMockMcp(options = {}) {
         send(toolError("not_found", "ticket not found"));
         return;
       }
+      if (args.project_id !== undefined && projectOf(ticket) !== args.project_id) {
+        send(toolError("cross_project", "ticket belongs to another project"));
+        return;
+      }
       ticket.status = args.status;
       state.promoted.push(clone(args));
       send(toolOk(ticket));
@@ -221,35 +350,44 @@ export async function startMockMcp(options = {}) {
     }
     if (name === "list_artifacts") {
       send(
-        toolOk([
-          {
-            artifact_id: "ART-1",
-            kind: "screenshot",
-            mime: "image/png",
-            path: "visual/00-initial.png",
-            size_bytes: 4,
-            ticket_id: "T-0001",
-            pr_id: null,
-            created_at: "2026-12-19T00:00:00Z",
-          },
-          {
-            artifact_id: "ART-2",
-            kind: "log",
-            mime: "text/plain",
-            path: "logs/test.log",
-            size_bytes: 9,
-            ticket_id: "T-0001",
-            pr_id: null,
-            created_at: "2026-12-19T00:00:00Z",
-          },
-        ]),
+        toolOk(
+          scoped([
+            {
+              project_id: state.projectId,
+              artifact_id: "ART-1",
+              kind: "screenshot",
+              mime: "image/png",
+              path: "visual/00-initial.png",
+              size_bytes: 4,
+              ticket_id: "T-0001",
+              pr_id: null,
+              created_at: "2026-12-19T00:00:00Z",
+            },
+            {
+              project_id: state.projectId,
+              artifact_id: "ART-2",
+              kind: "log",
+              mime: "text/plain",
+              path: "logs/test.log",
+              size_bytes: 9,
+              ticket_id: "T-0001",
+              pr_id: null,
+              created_at: "2026-12-19T00:00:00Z",
+            },
+          ]),
+        ),
       );
       return;
     }
     if (name === "read_artifact") {
+      if (args.project_id !== undefined && args.project_id !== state.projectId) {
+        send(toolError("not_found", "artifact not found"));
+        return;
+      }
       if (args.artifact_id === "ART-1") {
         send(
           toolOk({
+            project_id: state.projectId,
             artifact_id: "ART-1",
             kind: "screenshot",
             mime: "image/png",
@@ -262,6 +400,7 @@ export async function startMockMcp(options = {}) {
       if (args.artifact_id === "ART-2") {
         send(
           toolOk({
+            project_id: state.projectId,
             artifact_id: "ART-2",
             kind: "log",
             mime: "text/plain",
@@ -275,6 +414,10 @@ export async function startMockMcp(options = {}) {
       return;
     }
     if (name === "get_pr_diff") {
+      if (args.project_id !== undefined && args.project_id !== state.projectId) {
+        send(toolError("not_found", "PR not found"));
+        return;
+      }
       send(toolOk({ pr_id: args.pr_id, diff: "diff --git a/x b/x\n+ok\n" }));
       return;
     }
@@ -294,14 +437,35 @@ export async function startMockMcp(options = {}) {
   };
 }
 
-export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessToken, projectId = "exodus" } = {}) {
+export async function startOpenBot({
+  mcpUrl,
+  token = "owner_secret_123",
+  accessToken,
+  projectId = "exodus",
+  workspaceToken,
+} = {}) {
+  const env = {
+    ORCHESTRATOR_MCP_URL: mcpUrl,
+    OPENBOT_BIND: "127.0.0.1",
+    OPENBOT_LOG_LEVEL: "error",
+  };
+  if (accessToken !== undefined) env.OPENBOT_ACCESS_TOKEN = accessToken;
+  if (workspaceToken) {
+    env.OPENBOT_WORKSPACE_TOKEN = workspaceToken;
+  } else {
+    env.OWNER_TOKEN = token;
+    env.OPENBOT_PROJECT_ID = projectId;
+  }
   if (process.env.OPENBOT_BIN) {
     const { spawn } = await import("node:child_process");
     const { once } = await import("node:events");
     const child = spawn(process.env.OPENBOT_BIN, [], {
-      env: { ORCHESTRATOR_MCP_URL: mcpUrl, OWNER_TOKEN: token,
-        OPENBOT_BIND: "127.0.0.1", OPENBOT_PORT: "0", OPENBOT_PROJECT_ID: projectId,
-        OPENBOT_ACCESS_TOKEN: accessToken, OPENBOT_INDEX: `${process.cwd()}/public/index.html` },
+      env: {
+        ...env,
+        OWNER_TOKEN: env.OWNER_TOKEN ?? undefined,
+        OPENBOT_PORT: "0",
+        OPENBOT_INDEX: `${process.cwd()}/public/index.html`,
+      },
       stdio: ["ignore", "pipe", "inherit"],
     });
     const exit = once(child, "exit");
@@ -313,22 +477,20 @@ export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessT
   }
   const { loadConfig } = await import("../src/config.js");
   const { createLogger } = await import("../src/log.js");
-  const { McpClient, OwnerMcpClient } = await import("../src/mcp.js");
+  const { McpClient, OwnerMcpClient, OWNER_MCP_TOOLS, WORKSPACE_OPERATOR_MCP_TOOLS } =
+    await import("../src/mcp.js");
   const { createOpenBotAdapter } = await import("../src/adapter.js");
   const { createOpenBotServer } = await import("../src/server.js");
-  const config = loadConfig({
-    ORCHESTRATOR_MCP_URL: mcpUrl,
-    OWNER_TOKEN: token,
-    OPENBOT_PROJECT_ID: projectId,
-    OPENBOT_ACCESS_TOKEN: accessToken,
-    OPENBOT_LOG_LEVEL: "error",
-  });
+  const config = loadConfig(env);
   const rawClient = new McpClient({
     url: config.mcpUrl,
-    token: config.ownerToken,
+    token: config.workspaceMode ? config.workspaceToken : config.ownerToken,
     timeoutMs: config.mcpTimeoutMs,
   });
-  const ownerClient = new OwnerMcpClient({ client: rawClient });
+  const ownerClient = new OwnerMcpClient({
+    client: rawClient,
+    allowed: config.workspaceMode ? WORKSPACE_OPERATOR_MCP_TOOLS : OWNER_MCP_TOOLS,
+  });
   try {
     await ownerClient.initialize();
   } catch {
@@ -339,6 +501,7 @@ export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessT
     mcpClient: ownerClient,
     projectId: config.projectId,
     agentId: config.agentId,
+    workspaceMode: config.workspaceMode,
   });
   const logger = createLogger({ level: "error" });
   const server = createOpenBotServer({
@@ -351,7 +514,8 @@ export async function startOpenBot({ mcpUrl, token = "owner_secret_123", accessT
   const baseUrl = `http://127.0.0.1:${port}`;
   return {
     baseUrl,
-    token,
+    token: workspaceToken ?? token,
+    workspaceMode: config.workspaceMode,
     close() {
       return new Promise((resolve) => server.close(resolve));
     },

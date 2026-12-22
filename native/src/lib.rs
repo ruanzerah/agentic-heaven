@@ -204,6 +204,7 @@ pub fn decode(v: Value) -> Result<Value, Failure> {
 pub struct Mcp {
     pub project: String,
     pub role: String,
+    pub workspace: bool,
     endpoint: String,
     token: String,
     client: reqwest::Client,
@@ -225,6 +226,15 @@ impl Mcp {
         };
         let project = id(var(&key, "exodus"))?;
         ensure!(project == project.to_ascii_lowercase(), "invalid project");
+        Self::build(role, token_key, project, false)
+    }
+    /// Workspace operator mode: no fixed project; each domain call must carry
+    /// an explicit `project_id`. Used by OpenBot when OPENBOT_WORKSPACE_TOKEN
+    /// is configured.
+    pub fn configured_workspace(role: &str, token_key: &str) -> Result<Self> {
+        Self::build(role, token_key, String::new(), true)
+    }
+    fn build(role: &str, token_key: &str, project: String, workspace: bool) -> Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(num(
@@ -237,6 +247,7 @@ impl Mcp {
         Ok(Self {
             project,
             role: role.into(),
+            workspace,
             endpoint: url(&required("ORCHESTRATOR_MCP_URL")?)?,
             token: required(token_key)?,
             client,
@@ -284,11 +295,18 @@ impl Mcp {
         Ok(v)
     }
     pub async fn call(&self, name: &str, mut args: Value) -> Result<Value, Failure> {
+        if name != "list_projects" {
+            ensure_object(&mut args)?;
+            args["project_id"] = json!(self.project)
+        }
+        self.call_raw(name, args).await
+    }
+    /// Calls a workspace/project lifecycle tool (or any tool) without injecting
+    /// a fixed project. Arguments are validated as an object and the token is
+    /// redacted from error messages.
+    pub async fn call_raw(&self, name: &str, args: Value) -> Result<Value, Failure> {
         if !args.is_object() {
             return Err(fail("validation_error"));
-        }
-        if name != "list_projects" {
-            args["project_id"] = json!(self.project)
         }
         let v = self
             .rpc("tools/call", json!({"name":name,"arguments":args}))
@@ -297,5 +315,27 @@ impl Mcp {
             e.1 = e.1.replace(&self.token, "[redacted]");
             e
         })
+    }
+    /// Calls a project-scoped tool with an explicit project_id (workspace
+    /// operator mode and OpenBot workspace selection).
+    pub async fn call_in_project(
+        &self,
+        project_id: &str,
+        name: &str,
+        mut args: Value,
+    ) -> Result<Value, Failure> {
+        if project_id.is_empty() {
+            return Err(fail("validation_error"));
+        }
+        ensure_object(&mut args)?;
+        args["project_id"] = json!(project_id);
+        self.call_raw(name, args).await
+    }
+}
+fn ensure_object(args: &mut Value) -> Result<(), Failure> {
+    if args.is_object() {
+        Ok(())
+    } else {
+        Err(fail("validation_error"))
     }
 }

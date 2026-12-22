@@ -39,12 +39,25 @@ export function loadConfig(env = process.env) {
     "ORCHESTRATOR_MCP_URL",
     optional(env, "ORCHESTRATOR_MCP_URL"),
   );
-  const token = optional(env, "OWNER_TOKEN");
-  if (!token) throw new Error("OWNER_TOKEN is required");
-  if (/\s/.test(token)) throw new Error("OWNER_TOKEN invalid");
-  const projectId = optional(env, "OPENBOT_PROJECT_ID") ?? "exodus";
-  if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`OPENBOT_PROJECT_ID invalid: ${projectId}`);
+  const workspaceToken = optional(env, "OPENBOT_WORKSPACE_TOKEN");
+  let ownerToken;
+  let projectId;
+  const workspaceMode = workspaceToken !== undefined;
+  if (workspaceMode) {
+    if (/\s/.test(workspaceToken)) {
+      throw new Error("OPENBOT_WORKSPACE_TOKEN invalid");
+    }
+    // Workspace mode never uses a fixed project id, even if the legacy env var
+    // is present.
+    projectId = undefined;
+  } else {
+    ownerToken = optional(env, "OWNER_TOKEN");
+    if (!ownerToken) throw new Error("OWNER_TOKEN is required");
+    if (/\s/.test(ownerToken)) throw new Error("OWNER_TOKEN invalid");
+    projectId = optional(env, "OPENBOT_PROJECT_ID") ?? "exodus";
+    if (!SAFE_PROJECT_ID.test(projectId)) {
+      throw new Error(`OPENBOT_PROJECT_ID invalid: ${projectId}`);
+    }
   }
   const agentId = optional(env, "OPENBOT_OWNER_AGENT_ID") ?? "owner";
   if (!SAFE_AGENT_ID.test(agentId)) {
@@ -60,8 +73,10 @@ export function loadConfig(env = process.env) {
   }
   return {
     mcpUrl,
-    ownerToken: token,
+    ownerToken,
     projectId,
+    workspaceToken,
+    workspaceMode,
     agentId,
     accessToken,
     bind,

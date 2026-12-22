@@ -1,7 +1,7 @@
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -15,7 +15,9 @@ struct App {
     m: tokio::sync::Mutex<(Mcp, bool)>,
     access: String,
     html: String,
+    workspace: bool,
 }
+#[derive(Debug)]
 struct Error(Failure);
 impl From<Failure> for Error {
     fn from(e: Failure) -> Self {
@@ -27,7 +29,7 @@ impl IntoResponse for Error {
         let Failure(mut code, mut msg) = self.0;
         let status = match code.as_str() {
             "unauthorized" => 401,
-            "forbidden" | "cross_project" | "profile_forbidden" => 403,
+            "forbidden" | "forbidden_tool" | "cross_project" | "profile_forbidden" => 403,
             "validation_error" => 400,
             "not_found" => 404,
             "conflict" | "invalid_state" => 409,
@@ -71,8 +73,22 @@ async fn client(app: &App) -> Result<Mcp> {
     }
     Ok(m.clone())
 }
-async fn snapshot(m: &Mcp) -> Result<Value> {
-    let mut out = json!({"project_id":m.project,"counts":{}});
+fn project_status(project: &Value) -> &str {
+    project["status"].as_str().unwrap_or("unknown")
+}
+async fn snapshot(m: &Mcp, workspace: bool, project_id: &str) -> Result<Value> {
+    let project = m
+        .call_in_project(project_id, "get_project", json!({}))
+        .await?;
+    let mut out = json!({
+        "project_id": project_id,
+        "workspace_mode": workspace,
+        "project": {
+            "project_id": project["project_id"].as_str().unwrap_or(project_id),
+            "status": project_status(&project),
+        },
+        "counts": {}
+    });
     for (key, name) in [
         ("tickets", "get_tickets"),
         ("prs", "list_prs"),
@@ -82,7 +98,8 @@ async fn snapshot(m: &Mcp) -> Result<Value> {
         ("merge_queue", "list_merge_queue"),
     ] {
         let rows = m
-            .call(
+            .call_in_project(
+                project_id,
                 name,
                 if key == "pending_approvals" {
                     json!({"status":"pending"})
@@ -100,6 +117,165 @@ async fn snapshot(m: &Mcp) -> Result<Value> {
         out[key] = rows;
     }
     Ok(out)
+}
+fn project_id(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if s.is_empty()
+        || bytes.len() > 63
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    {
+        return Err(invalid());
+    }
+    Ok(s.to_owned())
+}
+fn select_project(
+    workspace: bool,
+    fixed: &str,
+    q: &HashMap<String, String>,
+    body: &Value,
+    allow_body: bool,
+) -> Result<String> {
+    if !workspace {
+        return Ok(fixed.to_owned());
+    }
+    let raw = if allow_body {
+        match body.get("project_id") {
+            Some(v) if !v.is_null() => v.as_str().ok_or_else(invalid)?,
+            _ => q.get("project_id").map(String::as_str).unwrap_or(""),
+        }
+    } else {
+        q.get("project_id").map(String::as_str).unwrap_or("")
+    };
+    project_id(raw)
+}
+fn with_project(mut response: Response, project: &str) -> Result<Response> {
+    let value = HeaderValue::from_str(project).map_err(|_| invalid())?;
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static("x-openbot-project"), value);
+    Ok(response)
+}
+fn json_with_project(value: Value, project: &str) -> Result<Response> {
+    with_project(Json(value).into_response(), project)
+}
+fn ensure_keys(body: &Value, allowed: &[&str]) -> Result<()> {
+    let obj = body.as_object().ok_or_else(invalid)?;
+    if obj.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+const PROJECT_FIELDS: [&str; 9] = [
+    "ci_config",
+    "smoke_test_cmd",
+    "required_approvals",
+    "ticket_ready_mode",
+    "human_approval_required",
+    "github_repo",
+    "model_policy",
+    "validation_config",
+    "auto_merge",
+];
+fn validate_project_field(key: &str, value: &Value) -> Result<()> {
+    let ok = match key {
+        "ci_config" | "model_policy" | "validation_config" => value.is_object(),
+        "smoke_test_cmd" => value
+            .as_str()
+            .is_some_and(|s| s.encode_utf16().count() <= 4096),
+        "required_approvals" => value.as_i64().is_some_and(|n| (1..=5).contains(&n)),
+        "ticket_ready_mode" => matches!(value.as_str(), Some("auto" | "manual")),
+        "human_approval_required" | "auto_merge" => value.is_boolean(),
+        "github_repo" => value
+            .as_str()
+            .is_some_and(|s| s.encode_utf16().count() <= 200),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+fn create_project_args(body: &Value) -> Result<(String, Value)> {
+    ensure_keys(
+        body,
+        &[
+            "project_id",
+            "repo_path",
+            "ci_config",
+            "smoke_test_cmd",
+            "required_approvals",
+            "ticket_ready_mode",
+            "human_approval_required",
+            "github_repo",
+            "model_policy",
+            "validation_config",
+            "auto_merge",
+        ],
+    )?;
+    let id = project_id(field(&body["project_id"], 63, false)?)?;
+    let repo_path = field(&body["repo_path"], 4096, false)?;
+    let ci_config = match body.get("ci_config") {
+        None => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        _ => return Err(invalid()),
+    };
+    let smoke = match body.get("smoke_test_cmd") {
+        None => "",
+        Some(v) if !v.is_null() => field(v, 4096, true)?,
+        _ => return Err(invalid()),
+    };
+    let approvals = match body.get("required_approvals") {
+        None => 1,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (1..=5).contains(n))
+            .ok_or_else(invalid)?,
+    };
+    let mut args = json!({
+        "project_id": id,
+        "repo_path": repo_path,
+        "ci_config": ci_config,
+        "smoke_test_cmd": smoke,
+        "required_approvals": approvals,
+    });
+    for key in &PROJECT_FIELDS[3..] {
+        if let Some(v) = body.get(*key) {
+            validate_project_field(key, v)?;
+            args[*key] = v.clone();
+        }
+    }
+    Ok((id, args))
+}
+fn update_project_args(id: &str, body: &Value) -> Result<Value> {
+    let id = project_id(id)?;
+    ensure_keys(body, &PROJECT_FIELDS)?;
+    let mut args = json!({"project_id": id});
+    let mut count = 0;
+    for key in PROJECT_FIELDS {
+        if let Some(v) = body.get(key) {
+            validate_project_field(key, v)?;
+            args[key] = v.clone();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(invalid());
+    }
+    Ok(args)
+}
+fn archive_project_args(id: &str, body: &Value) -> Result<Value> {
+    let id = project_id(id)?;
+    ensure_keys(body, &["confirm_project_id"])?;
+    let confirm = field(&body["confirm_project_id"], 63, false)?;
+    if confirm != id {
+        return Err(invalid());
+    }
+    Ok(json!({"project_id": id, "confirm_project_id": confirm}))
 }
 fn artifact(v: Value) -> Result<Response> {
     let mime = v["mime"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -164,39 +340,111 @@ async fn api(
     };
     let parts = path.split('/').collect::<Vec<_>>();
     let identifier = |s: &str| -> Result<String> { Ok(field(&json!(s), 64, false)?.to_owned()) };
-    let (tool, args) = match (method.as_str(), parts.as_slice()) {
+    match (method.as_str(), parts.as_slice()) {
         ("GET", ["status"]) => {
             let m = client(&app).await?;
-            return Ok(Json(snapshot(&m).await?).into_response());
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(snapshot(&m, app.workspace, &project).await?).into_response())
+        }
+        ("GET", ["projects"]) => {
+            let args = match q.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Some("active") => json!({"status":"active"}),
+                Some("archived") => json!({"status":"archived"}),
+                Some(_) => return Err(invalid()),
+                None => json!({}),
+            };
+            let m = client(&app).await?;
+            Ok(Json(m.call_raw("list_projects", args).await?).into_response())
+        }
+        ("POST", ["projects"]) => {
+            if !app.workspace {
+                return Err(err("forbidden_tool"));
+            }
+            let (id, args) = create_project_args(&body)?;
+            let m = client(&app).await?;
+            let result = m.call_raw("register_project", args).await?;
+            json_with_project(result, &id)
+        }
+        ("GET", ["project"]) => {
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            let result = m
+                .call_in_project(&project, "get_project", json!({}))
+                .await?;
+            Ok(Json(result).into_response())
+        }
+        ("PATCH", ["projects", id]) => {
+            if !app.workspace {
+                return Err(err("forbidden_tool"));
+            }
+            let args = update_project_args(id, &body)?;
+            let project = project_id(id)?;
+            let m = client(&app).await?;
+            let result = m.call_raw("update_project", args).await?;
+            json_with_project(result, &project)
+        }
+        ("POST", ["projects", id, "archive"]) => {
+            if !app.workspace {
+                return Err(err("forbidden_tool"));
+            }
+            let args = archive_project_args(id, &body)?;
+            let project = project_id(id)?;
+            let m = client(&app).await?;
+            let result = m.call_raw("archive_project", args).await?;
+            json_with_project(result, &project)
         }
         ("GET", ["tickets"]) => {
             let f = filter(&["status", "assignee", "id"], 128)?;
-            (
-                "get_tickets",
-                if f == json!({}) {
-                    f
-                } else {
-                    json!({"filter":f})
-                },
-            )
+            let args = if f == json!({}) {
+                f
+            } else {
+                json!({"filter":f})
+            };
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(m.call_in_project(&project, "get_tickets", args).await?).into_response())
         }
-        ("POST", ["tickets", ticket, "ready"]) => (
-            "update_ticket_status",
-            json!({"ticket_id":identifier(ticket)?,"status":"ready","reason":field(&body["reason"],4000,true)?}),
-        ),
-        ("GET", ["chat"]) => (
-            "read_chat",
-            json!({"since_id":q.get("since_id").map(|s|s.parse::<u64>()).transpose().map_err(|_|invalid())?.unwrap_or(0)}),
-        ),
+        ("POST", ["tickets", ticket, "ready"]) => {
+            let args = json!({"ticket_id":identifier(ticket)?,"status":"ready","reason":field(&body["reason"],4000,true)?});
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, true)?;
+            let result = m
+                .call_in_project(&project, "update_ticket_status", args)
+                .await?;
+            json_with_project(result, &project)
+        }
+        ("GET", ["chat"]) => {
+            let since = q
+                .get("since_id")
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .map_err(|_| invalid())?
+                .unwrap_or(0);
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(
+                m.call_in_project(&project, "read_chat", json!({"since_id": since}))
+                    .await?,
+            )
+            .into_response())
+        }
         ("POST", ["chat"]) => {
             let mut args = json!({"sender":"owner","message":field(&body["message"],20000,false)?});
             let key = field(&body["request_id"], 200, true)?;
             if !key.is_empty() {
                 args["request_id"] = json!(key)
             }
-            ("post_chat", args)
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, true)?;
+            let result = m.call_in_project(&project, "post_chat", args).await?;
+            json_with_project(result, &project)
         }
-        ("GET", ["approvals"]) => ("list_approvals", filter(&["status"], 32)?),
+        ("GET", ["approvals"]) => {
+            let args = filter(&["status"], 32)?;
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(m.call_in_project(&project, "list_approvals", args).await?).into_response())
+        }
         ("POST", ["approvals", "decide"]) => {
             let ids = body["approval_ids"]
                 .as_array()
@@ -210,29 +458,50 @@ async fn api(
             if !matches!(decision, "approve" | "reject") {
                 return Err(invalid());
             }
-            (
-                "decide_approval",
-                json!({"decision":decision,"approval_ids":ids,"note":field(&body["note"],4000,true)?}),
-            )
+            let args = json!({"decision":decision,"approval_ids":ids,"note":field(&body["note"],4000,true)?});
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, true)?;
+            let result = m.call_in_project(&project, "decide_approval", args).await?;
+            json_with_project(result, &project)
         }
-        ("GET", ["prs"]) => ("list_prs", filter(&["status"], 32)?),
-        ("GET", ["prs", pr, "diff"]) => ("get_pr_diff", json!({"pr_id":identifier(pr)?})),
-        ("GET", ["artifacts"]) => (
-            "list_artifacts",
-            filter(&["ticket_id", "pr_id", "validation_id", "kind"], 128)?,
-        ),
-        ("GET", ["artifacts", a]) => ("read_artifact", json!({"artifact_id":identifier(a)?})),
+        ("GET", ["prs"]) => {
+            let args = filter(&["status"], 32)?;
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(m.call_in_project(&project, "list_prs", args).await?).into_response())
+        }
+        ("GET", ["prs", pr, "diff"]) => {
+            let args = json!({"pr_id":identifier(pr)?});
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(m.call_in_project(&project, "get_pr_diff", args).await?).into_response())
+        }
+        ("GET", ["artifacts"]) => {
+            let args = filter(&["ticket_id", "pr_id", "validation_id", "kind"], 128)?;
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(m.call_in_project(&project, "list_artifacts", args).await?).into_response())
+        }
+        ("GET", ["artifacts", a]) => {
+            let args = json!({"artifact_id":identifier(a)?});
+            let m = client(&app).await?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            Ok(Json(m.call_in_project(&project, "read_artifact", args).await?).into_response())
+        }
         ("GET", ["artifacts", a, "content"]) => {
             let m = client(&app).await?;
-            return artifact(
-                m.call("read_artifact", json!({"artifact_id":identifier(a)?}))
-                    .await?,
-            );
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
+            let value = m
+                .call_in_project(
+                    &project,
+                    "read_artifact",
+                    json!({"artifact_id":identifier(a)?}),
+                )
+                .await?;
+            artifact(value)
         }
-        _ => return Err(err("not_found")),
-    };
-    let m = client(&app).await?;
-    Ok(Json(m.call(tool, args).await?).into_response())
+        _ => Err(err("not_found")),
+    }
 }
 async fn index(State(app): State<Arc<App>>) -> Html<String> {
     Html(app.html.clone())
@@ -253,10 +522,17 @@ async fn main() -> anyhow::Result<()> {
         "OPENBOT_ACCESS_TOKEN is required outside loopback"
     );
     anyhow::ensure!(!access.chars().any(char::is_whitespace), "invalid token");
+    let workspace = !var("OPENBOT_WORKSPACE_TOKEN", "").is_empty();
+    let mcp = if workspace {
+        Mcp::configured_workspace("OPENBOT", "OPENBOT_WORKSPACE_TOKEN")?
+    } else {
+        Mcp::configured("OPENBOT", "OWNER_TOKEN")?
+    };
     let app = Arc::new(App {
-        m: tokio::sync::Mutex::new((Mcp::configured("OPENBOT", "OWNER_TOKEN")?, false)),
+        m: tokio::sync::Mutex::new((mcp, false)),
         access,
         html: std::fs::read_to_string(var("OPENBOT_INDEX", "/app/public/index.html"))?,
+        workspace,
     });
     let router = Router::new()
         .route(
@@ -265,7 +541,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/", get(index))
         .route("/index.html", get(index))
-        .route("/api/{*path}", get(api).post(api))
+        .route("/api/{*path}", get(api).post(api).patch(api))
         .layer(DefaultBodyLimit::max(1 << 20))
         .layer(axum::middleware::map_response(
             |mut r: Response| async move {
@@ -293,5 +569,83 @@ mod tests {
         ))
         .into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn project_status_defaults_to_unknown_like_node_adapter() {
+        assert_eq!(project_status(&json!({})), "unknown");
+        assert_eq!(project_status(&json!({"status":"archived"})), "archived");
+    }
+
+    #[test]
+    fn workspace_project_selection_requires_explicit_id() {
+        let mut q = HashMap::new();
+        assert_eq!(
+            select_project(false, "exodus", &q, &json!({}), false).unwrap(),
+            "exodus"
+        );
+        assert!(select_project(true, "exodus", &q, &json!({}), false).is_err());
+        q.insert("project_id".into(), "proj-a".into());
+        assert_eq!(
+            select_project(true, "exodus", &q, &json!({}), false).unwrap(),
+            "proj-a"
+        );
+        assert!(select_project(
+            true,
+            "exodus",
+            &HashMap::new(),
+            &json!({"project_id":"Bad"}),
+            true
+        )
+        .is_err());
+        assert!(select_project(
+            true,
+            "exodus",
+            &HashMap::new(),
+            &json!({"project_id":"other"}),
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn project_lifecycle_payload_validation() {
+        let body = json!({"project_id":"proj-a","repo_path":"/repos/a"});
+        let (id, args) = create_project_args(&body).unwrap();
+        assert_eq!(id, "proj-a");
+        assert_eq!(args["ci_config"], json!({}));
+        assert_eq!(args["smoke_test_cmd"], json!(""));
+        assert_eq!(args["required_approvals"], json!(1));
+        assert!(
+            create_project_args(&json!({"project_id":"proj-a","repo_path":"/r","extra":1}))
+                .is_err()
+        );
+        assert!(create_project_args(&json!({"project_id":"proj_a","repo_path":"/r"})).is_err());
+        assert!(create_project_args(&json!({"project_id":"proj-a"})).is_err());
+        assert!(create_project_args(
+            &json!({"project_id":"proj-a","repo_path":"/r","ci_config":null})
+        )
+        .is_err());
+        assert!(create_project_args(
+            &json!({"project_id":"proj-a","repo_path":"/r","smoke_test_cmd":null})
+        )
+        .is_err());
+        assert!(create_project_args(
+            &json!({"project_id":"proj-a","repo_path":"/r","auto_merge":null})
+        )
+        .is_err());
+        let update =
+            update_project_args("proj-a", &json!({"smoke_test_cmd":"cargo test"})).unwrap();
+        assert_eq!(update["project_id"], "proj-a");
+        assert_eq!(update["smoke_test_cmd"], "cargo test");
+        assert!(update_project_args("proj-a", &json!({"project_id":"proj-a"})).is_err());
+        assert!(update_project_args("proj-a", &json!({})).is_err());
+        assert!(update_project_args("proj-a", &json!({"required_approvals":6})).is_err());
+        assert!(update_project_args("proj-a", &json!({"ci_config":"nope"})).is_err());
+        let archive =
+            archive_project_args("proj-a", &json!({"confirm_project_id":"proj-a"})).unwrap();
+        assert_eq!(archive["confirm_project_id"], "proj-a");
+        assert!(archive_project_args("proj-a", &json!({"confirm_project_id":"proj-b"})).is_err());
+        assert!(archive_project_args("proj-a", &json!({})).is_err());
     }
 }

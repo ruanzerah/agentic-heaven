@@ -403,6 +403,11 @@ services:
       - ALL
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
+      # Phase U.4b workspace mode: when OPENBOT_WORKSPACE_TOKEN is set, the
+      # Workspace selects/creates/edits/archives projects by project_id and
+      # ignores the legacy fixed-project values below. See
+      # docs/upgrades/u4b.md.
+      OPENBOT_WORKSPACE_TOKEN: ${OPENBOT_WORKSPACE_TOKEN:-}
       OWNER_TOKEN: ${OWNER_TOKEN:-}
       OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-exodus}
       OPENBOT_BIND: 0.0.0.0

@@ -34,6 +34,13 @@ impl AuthContext {
     }
 }
 
+/// Roles that act as the human operator surface (OpenBot): the legacy fixed
+/// project `owner` and the workspace-level `workspace_operator`. Both share
+/// operator semantics across chat, ticket promotion and artifact reads.
+fn is_operator_role(role: &str) -> bool {
+    matches!(role, "owner" | "workspace_operator")
+}
+
 /// Removes the temporary root-owned checkout used by CI even on loop error/panic;
 /// it is never a worker-writable directory.
 /// Maximum time a merge queue entry may stay in `processing`
@@ -1643,6 +1650,7 @@ impl OrchestratorService {
         preloaded: Option<&(String, GitHubApp)>,
     ) -> Value {
         let prepared = self.db.with_conn(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let ci = conn
                 .query_row(
                     "SELECT pr_id, head_sha, github_check_run_id FROM ci_runs                      WHERE project_id = ?1 AND ci_id = ?2",
@@ -1760,6 +1768,7 @@ impl OrchestratorService {
                 let check_id = value.get("id").and_then(Value::as_i64);
                 if let Some(id) = check_id {
                     let _ = self.db.with_tx(|conn| {
+                        Self::ensure_project_active_conn(conn, project_id)?;
                         conn.execute(
                             "UPDATE ci_runs SET github_check_run_id = ?1 WHERE project_id = ?2 AND ci_id = ?3",
                             params![id, project_id, ci_id],
@@ -1785,6 +1794,7 @@ impl OrchestratorService {
             Err(err) => {
                 let message = err.to_string();
                 let _ = self.db.with_tx(|conn| {
+                    Self::ensure_project_active_conn(conn, project_id)?;
                     self.audit(
                         conn,
                         project_id,
@@ -1811,6 +1821,7 @@ impl OrchestratorService {
         reviewer_id: &str,
     ) -> Value {
         let prepared = self.db.with_conn(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
             let repo = project["github_repo"]
@@ -1851,6 +1862,7 @@ impl OrchestratorService {
             Err(err) => {
                 let message = err.to_string();
                 let _ = self.db.with_tx(|conn| {
+                    Self::ensure_project_active_conn(conn, project_id)?;
                     self.audit(
                         conn,
                         project_id,
@@ -1986,6 +1998,135 @@ impl OrchestratorService {
         Ok(token)
     }
 
+    /// Issues (or rotates) the workspace operator token. This credential is
+    /// limited to project lifecycle and owner-scoped domain tools via the
+    /// closed `workspace_operator` role surface; it is never an admin token.
+    pub fn issue_workspace_operator_token(
+        &self,
+        operator_id: &str,
+    ) -> Result<(String, Value), OrchestratorError> {
+        if operator_id.is_empty()
+            || operator_id.len() > 63
+            || !operator_id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            || !(operator_id.as_bytes()[0].is_ascii_lowercase()
+                || operator_id.as_bytes()[0].is_ascii_digit())
+        {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "invalid operator_id (use ^[a-z0-9][a-z0-9-]{0,62}$)",
+                400,
+            ));
+        }
+        let token = format!("wop_{}", random_hex(32));
+        let digest = token_hash(&token);
+        let now = now_utc();
+        let rotated = self.db.with_tx(|conn| {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM workspace_operators WHERE operator_id = ?1",
+                    params![operator_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let rotated = existing.is_some();
+            if rotated {
+                conn.execute(
+                    "UPDATE workspace_operators SET token_hash = ?1, status = 'active', revoked_at = NULL WHERE operator_id = ?2",
+                    params![digest, operator_id],
+                )
+                .map_err(db_err)?;
+            } else {
+                conn.execute(
+                    "INSERT INTO workspace_operators(operator_id, token_hash, status, created_at, revoked_at) VALUES(?1, ?2, 'active', ?3, NULL)",
+                    params![operator_id, digest, now],
+                )
+                .map_err(db_err)?;
+            }
+            self.workspace_audit(
+                conn,
+                operator_id,
+                if rotated {
+                    "rotate_workspace_operator_token"
+                } else {
+                    "issue_workspace_operator_token"
+                },
+                Some(operator_id),
+                &json!({"rotated": rotated}),
+            )?;
+            Ok(rotated)
+        })?;
+        Ok((
+            token,
+            json!({
+                "operator_id": operator_id,
+                "status": "active",
+                "rotated": rotated,
+            }),
+        ))
+    }
+
+    pub fn revoke_workspace_operator_token(
+        &self,
+        operator_id: &str,
+    ) -> Result<Value, OrchestratorError> {
+        let now = now_utc();
+        self.db.with_tx(|conn| {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM workspace_operators WHERE operator_id = ?1",
+                    params![operator_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(status) = exists else {
+                return Err(OrchestratorError::new(
+                    "not_found",
+                    format!("workspace operator not found: {operator_id}"),
+                    404,
+                ));
+            };
+            if status != "revoked" {
+                conn.execute(
+                    "UPDATE workspace_operators SET status = 'revoked', revoked_at = ?1 WHERE operator_id = ?2",
+                    params![now, operator_id],
+                )
+                .map_err(db_err)?;
+                self.workspace_audit(
+                    conn,
+                    operator_id,
+                    "revoke_workspace_operator_token",
+                    Some(operator_id),
+                    &json!({}),
+                )?;
+            }
+            Ok(json!({
+                "operator_id": operator_id,
+                "status": "revoked",
+                "already_revoked": status == "revoked",
+            }))
+        })
+    }
+
+    fn workspace_audit(
+        &self,
+        conn: &Connection,
+        operator_id: &str,
+        action: &str,
+        resource_id: Option<&str>,
+        details: &Value,
+    ) -> Result<(), OrchestratorError> {
+        conn.execute(
+            "INSERT INTO workspace_audit_log(operator_id, action, resource_id, details_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![operator_id, action, resource_id, dumps(details), now_utc()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn issue_worker_token(
         &self,
         project_id: &str,
@@ -2004,7 +2145,14 @@ impl OrchestratorService {
         let token = format!("wrk_{project_id}_{}", random_hex(32));
         let digest = token_hash(&token);
         self.db.with_tx(|conn| {
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
+            if project["status"].as_str() != Some("active") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "cannot issue tokens for an archived project",
+                    409,
+                ));
+            }
             conn.execute(
                 "INSERT INTO workers(project_id, worker_id, agent_id, token_hash, role, worktree_path, status, created_at) \
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7) \
@@ -2050,6 +2198,23 @@ impl OrchestratorService {
                     agent_id: "admin".to_string(),
                     worker_id: None,
                     role: "admin".to_string(),
+                });
+            }
+            let workspace_operator: Option<String> = conn
+                .query_row(
+                    "SELECT operator_id FROM workspace_operators \
+                     WHERE token_hash = ?1 AND status = 'active'",
+                    params![digest],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(operator_id) = workspace_operator {
+                return Ok(AuthContext {
+                    project_id: None,
+                    agent_id: operator_id,
+                    worker_id: None,
+                    role: "workspace_operator".to_string(),
                 });
             }
             let row = conn
@@ -2271,12 +2436,12 @@ impl OrchestratorService {
     /// Human operator via OpenBot (role owner) or admin: approvals and manual
     /// ready gate. Always combined with require_project/require_pm.
     fn require_operator(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
-        if ctx.is_admin() || ctx.role == "owner" {
+        if ctx.is_admin() || is_operator_role(&ctx.role) {
             Ok(())
         } else {
             Err(OrchestratorError::new(
                 "forbidden",
-                "operation exclusive to operator/admin or owner (OpenBot)",
+                "operation exclusive to operator/admin, workspace operator or owner (OpenBot)",
                 403,
             ))
         }
@@ -2289,6 +2454,11 @@ impl OrchestratorService {
         if role == "admin" {
             return true;
         }
+        let role = if role == "workspace_operator" {
+            "owner"
+        } else {
+            role
+        };
         match name {
             "update_ticket" | "list_files" | "read_file" | "search_code" => {
                 matches!(role, "pm")
@@ -2333,9 +2503,33 @@ impl OrchestratorService {
                     | "read_file"
                     | "search_code"
             ),
+            "workspace_operator" => matches!(
+                name,
+                "list_projects"
+                    | "get_project"
+                    | "register_project"
+                    | "update_project"
+                    | "archive_project"
+                    | "get_tickets"
+                    | "update_ticket_status"
+                    | "read_chat"
+                    | "post_chat"
+                    | "list_prs"
+                    | "get_pr_diff"
+                    | "wait_for_ci"
+                    | "list_approvals"
+                    | "decide_approval"
+                    | "list_validations"
+                    | "list_review_tasks"
+                    | "list_merge_queue"
+                    | "list_artifacts"
+                    | "read_artifact"
+                    | "list_decisions"
+            ),
             "owner" => matches!(
                 name,
                 "list_projects"
+                    | "get_project"
                     | "get_tickets"
                     | "update_ticket_status"
                     | "read_chat"
@@ -2370,9 +2564,25 @@ impl OrchestratorService {
         if ctx.is_admin() {
             return Ok(());
         }
+        if ctx.role == "workspace_operator"
+            && matches!(
+                name,
+                "register_project" | "update_project" | "archive_project" | "get_project"
+            )
+        {
+            // Project lifecycle remains possible even when an owner profile
+            // restricts domain tools; selection/editing/archiving is the
+            // workspace operator role itself.
+            return Ok(());
+        }
+        let effective_role = if ctx.role == "workspace_operator" {
+            "owner"
+        } else {
+            ctx.role.as_str()
+        };
         let arg_project = args.get("project_id").and_then(Value::as_str);
         if let Some(project_id) = arg_project {
-            if ctx.project_id.as_deref() != Some(project_id) {
+            if ctx.role != "workspace_operator" && ctx.project_id.as_deref() != Some(project_id) {
                 return Ok(());
             }
         }
@@ -2390,7 +2600,7 @@ impl OrchestratorService {
             }
             let permitted = match project["effective_profile"].get("permissions") {
                 None | Some(Value::Null) => None,
-                Some(Value::Object(permissions)) => match permissions.get(&ctx.role) {
+                Some(Value::Object(permissions)) => match permissions.get(effective_role) {
                     None => None,
                     Some(Value::Array(list)) => Some(list.clone()),
                     Some(_) => {
@@ -2398,7 +2608,7 @@ impl OrchestratorService {
                             "internal_error",
                             format!(
                                 "approved profile permissions for role {} are malformed",
-                                ctx.role
+                                effective_role
                             ),
                             500,
                         ));
@@ -2421,7 +2631,7 @@ impl OrchestratorService {
                         "profile_forbidden",
                         format!(
                             "tool {name} not allowed by approved profile for role {}",
-                            ctx.role
+                            effective_role
                         ),
                         403,
                     ));
@@ -2436,7 +2646,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
         project_id: &str,
     ) -> Result<(), OrchestratorError> {
-        if ctx.is_admin() {
+        if ctx.is_admin() || ctx.role == "workspace_operator" {
             return Ok(());
         }
         if ctx.project_id.as_deref() != Some(project_id) {
@@ -2447,6 +2657,56 @@ impl OrchestratorService {
             ));
         }
         Ok(())
+    }
+
+    fn require_project_manager(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
+        if ctx.is_admin() || ctx.role == "workspace_operator" {
+            Ok(())
+        } else {
+            Err(OrchestratorError::new(
+                "forbidden",
+                "project management requires admin or workspace operator",
+                403,
+            ))
+        }
+    }
+
+    fn ensure_project_active_conn(
+        conn: &Connection,
+        project_id: &str,
+    ) -> Result<(), OrchestratorError> {
+        if project_id.is_empty() {
+            return Ok(());
+        }
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM projects WHERE project_id = ?1",
+                params![project_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match status.as_deref() {
+            None => Err(OrchestratorError::new(
+                "not_found",
+                format!("project not found: {project_id}"),
+                404,
+            )),
+            Some("active") => Ok(()),
+            Some(status) => Err(OrchestratorError::new(
+                "invalid_state",
+                format!("project {project_id} is {status} and read-only"),
+                409,
+            )),
+        }
+    }
+
+    fn ensure_project_active(&self, project_id: &str) -> Result<(), OrchestratorError> {
+        if project_id.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .with_conn(|conn| Self::ensure_project_active_conn(conn, project_id))
     }
 
     fn next_prefixed(
@@ -2530,7 +2790,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("register_project", args)?;
-        self.require_admin(ctx)?;
+        self.require_project_manager(ctx)?;
         let project_id = s(args, "project_id");
         let repo_path = s(args, "repo_path");
         let smoke_test_cmd = s(args, "smoke_test_cmd");
@@ -2617,7 +2877,7 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("update_project", args)?;
-        self.require_admin(ctx)?;
+        self.require_project_manager(ctx)?;
         let project_id = s(args, "project_id");
         let mut changed: Vec<&str> = Vec::new();
         for key in [
@@ -2644,6 +2904,13 @@ impl OrchestratorService {
         }
         self.db.with_tx(|conn| {
             let current = self.project(conn, project_id)?;
+            if current["status"].as_str() != Some("active") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    "archived project is read-only; restore or register a new project_id",
+                    409,
+                ));
+            }
             let ci_config = args
                 .get("ci_config")
                 .cloned()
@@ -2756,6 +3023,7 @@ impl OrchestratorService {
             .to_string();
         let content_hash = sha256_hex(&dumps(&body));
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let existing: Option<(String, String)> = conn
                 .query_row(
@@ -2866,6 +3134,7 @@ impl OrchestratorService {
         let profile_id = s(args, "profile_id");
         let version = i(args, "version");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let row = self.profile_row(conn, project_id, profile_id, version)?;
             validate_stored_profile(&row, profile_id, version)?;
             match row["status"].as_str().unwrap_or("") {
@@ -2913,6 +3182,7 @@ impl OrchestratorService {
         let profile_id = s(args, "profile_id");
         let version = i(args, "version");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let row = self.profile_row(conn, project_id, profile_id, version)?;
             validate_stored_profile(&row, profile_id, version)?;
@@ -2964,6 +3234,7 @@ impl OrchestratorService {
         let profile_id = s(args, "profile_id");
         let version = i(args, "version");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let row = self.profile_row(conn, project_id, profile_id, version)?;
             validate_stored_profile(&row, profile_id, version)?;
@@ -3018,8 +3289,9 @@ impl OrchestratorService {
         ctx: &AuthContext,
     ) -> Result<Value, OrchestratorError> {
         self.check("list_projects", args)?;
+        let status_filter = args.get("status").and_then(Value::as_str);
         self.db.with_conn(|conn| {
-            let projects: Vec<Value> = if ctx.is_admin() {
+            let mut projects: Vec<Value> = if ctx.is_admin() || ctx.role == "workspace_operator" {
                 let mut stmt = conn
                     .prepare("SELECT * FROM projects ORDER BY project_id")
                     .map_err(db_err)?;
@@ -3037,10 +3309,133 @@ impl OrchestratorService {
                     .map_err(db_err)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
             };
+            if let Some(status) = status_filter {
+                projects.retain(|project| project["status"].as_str() == Some(status));
+            }
             for project in &projects {
                 self.validate_project_profile(conn, project)?;
             }
             Ok(Value::Array(projects))
+        })
+    }
+
+    pub fn get_project(&self, args: &Value, ctx: &AuthContext) -> Result<Value, OrchestratorError> {
+        self.check("get_project", args)?;
+        let project_id = s(args, "project_id");
+        self.require_project(ctx, project_id)?;
+        self.db.with_conn(|conn| self.project(conn, project_id))
+    }
+
+    pub fn archive_project(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("archive_project", args)?;
+        self.require_project_manager(ctx)?;
+        let project_id = s(args, "project_id");
+        let confirm = s(args, "confirm_project_id");
+        if confirm != project_id {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "confirm_project_id must exactly match project_id",
+                400,
+            ));
+        }
+        self.db.with_tx(|conn| {
+            let project = self.project(conn, project_id)?;
+            if project["status"].as_str() == Some("archived") {
+                return Ok(project);
+            }
+            if project["status"].as_str() != Some("active") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!("project {project_id} is not active"),
+                    409,
+                ));
+            }
+            let now = now_utc();
+            let count = |sql: &str| -> Result<i64, OrchestratorError> {
+                conn.query_row(sql, params![project_id], |r| r.get(0))
+                    .map_err(db_err)
+            };
+            let mut blocking: Vec<(&str, i64)> = Vec::new();
+            let active_leases: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM leases WHERE project_id = ?1 AND expires_at > ?2",
+                    params![project_id, now],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if active_leases > 0 {
+                blocking.push(("active_leases", active_leases));
+            }
+            for (label, sql) in [
+                (
+                    "active_tickets",
+                    "SELECT COUNT(*) FROM tickets WHERE project_id = ?1 AND status IN ('in_progress','in_review','changes_requested','blocked')",
+                ),
+                (
+                    "open_prs",
+                    "SELECT COUNT(*) FROM prs WHERE project_id = ?1 AND status = 'open'",
+                ),
+                (
+                    "pending_merge_queue",
+                    "SELECT COUNT(*) FROM merge_queue WHERE project_id = ?1 AND status IN ('queued','processing')",
+                ),
+                (
+                    "pending_review_tasks",
+                    "SELECT COUNT(*) FROM review_tasks WHERE project_id = ?1 AND status IN ('pending','claimed')",
+                ),
+                (
+                    "pending_validations",
+                    "SELECT COUNT(*) FROM validations WHERE project_id = ?1 AND status IN ('pending','running')",
+                ),
+                (
+                    "running_agent_runs",
+                    "SELECT COUNT(*) FROM agent_runs WHERE project_id = ?1 AND status = 'running'",
+                ),
+            ] {
+                let value = count(sql)?;
+                if value > 0 {
+                    blocking.push((label, value));
+                }
+            }
+            if !blocking.is_empty() {
+                let summary = blocking
+                    .iter()
+                    .map(|(label, value)| format!("{label}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!("project has in-flight work and cannot be archived: {summary}"),
+                    409,
+                ));
+            }
+            conn.execute(
+                "UPDATE projects SET status = 'archived', updated_at = ?1 WHERE project_id = ?2",
+                params![now, project_id],
+            )
+            .map_err(db_err)?;
+            let revoked_workers = conn
+                .execute(
+                    "UPDATE workers SET status = 'revoked' WHERE project_id = ?1 AND status = 'active'",
+                    params![project_id],
+                )
+                .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "archive_project",
+                Some(project_id),
+                &json!({
+                    "previous_status": "active",
+                    "revoked_workers": revoked_workers,
+                }),
+            )?;
+            self.project(conn, project_id)
         })
     }
 
@@ -3088,6 +3483,7 @@ impl OrchestratorService {
             .to_string();
         let now = now_utc();
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             if let Some(prev) = self.mutation_request(conn, project_id, request_id, "create_ticket", args)? {
                 return Ok(prev);
             }
@@ -3239,6 +3635,7 @@ impl OrchestratorService {
             ));
         }
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket", args)? {
                 return Ok(prev);
             }
@@ -3338,6 +3735,7 @@ impl OrchestratorService {
         let reason = s(args, "reason").to_string();
         let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             if let Some(prev) = self.mutation_request(conn, project_id, request_id, "update_ticket_status", args)? {
                 return Ok(prev);
             }
@@ -3371,7 +3769,7 @@ impl OrchestratorService {
                 ));
             }
             if !ctx.is_admin()
-                && matches!(ctx.role.as_str(), "pm" | "owner")
+                && (ctx.role == "pm" || is_operator_role(&ctx.role))
                 && !(current == "backlog" && target == "ready")
             {
                 return Err(OrchestratorError::new(
@@ -3387,7 +3785,7 @@ impl OrchestratorService {
                 let project = self.project(conn, project_id)?;
                 let pm_auto = ctx.role == "pm"
                     && project["ticket_ready_mode"].as_str() == Some("auto");
-                let owner_operator = ctx.role == "owner";
+                let owner_operator = is_operator_role(&ctx.role);
                 if !pm_auto && !owner_operator {
                     return Err(OrchestratorError::new(
                         "invalid_state",
@@ -3522,10 +3920,10 @@ impl OrchestratorService {
         self.require_project(ctx, project_id)?;
         let sender = s(args, "sender").to_string();
         let message = s(args, "message").to_string();
-        if ctx.role == "owner" && sender != "owner" {
+        if is_operator_role(&ctx.role) && sender != "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "owner token (OpenBot) only posts as sender=owner",
+                "owner/workspace operator token (OpenBot) only posts as sender=owner",
                 403,
             ));
         }
@@ -3536,10 +3934,10 @@ impl OrchestratorService {
                 403,
             ));
         }
-        if !ctx.is_admin() && ctx.role != "owner" && sender == "owner" {
+        if !ctx.is_admin() && !is_operator_role(&ctx.role) && sender == "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "sender=owner is reserved for the operator (owner/admin)",
+                "sender=owner is reserved for the operator (owner/workspace operator/admin)",
                 403,
             ));
         }
@@ -3553,6 +3951,7 @@ impl OrchestratorService {
         }
         let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             if let Some(prev) = self.mutation_request(conn, project_id, request_id, "post_chat", args)? {
                 return Ok(prev);
             }
@@ -3623,6 +4022,7 @@ impl OrchestratorService {
         let expected_generation = if bolt { attempt } else { None };
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
+        self.ensure_project_active(project_id)?;
         let ticket_id = s(args, "ticket_id").to_string();
         let branch = s(args, "branch").to_string();
         let title = s(args, "title").to_string();
@@ -3632,6 +4032,7 @@ impl OrchestratorService {
         // Pre-validation outside the transaction: network calls to GitHub App
         // must not hold the SQLite lock.
         let project = self.db.with_conn(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             self.ticket(conn, project_id, &ticket_id)?;
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
@@ -3753,6 +4154,7 @@ impl OrchestratorService {
         }
 
         let (result, ci_id) = self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
@@ -4001,6 +4403,7 @@ impl OrchestratorService {
         self.check("review_pr", args)?;
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
+        self.ensure_project_active(project_id)?;
         let pr_id = s(args, "pr_id");
         let reviewer_id = s(args, "reviewer_id").to_string();
         let decision = s(args, "decision").to_string();
@@ -4024,6 +4427,7 @@ impl OrchestratorService {
             None
         };
         let (review, auto_merge_entry) = self.db.with_tx(move |conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
@@ -4295,6 +4699,7 @@ impl OrchestratorService {
         let project_id = s(args, "project_id");
         let pr_id = s(args, "pr_id");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -4523,6 +4928,7 @@ impl OrchestratorService {
             (None, None)
         };
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let now = now_utc();
             // Expires overdue claims (back to pending; run becomes abandoned).
@@ -4872,6 +5278,7 @@ impl OrchestratorService {
         let status = s(args, "status").to_string();
         let reason = s(args, "reason").to_string();
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let task = conn
                 .query_row(
@@ -5010,6 +5417,7 @@ impl OrchestratorService {
             ));
         }
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let note_id = self.next_int(conn, "private_notes", "note_id", project_id)?;
             let now = now_utc();
@@ -5081,6 +5489,7 @@ impl OrchestratorService {
         let (model_availability, model_meta) = self.model_proxy_availability();
 
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let now = now_utc();
 
@@ -5492,6 +5901,7 @@ impl OrchestratorService {
             .clone()
             .unwrap_or_else(|| ctx.agent_id.clone());
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let lease = conn
                 .query_row(
@@ -5613,6 +6023,7 @@ impl OrchestratorService {
             .clone()
             .unwrap_or_else(|| ctx.agent_id.clone());
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             if let Some(prev) =
                 self.mutation_request(conn, project_id, request_id, "release_lease", args)?
             {
@@ -5765,6 +6176,7 @@ impl OrchestratorService {
         let project_id = s(args, "project_id");
         let pr_id = s(args, "pr_id");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -5897,6 +6309,7 @@ impl OrchestratorService {
             })
             .unwrap_or_default();
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let now = now_utc();
             let mut results: Vec<Value> = Vec::new();
@@ -6003,6 +6416,7 @@ impl OrchestratorService {
         let project_id = s(args, "project_id");
         let pr_id = s(args, "pr_id");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
             let validation_config = effective_validation_config(&project);
@@ -6087,6 +6501,7 @@ impl OrchestratorService {
             .filter(|v| !v.is_empty())
             .map(|v| v.to_string());
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
             if selected {
@@ -6280,6 +6695,7 @@ impl OrchestratorService {
         let validation_id = s(args, "validation_id");
         let status = s(args, "status");
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let existing = conn
                 .query_row(
@@ -6455,6 +6871,7 @@ impl OrchestratorService {
         let mime = s(args, "mime");
         let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             self.ticket(conn, project_id, ticket_id)?;
             if !pr_id.is_empty() {
@@ -6578,10 +6995,10 @@ impl OrchestratorService {
         self.check("read_artifact", args)?;
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
-        if !(ctx.is_admin() || ctx.role == "pm" || ctx.role == "owner") {
+        if !(ctx.is_admin() || ctx.role == "pm" || is_operator_role(&ctx.role)) {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "read_artifact requires admin, PM or operator (owner)",
+                "read_artifact requires admin, PM or operator (owner/workspace operator)",
                 403,
             ));
         }
@@ -6955,6 +7372,7 @@ impl OrchestratorService {
             .unwrap_or("default")
             .to_string();
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             self.insert_model_decision(
                 conn,
@@ -6994,6 +7412,7 @@ impl OrchestratorService {
             .unwrap_or("");
         let details = args.get("details").cloned().unwrap_or_else(|| json!({}));
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             if !ticket_id.is_empty() {
                 self.ticket(conn, project_id, ticket_id)?;
@@ -7080,6 +7499,7 @@ impl OrchestratorService {
         conflict: bool,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         if head_sha.is_empty() || head_sha.len() > 128 {
             return Err(OrchestratorError::new(
                 "validation_error",
@@ -7091,6 +7511,7 @@ impl OrchestratorService {
         // change the ownership of a live processing entry.
         let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
@@ -7220,6 +7641,7 @@ impl OrchestratorService {
         logs: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         if status != "pass" && status != "fail" {
             return Err(OrchestratorError::new(
                 "validation_error",
@@ -7228,6 +7650,7 @@ impl OrchestratorService {
             ));
         }
         let mut result = self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let row = conn
                 .query_row(
                     "SELECT * FROM ci_runs WHERE project_id = ?1 AND ci_id = ?2",
@@ -7601,12 +8024,14 @@ impl OrchestratorService {
         self.check("enqueue_merge", args)?;
         self.require_admin(ctx)?;
         let project_id = s(args, "project_id");
+        self.ensure_project_active(project_id)?;
         let pr_id = s(args, "pr_id");
         // Serialize with active processing: enqueue_merge can mark
         // old entries as stale and must never alter a processing entry
         // owned by another execution.
         let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             self.project(conn, project_id)?;
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -7739,6 +8164,7 @@ impl OrchestratorService {
         result: &Value,
     ) -> Result<Value, OrchestratorError> {
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let now = now_utc();
             // Only the execution that still owns the claim can finalize; if the
             // lease expired and another execution recovered the entry, do not
@@ -7793,6 +8219,7 @@ impl OrchestratorService {
         limit: usize,
     ) -> Result<Vec<Value>, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         let lock_path = self.merge_queue_lock_path(project_id);
         let Some(_queue_lock) = MergeQueueFileLock::try_acquire(&lock_path)? else {
             return Ok(Vec::new());
@@ -7800,6 +8227,7 @@ impl OrchestratorService {
         let mut actions: Vec<Value> = Vec::new();
         for _ in 0..limit.max(1) {
             let next: Option<(Value, String)> = self.db.with_tx(|conn| {
+                Self::ensure_project_active_conn(conn, project_id)?;
                 self.project(conn, project_id)?;
                 self.recover_expired_merge_processing(conn, project_id, &ctx.agent_id)?;
                 // Strictly sequential queue: while there is an entry in
@@ -8014,8 +8442,11 @@ impl OrchestratorService {
         self.require_admin(ctx)?;
         let project_id = s(args, "project_id");
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
-        self.db
-            .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
+        self.ensure_project_active(project_id)?;
+        self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            Self::ensure_project_active_conn(conn, project_id)
+        })?;
         let actions = self.process_merge_queue_actions(ctx, project_id, limit)?;
         Ok(json!({
             "project_id": project_id,
@@ -8031,6 +8462,7 @@ impl OrchestratorService {
         pr_id: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         self.db
             .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
         let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
@@ -8045,6 +8477,7 @@ impl OrchestratorService {
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let (pr, approvals) = self.check_merge_gate(conn, project_id, pr_id)?;
             let head_sha = pr["head_sha"].as_str().unwrap_or("").to_string();
             let now = now_utc();
@@ -8101,6 +8534,7 @@ impl OrchestratorService {
         logs: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         if status != "pass" && status != "fail" {
             return Err(OrchestratorError::new(
                 "validation_error",
@@ -8109,6 +8543,7 @@ impl OrchestratorService {
             ));
         }
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let run_id = self.next_int(conn, "smoke_runs", "run_id", project_id)?;
             let now = now_utc();
@@ -8549,7 +8984,9 @@ impl OrchestratorService {
 
     pub fn standup(&self, ctx: &AuthContext, project_id: &str) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let round = project["round"].as_i64().unwrap_or(0);
             let count = |sql: &str| -> Result<i64, OrchestratorError> {
@@ -8641,6 +9078,7 @@ impl OrchestratorService {
         timeout_secs: Option<u64>,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
@@ -8739,6 +9177,7 @@ impl OrchestratorService {
                     }));
                 } else if conflict != known_conflict {
                     self.db.with_tx(|conn| {
+                        Self::ensure_project_active_conn(conn, project_id)?;
                         conn.execute(
                             "UPDATE prs SET merge_conflict = ?1, updated_at = ?2 WHERE project_id = ?3 AND pr_id = ?4",
                             params![if conflict { 1i64 } else { 0i64 }, now_utc(), project_id, pr_id],
@@ -8858,6 +9297,7 @@ impl OrchestratorService {
         pr_id: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         self.db
             .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
         // Every path that executes a real merge (including the manual
@@ -8873,6 +9313,7 @@ impl OrchestratorService {
         pr_id: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
@@ -8905,6 +9346,7 @@ impl OrchestratorService {
         if detect_merge_conflict(&source, &base, &sha) {
             // Updates the flag so the merge gate reports the conflict.
             let _ = self.db.with_tx(|conn| {
+                Self::ensure_project_active_conn(conn, project_id)?;
                 conn.execute(
                     "UPDATE prs SET merge_conflict = 1, updated_at = ?1 WHERE project_id = ?2 AND pr_id = ?3",
                     params![now_utc(), project_id, pr_id],
@@ -8982,6 +9424,7 @@ impl OrchestratorService {
                 Ok(value) => value,
                 Err(err) => {
                     let _ = self.db.with_tx(|conn| {
+                        Self::ensure_project_active_conn(conn, project_id)?;
                         self.audit(
                             conn,
                             project_id,
@@ -9092,6 +9535,7 @@ impl OrchestratorService {
         pr_id: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         let (pr, ticket) = self.db.with_conn(|conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -9165,6 +9609,7 @@ impl OrchestratorService {
             .to_string();
         let now = now_utc();
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             conn.execute(
                 "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                  WHERE project_id = ?4 AND pr_id = ?5",
@@ -9213,6 +9658,7 @@ impl OrchestratorService {
         pr_id: &str,
     ) -> Result<Value, OrchestratorError> {
         self.require_admin(ctx)?;
+        self.ensure_project_active(project_id)?;
         let pr = self.db.with_conn(|conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
@@ -9271,6 +9717,7 @@ impl OrchestratorService {
         let now = now_utc();
         if remote_head == local_head {
             self.db.with_tx(|conn| {
+                Self::ensure_project_active_conn(conn, project_id)?;
                 conn.execute(
                     "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                      WHERE project_id = ?4 AND pr_id = ?5",
@@ -9292,6 +9739,7 @@ impl OrchestratorService {
         let (diff, conflict) = self.cache_diff_state(project_id, &base, &remote_head);
         let observed = self.push_observed(ctx, project_id, pr_id, &remote_head, &diff, conflict)?;
         self.db.with_tx(|conn| {
+            Self::ensure_project_active_conn(conn, project_id)?;
             conn.execute(
                 "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                  WHERE project_id = ?4 AND pr_id = ?5",
@@ -9391,9 +9839,7 @@ impl OrchestratorService {
     fn tool_requires_admin(name: &str) -> bool {
         matches!(
             name,
-            "register_project"
-                | "update_project"
-                | "register_profile"
+            "register_profile"
                 | "list_profiles"
                 | "get_profile"
                 | "approve_profile"
@@ -9406,6 +9852,35 @@ impl OrchestratorService {
                 | "record_decision"
                 | "enqueue_merge"
                 | "process_merge_queue"
+        )
+    }
+
+    /// Tools that only read project data and remain available on archived
+    /// projects. Every other project-scoped tool requires the project to be
+    /// active (checked before dispatch).
+    fn tool_is_read_only(name: &str) -> bool {
+        matches!(
+            name,
+            "list_projects"
+                | "get_project"
+                | "get_tickets"
+                | "read_chat"
+                | "get_pr_diff"
+                | "wait_for_ci"
+                | "list_prs"
+                | "list_approvals"
+                | "list_validations"
+                | "list_review_tasks"
+                | "list_merge_queue"
+                | "list_artifacts"
+                | "read_artifact"
+                | "list_decisions"
+                | "list_profiles"
+                | "get_profile"
+                | "list_agent_runs"
+                | "list_files"
+                | "read_file"
+                | "search_code"
         )
     }
 
@@ -9439,10 +9914,25 @@ impl OrchestratorService {
         }
         self.enforce_profile_permissions(ctx, name, arguments)?;
         self.check(name, arguments)?;
+        if !Self::tool_is_read_only(name)
+            && !matches!(
+                name,
+                "register_project" | "update_project" | "archive_project"
+            )
+        {
+            if let Some(project_id) = arguments.get("project_id").and_then(Value::as_str) {
+                if !project_id.is_empty() {
+                    self.require_project(ctx, project_id)?;
+                    self.ensure_project_active(project_id)?;
+                }
+            }
+        }
         match name {
             "register_project" => self.register_project(arguments, ctx),
             "list_projects" => self.list_projects(arguments, ctx),
+            "get_project" => self.get_project(arguments, ctx),
             "update_project" => self.update_project(arguments, ctx),
+            "archive_project" => self.archive_project(arguments, ctx),
             "register_profile" => self.register_profile(arguments, ctx),
             "list_profiles" => self.list_profiles(arguments, ctx),
             "get_profile" => self.get_profile(arguments, ctx),

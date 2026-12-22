@@ -12,6 +12,7 @@ const CLIENT_INFO = { name: "infra-exodus-openbot", version: "0.1.0" };
 /// chat as owner, status/artifacts. Never implements/reviews/administers.
 export const OWNER_MCP_TOOLS = new Set([
   "list_projects",
+  "get_project",
   "get_tickets",
   "update_ticket_status",
   "read_chat",
@@ -27,6 +28,16 @@ export const OWNER_MCP_TOOLS = new Set([
   "list_artifacts",
   "read_artifact",
   "list_decisions",
+]);
+
+/// Closed surface for a workspace operator token: owner domain tools plus
+/// project registration/editing/archiving. Still never administers profiles,
+/// tickets, reviews or merges.
+export const WORKSPACE_OPERATOR_MCP_TOOLS = new Set([
+  ...OWNER_MCP_TOOLS,
+  "register_project",
+  "update_project",
+  "archive_project",
 ]);
 
 function extractErrorPayload(result) {
@@ -61,6 +72,11 @@ function asStructuredResult(result) {
   return undefined;
 }
 
+function redactToken(text, token) {
+  if (typeof text !== "string" || !token) return text;
+  return text.split(token).join("[redacted]");
+}
+
 export class McpClient {
   constructor({ url, token, timeoutMs = 10_000, fetchImpl = globalThis.fetch }) {
     if (!url) throw new Error("McpClient requires url");
@@ -88,7 +104,10 @@ export class McpClient {
       });
     } catch (error) {
       throw new McpTransportError(
-        `network failure in MCP (${payload.method}): ${error?.message ?? error}`,
+        redactToken(
+          `network failure in MCP (${payload.method}): ${error?.message ?? error}`,
+          this.token,
+        ),
         { cause: error },
       );
     }
@@ -119,7 +138,10 @@ export class McpClient {
       const err = body.error;
       throw new McpRpcError(
         Number(err.code),
-        typeof err.message === "string" ? err.message : "JSON-RPC error",
+        redactToken(
+          typeof err.message === "string" ? err.message : "JSON-RPC error",
+          this.token,
+        ),
         { data: err.data },
       );
     }
@@ -165,10 +187,11 @@ export class McpClient {
         payload && typeof payload.code === "string"
           ? payload.code
           : "tool_error";
-      const message =
+      const rawMessage =
         payload && typeof payload.message === "string"
           ? payload.message
           : `tool ${name} failed`;
+      const message = redactToken(rawMessage, this.token);
       throw new McpToolError(code, message, { data: payload });
     }
     return asStructuredResult(result);
@@ -190,7 +213,7 @@ export class OwnerMcpClient {
     if (!this.allowed.has(name)) {
       throw new OpenBotError(`MCP tool not allowed for OpenBot: ${name}`, {
         code: "forbidden_tool",
-        status: 500,
+        status: 403,
       });
     }
     return this.client.callTool(name, args);

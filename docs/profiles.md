@@ -15,8 +15,9 @@ and is immutable:
 - Registering the same version with identical content is idempotent.
 - Registering the same version with different content returns `conflict`.
 - Only an operator (`admin`) can register, list, get, approve, select or
-  archive a profile. Worker, reviewer, PM and validator tokens receive
-  `forbidden`.
+  archive a profile. Worker, reviewer, PM, validator and workspace operator
+  tokens receive `forbidden`; the `workspace_operator` role is limited to
+  project lifecycle and owner-scoped workspace tools.
 
 Selecting a profile requires an `approved` version. The selection copies the
 approved profile body into the project snapshot (`projects.profile_id`,
