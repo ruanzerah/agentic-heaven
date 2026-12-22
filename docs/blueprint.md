@@ -12,28 +12,41 @@ evolution; phase Q documents the delivered runtime.
 ## Owner decision — 2026-12-21 (worker simplification)
 
 - **A single worker** with a **ticket queue** in the orchestrator (FIFO/priority),
-  analogous to the validation, review and merge queues. There is no second worker.
-- The worker is **an agent with the full Pi-Bolt harness**: all code
-  tools, Code Mode, `tool_search`, MCP, commands, hooks, context, skills,
-  sessions, models and reasoning levels.
+  analogous to the validation, review and merge queues. There is no second worker
+  and no second executor competing per attempt.
+- The worker is **one agent with the full Pi-Bolt harness**: all code tools
+  (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), Code Mode,
+  `tool_search`, project MCP tools and resources, commands, hooks, context files,
+  skills, sessions, models and reasoning levels.
 - **Pi Durable** is the continuity layer of that same agent (session,
   checkpoints, resuming the same attempt without repeating effects), not another
-  executor.
-- **Harness packages/extensions** (skills, plugins, tools, profiles,
-  templates and themes) enter through the approved catalog/marketplace: quarantine +
-  ClamAV, origin/signature/hash, compatibility, pinned version, minimum
-  permission, activation by role/project, audit, tested update and
-  rollback; the agent requests, Rust authorizes/installs/activates.
+  executor. There is one agent, one harness and one session per attempt.
+- **Code Mode stays enabled** because it keeps context clean and makes composed
+  calls faster.
+- **Harness packages/extensions** (skills, plugins, tools, profiles, templates
+  and themes) enter through the approved catalog/marketplace: the catalog
+  separates public and project-approved packages; discovery is separate from
+  activation; quarantine + ClamAV, origin/signature/hash, extraction limits,
+  compatibility, pinned version, minimum permissions and role/project activation
+  are required; installation is isolated without secrets; the agent requests and
+  Rust authorizes/installs/activates/audits; updates are tested in a candidate
+  image, preserve active tasks and support rollback. The visual marketplace is
+  phase AE.
 - **Linux only**: the target is exclusively Linux; no support, tests or
   requirements for Windows/PowerShell.
 - The Rust supervisor is minimal: scoped MCP token, lease, mediation of external
-  actions, bundle collection and finalization; it does not limit the harness tools.
+  actions, bundle collection and finalization; it is not a second agent and does
+  not limit the harness tools.
 - The validated phase Q runner remains only as a temporary fallback until
   Bolt's durable resumption is proven; afterward it ceases to be a parallel path.
+- **Separate queues for validation/CI, review and merge stay**, now added to the
+  ticket queue.
 - Detailed target architecture in [`desired-architecture.md`](desired-architecture.md).
-- Historical references to two workers and two executors in the sections for
-  phases A–S record the runtime validated so far; the current target is the one described
-  in this section.
+- **Nothing else in the roadmap is removed.** All objectives and phases in this
+  document remain in force; historical references to two workers and two
+  executors in the sections for phases A–S record the runtime validated so far,
+  and only the worker and executor, harness, packaging and Linux-only decisions
+  above changed.
 
 ## Repositories
 
@@ -301,9 +314,11 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - Local first (`deploy/docker-compose.yml`), with isolated volumes and services.
 - Container design lets the same compose run on a VPS later, changing
   only bindings/secrets/domain.
-- Worker 1 first; `bash e2e/run.sh` validates through local merge with a simulated
-  model and then runs two concurrent workers. Profile `second` enables
-  worker 2 and its MariaDB; `/workspace`, `/data`, database and Xvfb are private.
+- The target deployment has one worker pulling from the ticket queue; `bash
+  e2e/run.sh` validates through local merge with a simulated model. Profile
+  `second` (worker 2 and its MariaDB) and the two-worker flow are kept only as
+  historical test evidence, not as the target architecture; `/workspace`,
+  `/data`, database and Xvfb remain private.
 
 ## Implementation order
 
@@ -314,7 +329,9 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Phase E — deterministic validator + artifacts.
 - [x] Phase F — complete reviewer + approval queue + merge queue.
 - [x] Phase G — OpenBot + PM.
-- [x] Phase H — 1 worker end to end; then 2 workers.
+- [x] Phase H — 1 worker end to end; the second worker was validated as
+  historical runtime and is superseded by the single-worker ticket queue (owner
+  decision 2026-12-21).
 
 ## Hybrid migration (I–Q)
 
@@ -342,7 +359,9 @@ before restoring the previous image, preserving volumes and identities.
 - [x] P — Proxy traffic: chat/responses, SSE, fallback, cancellation,
   limits, reservations and charging; swap the image after parity tests.
 - [x] Q — Consolidation: remove superseded implementations from images, measure resources,
-  run suites and one and two worker flows on the final images.
+  run suites and the validated one- and two-worker flows on the final images
+  (the two-worker flow is historical; the target is one worker with a ticket
+  queue).
 
 Code Mode uses the official extension `@earendil-works/pi-durable/codemode`
 and its execution journal. The Pi-Bolt executable remains outside the
@@ -395,13 +414,16 @@ stop the current image before reusing the volumes.
   Rust is also responsible for validating files, tool calls and voice
   operations. The browser and the isolated Pi process may request actions; Rust
   authorizes and applies the limits, including for indirect calls via Code Mode.
+- **Single worker and ticket queue.** One worker processes one ticket at a
+  time; there is no second worker and no second executor competing per attempt.
+  Separate validation/CI, review and merge queues remain part of the pipeline.
 - Pi-Bolt is the agent's full harness in the target (tools, Code Mode,
   MCP, commands, hooks, context, skills, sessions, models and reasoning).
-  Durable keeps the continuity of the same agent. A single executor per
-  attempt; no definitive parallel path. Keep the validated fallback only
-  until proving recovery, compatibility and isolation of the target harness.
-  Preserve fresh context per role/task/attempt and reopen only the same
-  attempt.
+  Durable keeps the continuity of the same agent. One agent, one harness and
+  one session per attempt; no definitive parallel path. Keep the validated
+  fallback only until proving recovery, compatibility and isolation of the
+  target harness. Preserve fresh context per role/task/attempt and reopen only
+  the same attempt.
 - Local operation by default. **No nested virtualization** in development,
   CI or VPS. Optional remote execution, without requiring KVM, Docker Desktop or VMM.
   The platform must work with the browser closed.
@@ -424,17 +446,54 @@ stop the current image before reusing the volumes.
 - [ ] **S — Pi-Bolt.** [Worker candidate](bolt-worker.md). Minimal Rust
   supervisor, full Pi-Bolt harness (tools, Code Mode, MCP, commands,
   hooks, context, skills, sessions, models and reasoning; detailed parity
-  in phase U), ticket queue, cancellation and temporary fallback until T.
-  Validate initialization failure, lease loss and termination of the entire
-  process tree.
+  in phase U), single-worker ticket queue, cancellation and temporary fallback
+  until T. Validate initialization failure, lease loss and termination of the
+  entire process tree.
+  - **S.1 — Functional parity with Q.** The Bolt production profile must
+    enable the same feature set as the Q runner: `bash`, `read`, `write`,
+    `edit`, `grep`, `find`, `ls`, `codemode`, `tool_search`, MCP tools and
+    resources, commands, hooks, sessions, context files, skills and reasoning
+    levels, plus `open_pr`/`post_chat` mediated by the supervisor. No feature
+    may be silently omitted; any absence requires a recorded owner decision.
+  - **S.2 — Lifecycle.** Validate initialization failure, lease loss, SIGKILL,
+    descendant cancellation in another session, two concurrent sessions in
+    the lab and a serial queue in the single worker. One executor per attempt;
+    Bolt failure falls back to Q on the next attempt.
+  - **S.3 — Performance.** Measure startup, RSS, CPU, tool and inference
+    latency and two sessions in the lab. Compare AOT against the dynamic
+    extension. Define a budget and do not accept regression without approval.
+  - **Acceptance criteria:** Pi versus Bolt matrix per tool/feature; E2E
+    with real Bolt; failure and cancellation tests; recorded benchmark;
+    documented limits.
 - [ ] **T — Durable.** Checkpoints, signals, waiting for CI or a human response
   with a deadline, resumption and reconciliation of the full Pi-Bolt harness. Repeat only
   safe operations; prove that failures and restarts do not duplicate a PR, local
   charge or destructive command; then remove the previous fallback.
+  - **T.6 — Durable in the Bolt loop.** Persist turns, tool calls, results
+    and signals in Durable; resume after SIGKILL/restart without repeating
+    effects; reconcile ambiguous responses; keep checkpoints per SHA.
+  - **T.7 — Delivery idempotency.** PRs, commits, bundles and charges must not
+    duplicate on a crash before or after each step. The charge test must keep
+    proving unchanged usage after resumption.
+  - **T.8 — Durable wait.** CI or human response with a deadline, signals and
+    reopening; validate project, PR and SHA; revalidate lease and budget on
+    resumption.
+  - **Acceptance criteria:** failure injection at each point; single-worker
+    queue; state survives restart; no duplicate effects; tests with real Bolt
+    and Rust proxy.
 - [ ] **U — Pi parity.** Test execution of read, write, edit, bash, grep,
   find, ls, codemode, tool_search, resources and MCP tools. Linux-only
   target (no Windows/PowerShell). Include commands, hooks, context, sessions,
   models, reasoning levels and inventory per version, platform and role.
+  - **U.1 — Complete matrix.** Test commands, hooks, sessions,
+    models/thinking, context, skills, MCP tools/resources, Code Mode and
+    file/shell tools. Document the Linux profile.
+  - **U.2 — Production profile.** Every matrix feature must be enabled or
+    explicitly deferred with owner approval. No "unknown" or silent omission.
+  - **U.3 — Regression.** Run the same matrix on Pi and Bolt; automate what is
+    possible in CI and keep the manual lab for host dependencies.
+  - **Acceptance criteria:** matrix 100% classified; tests for everything
+    enabled; documented limits; owner approval for any deferral.
 
 #### Phase U.4 — Generalization and multiple projects
 
@@ -469,13 +528,16 @@ and existing PR references. Deliver in verifiable steps:
 
 - [ ] **V — Subtasks.** Live graph, supervised children, inherited quotas,
   cancellation and resumption. Keep the single worker isolated and an independent reviewer.
-- [ ] **W — Extensibility.** Packages, profiles, skills, templates, themes and
-  plugins from the approved catalog, with pinned versions, minimal permissions and
-  isolated installation after review.
+- [ ] **W — Extensibility.** Packages/extensions — skills, plugins, tools,
+  profiles, templates and themes — from the approved catalog, with pinned
+  versions, minimal permissions, isolated installation without secrets and
+  per-role/project/attempt activation after review. Updates are tested in a
+  candidate image, preserve active tasks and support rollback.
 - [ ] **X — Pi and Bolt catalog.** Index the public catalog, OpenSec packages,
   npm and authorized Git sources. Require quarantine + ClamAV, origin/signature/
-  hash and extraction limits; separate discovery, compatibility (RPC/web,
-  Durable, JIT/AOT), approval, activation by role/project, audit and rollback.
+  hash and extraction limits; separate public discovery from project-approved
+  catalog and activation; check compatibility (RPC/web, Durable, JIT/AOT) and
+  keep approval, activation by role/project, audit and rollback in Rust.
 - [ ] **Y — Specialized tools.** Web search and reading, PDFs,
   browser and LSP. Validate sources, output limits and credential protection.
 
@@ -563,6 +625,10 @@ Document the choice per hardware and how to unload models.
 
 | Stage | Local evidence from 2026-12-20 | Status |
 |---|---|---|
-| R.1 | 8 lab tests, including two sessions per runtime, Code Mode, signals, SIGKILL and Rust receipt. Candidate: extension in official Bolt. | Awaiting independent review |
-| R.2 | Docker/Compose inventory and Bubblewrap trial without KVM. | Under evaluation |
+| R.1 | Lab with two sessions per runtime, Code Mode, signals, SIGKILL and Rust receipt. Candidate: extension in official Bolt. | Reviewed in `ceacbdc`; custom AOT build not validated |
+| R.2 | Five-round measurements with Bubblewrap, gVisor systrap and Docker runc reference. | Reviewed up to `df2b69e`; [comparison limits](sandbox-r2.md) |
+| S | [Worker Bolt supervisor](bolt-worker.md), Q fallback on the next attempt, cancellation including a grandchild in another session, file paths confined to the checkout. | `c041788`, `23015d7`, `d458206`, `b4d196e`, `c4b12cc`; opt-in, Q remains default |
+| T.1–T.5 | Local delivery by SHA, cross-worker repeat blocking, CI wait with Pi Durable, local charge and checkout of another UID's repo. 41 worker tests. | `a9654b8`, `785e2fa`, `12d2b2a`, `8b8345e`; interruptions before recording the commit require reconciliation |
+| T — recovery/CI wait | PR #3: Durable CI wait and terminal cleanup as uid 10001, startup sweep skipping non-file entries. 77 worker tests with `WORKER_BIN`; 30 in JS reference mode. | Branch `feat/phase-t-recovery`; awaiting merge |
+| U.1–U.2 | Local commands, hooks, reasoning, sessions, tools and MCP resources. 19 tests in Bubblewrap and 19 in systrap. | `2970ff4`; [Linux matrix](../e2e/pi-lab/README.md) |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |
