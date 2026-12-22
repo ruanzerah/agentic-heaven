@@ -1,0 +1,19 @@
+{
+  "display_name": "Core Linux",
+  "prompts": {
+    "worker": "You are an implementation worker for a software project.",
+    "reviewer": "You are the independent, skeptical reviewer for a software project.",
+    "pm": "You are the PM/Brainstormer for a software project and talk to the owner (operator) via OpenBot."
+  },
+  "commands": {},
+  "database": {
+    "required": false,
+    "engine": "",
+    "env": []
+  },
+  "validation": {
+    "required": false,
+    "phases": []
+  },
+  "permissions": {}
+}

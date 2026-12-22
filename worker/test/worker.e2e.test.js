@@ -20,7 +20,7 @@ import {
   workerEnv,
 } from "./helpers.js";
 
-async function setup({ tickets, handler, modelDecision, splitRoot = true } = {}) {
+async function setup({ tickets, handler, modelDecision, effectiveProfile, splitRoot = true } = {}) {
   const tmp = makeTempDir("worker-e2e-");
   const sourceRepo = createSourceRepo(path.join(tmp, "source"));
   const workspaceRoot = path.join(tmp, "workspace");
@@ -32,6 +32,7 @@ async function setup({ tickets, handler, modelDecision, splitRoot = true } = {})
     sharedRoot,
     tickets: tickets ?? [makeTicket()],
     ...(modelDecision ? { modelDecision } : {}),
+    ...(effectiveProfile ? { effectiveProfile } : {}),
   });
   const model = await startModelServer({ handler });
   const env = workerEnv({
@@ -1281,6 +1282,53 @@ test("e2e: implements with write, opens PR automatically and releases completed"
     assert.match(systemText, /T-1/);
   } finally {
     await ctx.cleanup();
+  }
+});
+
+test("e2e: worker uses approved profile prompt and commands, with generic fallback without profile", async () => {
+  const profile = {
+    profile_id: "custom",
+    prompts: { worker: "Approved worker role prompt." },
+    commands: { build: "make build", test: ["npm", "test"] },
+  };
+  const ctx = await setup({
+    effectiveProfile: profile,
+    handler(body) {
+      if (messagesHaveToolResult(body)) return { text: "done" };
+      return { text: "done" };
+    },
+  });
+  try {
+    const worker = spawnWorker(ctx.env);
+    assert.equal((await worker.exited).code, 0, worker.stderr);
+    const firstBody = ctx.model.requests[0].body;
+    const systemText = (firstBody.messages ?? [])
+      .filter((message) => message.role === "system")
+      .map((message) =>
+        typeof message.content === "string" ? message.content : JSON.stringify(message.content),
+      )
+      .join("\n");
+    assert.match(systemText, /Approved worker role prompt\./);
+    assert.match(systemText, /- build: make build/);
+    assert.match(systemText, /- test: npm test/);
+  } finally {
+    await ctx.cleanup();
+  }
+
+  const fallbackCtx = await setup({ handler: () => ({ text: "done" }) });
+  try {
+    const worker = spawnWorker(fallbackCtx.env);
+    assert.equal((await worker.exited).code, 0, worker.stderr);
+    const systemText = (fallbackCtx.model.requests[0].body.messages ?? [])
+      .filter((message) => message.role === "system")
+      .map((message) =>
+        typeof message.content === "string" ? message.content : JSON.stringify(message.content),
+      )
+      .join("\n");
+    assert.match(systemText, /implementation worker for a software project/);
+    assert.doesNotMatch(systemText, /Exodus/);
+  } finally {
+    await fallbackCtx.cleanup();
   }
 });
 

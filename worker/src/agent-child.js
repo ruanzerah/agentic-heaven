@@ -200,7 +200,10 @@ async function handleOpen(message) {
       reused: prepared.reused,
     });
 
-    const systemPrompt = buildSystemPrompt(currentJob);
+    const systemPrompt = buildSystemPrompt(
+      currentJob,
+      message.project?.effective_profile ?? null,
+    );
     const extension = createWorkerToolsExtension({
       mcp: childMcp,
       job: currentJob,

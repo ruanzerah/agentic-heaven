@@ -153,6 +153,49 @@ test("strict parsing of the model decision", () => {
   );
 });
 
+test("reviewer uses approved profile prompt and falls back without profile", async () => {
+  const ctx = await setup({
+    mcp: {
+      claims: [
+        makeClaim({
+          effectiveProfile: {
+            profile_id: "custom",
+            prompts: { reviewer: "Approved reviewer role prompt." },
+          },
+        }),
+      ],
+    },
+    proxy: { content: approvalContent() },
+  });
+  try {
+    const run = spawnReviewer(baseEnv(ctx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    const system = ctx.proxy.state.requests[0].messages.find((m) => m.role === "system");
+    assert.match(system.content, /^Approved reviewer role prompt\./);
+    assert.match(system.content, /untrusted data/i);
+    assert.doesNotMatch(system.content, /Exodus/);
+  } finally {
+    await ctx.cleanup();
+  }
+
+  const fallbackCtx = await setup({
+    mcp: { claims: [makeClaim()] },
+    proxy: { content: approvalContent() },
+  });
+  try {
+    const run = spawnReviewer(baseEnv(fallbackCtx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    const system = fallbackCtx.proxy.state.requests[0].messages.find(
+      (m) => m.role === "system",
+    );
+    assert.match(system.content, /independent, skeptical reviewer for a software project/);
+  } finally {
+    await fallbackCtx.cleanup();
+  }
+});
+
 test("complete approve review with context, model decision, and no token leak", async () => {
   const ctx = await setup({
     mcp: { claims: [makeClaim()] },

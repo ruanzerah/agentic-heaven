@@ -1,0 +1,621 @@
+use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::util::random_hex;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+
+struct Fixture {
+    service: OrchestratorService,
+    tmp: PathBuf,
+    admin: AuthContext,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.tmp);
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = std::env::temp_dir().join(format!(
+            "orch-phase-u4a-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("orchestrator.db").to_string_lossy().to_string();
+        let service = OrchestratorService::new(&db_path).unwrap();
+        let admin_token = service.issue_admin_token().unwrap();
+        let admin = service.authenticate(Some(&admin_token)).unwrap();
+        Self {
+            service,
+            tmp,
+            admin,
+        }
+    }
+
+    fn register_project(&self, project_id: &str, extra: Value) -> Value {
+        let repo = self.tmp.join(project_id);
+        fs::create_dir_all(&repo).unwrap();
+        let mut args = json!({
+            "project_id": project_id,
+            "repo_path": repo.to_string_lossy(),
+            "ci_config": {"cmd": "true"},
+            "smoke_test_cmd": "true",
+            "required_approvals": 1
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        self.service
+            .call_tool(&self.admin, "register_project", &args)
+            .expect("register_project")
+    }
+
+    fn token(&self, project_id: &str, worker_id: &str, agent_id: &str, role: &str) -> AuthContext {
+        let token = self
+            .service
+            .issue_worker_token(project_id, worker_id, agent_id, role, "")
+            .expect("issue token");
+        self.service.authenticate(Some(&token)).expect("auth")
+    }
+
+    fn ticket(&self, project_id: &str, title: &str) -> Value {
+        self.service
+            .call_tool(
+                &self.admin,
+                "create_ticket",
+                &json!({
+                    "project_id": project_id,
+                    "payload": {
+                        "type": "feature",
+                        "title": title,
+                        "description": "desc",
+                        "acceptance_criteria": ["works"],
+                        "depends_on": [],
+                        "status": "ready"
+                    }
+                }),
+            )
+            .expect("create_ticket")
+    }
+
+    fn register_and_approve_profile(
+        &self,
+        project_id: &str,
+        profile_id: &str,
+        version: i64,
+        profile: Value,
+        approve: bool,
+    ) -> Value {
+        self.service
+            .call_tool(
+                &self.admin,
+                "register_profile",
+                &json!({
+                    "project_id": project_id,
+                    "profile_id": profile_id,
+                    "version": version,
+                    "profile": profile
+                }),
+            )
+            .expect("register_profile");
+        if !approve {
+            return self
+                .service
+                .call_tool(
+                    &self.admin,
+                    "get_profile",
+                    &json!({"project_id": project_id, "profile_id": profile_id, "version": version}),
+                )
+                .unwrap();
+        }
+        self.service
+            .call_tool(
+                &self.admin,
+                "approve_profile",
+                &json!({"project_id": project_id, "profile_id": profile_id, "version": version}),
+            )
+            .expect("approve_profile")
+    }
+
+    fn select_profile(&self, project_id: &str, profile_id: &str, version: i64) -> Value {
+        self.service
+            .call_tool(
+                &self.admin,
+                "select_project_profile",
+                &json!({"project_id": project_id, "profile_id": profile_id, "version": version}),
+            )
+            .expect("select_project_profile")
+    }
+}
+
+#[test]
+fn profile_schema_rejects_unapproved_surfaces_and_invalid_commands() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let base = json!({"display_name": "Valid"});
+    for (label, profile) in [
+        ("missing display_name", json!({})),
+        ("unknown field", json!({"display_name": "X", "trust_me": true})),
+        (
+            "secret-like database env",
+            json!({"display_name": "X", "database": {"env": ["GITHUB_TOKEN"]}}),
+        ),
+        (
+            "invalid validation kind",
+            json!({"display_name": "X", "validation": {"phases": [{"name": "p", "kind": "game", "cmd": "true"}]}}),
+        ),
+        (
+            "unknown permission tool",
+            json!({"display_name": "X", "permissions": {"pm": ["not_a_tool"]}}),
+        ),
+        (
+            "invalid command shape",
+            json!({"display_name": "X", "commands": {"ci": 42}}),
+        ),
+    ] {
+        let err = f
+            .service
+            .call_tool(
+                &f.admin,
+                "register_profile",
+                &json!({
+                    "project_id": "proj",
+                    "profile_id": "bad",
+                    "version": 1,
+                    "profile": profile
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "validation_error", "{label}");
+    }
+    let ok = f
+        .service
+        .call_tool(
+            &f.admin,
+            "register_profile",
+            &json!({
+                "project_id": "proj",
+                "profile_id": "ok",
+                "version": 1,
+                "profile": base
+            }),
+        )
+        .unwrap();
+    assert_eq!(ok["status"], "pending");
+}
+
+#[test]
+fn core_default_works_with_empty_linux_repo_without_game_profile() {
+    let f = Fixture::new();
+    let project = f.register_project(
+        "coreproj",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false, "ci_config": {}}),
+    );
+    assert_eq!(project["profile_id"], "");
+    assert_eq!(project["profile_version"], 0);
+    let profile = &project["effective_profile"];
+    assert_eq!(profile["profile_id"], "core");
+    assert_eq!(profile["version"], 1);
+    assert_eq!(profile["source"], "builtin");
+    assert_eq!(profile["display_name"], "Core Linux");
+    assert_eq!(profile["validation"]["required"], false);
+    assert!(profile["validation"]["phases"].as_array().unwrap().is_empty());
+    assert!(profile["database"]["required"] == false);
+    let worker_prompt = profile["prompts"]["worker"].as_str().unwrap();
+    assert!(worker_prompt.contains("software project"));
+    assert!(!worker_prompt.contains("Exodus"));
+
+    let worker = f.token("coreproj", "w-1", "agent-w", "worker");
+    let ticket = f.ticket("coreproj", "core ticket");
+    let claim = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "coreproj", "ticket_id": ticket["ticket_id"]}),
+        )
+        .unwrap();
+    assert_eq!(claim["effective_profile"]["profile_id"], "core");
+    assert!(!claim["effective_profile"]["prompts"]["worker"]
+        .as_str()
+        .unwrap()
+        .contains("Exodus"));
+
+    // Empty project validation_config remains effective when no profile is selected.
+    let listed = f
+        .service
+        .call_tool(&f.admin, "list_projects", &json!({}))
+        .unwrap();
+    assert_eq!(listed[0]["effective_profile"]["source"], "builtin");
+    let validator = f.token("coreproj", "val-1", "agent-val", "validator");
+    let claimed = f
+        .service
+        .call_tool(
+            &validator,
+            "claim_validation",
+            &json!({"project_id": "coreproj"}),
+        )
+        .unwrap();
+    assert_eq!(claimed["claimed"], false);
+
+    // A project with no game configuration can complete the core ticket flow
+    // without any validation phases.
+    let pr = f
+        .service
+        .call_tool(
+            &worker,
+            "open_pr",
+            &json!({
+                "project_id": "coreproj",
+                "ticket_id": ticket["ticket_id"],
+                "branch": "feat/core",
+                "title": "Core change",
+                "description": "d"
+            }),
+        )
+        .unwrap();
+    assert_eq!(pr["status"], "open");
+}
+
+#[test]
+fn profile_versions_require_operator_approval_and_are_immutable() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let profile = json!({
+        "display_name": "Custom",
+        "prompts": {"worker": "Custom worker prompt"},
+        "commands": {"build": "make build", "ci": ["true"]},
+        "database": {"required": true, "engine": "sqlite", "env": ["WORKER_DB_HOST"]},
+        "validation": {
+            "required": true,
+            "phases": [{"name": "build", "kind": "build", "cmd": "true"}]
+        },
+        "permissions": {"pm": ["get_tickets", "list_projects", "list_files"]}
+    });
+
+    for (ctx, tool, args) in [
+        (
+            &worker,
+            "register_profile",
+            json!({"project_id": "proj", "profile_id": "custom", "version": 1, "profile": profile.clone()}),
+        ),
+        (
+            &worker,
+            "approve_profile",
+            json!({"project_id": "proj", "profile_id": "custom", "version": 1}),
+        ),
+        (
+            &worker,
+            "select_project_profile",
+            json!({"project_id": "proj", "profile_id": "custom", "version": 1}),
+        ),
+        (&worker, "list_profiles", json!({"project_id": "proj"})),
+        (
+            &worker,
+            "get_profile",
+            json!({"project_id": "proj", "profile_id": "custom", "version": 1}),
+        ),
+    ] {
+        let err = f.service.call_tool(ctx, tool, &args).unwrap_err();
+        assert_eq!(err.code, "forbidden", "{tool} must be admin-only");
+    }
+
+    let pending = f.register_and_approve_profile("proj", "custom", 1, profile.clone(), false);
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["approved_at"].is_null());
+    assert_eq!(pending["content_hash"].as_str().unwrap().len(), 64);
+    let listed = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_profiles",
+            &json!({"project_id": "proj", "status": "pending"}),
+        )
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    // Pending versions cannot be selected.
+    let err = f
+        .service
+        .call_tool(
+            &f.admin,
+            "select_project_profile",
+            &json!({"project_id": "proj", "profile_id": "custom", "version": 1}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_state");
+
+    // Same version with different content is rejected; identical content is idempotent.
+    let mut changed = profile.clone();
+    changed["display_name"] = json!("Custom changed");
+    let err = f
+        .service
+        .call_tool(
+            &f.admin,
+            "register_profile",
+            &json!({
+                "project_id": "proj", "profile_id": "custom", "version": 1, "profile": changed
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "conflict");
+    let same = f
+        .service
+        .call_tool(
+            &f.admin,
+            "register_profile",
+            &json!({
+                "project_id": "proj", "profile_id": "custom", "version": 1, "profile": profile
+            }),
+        )
+        .unwrap();
+    assert_eq!(same["status"], "pending");
+
+    let approved = f
+        .service
+        .call_tool(
+            &f.admin,
+            "approve_profile",
+            &json!({"project_id": "proj", "profile_id": "custom", "version": 1}),
+        )
+        .unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["approved_by"], "admin");
+    assert!(approved["approved_at"].is_string());
+    let again = f
+        .service
+        .call_tool(
+            &f.admin,
+            "approve_profile",
+            &json!({"project_id": "proj", "profile_id": "custom", "version": 1}),
+        )
+        .unwrap();
+    assert_eq!(again["status"], "approved");
+
+    // A worker cannot alter the approved profile or selection through project updates.
+    let err = f
+        .service
+        .call_tool(&pm, "update_project", &json!({"project_id": "proj", "profile_id": "evil"}))
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+}
+
+#[test]
+fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_permissions() {
+    let f = Fixture::new();
+    f.register_project(
+        "proj",
+        json!({
+            "ticket_ready_mode": "auto",
+            "human_approval_required": false,
+            "validation_config": {
+                "required": false,
+                "phases": [{"name": "legacy", "kind": "build", "cmd": "true"}]
+            }
+        }),
+    );
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let validator = f.token("proj", "val-1", "agent-val", "validator");
+
+    let profile = json!({
+        "display_name": "Restricted",
+        "prompts": {
+            "worker": "Restricted worker prompt",
+            "reviewer": "Restricted reviewer prompt",
+            "pm": "Restricted PM prompt"
+        },
+        "commands": {"build": "make build", "ci": ["true"]},
+        "database": {"required": true, "engine": "mariadb", "env": ["WORKER_DB_HOST"]},
+        "validation": {
+            "required": true,
+            "phases": [
+                {"name": "build", "kind": "build", "cmd": "true"},
+                {"name": "lua", "kind": "lua", "cmd": "true"},
+                {"name": "server", "kind": "server", "cmd": "true"},
+                {"name": "visual", "kind": "visual", "cmd": "true"},
+                {"name": "smoke", "kind": "smoke", "cmd": "true"}
+            ]
+        },
+        "permissions": {
+            "pm": ["list_projects", "get_tickets"],
+            "worker": ["claim_ticket", "open_pr", "post_chat", "list_prs"]
+        }
+    });
+    f.register_and_approve_profile("proj", "restricted", 1, profile.clone(), true);
+    let selected = f.select_profile("proj", "restricted", 1);
+    assert_eq!(selected["profile_id"], "restricted");
+    assert_eq!(selected["profile_version"], 1);
+    let effective = &selected["effective_profile"];
+    assert_eq!(effective["source"], "snapshot");
+    assert_eq!(effective["prompts"]["worker"], "Restricted worker prompt");
+    assert_eq!(effective["database"]["engine"], "mariadb");
+    assert_eq!(effective["validation"]["phases"].as_array().unwrap().len(), 5);
+    assert_eq!(effective["content_hash"].as_str().unwrap().len(), 64);
+
+    // A PR cannot change the selected profile: project updates are admin-only
+    // and the snapshot remains authoritative even if project config changes.
+    let updated = f
+        .service
+        .call_tool(
+            &f.admin,
+            "update_project",
+            &json!({
+                "project_id": "proj",
+                "validation_config": {
+                    "required": false,
+                    "phases": [{"name": "changed", "kind": "build", "cmd": "true"}]
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(updated["profile_id"], "restricted");
+    assert_eq!(
+        updated["effective_profile"]["validation"]["phases"][0]["name"],
+        "build"
+    );
+
+    let ticket = f.ticket("proj", "restricted ticket");
+    let claim = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": ticket["ticket_id"]}),
+        )
+        .unwrap();
+    assert_eq!(claim["effective_profile"]["profile_id"], "restricted");
+    assert_eq!(claim["effective_profile"]["prompts"]["worker"], "Restricted worker prompt");
+
+    let pr = f
+        .service
+        .call_tool(
+            &worker,
+            "open_pr",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": ticket["ticket_id"],
+                "branch": "feat/restricted",
+                "title": "PR",
+                "description": "d"
+            }),
+        )
+        .unwrap();
+    let pr_id = pr["pr_id"].as_str().unwrap();
+    f.service
+        .push_observed(&f.admin, "proj", pr_id, "sha1", "diff", false)
+        .unwrap();
+    let reviewer = f.token("proj", "rev-1", "agent-rev", "reviewer");
+    let review_claim = f
+        .service
+        .call_tool(
+            &reviewer,
+            "claim_review",
+            &json!({"project_id": "proj"}),
+        )
+        .unwrap();
+    assert_eq!(review_claim["claimed"], true);
+    assert_eq!(
+        review_claim["effective_profile"]["prompts"]["reviewer"],
+        "Restricted reviewer prompt"
+    );
+    f.service
+        .call_tool(
+            &f.admin,
+            "request_validation",
+            &json!({"project_id": "proj", "pr_id": pr_id}),
+        )
+        .unwrap();
+    let claimed = f
+        .service
+        .call_tool(
+            &validator,
+            "claim_validation",
+            &json!({"project_id": "proj"}),
+        )
+        .unwrap();
+    assert_eq!(claimed["claimed"], true);
+    let phases = claimed["validation_config"]["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 5);
+    let kinds: Vec<&str> = phases
+        .iter()
+        .map(|phase| phase["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["build", "lua", "server", "visual", "smoke"]);
+    assert_eq!(claimed["validation_config"]["required"], true);
+    assert_eq!(claimed["effective_profile"]["profile_id"], "restricted");
+
+    // Profile permissions restrict the non-admin role surface; absent roles keep defaults.
+    let allowed = f
+        .service
+        .call_tool(&pm, "get_tickets", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(allowed.as_array().unwrap().len(), 1);
+    let denied = f
+        .service
+        .call_tool(
+            &pm,
+            "create_ticket",
+            &json!({
+                "project_id": "proj",
+                "payload": {
+                    "type": "feature", "title": "denied", "description": "d",
+                    "acceptance_criteria": ["x"], "depends_on": []
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(denied.code, "forbidden");
+    // Worker permission list does not include claim_validation.
+    let denied_validator = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_validation",
+            &json!({"project_id": "proj"}),
+        )
+        .unwrap_err();
+    assert_eq!(denied_validator.code, "forbidden");
+}
+
+#[test]
+fn exodus_profile_preset_matches_current_prompts_commands_and_validation() {
+    let raw = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("profiles")
+            .join("exodus")
+            .join("1.json"),
+    )
+    .expect("exodus preset");
+    let profile: Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(profile["display_name"], "Exodus");
+    assert!(profile["prompts"]["worker"]
+        .as_str()
+        .unwrap()
+        .contains("Exodus infrastructure"));
+    assert_eq!(profile["database"]["required"], true);
+    assert_eq!(profile["database"]["engine"], "mariadb");
+    let phases = profile["validation"]["phases"].as_array().unwrap();
+    let kinds: Vec<&str> = phases
+        .iter()
+        .map(|phase| phase["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["build", "lua", "server", "visual", "smoke"]);
+
+    let f = Fixture::new();
+    f.register_project(
+        "exodus",
+        json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
+    );
+    f.register_and_approve_profile("exodus", "exodus", 1, profile.clone(), true);
+    let selected = f.select_profile("exodus", "exodus", 1);
+    let effective = &selected["effective_profile"];
+    assert_eq!(effective["profile_id"], "exodus");
+    assert_eq!(effective["version"], 1);
+    assert_eq!(effective["prompts"]["worker"], profile["prompts"]["worker"]);
+    assert_eq!(effective["commands"], profile["commands"]);
+    assert_eq!(effective["database"], profile["database"]);
+    assert_eq!(effective["validation"], profile["validation"]);
+
+    let worker = f.token("exodus", "w-1", "worker-1", "worker");
+    let ticket = f.ticket("exodus", "Exodus ticket");
+    let claim = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "exodus", "ticket_id": ticket["ticket_id"]}),
+        )
+        .unwrap();
+    assert_eq!(claim["effective_profile"]["profile_id"], "exodus");
+    assert_eq!(
+        claim["effective_profile"]["prompts"]["worker"],
+        "You are an implementation worker for the Exodus infrastructure."
+    );
+}

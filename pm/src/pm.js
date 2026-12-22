@@ -85,6 +85,22 @@ function compactToolResult(result, maxChars) {
   return truncateText(text, maxChars);
 }
 
+async function loadProjectProfile(mcp, projectId, logger) {
+  try {
+    const projects = await mcp.callTool("list_projects", {});
+    if (!Array.isArray(projects)) return null;
+    const project = projects.find((item) => item?.project_id === projectId);
+    return project?.effective_profile ?? null;
+  } catch (error) {
+    if (isAuthError(error)) throw error;
+    logger?.warn("failed to load project profile for PM prompt", {
+      code: error?.code,
+      error: truncateText(error?.message ?? String(error), 300),
+    });
+    return null;
+  }
+}
+
 async function initialStatus(mcp, projectId, logger) {
   const out = {};
   for (const [key, tool, baseArgs] of STATUS_TOOLS) {
@@ -130,7 +146,10 @@ function compactTickets(tickets) {
  * a crash without re-reading the same message as a new turn.
  */
 export async function buildPendingTurn({ owner, chatBatch, config, mcp, logger }) {
-  const status = await initialStatus(mcp, config.projectId, logger);
+  const [status, profile] = await Promise.all([
+    initialStatus(mcp, config.projectId, logger),
+    loadProjectProfile(mcp, config.projectId, logger),
+  ]);
   const chat = (Array.isArray(chatBatch) ? chatBatch : [])
     .slice(-config.chatHistoryLimit)
     .map((m) => ({
@@ -165,7 +184,12 @@ export async function buildPendingTurn({ owner, chatBatch, config, mcp, logger }
       : status.merge_queue,
   };
   const contextText = truncateText(JSON.stringify(context), config.maxContextChars);
-  const requestShape = { max_actions: config.maxActionsPerRound };
+  const profilePrompt =
+    typeof profile?.prompts?.pm === "string" ? profile.prompts.pm.trim() : "";
+  const requestShape = {
+    max_actions: config.maxActionsPerRound,
+    ...(profilePrompt ? { profile_prompt: profilePrompt } : {}),
+  };
   return {
     kind: "owner_chat",
     message_id: owner.message_id,

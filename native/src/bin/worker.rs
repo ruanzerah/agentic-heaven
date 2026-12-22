@@ -251,6 +251,7 @@ impl Worker {
         "ticket_id":ticket,"ticket":c["ticket"],"branch":branch(ticket,attempt),"attempt":attempt,"durable_task_id":durable,
         "run_id":c["run"]["run_id"],"lease":c["lease"],"lease_expires_at":c["lease"]["expires_at"],
         "model_alias":alias,"effort":c["model_decision"]["effort"].as_str().unwrap_or("low"),
+        "effective_profile":c["effective_profile"],
         "request_id":request,"conversation_id":null,"active_kind":"input","active_request_id":request,
         "continues":0,"pr_id":null,"created_at":now,"updated_at":now});
         self.persist(&j)?;
@@ -325,6 +326,9 @@ impl Worker {
                 j["lease"] = c["lease"].clone();
                 j["run_id"] = c["run"]["run_id"].clone();
                 j["ticket"] = c["ticket"].clone();
+                if c["effective_profile"].is_object() {
+                    j["effective_profile"] = c["effective_profile"].clone();
+                }
                 log("lease reacquired");
             }
             Err(e) => return Err(e.into()),
@@ -452,7 +456,7 @@ impl Worker {
             process.stdout.take().unwrap(),
             LinesCodec::new_with_max_length(4 << 20),
         );
-        send(&mut input,json!({"type":"open","config":self.config,"job":j,"fresh":fresh,"project":{"project_id":m.project,"repo_path":project["repo_path"]}})).await?;
+        send(&mut input,json!({"type":"open","config":self.config,"job":j,"fresh":fresh,"project":{"project_id":m.project,"repo_path":project["repo_path"],"effective_profile":project["effective_profile"]}})).await?;
         let mut running = false;
         let ticket = j["ticket_id"].clone();
         let opened = tokio::sync::Notify::new();

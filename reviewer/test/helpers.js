@@ -286,6 +286,7 @@ export function makeClaim(overrides = {}) {
       effort,
       reason: "baseline",
     },
+    effective_profile: overrides.effectiveProfile ?? null,
   };
   if (overrides.mutate) overrides.mutate(claim);
   return claim;

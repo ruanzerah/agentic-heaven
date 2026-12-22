@@ -317,8 +317,20 @@ impl Worker {
             )
             .await?;
         verify_lease(j, &lease)?;
-        send(&mut input,json!({"type":"prompt","id":"task","message":format!(
-            "Implement the ticket in this checkout. Read AGENTS.md. The supervisor publishes the PR. Summarize the result. Ticket: {}",j["ticket"])})).await?;
+        let profile_prompt = j["effective_profile"]["prompts"]["worker"]
+            .as_str()
+            .unwrap_or("")
+            .trim();
+        let task_message = format!(
+            "Implement the ticket in this checkout. Read AGENTS.md. The supervisor publishes the PR. Summarize the result. Ticket: {}",
+            j["ticket"]
+        );
+        let message = if profile_prompt.is_empty() {
+            task_message
+        } else {
+            format!("{profile_prompt}\n\n{task_message}")
+        };
+        send(&mut input,json!({"type":"prompt","id":"task","message":message})).await?;
         let mut accepted = false;
         let mut turns = 0;
         let mut answer = None;

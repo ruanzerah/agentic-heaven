@@ -100,6 +100,24 @@ impl Database {
         )?;
         add_column_if_missing(
             &conn,
+            "projects",
+            "profile_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "projects",
+            "profile_version",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "projects",
+            "profile_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &conn,
             "validations",
             "claimed_by",
             "TEXT NOT NULL DEFAULT ''",

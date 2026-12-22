@@ -386,6 +386,7 @@ export async function startMcpServer(options = {}) {
       lease: clone(lease),
       run: clone(run),
       model_decision: clone(decision),
+      effective_profile: opts.effectiveProfile ?? null,
     };
   }
 
@@ -598,6 +599,7 @@ export async function startMcpServer(options = {}) {
             human_approval_required: true,
             model_policy: {},
             github_repo: "",
+            effective_profile: opts.effectiveProfile ?? null,
           },
         ];
       case "claim_ticket":

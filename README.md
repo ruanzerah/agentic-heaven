@@ -7,7 +7,8 @@ generalization and multi-project support are planned in
 [phase U.4](docs/blueprint.md#phase-u4--generalization-and-multiple-projects).
 
 [Architecture](docs/desired-architecture.md) · [Roadmap](docs/blueprint.md) ·
-[CI](docs/ci.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
+[Profiles](docs/profiles.md) · [CI](docs/ci.md) · [Security](SECURITY.md) ·
+[MIT License](LICENSE)
 
 The starting point of this `main` is phase R with security fixes.
 Phases S (Pi-Bolt), T (recovery) and U (parity) have their own branches.

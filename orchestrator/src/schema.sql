@@ -20,10 +20,29 @@ CREATE TABLE IF NOT EXISTS projects (
   model_policy_json TEXT NOT NULL DEFAULT '{}',
   validation_config_json TEXT NOT NULL DEFAULT '{}',
   auto_merge INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge IN (0,1)),
+  profile_id TEXT NOT NULL DEFAULT '',
+  profile_version INTEGER NOT NULL DEFAULT 0 CHECK (profile_version >= 0),
+  profile_json TEXT NOT NULL DEFAULT '',
   round INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS profiles (
+  project_id TEXT NOT NULL,
+  profile_id TEXT NOT NULL CHECK (profile_id GLOB '[a-z0-9][a-z0-9-]*'),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','archived')),
+  display_name TEXT NOT NULL,
+  profile_json TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  approved_at TEXT,
+  approved_by TEXT,
+  PRIMARY KEY (project_id, profile_id, version),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS workers (

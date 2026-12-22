@@ -218,10 +218,101 @@ fn i(args: &Value, key: &str) -> i64 {
     args.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
+/// Built-in core profile: generic Linux project with no game-specific
+/// commands, database, validation phases or extra permissions. It is used
+/// whenever a project has no operator-selected approved profile snapshot.
+pub fn builtin_core_profile() -> Value {
+    let body = json!({
+        "display_name": "Core Linux",
+        "prompts": {
+            "worker": "You are an implementation worker for a software project.",
+            "reviewer": "You are the independent, skeptical reviewer for a software project.",
+            "pm": "You are the PM/Brainstormer for a software project and talk to the owner (operator) via OpenBot."
+        },
+        "commands": {},
+        "database": {"required": false, "engine": "", "env": []},
+        "validation": {"required": false, "phases": []},
+        "permissions": {}
+    });
+    let content_hash = sha256_hex(&dumps(&body));
+    let mut effective = body.as_object().cloned().unwrap_or_default();
+    effective.insert("profile_id".into(), json!("core"));
+    effective.insert("version".into(), json!(1));
+    effective.insert("status".into(), json!("builtin"));
+    effective.insert("source".into(), json!("builtin"));
+    effective.insert("content_hash".into(), json!(content_hash));
+    Value::Object(effective)
+}
+
+fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let body_json: String = row.get("profile_json")?;
+    Ok(json!({
+        "project_id": row.get::<_, String>("project_id")?,
+        "profile_id": row.get::<_, String>("profile_id")?,
+        "version": row.get::<_, i64>("version")?,
+        "status": row.get::<_, String>("status")?,
+        "display_name": row.get::<_, String>("display_name")?,
+        "content_hash": row.get::<_, String>("content_hash")?,
+        "profile": loads(&body_json, json!({})),
+        "created_at": row.get::<_, String>("created_at")?,
+        "updated_at": row.get::<_, String>("updated_at")?,
+        "approved_at": row.get::<_, Option<String>>("approved_at")?,
+        "approved_by": row.get::<_, Option<String>>("approved_by")?,
+    }))
+}
+
+fn effective_validation_config(project: &Value) -> Value {
+    let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
+    if selected {
+        project["effective_profile"]
+            .get("validation")
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    } else {
+        project["validation_config"].clone()
+    }
+}
+
+fn effective_ci_config(project: &Value) -> Value {
+    let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
+    if selected {
+        if let Some(cmd) = project["effective_profile"]
+            .get("commands")
+            .and_then(|c| c.get("ci"))
+        {
+            let usable = cmd
+                .as_str()
+                .map(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| {
+                    cmd.as_array()
+                        .map(|items| !items.is_empty())
+                        .unwrap_or(false)
+                });
+            if usable {
+                return json!({"cmd": cmd});
+            }
+        }
+    }
+    project["ci_config"].clone()
+}
+
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
     let ci_config_json: String = row.get("ci_config_json")?;
     let model_policy_json: String = row.get("model_policy_json")?;
     let validation_config_json: String = row.get("validation_config_json")?;
+    let profile_id: String = row.get("profile_id")?;
+    let profile_version: i64 = row.get("profile_version")?;
+    let profile_json: String = row.get("profile_json")?;
+    let effective_profile = if profile_id.is_empty() || profile_json.trim().is_empty() {
+        builtin_core_profile()
+    } else {
+        let loaded = loads(&profile_json, Value::Null);
+        if loaded.is_object() {
+            loaded
+        } else {
+            builtin_core_profile()
+        }
+    };
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
         "repo_path": row.get::<_, String>("repo_path")?,
@@ -234,6 +325,9 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
         "model_policy": loads(&model_policy_json, json!({})),
         "validation_config": loads(&validation_config_json, json!({})),
         "auto_merge": row.get::<_, i64>("auto_merge")? != 0,
+        "profile_id": profile_id,
+        "profile_version": profile_version,
+        "effective_profile": effective_profile,
         "round": row.get::<_, i64>("round")?,
         "status": row.get::<_, String>("status")?,
         "created_at": row.get::<_, String>("created_at")?,
@@ -1910,6 +2004,48 @@ impl OrchestratorService {
         }
     }
 
+    /// When a project has an operator-selected approved profile snapshot, its
+    /// `permissions` object may restrict each non-admin role to the listed
+    /// tool names. Absent role keys preserve the static role surface.
+    fn enforce_profile_permissions(
+        &self,
+        ctx: &AuthContext,
+        name: &str,
+        args: &Value,
+    ) -> Result<(), OrchestratorError> {
+        if ctx.is_admin() {
+            return Ok(());
+        }
+        let Some(project_id) = args.get("project_id").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if ctx.project_id.as_deref() != Some(project_id) {
+            return Ok(());
+        }
+        self.db.with_conn(|conn| {
+            let project = self.project(conn, project_id)?;
+            if project["profile_id"].as_str().unwrap_or("").is_empty() {
+                return Ok(());
+            }
+            let permitted = project["effective_profile"]["permissions"]
+                .get(&ctx.role)
+                .and_then(Value::as_array);
+            if let Some(list) = permitted {
+                if !list.iter().any(|item| item.as_str() == Some(name)) {
+                    return Err(OrchestratorError::new(
+                        "forbidden",
+                        format!(
+                            "tool {name} not allowed by approved profile for role {}",
+                            ctx.role
+                        ),
+                        403,
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn require_project(
         &self,
         ctx: &AuthContext,
@@ -2188,6 +2324,250 @@ impl OrchestratorService {
                 "update_project",
                 Some(project_id),
                 &json!({"changed": changed}),
+            )?;
+            self.project(conn, project_id)
+        })
+    }
+
+    fn profile_row(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        profile_id: &str,
+        version: i64,
+    ) -> Result<Value, OrchestratorError> {
+        conn.query_row(
+            "SELECT * FROM profiles WHERE project_id = ?1 AND profile_id = ?2 AND version = ?3",
+            params![project_id, profile_id, version],
+            row_to_profile,
+        )
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| {
+            OrchestratorError::new(
+                "not_found",
+                format!("profile not found: {profile_id} v{version}"),
+                404,
+            )
+        })
+    }
+
+    pub fn register_profile(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("register_profile", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let profile_id = s(args, "profile_id");
+        let version = i(args, "version");
+        let body = args.get("profile").cloned().unwrap_or_else(|| json!({}));
+        let display_name = body
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let content_hash = sha256_hex(&dumps(&body));
+        self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT content_hash, status FROM profiles \
+                     WHERE project_id = ?1 AND profile_id = ?2 AND version = ?3",
+                    params![project_id, profile_id, version],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some((old_hash, status)) = existing {
+                if old_hash == content_hash && status != "archived" {
+                    return self.profile_row(conn, project_id, profile_id, version);
+                }
+                return Err(OrchestratorError::new(
+                    "conflict",
+                    "profile version already registered with different content or archived",
+                    409,
+                ));
+            }
+            let now = now_utc();
+            conn.execute(
+                "INSERT INTO profiles(project_id, profile_id, version, status, display_name, profile_json, content_hash, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    project_id,
+                    profile_id,
+                    version,
+                    display_name,
+                    dumps(&body),
+                    content_hash,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "register_profile",
+                Some(&format!("{profile_id}@{version}")),
+                &json!({
+                    "profile_id": profile_id,
+                    "version": version,
+                    "content_hash": content_hash
+                }),
+            )?;
+            self.profile_row(conn, project_id, profile_id, version)
+        })
+    }
+
+    pub fn list_profiles(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("list_profiles", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let profile_id = args
+            .get("profile_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let status = args.get("status").and_then(Value::as_str).unwrap_or("");
+        self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM profiles WHERE project_id = ?1 \
+                     AND (?2 = '' OR profile_id = ?2) AND (?3 = '' OR status = ?3) \
+                     ORDER BY profile_id, version",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![project_id, profile_id, status], row_to_profile)
+                .map_err(db_err)?;
+            let profiles = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_err)?;
+            Ok(Value::Array(profiles))
+        })
+    }
+
+    pub fn get_profile(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("get_profile", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let profile_id = s(args, "profile_id");
+        let version = i(args, "version");
+        self.db.with_conn(|conn| {
+            self.project(conn, project_id)?;
+            self.profile_row(conn, project_id, profile_id, version)
+        })
+    }
+
+    pub fn approve_profile(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("approve_profile", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let profile_id = s(args, "profile_id");
+        let version = i(args, "version");
+        self.db.with_tx(|conn| {
+            let row = self.profile_row(conn, project_id, profile_id, version)?;
+            match row["status"].as_str().unwrap_or("") {
+                "approved" => return Ok(row),
+                "pending" => {}
+                _ => {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        format!("profile {profile_id} v{version} is not pending approval"),
+                        409,
+                    ));
+                }
+            }
+            let now = now_utc();
+            conn.execute(
+                "UPDATE profiles SET status = 'approved', approved_at = ?1, approved_by = ?2, updated_at = ?1 \
+                 WHERE project_id = ?3 AND profile_id = ?4 AND version = ?5",
+                params![now, ctx.agent_id, project_id, profile_id, version],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "approve_profile",
+                Some(&format!("{profile_id}@{version}")),
+                &json!({
+                    "profile_id": profile_id,
+                    "version": version,
+                    "content_hash": row["content_hash"]
+                }),
+            )?;
+            self.profile_row(conn, project_id, profile_id, version)
+        })
+    }
+
+    pub fn select_project_profile(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("select_project_profile", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let profile_id = s(args, "profile_id");
+        let version = i(args, "version");
+        self.db.with_tx(|conn| {
+            self.project(conn, project_id)?;
+            let row = self.profile_row(conn, project_id, profile_id, version)?;
+            if row["status"].as_str() != Some("approved") {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!(
+                        "profile {profile_id} v{version} must be approved before selection"
+                    ),
+                    409,
+                ));
+            }
+            let body = row["profile"].as_object().cloned().unwrap_or_default();
+            let mut snapshot = body;
+            snapshot.insert("profile_id".into(), json!(profile_id));
+            snapshot.insert("version".into(), json!(version));
+            snapshot.insert("status".into(), json!("approved"));
+            snapshot.insert("source".into(), json!("snapshot"));
+            snapshot.insert("content_hash".into(), row["content_hash"].clone());
+            let now = now_utc();
+            conn.execute(
+                "UPDATE projects SET profile_id = ?1, profile_version = ?2, profile_json = ?3, updated_at = ?4 \
+                 WHERE project_id = ?5",
+                params![
+                    profile_id,
+                    version,
+                    dumps(&Value::Object(snapshot)),
+                    now,
+                    project_id
+                ],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "select_project_profile",
+                Some(project_id),
+                &json!({
+                    "profile_id": profile_id,
+                    "version": version,
+                    "content_hash": row["content_hash"]
+                }),
             )?;
             self.project(conn, project_id)
         })
@@ -3603,6 +3983,7 @@ impl OrchestratorService {
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
         };
         let model_decision = task["model_decision"].clone();
+        let project = self.project(conn, project_id)?;
         Ok(json!({
             "project_id": project_id,
             "claimed": true,
@@ -3617,6 +3998,7 @@ impl OrchestratorService {
             "validations": validations,
             "artifacts": artifacts,
             "model_decision": model_decision,
+            "effective_profile": project["effective_profile"],
         }))
     }
 
@@ -4373,6 +4755,7 @@ impl OrchestratorService {
                                 "lease": lease,
                                 "run": run,
                                 "model_decision": model_decision,
+                                "effective_profile": project["effective_profile"],
                             }));
                         }
                     }
@@ -4640,6 +5023,7 @@ impl OrchestratorService {
                 "lease": lease,
                 "run": run,
                 "model_decision": model_decision,
+                "effective_profile": project["effective_profile"],
             }))
         })
     }
@@ -5401,7 +5785,8 @@ impl OrchestratorService {
                 "base_branch": pr["base_branch"],
                 "head_sha": validation["head_sha"],
                 "pr_head_sha": pr["head_sha"],
-                "validation_config": project["validation_config"],
+                "validation_config": effective_validation_config(&project),
+                "effective_profile": project["effective_profile"],
             }))
         })
     }
@@ -6496,7 +6881,7 @@ impl OrchestratorService {
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
         };
         let project = self.project(conn, project_id)?;
-        let validation_required = project["validation_config"]["required"]
+        let validation_required = effective_validation_config(&project)["required"]
             .as_bool()
             .unwrap_or(false);
         if let Some((validation_id, status)) = validation_rows
@@ -7788,7 +8173,7 @@ impl OrchestratorService {
         let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
-        let ci_config = project["ci_config"].clone();
+        let ci_config = effective_ci_config(&project);
         let prs = self.db.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -8542,11 +8927,17 @@ impl OrchestratorService {
                 403,
             ));
         }
+        self.enforce_profile_permissions(ctx, name, arguments)?;
         self.check(name, arguments)?;
         match name {
             "register_project" => self.register_project(arguments, ctx),
             "list_projects" => self.list_projects(arguments, ctx),
             "update_project" => self.update_project(arguments, ctx),
+            "register_profile" => self.register_profile(arguments, ctx),
+            "list_profiles" => self.list_profiles(arguments, ctx),
+            "get_profile" => self.get_profile(arguments, ctx),
+            "approve_profile" => self.approve_profile(arguments, ctx),
+            "select_project_profile" => self.select_project_profile(arguments, ctx),
             "create_ticket" => self.create_ticket(arguments, ctx),
             "get_tickets" => self.get_tickets(arguments, ctx),
             "update_ticket" => self.update_ticket(arguments, ctx),

@@ -1,6 +1,35 @@
-export function buildSystemPrompt(job) {
+const DEFAULT_WORKER_PROMPT = "You are an implementation worker for a software project.";
+
+function profileWorkerPrompt(profile) {
+  const value = profile?.prompts?.worker;
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : "";
+}
+
+function commandText(command) {
+  if (typeof command === "string") return command.trim();
+  if (Array.isArray(command) && command.length > 0) {
+    return command.map((part) => String(part)).join(" ");
+  }
+  return "";
+}
+
+function profileCommandLines(profile) {
+  const commands = profile?.commands;
+  if (!commands || typeof commands !== "object") return [];
+  const lines = [];
+  for (const key of ["build", "test", "lint", "smoke", "ci"]) {
+    const text = commandText(commands[key]);
+    if (text) lines.push(`- ${key}: ${text}`);
+  }
+  return lines.length > 0
+    ? ["Approved project commands (from the operator-approved profile):", ...lines]
+    : [];
+}
+
+export function buildSystemPrompt(job, profile) {
   return [
-    "You are an implementation worker for the Exodus infrastructure.",
+    profileWorkerPrompt(profile) || DEFAULT_WORKER_PROMPT,
+    ...profileCommandLines(profile),
     "Work exclusively inside the git checkout given in cwd.",
     "Implement the ticket with small, verifiable changes aligned with the repository.",
     "Read AGENTS.md and relevant files before editing; run tests proportional to the change.",

@@ -148,6 +148,46 @@ test("strict parsing of the PM model response", () => {
   assert.throws(() => parsePmContent("not json"), /valid JSON/);
 });
 
+test("PM uses approved profile prompt and falls back without profile", async () => {
+  const ctx = await setup({
+    mcp: {
+      chat: [ownerMessage()],
+      effectiveProfile: {
+        profile_id: "custom",
+        prompts: { pm: "Approved PM role prompt." },
+      },
+    },
+    proxy: { content: replyContent({ reply: "planned" }) },
+  });
+  try {
+    const run = spawnPm(baseEnv(ctx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    const system = ctx.proxy.state.requests[0].messages.find((m) => m.role === "system");
+    assert.match(system.content, /^Approved PM role prompt\./);
+    assert.match(system.content, /untrusted data/i);
+    assert.doesNotMatch(system.content, /Exodus/);
+  } finally {
+    await ctx.cleanup();
+  }
+
+  const fallbackCtx = await setup({
+    mcp: { chat: [ownerMessage()] },
+    proxy: { content: replyContent({ reply: "planned" }) },
+  });
+  try {
+    const run = spawnPm(baseEnv(fallbackCtx));
+    const { code } = await run.exited;
+    assert.equal(code, 0, run.stderr);
+    const system = fallbackCtx.proxy.state.requests[0].messages.find(
+      (m) => m.role === "system",
+    );
+    assert.match(system.content, /PM\/Brainstormer for a software project/);
+  } finally {
+    await fallbackCtx.cleanup();
+  }
+});
+
 test("owner message triggers turn with context, read_file, and final reply", async () => {
   const ctx = await setup({
     mcp: { chat: [ownerMessage()] },
