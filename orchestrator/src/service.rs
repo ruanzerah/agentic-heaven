@@ -14,7 +14,7 @@ use crate::db::{db_err, Database};
 use crate::errors::OrchestratorError;
 use crate::github::{self, GitHubApp};
 use crate::rule_engine::{self, Availability, ManualOverride, RuleDecision, RuleInput};
-use crate::schemas::{validate_tool, ValidationError};
+use crate::schemas::{profile_schema, validate, validate_tool, ValidationError};
 use crate::util::{
     dumps, loads, now_minus_secs, now_plus_secs, now_utc, random_hex, sha256_hex, token_hash,
 };
@@ -246,6 +246,17 @@ pub fn builtin_core_profile() -> Value {
 
 fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Value> {
     let body_json: String = row.get("profile_json")?;
+    let profile = loads(&body_json, Value::Null);
+    if !profile.is_object() {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "profile row is not a JSON object",
+            )),
+        ));
+    }
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
         "profile_id": row.get::<_, String>("profile_id")?,
@@ -253,12 +264,56 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Value> {
         "status": row.get::<_, String>("status")?,
         "display_name": row.get::<_, String>("display_name")?,
         "content_hash": row.get::<_, String>("content_hash")?,
-        "profile": loads(&body_json, json!({})),
+        "profile": profile,
         "created_at": row.get::<_, String>("created_at")?,
         "updated_at": row.get::<_, String>("updated_at")?,
         "approved_at": row.get::<_, Option<String>>("approved_at")?,
         "approved_by": row.get::<_, Option<String>>("approved_by")?,
     }))
+}
+
+/// Stored profile rows are an administrative authority boundary: approval and
+/// selection must fail closed if local database writes corrupted the body or
+/// its content hash instead of installing an unexpected snapshot.
+fn validate_stored_profile(
+    row: &Value,
+    profile_id: &str,
+    version: i64,
+) -> Result<(), OrchestratorError> {
+    let body = &row["profile"];
+    if !body.is_object() {
+        return Err(OrchestratorError::new(
+            "internal_error",
+            format!("stored profile {profile_id} v{version} is not a JSON object"),
+            500,
+        ));
+    }
+    if let Err(ValidationError(msg)) = validate(&profile_schema(), body, "$.profile") {
+        return Err(OrchestratorError::new(
+            "internal_error",
+            format!("stored profile {profile_id} v{version} failed schema validation: {msg}"),
+            500,
+        ));
+    }
+    if let Err(err) = validate_profile_body(body) {
+        return Err(OrchestratorError::new(
+            "internal_error",
+            format!(
+                "stored profile {profile_id} v{version} failed validation: {}",
+                err.message
+            ),
+            500,
+        ));
+    }
+    let expected_hash = sha256_hex(&dumps(body));
+    if row["content_hash"].as_str() != Some(expected_hash.as_str()) {
+        return Err(OrchestratorError::new(
+            "internal_error",
+            format!("stored profile {profile_id} v{version} content_hash mismatch"),
+            500,
+        ));
+    }
+    Ok(())
 }
 
 fn effective_validation_config(project: &Value) -> Value {
@@ -2633,6 +2688,7 @@ impl OrchestratorService {
         let version = i(args, "version");
         self.db.with_tx(|conn| {
             let row = self.profile_row(conn, project_id, profile_id, version)?;
+            validate_stored_profile(&row, profile_id, version)?;
             match row["status"].as_str().unwrap_or("") {
                 "approved" => return Ok(row),
                 "pending" => {}
@@ -2730,6 +2786,7 @@ impl OrchestratorService {
         self.db.with_tx(|conn| {
             self.project(conn, project_id)?;
             let row = self.profile_row(conn, project_id, profile_id, version)?;
+            validate_stored_profile(&row, profile_id, version)?;
             if row["status"].as_str() != Some("approved") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
@@ -9144,6 +9201,31 @@ impl OrchestratorService {
         }))
     }
 
+    /// Tools whose handlers require the operator/admin role. The static role
+    /// check must run before profile permission evaluation so restricted
+    /// profiles still report the fatal `forbidden` auth error rather than the
+    /// non-fatal `profile_forbidden` tool error.
+    fn tool_requires_admin(name: &str) -> bool {
+        matches!(
+            name,
+            "register_project"
+                | "update_project"
+                | "register_profile"
+                | "list_profiles"
+                | "get_profile"
+                | "approve_profile"
+                | "select_project_profile"
+                | "archive_profile"
+                | "request_review"
+                | "list_agent_runs"
+                | "request_approval"
+                | "request_validation"
+                | "record_decision"
+                | "enqueue_merge"
+                | "process_merge_queue"
+        )
+    }
+
     // ------------------------------------------------------------ MCP entry
     pub fn call_tool(
         &self,
@@ -9155,6 +9237,13 @@ impl OrchestratorService {
             return Err(OrchestratorError::new(
                 "forbidden",
                 format!("tool {name} not allowed for role {}", ctx.role),
+                403,
+            ));
+        }
+        if Self::tool_requires_admin(name) && !ctx.is_admin() {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                format!("tool {name} is exclusive to operator/admin"),
                 403,
             ));
         }

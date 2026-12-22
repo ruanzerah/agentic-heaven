@@ -1,5 +1,5 @@
 use orchestrator::service::{AuthContext, OrchestratorService};
-use orchestrator::util::random_hex;
+use orchestrator::util::{dumps, random_hex, sha256_hex};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -754,6 +754,18 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
         .call_tool(&worker, "claim_validation", &json!({"project_id": "proj"}))
         .unwrap_err();
     assert_eq!(denied_validator.code, "profile_forbidden");
+    // Admin-only tools must keep the fatal `forbidden` classification even
+    // when a restricted profile omits them; `profile_forbidden` is non-fatal.
+    for (tool, args) in [
+        (
+            "approve_profile",
+            json!({"project_id": "proj", "profile_id": "restricted", "version": 1}),
+        ),
+        ("list_profiles", json!({"project_id": "proj"})),
+    ] {
+        let denied_admin = f.service.call_tool(&worker, tool, &args).unwrap_err();
+        assert_eq!(denied_admin.code, "forbidden", "{tool}");
+    }
     // Tools without project_id (list_projects) are checked against the
     // caller's own project profile; reviewer permissions omit it here.
     let reviewer_denied = f
@@ -1296,6 +1308,130 @@ fn corrupted_project_profile_snapshot_fails_closed() {
             .call_tool(&f.admin, "list_projects", &json!({}))
             .unwrap_err();
         assert_eq!(err.code, "internal_error", "snapshot {corrupt_json:?}");
+    }
+}
+
+#[test]
+fn corrupted_or_tampered_profile_rows_fail_closed() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let valid = json!({
+        "display_name": "Integrity",
+        "prompts": {"worker": "W"},
+        "commands": {"build": "true"},
+        "database": {"required": false, "engine": "", "env": []},
+        "validation": {"required": false, "phases": []},
+        "permissions": {}
+    });
+    let db = f.tmp.join("orchestrator.db");
+    let assert_no_selection = || {
+        let listed = f
+            .service
+            .call_tool(&f.admin, "list_projects", &json!({}))
+            .unwrap();
+        assert_eq!(listed[0]["profile_id"], "");
+    };
+
+    // Non-object JSON fails closed at read time and cannot be approved/selected.
+    for (profile_id, corrupt_json) in [("bad-json", "not-json"), ("non-object", "[]")] {
+        f.register_and_approve_profile("proj", profile_id, 1, valid.clone(), false);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE profiles SET profile_json = ?1 \
+                 WHERE project_id = 'proj' AND profile_id = ?2 AND version = 1",
+                rusqlite::params![corrupt_json, profile_id],
+            )
+            .unwrap();
+        }
+        for (tool, args) in [
+            ("list_profiles", json!({"project_id": "proj"})),
+            (
+                "get_profile",
+                json!({"project_id": "proj", "profile_id": profile_id, "version": 1}),
+            ),
+            (
+                "approve_profile",
+                json!({"project_id": "proj", "profile_id": profile_id, "version": 1}),
+            ),
+            (
+                "select_project_profile",
+                json!({"project_id": "proj", "profile_id": profile_id, "version": 1}),
+            ),
+        ] {
+            let err = f.service.call_tool(&f.admin, tool, &args).unwrap_err();
+            assert_eq!(
+                err.code, "internal_error",
+                "{tool} with body {corrupt_json:?}"
+            );
+        }
+        assert_no_selection();
+    }
+
+    // A tampered hash prevents idempotent approval and selection.
+    f.register_and_approve_profile("proj", "tampered-hash", 1, valid.clone(), true);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE profiles SET content_hash = '00' \
+             WHERE project_id = 'proj' AND profile_id = 'tampered-hash' AND version = 1",
+            [],
+        )
+        .unwrap();
+    }
+    for (tool, args) in [
+        (
+            "approve_profile",
+            json!({"project_id": "proj", "profile_id": "tampered-hash", "version": 1}),
+        ),
+        (
+            "select_project_profile",
+            json!({"project_id": "proj", "profile_id": "tampered-hash", "version": 1}),
+        ),
+    ] {
+        let err = f.service.call_tool(&f.admin, tool, &args).unwrap_err();
+        assert_eq!(err.code, "internal_error", "{tool} hash mismatch");
+    }
+    assert_no_selection();
+
+    // Schema-invalid and baseline-violating bodies with matching hashes are
+    // rejected before approval changes state.
+    for (profile_id, tampered) in [
+        ("bad-schema", json!({"display_name": "X", "trust_me": true})),
+        (
+            "bad-baseline",
+            json!({"display_name": "X", "permissions": {"worker": []}}),
+        ),
+    ] {
+        f.register_and_approve_profile("proj", profile_id, 1, valid.clone(), false);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE profiles SET profile_json = ?1, content_hash = ?2 \
+                 WHERE project_id = 'proj' AND profile_id = ?3 AND version = 1",
+                rusqlite::params![dumps(&tampered), sha256_hex(&dumps(&tampered)), profile_id],
+            )
+            .unwrap();
+        }
+        let err = f
+            .service
+            .call_tool(
+                &f.admin,
+                "approve_profile",
+                &json!({"project_id": "proj", "profile_id": profile_id, "version": 1}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "internal_error", "{profile_id}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM profiles WHERE project_id = 'proj' AND profile_id = ?1 AND version = 1",
+                [profile_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending", "{profile_id}");
+        assert_no_selection();
     }
 }
 
