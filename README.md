@@ -33,8 +33,9 @@ In existing volumes, also update the MariaDB password.
 > clean context, recorded model decision, invalidation by
 > push and sequential merge queue applying only the approved `head_sha`.
 > Human PR approval is the default; `--no-human-approval-required` turns it off only
-> for dev/tests. PM, OpenBot and the two workers are described in
-> [`docs/blueprint.md`](docs/blueprint.md).
+> for dev/tests. PM, OpenBot and the single worker with its ticket queue are
+> described in [`docs/blueprint.md`](docs/blueprint.md); examples with the
+> legacy second worker remain historical.
 
 ## Structure
 
@@ -699,7 +700,7 @@ curl -s http://127.0.0.1:8765/health
 
 MCP clients use `POST http://127.0.0.1:8765/mcp` with `Authorization: Bearer <token>`.
 
-### Phase H: validate and enable the second worker
+### Phase H: validate the worker and the historical second-worker flow
 
 On Linux with Docker Compose >= 2.24.4, user namespaces and delegated
 cgroup v2 (section 5), run `bash e2e/run.sh` at the root. The test uses a temporary
@@ -729,10 +730,12 @@ runner and verifies a mount before the full build. The profile is not applied
 in deployment. Keep the isolation tests active; if the mount is denied, CI
 must fail.
 
-In deployment, start without the profile. To upgrade an earlier environment, finish
-active tickets before switching volumes: old checkouts and bundles
+In deployment, start without the profile; the target architecture is one worker
+with the ticket queue. The `second` profile and the steps below are kept only
+for historical two-worker test evidence. To upgrade an earlier environment,
+finish active tickets before switching volumes: old checkouts and bundles
 remain in the original volume. Preserve the IDs of open PR authors.
-After validating worker 1, issue another token:
+The historical second worker used this token/start command:
 
 ```bash
 docker compose -f deploy/docker-compose.yml exec orchestrator \
@@ -909,6 +912,6 @@ the host:
 
 - **G**: complete — PM/Brainstormer and OpenBot as containers integrated into the
   control plane via MCP.
-- **H**: rollout from 1 -> 2 workers end to end.
+- **H**: 1 worker end to end complete; the historical 2-worker flow is superseded by the single-worker ticket queue (owner decision 2026-12-21).
 
 Details in [`docs/blueprint.md`](docs/blueprint.md).

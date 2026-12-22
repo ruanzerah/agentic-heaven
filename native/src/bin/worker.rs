@@ -150,6 +150,7 @@ fn configure() -> Result<Worker> {
     let root = var("WORKER_WORKSPACE_ROOT", "/workspace");
     let data = var("WORKER_DATA_DIR", "/data");
     let lease = num("WORKER_LEASE_SECONDS", 300, 30, 3600);
+    num("WORKER_BOLT_WAIT_CI_SECONDS", 0, 0, 86400);
     let ms = num(
         "WORKER_RENEW_INTERVAL_MS",
         (lease * 1000 / 3).min(60000),

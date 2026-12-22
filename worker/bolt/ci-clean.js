@@ -16,7 +16,8 @@ try {
 for (const entry of entries) {
   if (!name.test(entry)) continue;
   const file = path.join(dir, entry);
-  const stat = fs.lstatSync(file);
-  if (stat.isDirectory()) throw new Error(`unexpected CI database directory: ${file}`);
+  // The agent UID owns this directory and can create non-file entries with a
+  // matching name. Skip them instead of blocking worker startup.
+  if (!fs.lstatSync(file).isFile()) continue;
   fs.unlinkSync(file);
 }
