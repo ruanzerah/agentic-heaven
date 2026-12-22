@@ -22,11 +22,29 @@ WORKER_BIN="$PWD/native/target/debug/worker" WORKER_NODE="$(command -v node)" \
   BOLT_DIR=/path/pi-bolt-linux-x64-jit node --test worker/test/*.test.js
 ```
 
-CI tests the official JIT variant of Bolt 1.5.0 for Linux x64. To repeat
-in Compose, pass `BOLT_VARIANT=jit` and `BOLT_ARCHIVE` with the corresponding `.tar.xz`
-to `bash e2e/run.sh`. The `default` variant keeps the binary
-without JIT for comparison. Each variant requires its own pinned SHA-256.
-See [latency and memory cost](../e2e/pi-lab/README.md).
+CI tests the official JIT variant of Pi-Bolt for Linux x64. CI and the local
+helper `e2e/bolt-runtime.sh` resolve the latest stable official Pi-Bolt release
+dynamically from `https://github.com/opensec-git/Pi-Bolt/releases/latest`;
+no version or archive SHA-256 is pinned in the repository. Each run downloads
+`keys/release.pub` from the resolved tag, verifies the release public key
+fingerprint `ca62e43535443d2bb7235c954d565ec843dabf58a457e4bfaf27de5df4594a51`,
+verifies the Ed25519 signature of `SHA256SUMS` with OpenSSL (`SHA256SUMS.sig`),
+and checks the downloaded archive against the signed SHA-256. A scheduled CI
+run also validates the latest release.
+
+`BOLT_VARIANT` selects `jit` (default; asset `pi-bolt-linux-x64-jit.tar.xz`,
+directory `pi-bolt-linux-x64-jit`) or `default`
+(`pi-bolt-linux-x64.tar.xz`, directory `pi-bolt-linux-x64`). The helper supports
+`--archive` (verified archive path), `--sha` (signed expected SHA-256) and
+`--tag` (resolved tag). To repeat in Compose:
+
+```sh
+export BOLT_VARIANT=jit
+BOLT_ARCHIVE="$(bash e2e/bolt-runtime.sh --archive)" bash e2e/run.sh
+```
+
+The `default` variant keeps the binary without JIT for comparison. See
+[latency and memory cost](../e2e/pi-lab/README.md).
 
 The test assumes `worker` dependencies are installed. As root, the
 supervisor accepts only `/opt/pi-bolt/pi`, with the distribution directory

@@ -28,7 +28,14 @@ depend on the protection rules configured on the server.
 
 The target uses exclusively GitHub-hosted `ubuntu-24.04`. The nine
 jobs of `infra-ci` and the `security` check run on ready PRs to `main` and
-on pushes to `main`. The security audit also runs weekly.
+on pushes to `main`. `infra-ci` also runs weekly on `main` (Mondays at
+03:37 UTC) and can be dispatched manually through **Actions → Run
+workflow**. The helper resolves the latest signed stable Pi-Bolt release
+dynamically without a pinned version or hash, so the scheduled run detects
+upstream Pi-Bolt releases that break the worker or E2E tests even without a
+new commit. The security audit also runs weekly.
+Required PR behavior is unchanged: ready PRs to `main` still require the
+nine functional jobs and the `security` check.
 No local runner, API registration or administration token is required.
 The local verifier checks the nine functional jobs; also check `security`
 and the independent approval in the `main` rules.
@@ -62,6 +69,17 @@ to decide and `APPROVE` only with a favorable review and confirmed checks.
 If the base or head changes, revalidate the diff before publishing through the GitHub App.
 
 ## Dependabot review
+
+`.github/dependabot.yml` configures weekly version updates for Cargo, npm,
+Docker and Compose images and GitHub Actions, with security updates handled
+separately. Compatible minor and patch updates are grouped; Pi packages under
+`@earendil-works/*` are updated together because they share exact lockstep
+versions, and major base-image or general dependency updates open separate PRs.
+Every Dependabot PR runs the same required CI and audit checks before review;
+workflow-file updates from the `github-actions` ecosystem still require manual
+review. Pi-Bolt has no package manifest in this repository: `e2e/bolt-runtime.sh`
+resolves the latest signed release dynamically and the scheduled `infra-ci` run
+validates it on `main`.
 
 GitHub checks versions on Mondays (08:00–10:00 UTC-3) and handles
 security alerts separately. The **Dependency review** workflow runs on `main`
