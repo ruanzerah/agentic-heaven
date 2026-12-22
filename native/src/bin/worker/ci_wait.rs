@@ -58,16 +58,38 @@ impl Worker {
             j["ci_wait"]["status"] = json!(status);
             self.persist(j)?;
         }
+        let wait = j["ci_wait"].clone();
         self.ci_task(j).await?;
         log(&format!("Bolt CI: {}", text(&j["ci_wait"], "status")));
         self.persist(&Value::Null)?;
+        self.cleanup_ci_db(&wait);
         Ok(true)
+    }
+
+    fn ci_db(&self, w: &Value) -> Result<PathBuf> {
+        let id = uuid::Uuid::parse_str(text(w, "id"))?;
+        Ok(PathBuf::from(text(&self.config, "dataDir"))
+            .join("agent")
+            .join(format!("ci-{id}.sqlite")))
+    }
+
+    fn cleanup_ci_db(&self, w: &Value) {
+        let Ok(db) = self.ci_db(w) else { return };
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = db.as_os_str().to_os_string();
+            name.push(suffix);
+            let path = PathBuf::from(name);
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log(&format!("failed to remove {}: {e}", path.display()));
+                }
+            }
+        }
     }
 
     async fn ci_task(&self, j: &Value) -> Result<()> {
         let w = &j["ci_wait"];
-        let id = uuid::Uuid::parse_str(text(w, "id"))?;
-        let db = format!("{}/agent/ci-{id}.sqlite", text(&self.config, "dataDir"));
+        let db = self.ci_db(w)?;
         let mut children = AttemptChildren::begin()?;
         let mut cmd = child("WORKER", &worker_node());
         cmd.arg("bolt/ci.js").arg(db);

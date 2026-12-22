@@ -178,8 +178,10 @@ the release intent. It replays the release receipt before parking a Pi Durable
 task in `/data/agent/ci-<uuid>.sqlite`. Rust polls `wait_for_ci` every two
 seconds and validates the project, PR and head before signaling `pass`, `fail`,
 `stale` or `timeout`. The worker remains occupied during this wait. The result
-is informational; the orchestrator retains merge authority. Preserve the data
-volume across restarts and drain existing waits before rolling back.
+is informational; the orchestrator retains merge authority. After reconciling
+the terminal result and clearing `state.json`, the supervisor removes the
+per-wait SQLite database and sidecars. Preserve the data volume across restarts
+and drain existing waits before rolling back.
 
 With `PROXY_BIN` pointing to the native model proxy, the bundle recovery test
 uses synthetic prices and verifies unchanged usage across restarts. Provider
