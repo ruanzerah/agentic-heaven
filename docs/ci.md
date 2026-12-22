@@ -114,7 +114,9 @@ everything, it merges immediately with the verified SHA; it does not schedule a
 later merge. If protection requires extra approval for the change, the merge is
 rejected and the PR is left to the owner. A review already published for the same
 SHA avoids a new model call: if it is APPROVE, the workflow only revalidates and
-retries the merge; if it is COMMENT or REQUEST_CHANGES, it waits for a new commit
+retries the merge when the aggregate decision is APPROVED and discussions are resolved.
+Unreviewed PRs take priority. Retries rotate by workflow run number. Both jobs
+ignore dismissed reviews. If the latest active review is COMMENT or REQUEST_CHANGES, it waits for a new commit
 or manual intervention. No AI result replaces GitHub protections.
 
 Use manual review for large diffs (more than 60 thousand serialized characters),
