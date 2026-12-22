@@ -164,8 +164,7 @@ and runners. Model and App secrets live in the `dependency-review` environment,
 but each step maps only the necessary secrets: the analysis step receives only
 the model secrets and the publication step only the App secrets. For these PRs,
 it fulfills the reviewer role without requiring OpenCode. If there is already a
-review for the current head, do not duplicate it; changes under
-`.github/workflows/` require manual review.
+review for the current head, do not duplicate it.
 
 ### Requirements for all PRs
 
