@@ -123,7 +123,7 @@ services:
       start_period: 5s
 
   worker-1-db: &db
-    image: mariadb:10.11
+    image: mariadb:13.1
     restart: unless-stopped
     networks: [db1]
     environment: &db-env
