@@ -14,8 +14,9 @@ and is immutable:
 
 - Registering the same version with identical content is idempotent.
 - Registering the same version with different content returns `conflict`.
-- Only an operator (`admin`) can register, list, get, approve or select a
-  profile. Worker, reviewer, PM and validator tokens receive `forbidden`.
+- Only an operator (`admin`) can register, list, get, approve, select or
+  archive a profile. Worker, reviewer, PM and validator tokens receive
+  `forbidden`.
 
 Selecting a profile requires an `approved` version. The selection copies the
 approved profile body into the project snapshot (`projects.profile_id`,
@@ -37,9 +38,13 @@ version can become effective.
   `approved` version is idempotent.
 - `select_project_profile` — admin selects an `approved` version as the
   project's effective snapshot.
+- `archive_profile` — admin retires a version that is not currently selected
+  by the project. Archived versions cannot be approved, selected or
+  re-registered; archiving an already archived version is idempotent.
 
-Every claim (`claim_ticket`, `claim_review`, `claim_validation`) and
-`list_projects` returns the project's `effective_profile` object:
+Every claim (`claim_ticket`, `claim_review`, `claim_validation`, including
+`claimed: false` results) and `list_projects` returns the project's
+`effective_profile` object:
 
 ```json
 {
@@ -53,15 +58,25 @@ Every claim (`claim_ticket`, `claim_review`, `claim_validation`) and
   "commands": {"build": "...", "test": ["..."], "ci": "..."},
   "database": {"required": true, "engine": "mariadb", "env": ["WORKER_DB_HOST"]},
   "validation": {"required": true, "phases": []},
-  "permissions": {"worker": ["claim_ticket", "open_pr"]}
+  "permissions": {
+    "worker": [
+      "list_projects", "claim_ticket", "get_tickets", "renew_lease",
+      "release_lease", "open_pr", "list_prs", "post_chat"
+    ]
+  }
 }
 ```
 
 Without a selected profile, `effective_profile` has `profile_id: "core"`,
 `version: 1`, `source: "builtin"` and generic prompts. Legacy project
 `validation_config` and `ci_config` continue to apply when no profile is
-selected; once a profile is selected, its approved snapshot supplies the
-effective validation configuration and CI command.
+selected. Once a profile is selected, its approved snapshot is authoritative:
+effective validation phases come from `profile.validation`, and the CI command
+comes only from `profile.commands.ci`. When the selected profile has no CI
+command, no legacy `ci_config` command runs. `request_validation` and
+`claim_validation` reject a selected profile without validation phases with
+`validation_error` instead of dispatching an empty validation to the
+validator.
 
 ## Profile body
 
@@ -77,12 +92,31 @@ effective validation configuration and CI command.
   validated by kind (`build`, `lua`, `server`, `visual`, `smoke`).
 - `permissions`: optional per-role tool-name lists (`worker`, `reviewer`, `pm`,
   `validator`, `owner`). When present for the caller's role, a project-scoped
-  call must be in the intersection of the static role surface and the approved
-  profile list. Absent roles keep the static role surface.
+  call (including project-less tools such as `list_projects`, checked against
+  the caller token's project) must be in the intersection of the static role
+  surface and the approved profile list. Absent roles keep the static role
+  surface. A profile permission denial returns `profile_forbidden`, a
+  non-fatal tool error distinct from the role/scope `forbidden` error.
+
+  Registration rejects a permission list that omits any tool the role needs at
+  runtime (`validation_error`):
+  - `worker`: `list_projects`, `claim_ticket`, `get_tickets`, `renew_lease`,
+    `release_lease`, `open_pr`, `list_prs`, `post_chat`.
+  - `reviewer`: `claim_review`, `review_pr`, `release_review`.
+  - `validator`: `claim_validation`, `register_artifact`, `record_validation`.
+  - `pm`: `list_projects`, `get_tickets`, `list_prs`, `list_approvals`,
+    `list_validations`, `list_review_tasks`, `list_merge_queue`, `read_chat`,
+    `select_model`, `post_chat`.
+  - `owner`: `list_projects`, `get_tickets`, `list_prs`, `get_pr_diff`,
+    `wait_for_ci`, `list_approvals`, `decide_approval`,
+    `update_ticket_status`, `list_validations`, `list_review_tasks`,
+    `list_merge_queue`, `list_artifacts`, `read_artifact`, `list_decisions`,
+    `read_chat`, `post_chat`.
 
 ## Presets and operator flow
 
-- [`profiles/core/1.json`](../profiles/core/1.json) — generic Linux profile.
+- [`profiles/core/1.json`](../profiles/core/1.json) — generic Linux profile;
+  its body matches `builtin_core_profile()` and is covered by a parity test.
 - [`profiles/exodus/1.json`](../profiles/exodus/1.json) — Exodus prompts,
   commands, MariaDB environment requirements and build/Lua/server/visual/smoke
   validation phases matching `e2e/check.mjs`.

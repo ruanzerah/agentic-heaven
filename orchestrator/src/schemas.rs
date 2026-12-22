@@ -5,7 +5,7 @@ pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 const LOCAL_HEAD_PATTERN: &str = "^[0-9a-f]{40}$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 44] = [
+pub const TOOL_NAMES: [&str; 45] = [
     "register_project",
     "list_projects",
     "update_project",
@@ -14,6 +14,7 @@ pub const TOOL_NAMES: [&str; 44] = [
     "get_profile",
     "approve_profile",
     "select_project_profile",
+    "archive_profile",
     "create_ticket",
     "get_tickets",
     "update_ticket",
@@ -69,6 +70,9 @@ pub fn tool_description(name: &str) -> &'static str {
         "approve_profile" => "Approves a pending versioned project profile for operator use (admin).",
         "select_project_profile" => {
             "Selects an approved profile version as the project's effective profile snapshot (admin)."
+        }
+        "archive_profile" => {
+            "Archives a profile version so it can no longer be approved or selected (admin)."
         }
         "create_ticket" => "Creates a structured ticket; ready status requires auto mode (PM) or admin.",
         "get_tickets" => "Lists the project's tickets with an optional filter.",
@@ -389,6 +393,16 @@ pub fn schema_for(name: &str) -> Option<Value> {
             }
         }),
         "select_project_profile" => json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
+        "archive_profile" => json!({
             "type": "object",
             "required": ["project_id", "profile_id", "version"],
             "additionalProperties": false,
@@ -1068,7 +1082,10 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
         }
     }
     if let Some(Value::Array(options)) = schema_obj.get("anyOf") {
-        if !options.iter().any(|option| validate(option, value, path).is_ok()) {
+        if !options
+            .iter()
+            .any(|option| validate(option, value, path).is_ok())
+        {
             return Err(ValidationError(format!(
                 "{path}: must match at least one allowed shape"
             )));

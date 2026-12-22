@@ -426,5 +426,6 @@ test("isAuthError recognizes RPC -32001 and does not treat tool forbidden as aut
   assert.equal(isAuthError(new McpRpcError(-32603, "internal error")), false);
   assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
   assert.equal(isAuthError(new McpToolError("forbidden", "manual gate")), false);
+  assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
   assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });

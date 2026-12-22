@@ -292,8 +292,100 @@ fn effective_ci_config(project: &Value) -> Value {
                 return json!({"cmd": cmd});
             }
         }
+        // The selected approved snapshot is authoritative: when it has no CI
+        // command, legacy project ci_config must not run.
+        return json!({});
     }
     project["ci_config"].clone()
+}
+
+/// Tools each non-admin role needs at runtime. When a profile supplies a
+/// permission list for a role, it must include every baseline tool; otherwise
+/// a restricted profile would break the role's own control flow.
+fn profile_role_baseline(role: &str) -> &'static [&'static str] {
+    match role {
+        "worker" => &[
+            "list_projects",
+            "claim_ticket",
+            "get_tickets",
+            "renew_lease",
+            "release_lease",
+            "open_pr",
+            "list_prs",
+            "post_chat",
+        ],
+        "reviewer" => &["claim_review", "review_pr", "release_review"],
+        "validator" => &["claim_validation", "register_artifact", "record_validation"],
+        "pm" => &[
+            "list_projects",
+            "get_tickets",
+            "list_prs",
+            "list_approvals",
+            "list_validations",
+            "list_review_tasks",
+            "list_merge_queue",
+            "read_chat",
+            "select_model",
+            "post_chat",
+        ],
+        "owner" => &[
+            "list_projects",
+            "get_tickets",
+            "list_prs",
+            "get_pr_diff",
+            "wait_for_ci",
+            "list_approvals",
+            "decide_approval",
+            "update_ticket_status",
+            "list_validations",
+            "list_review_tasks",
+            "list_merge_queue",
+            "list_artifacts",
+            "read_artifact",
+            "list_decisions",
+            "read_chat",
+            "post_chat",
+        ],
+        _ => &[],
+    }
+}
+
+fn validate_profile_body(body: &Value) -> Result<(), OrchestratorError> {
+    if let Some(permissions) = body.get("permissions").and_then(Value::as_object) {
+        for (role, list) in permissions {
+            let Some(items) = list.as_array() else {
+                continue;
+            };
+            let missing: Vec<&str> = profile_role_baseline(role)
+                .iter()
+                .copied()
+                .filter(|required| !items.iter().any(|item| item.as_str() == Some(*required)))
+                .collect();
+            if !missing.is_empty() {
+                return Err(OrchestratorError::new(
+                    "validation_error",
+                    format!(
+                        "profile permissions for role {role} must include required baseline tools: {}",
+                        missing.join(", ")
+                    ),
+                    400,
+                ));
+            }
+        }
+    }
+    let required = body["validation"]["required"].as_bool().unwrap_or(false);
+    let phase_count = body["validation"]["phases"]
+        .as_array()
+        .map(|phases| phases.len())
+        .unwrap_or(0);
+    if required && phase_count == 0 {
+        return Err(OrchestratorError::new(
+            "validation_error",
+            "profile validation.required=true requires at least one phase",
+            400,
+        ));
+    }
+    Ok(())
 }
 
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -2006,7 +2098,9 @@ impl OrchestratorService {
 
     /// When a project has an operator-selected approved profile snapshot, its
     /// `permissions` object may restrict each non-admin role to the listed
-    /// tool names. Absent role keys preserve the static role surface.
+    /// tool names. Absent role keys preserve the static role surface. For
+    /// tools without a `project_id` argument (for example `list_projects`),
+    /// the caller token's own project scope is used.
     fn enforce_profile_permissions(
         &self,
         ctx: &AuthContext,
@@ -2016,10 +2110,17 @@ impl OrchestratorService {
         if ctx.is_admin() {
             return Ok(());
         }
-        let Some(project_id) = args.get("project_id").and_then(Value::as_str) else {
-            return Ok(());
+        let arg_project = args.get("project_id").and_then(Value::as_str);
+        if let Some(project_id) = arg_project {
+            if ctx.project_id.as_deref() != Some(project_id) {
+                return Ok(());
+            }
+        }
+        let project_id = match arg_project {
+            Some(project_id) if !project_id.is_empty() => project_id,
+            _ => ctx.project_id.as_deref().unwrap_or(""),
         };
-        if ctx.project_id.as_deref() != Some(project_id) {
+        if project_id.is_empty() {
             return Ok(());
         }
         self.db.with_conn(|conn| {
@@ -2032,8 +2133,11 @@ impl OrchestratorService {
                 .and_then(Value::as_array);
             if let Some(list) = permitted {
                 if !list.iter().any(|item| item.as_str() == Some(name)) {
+                    // Distinct from `forbidden`, which consumers treat as a
+                    // fatal role/scope auth failure. A profile permission
+                    // denial is a non-fatal tool error returned to the agent.
                     return Err(OrchestratorError::new(
-                        "forbidden",
+                        "profile_forbidden",
                         format!(
                             "tool {name} not allowed by approved profile for role {}",
                             ctx.role
@@ -2363,6 +2467,7 @@ impl OrchestratorService {
         let profile_id = s(args, "profile_id");
         let version = i(args, "version");
         let body = args.get("profile").cloned().unwrap_or_else(|| json!({}));
+        validate_profile_body(&body)?;
         let display_name = body
             .get("display_name")
             .and_then(Value::as_str)
@@ -2429,10 +2534,7 @@ impl OrchestratorService {
         self.check("list_profiles", args)?;
         self.require_admin(ctx)?;
         let project_id = s(args, "project_id");
-        let profile_id = args
-            .get("profile_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let profile_id = args.get("profile_id").and_then(Value::as_str).unwrap_or("");
         let status = args.get("status").and_then(Value::as_str).unwrap_or("");
         self.db.with_conn(|conn| {
             self.project(conn, project_id)?;
@@ -2446,18 +2548,12 @@ impl OrchestratorService {
             let rows = stmt
                 .query_map(params![project_id, profile_id, status], row_to_profile)
                 .map_err(db_err)?;
-            let profiles = rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(db_err)?;
+            let profiles = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
             Ok(Value::Array(profiles))
         })
     }
 
-    pub fn get_profile(
-        &self,
-        args: &Value,
-        ctx: &AuthContext,
-    ) -> Result<Value, OrchestratorError> {
+    pub fn get_profile(&self, args: &Value, ctx: &AuthContext) -> Result<Value, OrchestratorError> {
         self.check("get_profile", args)?;
         self.require_admin(ctx)?;
         let project_id = s(args, "project_id");
@@ -2504,6 +2600,56 @@ impl OrchestratorService {
                 project_id,
                 &ctx.agent_id,
                 "approve_profile",
+                Some(&format!("{profile_id}@{version}")),
+                &json!({
+                    "profile_id": profile_id,
+                    "version": version,
+                    "content_hash": row["content_hash"]
+                }),
+            )?;
+            self.profile_row(conn, project_id, profile_id, version)
+        })
+    }
+
+    pub fn archive_profile(
+        &self,
+        args: &Value,
+        ctx: &AuthContext,
+    ) -> Result<Value, OrchestratorError> {
+        self.check("archive_profile", args)?;
+        self.require_admin(ctx)?;
+        let project_id = s(args, "project_id");
+        let profile_id = s(args, "profile_id");
+        let version = i(args, "version");
+        self.db.with_tx(|conn| {
+            let project = self.project(conn, project_id)?;
+            let row = self.profile_row(conn, project_id, profile_id, version)?;
+            if row["status"].as_str() == Some("archived") {
+                return Ok(row);
+            }
+            if project["profile_id"].as_str() == Some(profile_id)
+                && project["profile_version"].as_i64() == Some(version)
+            {
+                return Err(OrchestratorError::new(
+                    "invalid_state",
+                    format!(
+                        "profile {profile_id} v{version} is selected by the project; select another approved profile before archiving"
+                    ),
+                    409,
+                ));
+            }
+            let now = now_utc();
+            conn.execute(
+                "UPDATE profiles SET status = 'archived', updated_at = ?1 \
+                 WHERE project_id = ?2 AND profile_id = ?3 AND version = ?4",
+                params![now, project_id, profile_id, version],
+            )
+            .map_err(db_err)?;
+            self.audit(
+                conn,
+                project_id,
+                &ctx.agent_id,
+                "archive_profile",
                 Some(&format!("{profile_id}@{version}")),
                 &json!({
                     "profile_id": profile_id,
@@ -4235,6 +4381,7 @@ impl OrchestratorService {
                     "project_id": project_id,
                     "claimed": false,
                     "task": Value::Null,
+                    "effective_profile": project["effective_profile"],
                 }));
             };
             // Never allow the author to review their own PR, including when
@@ -5560,7 +5707,20 @@ impl OrchestratorService {
         let project_id = s(args, "project_id");
         let pr_id = s(args, "pr_id");
         self.db.with_tx(|conn| {
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
+            let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
+            let validation_config = effective_validation_config(&project);
+            let phases = validation_config["phases"]
+                .as_array()
+                .map(|items| items.len())
+                .unwrap_or(0);
+            if selected && phases == 0 {
+                return Err(OrchestratorError::new(
+                    "validation_error",
+                    "effective validation configuration has no phases",
+                    400,
+                ));
+            }
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
@@ -5632,6 +5792,20 @@ impl OrchestratorService {
             .map(|v| v.to_string());
         self.db.with_tx(|conn| {
             let project = self.project(conn, project_id)?;
+            let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
+            if selected {
+                let phases = effective_validation_config(&project)["phases"]
+                    .as_array()
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                if phases == 0 {
+                    return Err(OrchestratorError::new(
+                        "validation_error",
+                        "effective validation configuration has no phases",
+                        400,
+                    ));
+                }
+            }
             let now = now_utc();
             let mut resumed = false;
             let existing: Option<Value> = if let Some(validation_id) = requested_id.as_deref() {
@@ -5696,6 +5870,7 @@ impl OrchestratorService {
                     "project_id": project_id,
                     "claimed": false,
                     "validation": Value::Null,
+                    "effective_profile": project["effective_profile"],
                 }));
             };
             let validation_id = existing["validation_id"]
@@ -8938,6 +9113,7 @@ impl OrchestratorService {
             "get_profile" => self.get_profile(arguments, ctx),
             "approve_profile" => self.approve_profile(arguments, ctx),
             "select_project_profile" => self.select_project_profile(arguments, ctx),
+            "archive_profile" => self.archive_profile(arguments, ctx),
             "create_ticket" => self.create_ticket(arguments, ctx),
             "get_tickets" => self.get_tickets(arguments, ctx),
             "update_ticket" => self.update_ticket(arguments, ctx),
@@ -8983,6 +9159,64 @@ impl OrchestratorService {
                 404,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_helper_tests {
+    use super::*;
+
+    #[test]
+    fn effective_ci_config_uses_legacy_only_without_selected_profile() {
+        let legacy = json!({
+            "ci_config": {"cmd": "legacy-ci"},
+            "profile_id": "core",
+            "effective_profile": {"commands": {}},
+        });
+        assert_eq!(effective_ci_config(&legacy), json!({}));
+
+        let selected = json!({
+            "ci_config": {"cmd": "legacy-ci"},
+            "profile_id": "custom",
+            "effective_profile": {"commands": {"ci": ["profile-ci", "--flag"]}},
+        });
+        assert_eq!(
+            effective_ci_config(&selected),
+            json!({"cmd": ["profile-ci", "--flag"]})
+        );
+
+        let no_profile = json!({
+            "ci_config": {"cmd": "legacy-ci"},
+            "profile_id": "",
+            "effective_profile": builtin_core_profile(),
+        });
+        assert_eq!(
+            effective_ci_config(&no_profile),
+            json!({"cmd": "legacy-ci"})
+        );
+    }
+
+    #[test]
+    fn effective_validation_config_prefers_selected_snapshot() {
+        let legacy = json!({
+            "validation_config": {"phases": [{"name": "legacy", "kind": "build", "cmd": "true"}]},
+            "profile_id": "custom",
+            "effective_profile": {"validation": {"required": false, "phases": []}},
+        });
+        assert_eq!(
+            effective_validation_config(&legacy),
+            json!({"required": false, "phases": []})
+        );
+
+        let no_profile = json!({
+            "validation_config": {"phases": [{"name": "legacy", "kind": "build", "cmd": "true"}]},
+            "profile_id": "",
+            "effective_profile": builtin_core_profile(),
+        });
+        assert_eq!(
+            effective_validation_config(&no_profile)["phases"][0]["name"],
+            "legacy"
+        );
     }
 }
 

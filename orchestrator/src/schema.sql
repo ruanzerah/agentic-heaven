@@ -31,7 +31,11 @@ CREATE TABLE IF NOT EXISTS projects (
 
 CREATE TABLE IF NOT EXISTS profiles (
   project_id TEXT NOT NULL,
-  profile_id TEXT NOT NULL CHECK (profile_id GLOB '[a-z0-9][a-z0-9-]*'),
+  profile_id TEXT NOT NULL CHECK (
+    length(profile_id) BETWEEN 1 AND 63
+    AND profile_id GLOB '[a-z0-9]*'
+    AND profile_id NOT GLOB '*[^a-z0-9-]*'
+  ),
   version INTEGER NOT NULL CHECK (version >= 1),
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','archived')),
   display_name TEXT NOT NULL,

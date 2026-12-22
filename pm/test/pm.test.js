@@ -390,6 +390,7 @@ test("isAuthError recognizes RPC -32001 and does not treat tool forbidden as aut
   assert.equal(isAuthError(new McpToolError("forbidden", "role/scope")), true);
   assert.equal(isAuthError(new McpToolError("cross_project", "other project")), true);
   assert.equal(isAuthError(new McpToolError("invalid_state", "manual gate")), false);
+  assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
   assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });
 

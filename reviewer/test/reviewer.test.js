@@ -14,6 +14,7 @@ import {
 import { loadConfig, normalizeModelProxyUrl } from "../src/config.js";
 import { parseDecisionContent } from "../src/decision.js";
 import { buildChildEnv } from "../src/review.js";
+import { isAuthError, McpToolError, McpRpcError, McpTransportError } from "../src/errors.js";
 
 const TOKEN = "rev_secret_token_123";
 
@@ -421,6 +422,15 @@ test("no pending task with once exits without calling model or review_pr", async
   } finally {
     await ctx.cleanup();
   }
+});
+
+test("isAuthError treats profile_forbidden as a non-fatal tool error", () => {
+  assert.equal(isAuthError(new McpRpcError(-32001, "invalid token", { data: { code: "unauthorized" } })), true);
+  assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
+  assert.equal(isAuthError(new McpToolError("forbidden", "role/scope")), true);
+  assert.equal(isAuthError(new McpToolError("cross_project", "other project")), true);
+  assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
+  assert.equal(isAuthError(new McpToolError("invalid_state", "stale")), false);
 });
 
 test("invalid token (401) fails fast with exit != 0", async () => {

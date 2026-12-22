@@ -11,6 +11,7 @@ import {
   startMockMcp,
   VALIDATOR_ROOT,
 } from "./helpers.js";
+import { isAuthError, McpToolError, McpRpcError, McpTransportError } from "../src/errors.js";
 
 const TOKEN = "val_secret_token_123";
 
@@ -143,6 +144,15 @@ test("validation passes through phases, checks out exact head and registers logs
   } finally {
     await ctx.cleanup();
   }
+});
+
+test("isAuthError treats profile_forbidden as a non-fatal tool error", () => {
+  assert.equal(isAuthError(new McpRpcError(-32001, "invalid token", { data: { code: "unauthorized" } })), true);
+  assert.equal(isAuthError(new McpTransportError("http", { status: 401 })), true);
+  assert.equal(isAuthError(new McpToolError("forbidden", "role/scope")), true);
+  assert.equal(isAuthError(new McpToolError("cross_project", "other project")), true);
+  assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
+  assert.equal(isAuthError(new McpToolError("invalid_state", "stale")), false);
 });
 
 test("validator executes the effective validation_config returned by the claim", async () => {
