@@ -401,3 +401,133 @@ fn scoped_tokens_cannot_manage_or_read_other_projects() {
         .unwrap();
     assert!(archived_filter.as_array().unwrap().is_empty());
 }
+
+#[test]
+fn workspace_operator_has_owner_domain_parity_and_manual_gate() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let ticket = f.ticket("alpha", "promote me", "backlog");
+    let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
+    let (_, ops) = f.operator("ops");
+
+    let promoted = f
+        .service
+        .call_tool(
+            &ops,
+            "update_ticket_status",
+            &json!({"project_id": "alpha", "ticket_id": ticket_id, "status": "ready", "reason": "ok"}),
+        )
+        .unwrap();
+    assert_eq!(promoted["status"], "ready");
+
+    // workspace_operator shares the owner's limited manual gate: only
+    // backlog -> ready is allowed through update_ticket_status.
+    let later = f.err(
+        &ops,
+        "update_ticket_status",
+        json!({"project_id": "alpha", "ticket_id": ticket_id, "status": "in_progress", "reason": "no"}),
+    );
+    assert_eq!(later.code, "invalid_state");
+    assert_eq!(later.status, 409);
+
+    // Operator chat must post as sender=owner and must not spoof pm.
+    let spoof = f.err(
+        &ops,
+        "post_chat",
+        json!({"project_id": "alpha", "sender": "pm", "message": "spoof"}),
+    );
+    assert_eq!(spoof.code, "forbidden");
+    assert_eq!(spoof.status, 403);
+    let posted = f
+        .service
+        .call_tool(
+            &ops,
+            "post_chat",
+            &json!({"project_id": "alpha", "sender": "owner", "message": "hello from ops"}),
+        )
+        .unwrap();
+    assert_eq!(posted["sender"], "owner");
+    let chat = f
+        .service
+        .call_tool(
+            &ops,
+            "read_chat",
+            &json!({"project_id": "alpha", "since_id": 0}),
+        )
+        .unwrap();
+    assert_eq!(chat.as_array().unwrap().len(), 1);
+    assert_eq!(chat[0]["message"], "hello from ops");
+
+    // read_artifact accepts workspace_operator (reaches lookup instead of 403).
+    let missing = f.err(
+        &ops,
+        "read_artifact",
+        json!({"project_id": "alpha", "artifact_id": "ART-9999"}),
+    );
+    assert_eq!(missing.code, "not_found");
+    assert_eq!(missing.status, 404);
+
+    let worker_token = f
+        .service
+        .issue_worker_token("alpha", "w1", "worker-1", "worker", "")
+        .unwrap();
+    let worker = f.service.authenticate(Some(&worker_token)).unwrap();
+    let denied = f.err(
+        &worker,
+        "read_artifact",
+        json!({"project_id": "alpha", "artifact_id": "ART-9999"}),
+    );
+    assert_eq!(denied.code, "forbidden");
+    assert_eq!(denied.status, 403);
+}
+
+#[test]
+fn archive_counts_only_unexpired_leases_as_blocking() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    f.register_project("beta");
+    let alpha_ticket = f.ticket("alpha", "alpha work", "done");
+    let beta_ticket = f.ticket("beta", "beta work", "done");
+    let alpha_ticket_id = alpha_ticket["ticket_id"].as_str().unwrap().to_string();
+    let beta_ticket_id = beta_ticket["ticket_id"].as_str().unwrap().to_string();
+
+    f.service
+        .db
+        .with_tx(|conn| {
+            conn.execute(
+                "INSERT INTO leases(project_id, ticket_id, worker_id, agent_id, attempt, durable_task_id, acquired_at, renewed_at, expires_at) \
+                 VALUES(?1, ?2, 'w1', 'w1', 1, 'task-1', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z', '2000-01-01T00:01:00Z')",
+                rusqlite::params!["alpha", alpha_ticket_id],
+            )
+            .map_err(orchestrator::db::db_err)?;
+            conn.execute(
+                "INSERT INTO leases(project_id, ticket_id, worker_id, agent_id, attempt, durable_task_id, acquired_at, renewed_at, expires_at) \
+                 VALUES(?1, ?2, 'w2', 'w2', 1, 'task-2', '2999-01-01T00:00:00Z', '2999-01-01T00:00:00Z', '2999-01-01T00:01:00Z')",
+                rusqlite::params!["beta", beta_ticket_id],
+            )
+            .map_err(orchestrator::db::db_err)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // An expired lease does not block archiving.
+    let archived = f
+        .service
+        .call_tool(
+            &f.admin,
+            "archive_project",
+            &json!({"project_id": "alpha", "confirm_project_id": "alpha"}),
+        )
+        .unwrap();
+    assert_eq!(archived["status"], "archived");
+
+    // A live lease still blocks archiving.
+    let blocked = f.err(
+        &f.admin,
+        "archive_project",
+        json!({"project_id": "beta", "confirm_project_id": "beta"}),
+    );
+    assert_eq!(blocked.code, "invalid_state");
+    assert_eq!(blocked.status, 409);
+    assert!(blocked.message.contains("active_leases=1"));
+}

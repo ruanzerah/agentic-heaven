@@ -72,6 +72,11 @@ function asStructuredResult(result) {
   return undefined;
 }
 
+function redactToken(text, token) {
+  if (typeof text !== "string" || !token) return text;
+  return text.split(token).join("[redacted]");
+}
+
 export class McpClient {
   constructor({ url, token, timeoutMs = 10_000, fetchImpl = globalThis.fetch }) {
     if (!url) throw new Error("McpClient requires url");
@@ -99,7 +104,10 @@ export class McpClient {
       });
     } catch (error) {
       throw new McpTransportError(
-        `network failure in MCP (${payload.method}): ${error?.message ?? error}`,
+        redactToken(
+          `network failure in MCP (${payload.method}): ${error?.message ?? error}`,
+          this.token,
+        ),
         { cause: error },
       );
     }
@@ -130,7 +138,10 @@ export class McpClient {
       const err = body.error;
       throw new McpRpcError(
         Number(err.code),
-        typeof err.message === "string" ? err.message : "JSON-RPC error",
+        redactToken(
+          typeof err.message === "string" ? err.message : "JSON-RPC error",
+          this.token,
+        ),
         { data: err.data },
       );
     }
@@ -176,10 +187,11 @@ export class McpClient {
         payload && typeof payload.code === "string"
           ? payload.code
           : "tool_error";
-      const message =
+      const rawMessage =
         payload && typeof payload.message === "string"
           ? payload.message
           : `tool ${name} failed`;
+      const message = redactToken(rawMessage, this.token);
       throw new McpToolError(code, message, { data: payload });
     }
     return asStructuredResult(result);

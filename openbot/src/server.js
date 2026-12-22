@@ -92,6 +92,17 @@ function mapError(error) {
   return { status: 500, code: "internal_error", message: "OpenBot internal error" };
 }
 
+function decodePathSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new OpenBotError("invalid path encoding", {
+      code: "validation_error",
+      status: 400,
+    });
+  }
+}
+
 function missingProject() {
   return new OpenBotError("project_id is required", { code: "validation_error", status: 400 });
 }
@@ -176,7 +187,7 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
       }
       if (method === "POST" && /^\/api\/projects\/[^/]+\/archive$/.test(path)) {
         if (!workspaceMode) throw notWorkspace();
-        const projectId = decodeURIComponent(path.split("/")[3]);
+        const projectId = decodePathSegment(path.split("/")[3]);
         const body = await readJsonBody(req);
         const archived = await adapter.archiveProject(projectId, body.confirm_project_id);
         sendJson(
@@ -189,7 +200,7 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
       }
       if (method === "PATCH" && /^\/api\/projects\/[^/]+$/.test(path)) {
         if (!workspaceMode) throw notWorkspace();
-        const projectId = decodeURIComponent(path.split("/")[3]);
+        const projectId = decodePathSegment(path.split("/")[3]);
         const body = await readJsonBody(req);
         const updated = await adapter.updateProject(projectId, body);
         sendJson(
@@ -219,7 +230,7 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         return;
       }
       if (method === "POST" && /^\/api\/tickets\/[^/]+\/ready$/.test(path)) {
-        const ticketId = decodeURIComponent(path.split("/")[3]);
+        const ticketId = decodePathSegment(path.split("/")[3]);
         const body = await readJsonBody(req);
         const projectId = bodyProjectId(url, body);
         sendJson(
@@ -280,7 +291,7 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         return;
       }
       if (method === "GET" && /^\/api\/prs\/[^/]+\/diff$/.test(path)) {
-        const prId = decodeURIComponent(path.split("/")[3]);
+        const prId = decodePathSegment(path.split("/")[3]);
         const projectId = queryProjectId(url);
         sendJson(res, 200, await domain("getPrDiff", projectId, prId));
         return;
@@ -300,7 +311,7 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         return;
       }
       if (method === "GET" && /^\/api\/artifacts\/[^/]+\/content$/.test(path)) {
-        const artifactId = decodeURIComponent(path.split("/")[3]);
+        const artifactId = decodePathSegment(path.split("/")[3]);
         const projectId = queryProjectId(url);
         const artifact = await domain("readArtifact", projectId, artifactId);
         const rawMime = String(artifact?.mime ?? "").toLowerCase();
@@ -331,7 +342,7 @@ export function createOpenBotServer({ adapter, accessToken = undefined, logger =
         return;
       }
       if (method === "GET" && /^\/api\/artifacts\/[^/]+$/.test(path)) {
-        const artifactId = decodeURIComponent(path.split("/")[3]);
+        const artifactId = decodePathSegment(path.split("/")[3]);
         const projectId = queryProjectId(url);
         sendJson(res, 200, await domain("readArtifact", projectId, artifactId));
         return;

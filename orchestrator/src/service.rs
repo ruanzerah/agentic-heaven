@@ -34,6 +34,13 @@ impl AuthContext {
     }
 }
 
+/// Roles that act as the human operator surface (OpenBot): the legacy fixed
+/// project `owner` and the workspace-level `workspace_operator`. Both share
+/// operator semantics across chat, ticket promotion and artifact reads.
+fn is_operator_role(role: &str) -> bool {
+    matches!(role, "owner" | "workspace_operator")
+}
+
 /// Removes the temporary root-owned checkout used by CI even on loop error/panic;
 /// it is never a worker-writable directory.
 /// Maximum time a merge queue entry may stay in `processing`
@@ -2424,7 +2431,7 @@ impl OrchestratorService {
     /// Human operator via OpenBot (role owner) or admin: approvals and manual
     /// ready gate. Always combined with require_project/require_pm.
     fn require_operator(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
-        if ctx.is_admin() || ctx.role == "owner" || ctx.role == "workspace_operator" {
+        if ctx.is_admin() || is_operator_role(&ctx.role) {
             Ok(())
         } else {
             Err(OrchestratorError::new(
@@ -3329,16 +3336,23 @@ impl OrchestratorService {
                     409,
                 ));
             }
+            let now = now_utc();
             let count = |sql: &str| -> Result<i64, OrchestratorError> {
                 conn.query_row(sql, params![project_id], |r| r.get(0))
                     .map_err(db_err)
             };
             let mut blocking: Vec<(&str, i64)> = Vec::new();
+            let active_leases: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM leases WHERE project_id = ?1 AND expires_at > ?2",
+                    params![project_id, now],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if active_leases > 0 {
+                blocking.push(("active_leases", active_leases));
+            }
             for (label, sql) in [
-                (
-                    "active_leases",
-                    "SELECT COUNT(*) FROM leases WHERE project_id = ?1",
-                ),
                 (
                     "active_tickets",
                     "SELECT COUNT(*) FROM tickets WHERE project_id = ?1 AND status IN ('in_progress','in_review','changes_requested','blocked')",
@@ -3381,7 +3395,6 @@ impl OrchestratorService {
                     409,
                 ));
             }
-            let now = now_utc();
             conn.execute(
                 "UPDATE projects SET status = 'archived', updated_at = ?1 WHERE project_id = ?2",
                 params![now, project_id],
@@ -3735,7 +3748,7 @@ impl OrchestratorService {
                 ));
             }
             if !ctx.is_admin()
-                && matches!(ctx.role.as_str(), "pm" | "owner")
+                && (ctx.role == "pm" || is_operator_role(&ctx.role))
                 && !(current == "backlog" && target == "ready")
             {
                 return Err(OrchestratorError::new(
@@ -3751,7 +3764,7 @@ impl OrchestratorService {
                 let project = self.project(conn, project_id)?;
                 let pm_auto = ctx.role == "pm"
                     && project["ticket_ready_mode"].as_str() == Some("auto");
-                let owner_operator = ctx.role == "owner";
+                let owner_operator = is_operator_role(&ctx.role);
                 if !pm_auto && !owner_operator {
                     return Err(OrchestratorError::new(
                         "invalid_state",
@@ -3886,10 +3899,10 @@ impl OrchestratorService {
         self.require_project(ctx, project_id)?;
         let sender = s(args, "sender").to_string();
         let message = s(args, "message").to_string();
-        if ctx.role == "owner" && sender != "owner" {
+        if is_operator_role(&ctx.role) && sender != "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "owner token (OpenBot) only posts as sender=owner",
+                "owner/workspace operator token (OpenBot) only posts as sender=owner",
                 403,
             ));
         }
@@ -3900,10 +3913,10 @@ impl OrchestratorService {
                 403,
             ));
         }
-        if !ctx.is_admin() && ctx.role != "owner" && sender == "owner" {
+        if !ctx.is_admin() && !is_operator_role(&ctx.role) && sender == "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "sender=owner is reserved for the operator (owner/admin)",
+                "sender=owner is reserved for the operator (owner/workspace operator/admin)",
                 403,
             ));
         }
@@ -6942,10 +6955,10 @@ impl OrchestratorService {
         self.check("read_artifact", args)?;
         let project_id = s(args, "project_id");
         self.require_project(ctx, project_id)?;
-        if !(ctx.is_admin() || ctx.role == "pm" || ctx.role == "owner") {
+        if !(ctx.is_admin() || ctx.role == "pm" || is_operator_role(&ctx.role)) {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "read_artifact requires admin, PM or operator (owner)",
+                "read_artifact requires admin, PM or operator (owner/workspace operator)",
                 403,
             ));
         }

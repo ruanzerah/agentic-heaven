@@ -311,6 +311,9 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             .get("port")
             .and_then(|p| p.parse().ok())
             .unwrap_or(8765);
+        // Hold the exclusive service lock for the whole server lifetime so
+        // restore-backup refuses to replace a database in use.
+        let _service_lock = orchestrator::backup::acquire_service_lock(db_path)?;
         let service = OrchestratorService::new(db_path)?;
         mcp::serve_http(Arc::new(service), &host, port).map_err(|e| {
             OrchestratorError::new("internal_error", format!("HTTP server: {e}"), 500)

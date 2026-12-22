@@ -73,6 +73,9 @@ async fn client(app: &App) -> Result<Mcp> {
     }
     Ok(m.clone())
 }
+fn project_status(project: &Value) -> &str {
+    project["status"].as_str().unwrap_or("unknown")
+}
 async fn snapshot(m: &Mcp, workspace: bool, project_id: &str) -> Result<Value> {
     let project = m
         .call_in_project(project_id, "get_project", json!({}))
@@ -82,7 +85,7 @@ async fn snapshot(m: &Mcp, workspace: bool, project_id: &str) -> Result<Value> {
         "workspace_mode": workspace,
         "project": {
             "project_id": project["project_id"].as_str().unwrap_or(project_id),
-            "status": project["status"].as_str().unwrap_or("active"),
+            "status": project_status(&project),
         },
         "counts": {}
     });
@@ -134,13 +137,18 @@ fn select_project(
     fixed: &str,
     q: &HashMap<String, String>,
     body: &Value,
+    allow_body: bool,
 ) -> Result<String> {
     if !workspace {
         return Ok(fixed.to_owned());
     }
-    let raw = match body.get("project_id") {
-        Some(v) if !v.is_null() => v.as_str().ok_or_else(invalid)?,
-        _ => q.get("project_id").map(String::as_str).unwrap_or(""),
+    let raw = if allow_body {
+        match body.get("project_id") {
+            Some(v) if !v.is_null() => v.as_str().ok_or_else(invalid)?,
+            _ => q.get("project_id").map(String::as_str).unwrap_or(""),
+        }
+    } else {
+        q.get("project_id").map(String::as_str).unwrap_or("")
     };
     project_id(raw)
 }
@@ -335,7 +343,7 @@ async fn api(
     match (method.as_str(), parts.as_slice()) {
         ("GET", ["status"]) => {
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(snapshot(&m, app.workspace, &project).await?).into_response())
         }
         ("GET", ["projects"]) => {
@@ -359,7 +367,7 @@ async fn api(
         }
         ("GET", ["project"]) => {
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             let result = m
                 .call_in_project(&project, "get_project", json!({}))
                 .await?;
@@ -393,13 +401,13 @@ async fn api(
                 json!({"filter":f})
             };
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(m.call_in_project(&project, "get_tickets", args).await?).into_response())
         }
         ("POST", ["tickets", ticket, "ready"]) => {
             let args = json!({"ticket_id":identifier(ticket)?,"status":"ready","reason":field(&body["reason"],4000,true)?});
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, true)?;
             let result = m
                 .call_in_project(&project, "update_ticket_status", args)
                 .await?;
@@ -413,7 +421,7 @@ async fn api(
                 .map_err(|_| invalid())?
                 .unwrap_or(0);
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(
                 m.call_in_project(&project, "read_chat", json!({"since_id": since}))
                     .await?,
@@ -427,14 +435,14 @@ async fn api(
                 args["request_id"] = json!(key)
             }
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, true)?;
             let result = m.call_in_project(&project, "post_chat", args).await?;
             json_with_project(result, &project)
         }
         ("GET", ["approvals"]) => {
             let args = filter(&["status"], 32)?;
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(m.call_in_project(&project, "list_approvals", args).await?).into_response())
         }
         ("POST", ["approvals", "decide"]) => {
@@ -452,37 +460,37 @@ async fn api(
             }
             let args = json!({"decision":decision,"approval_ids":ids,"note":field(&body["note"],4000,true)?});
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, true)?;
             let result = m.call_in_project(&project, "decide_approval", args).await?;
             json_with_project(result, &project)
         }
         ("GET", ["prs"]) => {
             let args = filter(&["status"], 32)?;
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(m.call_in_project(&project, "list_prs", args).await?).into_response())
         }
         ("GET", ["prs", pr, "diff"]) => {
             let args = json!({"pr_id":identifier(pr)?});
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(m.call_in_project(&project, "get_pr_diff", args).await?).into_response())
         }
         ("GET", ["artifacts"]) => {
             let args = filter(&["ticket_id", "pr_id", "validation_id", "kind"], 128)?;
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(m.call_in_project(&project, "list_artifacts", args).await?).into_response())
         }
         ("GET", ["artifacts", a]) => {
             let args = json!({"artifact_id":identifier(a)?});
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             Ok(Json(m.call_in_project(&project, "read_artifact", args).await?).into_response())
         }
         ("GET", ["artifacts", a, "content"]) => {
             let m = client(&app).await?;
-            let project = select_project(app.workspace, &m.project, &q, &body)?;
+            let project = select_project(app.workspace, &m.project, &q, &body, false)?;
             let value = m
                 .call_in_project(
                     &project,
@@ -564,23 +572,38 @@ mod tests {
     }
 
     #[test]
+    fn project_status_defaults_to_unknown_like_node_adapter() {
+        assert_eq!(project_status(&json!({})), "unknown");
+        assert_eq!(project_status(&json!({"status":"archived"})), "archived");
+    }
+
+    #[test]
     fn workspace_project_selection_requires_explicit_id() {
         let mut q = HashMap::new();
         assert_eq!(
-            select_project(false, "exodus", &q, &json!({})).unwrap(),
+            select_project(false, "exodus", &q, &json!({}), false).unwrap(),
             "exodus"
         );
-        assert!(select_project(true, "exodus", &q, &json!({})).is_err());
+        assert!(select_project(true, "exodus", &q, &json!({}), false).is_err());
         q.insert("project_id".into(), "proj-a".into());
         assert_eq!(
-            select_project(true, "exodus", &q, &json!({})).unwrap(),
+            select_project(true, "exodus", &q, &json!({}), false).unwrap(),
             "proj-a"
         );
         assert!(select_project(
             true,
             "exodus",
             &HashMap::new(),
-            &json!({"project_id":"Bad"})
+            &json!({"project_id":"Bad"}),
+            true
+        )
+        .is_err());
+        assert!(select_project(
+            true,
+            "exodus",
+            &HashMap::new(),
+            &json!({"project_id":"other"}),
+            false
         )
         .is_err());
     }

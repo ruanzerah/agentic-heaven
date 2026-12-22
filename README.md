@@ -620,8 +620,9 @@ limits in [docs/bolt-worker.md](docs/bolt-worker.md) and
   `POST /api/projects/:id/archive`. Domain routes require explicit `project_id`
   in workspace mode (HTTP 400 when missing) and mutations return
   `X-OpenBot-Project`. The UI shows a persistent active-project banner, uses
-  native `<dialog>` confirmations before ticket/approval/review/merge actions
-  and project mutations, and makes archived projects read-only.
+  native `<dialog>` confirmations before ticket promotion, approval decisions
+  and project mutations (review/merge queues are displayed read-only), and
+  makes archived projects read-only.
   `GET /api/artifacts/:id/content` serves PNG screenshots with safe mime,
   decoded base64, `X-Content-Type-Options: nosniff` and sandbox CSP; mimes
   outside safe images fall back to text/octet. Control plane errors become
@@ -660,7 +661,7 @@ chat as `owner`, status/artifacts), `workspace_operator` (project
 registration/editing/archiving plus owner-scoped domain tools by explicit
 `project_id`, with archived projects read-only), `worker`, `reviewer`,
 `validator` and `admin`. `update_ticket` is admin/PM; `read_artifact` is
-admin/PM/owner. PM/operator mutations (`create_ticket`, `update_ticket`,
+admin/PM/owner/workspace_operator. PM/operator mutations (`create_ticket`, `update_ticket`,
 `update_ticket_status`, `post_chat`) accept idempotent `request_id`.
 
 Input schemas are strict (`additionalProperties: false`). Administrative tools

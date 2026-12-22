@@ -1133,3 +1133,68 @@ test("workspace token is used for MCP auth and never leaked in responses", async
     await badMcp.close();
   }
 });
+
+test("malformed percent-encoding in path segments returns validation_error instead of 500", async () => {
+  const mcp = await startMockMcp({ token: OWNER_TOKEN });
+  const openbot = await startOpenBot({ mcpUrl: mcp.url, token: OWNER_TOKEN });
+  try {
+    const bad = "%E0%A4%A";
+    const cases = [
+      ["POST", `/api/tickets/${bad}/ready`, { reason: "go" }],
+      ["GET", `/api/prs/${bad}/diff`],
+      ["GET", `/api/artifacts/${bad}`],
+      ["GET", `/api/artifacts/${bad}/content`],
+    ];
+    for (const [method, path, body] of cases) {
+      const res = await getJson(openbot.baseUrl, path, { method, body });
+      assert.equal(res.status, 400, `${method} ${path}`);
+      if (typeof res.data === "object" && res.data !== null) {
+        assert.equal(res.data.error.code, "validation_error");
+      }
+    }
+  } finally {
+    await openbot.close();
+    await mcp.close();
+  }
+
+  const wsMcp = await startMockMcp({ token: WORKSPACE_TOKEN });
+  const wsOpenbot = await startOpenBot({
+    mcpUrl: wsMcp.url,
+    workspaceToken: WORKSPACE_TOKEN,
+  });
+  try {
+    const bad = "%E0%A4%A";
+    for (const [method, path, body] of [
+      ["PATCH", `/api/projects/${bad}`, { smoke_test_cmd: "true" }],
+      ["POST", `/api/projects/${bad}/archive`, { confirm_project_id: "exodus" }],
+    ]) {
+      const res = await getJson(wsOpenbot.baseUrl, path, { method, body });
+      assert.equal(res.status, 400, `${method} ${path}`);
+      if (typeof res.data === "object" && res.data !== null) {
+        assert.equal(res.data.error.code, "validation_error");
+      }
+    }
+  } finally {
+    await wsOpenbot.close();
+    await wsMcp.close();
+  }
+});
+
+test("tool errors echoing the workspace token are redacted before delivery", async () => {
+  const mcp = await startMockMcp({ token: WORKSPACE_TOKEN });
+  const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
+  try {
+    mcp.state.toolError = {
+      code: "internal_error",
+      message: `control plane echoed ${WORKSPACE_TOKEN}`,
+    };
+    const res = await getJson(openbot.baseUrl, "/api/status?project_id=exodus");
+    assert.ok(res.status >= 400);
+    const text = JSON.stringify(res.data);
+    assert.ok(!text.includes(WORKSPACE_TOKEN));
+    assert.match(text, /\[redacted\]/);
+  } finally {
+    await openbot.close();
+    await mcp.close();
+  }
+});

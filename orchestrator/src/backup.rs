@@ -10,8 +10,8 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -218,8 +218,102 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn write_manifest_atomic(path: &Path, content: &str) -> Result<(), OrchestratorError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "manifest.json".to_string());
+    let temp = parent.join(format!(".{name}.tmp-{}", random_hex(8)));
+    let result = (|| -> Result<(), OrchestratorError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| backup_err(format!("could not create temporary backup manifest: {e}")))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| backup_err(format!("could not write backup manifest: {e}")))?;
+        file.sync_all()
+            .map_err(|e| backup_err(format!("could not fsync backup manifest: {e}")))?;
+        drop(file);
+        fs::rename(&temp, path)
+            .map_err(|e| backup_err(format!("could not publish backup manifest: {e}")))?;
+        if let Ok(dir) = File::open(&parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Path of the exclusive service/restore lock file for `db_path`.
+pub fn service_lock_path(db_path: &str) -> PathBuf {
+    PathBuf::from(format!("{db_path}.lock"))
+}
+
+/// Guard holding an exclusive advisory lock on `<db>.lock`. Long-running
+/// `serve` processes hold this lock for their whole lifetime and restore
+/// operations acquire it before touching the target database, so a restore
+/// can never race a running service.
+#[derive(Debug)]
+pub struct ServiceLock {
+    _file: File,
+}
+
+/// Acquires the exclusive service/restore lock for `db_path` without waiting.
+pub fn acquire_service_lock(db_path: &str) -> Result<ServiceLock, OrchestratorError> {
+    let lock_path = service_lock_path(db_path);
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| backup_err(format!("could not create lock directory: {e}")))?;
+        }
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            backup_err(format!(
+                "could not open service lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(ServiceLock { _file: file }),
+        Err(fs::TryLockError::WouldBlock) => Err(invalid_state_err(
+            "database is in use by a running orchestrator service or restore; \
+             stop the orchestrator service first \
+             (for example: docker compose stop orchestrator) and retry",
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(backup_err(format!(
+            "could not acquire service lock {}: {e}",
+            lock_path.display()
+        ))),
+    }
+}
+
 /// Creates an online-safe SQLite backup with an adjacent manifest.
 pub fn create_sqlite_backup(db_path: &str, out_dir: &str) -> Result<Value, OrchestratorError> {
+    create_sqlite_backup_with_manifest_writer(db_path, out_dir, write_manifest_atomic)
+}
+
+fn create_sqlite_backup_with_manifest_writer<F>(
+    db_path: &str,
+    out_dir: &str,
+    write_manifest: F,
+) -> Result<Value, OrchestratorError>
+where
+    F: FnOnce(&Path, &str) -> Result<(), OrchestratorError>,
+{
     let source = Path::new(db_path);
     if !source.is_file() {
         return Err(validation_err(format!(
@@ -310,8 +404,11 @@ pub fn create_sqlite_backup(db_path: &str, out_dir: &str) -> Result<Value, Orche
         "tables": counts_to_value(&counts),
     });
     let manifest_file = manifest_path(&target_abs.to_string_lossy());
-    fs::write(&manifest_file, dumps(&manifest))
-        .map_err(|e| backup_err(format!("could not write backup manifest: {e}")))?;
+    if let Err(err) = write_manifest(&manifest_file, &dumps(&manifest)) {
+        let _ = fs::remove_file(&target_abs);
+        let _ = fs::remove_file(&manifest_file);
+        return Err(err);
+    }
 
     Ok(json!({
         "ok": true,
@@ -594,28 +691,23 @@ pub fn simulate_restore(file: &str, work_dir: Option<&str>) -> Result<Value, Orc
     }))
 }
 
-fn ensure_exclusive_lock(path: &Path) -> Result<(), OrchestratorError> {
+fn open_exclusive_target(path: &Path) -> Result<Connection, OrchestratorError> {
     let conn = Connection::open(path).map_err(|e| {
         invalid_state_err(format!(
-            "could not open target database to check for a running service: {e}"
+            "could not open target database to lock it for restore: {e}"
         ))
     })?;
     conn.busy_timeout(Duration::from_millis(LOCK_TIMEOUT_MS))
         .map_err(|e| backup_err(format!("could not set busy timeout: {e}")))?;
-    match conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;") {
-        Ok(()) => Ok(()),
-        Err(e) => Err(invalid_state_err(format!(
-            "target database is locked ({e}); stop the orchestrator service first \
-             (for example: docker compose stop orchestrator) and retry"
-        ))),
+    match conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;") {
+        Ok(()) => {}
+        Err(e) => {
+            return Err(invalid_state_err(format!(
+                "target database is locked ({e}); stop the orchestrator service first \
+                 (for example: docker compose stop orchestrator) and retry"
+            )))
+        }
     }
-}
-
-fn checkpoint_target(path: &Path) -> Result<(), OrchestratorError> {
-    let conn = Connection::open(path)
-        .map_err(|e| backup_err(format!("could not open target for checkpoint: {e}")))?;
-    conn.busy_timeout(Duration::from_millis(LOCK_TIMEOUT_MS))
-        .map_err(|e| backup_err(format!("could not set busy timeout: {e}")))?;
     let (busy, _log, _checkpointed): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -626,10 +718,16 @@ fn checkpoint_target(path: &Path) -> Result<(), OrchestratorError> {
             "target database is busy during checkpoint; stop the orchestrator service first",
         ));
     }
-    Ok(())
+    Ok(conn)
 }
 
 /// Restores a verified backup over `target_db`.
+///
+/// Dry-run only reads the backup and its manifest: it never opens, locks,
+/// checkpoints or creates anything at the target path. Applying a restore
+/// acquires `<target>.lock` (the same lock held by `serve` processes) and
+/// keeps an exclusive SQLite connection on an existing target open through
+/// the checkpoint, pre-restore copy, atomic rename and sidecar cleanup.
 pub fn restore_backup(
     file: &str,
     target_db: &str,
@@ -656,9 +754,6 @@ pub fn restore_backup(
         return Err(conflict_err(format!(
             "target database already exists: {target_db}; pass --replace to overwrite it"
         )));
-    }
-    if target_exists && replace {
-        ensure_exclusive_lock(target)?;
     }
 
     let ts = now_utc().replace([':', '-'], "");
@@ -692,21 +787,22 @@ pub fn restore_backup(
         }));
     }
 
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                backup_err(format!("could not create target database directory: {e}"))
-            })?;
-        }
-    }
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&parent)
+        .map_err(|e| backup_err(format!("could not create target database directory: {e}")))?;
+
+    let _service_lock = acquire_service_lock(target_db)?;
+    let target_lock_conn = if target_exists {
+        Some(open_exclusive_target(target)?)
+    } else {
+        None
+    };
 
     let pre_created = if target_exists {
-        checkpoint_target(target)?;
         if let Some(pre_path) = &pre_restore_backup {
             copy_file_synced(target, Path::new(pre_path))?;
             true
@@ -720,7 +816,12 @@ pub fn restore_backup(
     let temp_path = parent.join(format!(".u4b-restore-{}.tmp", random_hex(8)));
     let result = (|| -> Result<Vec<String>, OrchestratorError> {
         copy_file_synced(backup, &temp_path)?;
-
+        fs::rename(&temp_path, target).map_err(|e| {
+            backup_err(format!("could not atomically replace target database: {e}"))
+        })?;
+        if let Ok(dir) = File::open(&parent) {
+            let _ = dir.sync_all();
+        }
         let mut cleaned = Vec::new();
         for suffix in ["-wal", "-shm"] {
             let sidecar = PathBuf::from(format!("{target_db}{suffix}"));
@@ -734,20 +835,11 @@ pub fn restore_backup(
                 cleaned.push(sidecar.to_string_lossy().to_string());
             }
         }
-        fs::rename(&temp_path, target).map_err(|e| {
-            backup_err(format!("could not atomically replace target database: {e}"))
-        })?;
-        if let Ok(dir) = File::open(&parent) {
-            let _ = dir.sync_all();
-        }
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{target_db}{suffix}"));
-            if sidecar.exists() {
-                let _ = fs::remove_file(&sidecar);
-            }
-        }
         Ok(cleaned)
     })();
+    // Release the target connection only after the rename and sidecar cleanup
+    // complete so no other process can observe or write the old inode.
+    drop(target_lock_conn);
     let cleaned = match result {
         Ok(cleaned) => cleaned,
         Err(err) => {
@@ -769,4 +861,60 @@ pub fn restore_backup(
         "pre_restore_backup_created": pre_created,
         "removed_sidecars": cleaned,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn manifest_failure_cleans_up_orphan_backup_and_atomic_write_leaves_no_temp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orch-backup-unit-{}-{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("source.db");
+        let conn = Connection::open(&src).unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        drop(conn);
+        let out = tmp.join("out");
+        let seen = Rc::new(RefCell::new(None));
+        let seen_ref = Rc::clone(&seen);
+        let err = create_sqlite_backup_with_manifest_writer(
+            &src.to_string_lossy(),
+            &out.to_string_lossy(),
+            move |path, _content| {
+                *seen_ref.borrow_mut() = Some(path.to_path_buf());
+                Err(backup_err("simulated manifest write failure"))
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("simulated manifest write failure"));
+        assert!(seen.borrow().is_some());
+        assert_eq!(
+            fs::read_dir(&out).unwrap().count(),
+            0,
+            "failed backup must not leave an orphan database or manifest"
+        );
+
+        let created = create_sqlite_backup(&src.to_string_lossy(), &out.to_string_lossy()).unwrap();
+        let file = created["file"].as_str().unwrap();
+        assert!(Path::new(file).is_file());
+        assert!(manifest_path(file).is_file());
+        let leftovers: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic manifest write left temporary files: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

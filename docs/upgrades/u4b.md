@@ -44,7 +44,10 @@ The backup uses SQLite `VACUUM INTO` through a read-write connection with a
 busy timeout, so it is online-safe for the live WAL database and does **not**
 require downtime. Each backup writes a standalone `.db` file plus the adjacent
 `<backup>.db.manifest.json` manifest containing size, SHA-256, schema hash,
-integrity result and per-table row counts.
+integrity result and per-table row counts. The manifest is written to a
+same-directory temporary file, fsynced and atomically renamed; if manifest
+writing fails, the partial backup database is removed so no unverifiable
+backup file is left behind.
 
 Direct CLI (or inside the orchestrator container):
 
@@ -122,9 +125,15 @@ These commands dispatch before `OrchestratorService::new`; a nonexistent
 
 ## Restore
 
-Restore requires the orchestrator service to be stopped. The CLI refuses to
-replace a database that is locked by another writer, and the script refuses to
-continue while the `orchestrator` compose container is running.
+Restore requires the orchestrator service to be stopped. A `serve` process
+holds an exclusive advisory lock on `<db>.lock` for its whole lifetime;
+`restore-backup` apply acquires the same lock non-blocking and fails with
+`invalid_state` if the service (or another restore) is running. Apply also
+holds an exclusive SQLite locking-mode connection and pending WAL checkpoint
+on an existing target across the pre-restore copy, atomic rename and sidecar
+cleanup, and rejects a target locked by any other writer. The script
+additionally refuses to continue while the `orchestrator` compose container is
+running.
 
 1. Stop the service:
 
@@ -133,8 +142,9 @@ continue while the `orchestrator` compose container is running.
    docker compose -f deploy/docker-compose.yml ps
    ```
 
-2. Preview the restore (default for the script; dry-run never writes the
-   target or the pre-restore copy):
+2. Preview the restore (default for the script; dry-run only verifies the
+   backup and manifest, and never opens, locks, checkpoints or creates the
+   target path, lock file or pre-restore copy):
 
    ```sh
    deploy/u4b-migration.sh restore --backup backups/u4b/<stamp>/orchestrator-<stamp>.db
@@ -156,12 +166,12 @@ continue while the `orchestrator` compose container is running.
 
    If the target exists and `--replace` is missing, restore fails with a 409
    `conflict` even in dry-run mode. When replacing an existing target, the
-   current database is checkpointed and preserved as
+   current database is exclusively locked, checkpointed and preserved as
    `/data/orchestrator.db.pre-restore-<timestamp>.bak` (reported as
    `pre_restore_backup`) before the verified backup is copied to a same-directory
    temp file, fsynced, atomically renamed over the target, and stale
-   `-wal`/`-shm` sidecars are removed. The backup itself cannot be used as the
-   target path.
+   `-wal`/`-shm` sidecars are removed while the target lock remains held. The
+   backup itself cannot be used as the target path.
 
 4. Start the orchestrator and check health/logs:
 

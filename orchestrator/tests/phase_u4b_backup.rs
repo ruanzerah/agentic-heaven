@@ -188,10 +188,24 @@ fn restore_dry_run_apply_and_preserve_pre_restore_copy() {
     assert!(!Path::new(&planned_pre).exists());
     assert_eq!(project_ids(&f.db_path), vec!["alpha", "beta"]);
 
-    // A lock held by another connection is reported as invalid_state.
+    // Dry-run never opens or locks the target and succeeds even while the
+    // target is exclusively locked by another writer or a service lock is held.
     let locked = rusqlite::Connection::open(&f.db_path).unwrap();
     locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let lock_err = restore_backup(&file, &f.db_path, true, true).unwrap_err();
+    let service_guard = orchestrator::backup::acquire_service_lock(&f.db_path).unwrap();
+    let dry_while_locked = restore_backup(&file, &f.db_path, true, true).unwrap();
+    assert_eq!(dry_while_locked["dry_run"], true);
+    assert_eq!(dry_while_locked["restored"], false);
+
+    // Apply refuses while a service lock is held.
+    let service_err = restore_backup(&file, &f.db_path, true, false).unwrap_err();
+    assert_eq!(service_err.status, 409);
+    assert_eq!(service_err.code, "invalid_state");
+    assert!(service_err.message.contains("stop"));
+    drop(service_guard);
+
+    // Apply refuses while another SQLite connection holds an exclusive lock.
+    let lock_err = restore_backup(&file, &f.db_path, true, false).unwrap_err();
     assert_eq!(lock_err.status, 409);
     assert_eq!(lock_err.code, "invalid_state");
     assert!(lock_err.message.contains("stop"));
@@ -271,6 +285,76 @@ fn verify_rejects_missing_manifest_tampering_and_bad_targets() {
 
     // Sanity: restored manifest verifies again.
     assert_eq!(verify_backup(&file).unwrap()["ok"], true);
+}
+
+#[test]
+fn dry_run_does_not_create_target_paths_or_service_lock() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let out_dir = f.tmp.join("backups");
+    let created = create_sqlite_backup(&f.db_path, &out_dir.to_string_lossy()).unwrap();
+    let file = created["file"].as_str().unwrap().to_string();
+    let target = f.tmp.join("nested").join("dir").join("target.db");
+    let target_str = target.to_string_lossy().to_string();
+    let dry = restore_backup(&file, &target_str, false, true).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["target_existed"], false);
+    assert!(!target.exists());
+    assert!(!target.parent().unwrap().exists());
+    assert!(!orchestrator::backup::service_lock_path(&target_str).exists());
+
+    let restored = restore_backup(&file, &target_str, false, false).unwrap();
+    assert_eq!(restored["restored"], true);
+    assert!(target.is_file());
+    assert!(orchestrator::backup::service_lock_path(&target_str).is_file());
+}
+
+#[test]
+fn service_lock_is_exclusive_and_blocks_cli_restore() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let out_dir = f.tmp.join("backups");
+    let created = create_sqlite_backup(&f.db_path, &out_dir.to_string_lossy()).unwrap();
+    let file = created["file"].as_str().unwrap().to_string();
+    f.register_project("beta");
+
+    let guard = orchestrator::backup::acquire_service_lock(&f.db_path).unwrap();
+    let second = orchestrator::backup::acquire_service_lock(&f.db_path).unwrap_err();
+    assert_eq!(second.status, 409);
+    assert_eq!(second.code, "invalid_state");
+    assert!(second.message.contains("stop"));
+
+    // `serve` must acquire the same lock and refuse to start while it is held.
+    let serve = Command::new(bin())
+        .args(["--db", &f.db_path, "serve", "--port", "0"])
+        .output()
+        .expect("orchestrator serve");
+    assert!(!serve.status.success());
+    let serve_err = String::from_utf8_lossy(&serve.stderr);
+    assert!(
+        serve_err.contains("invalid_state"),
+        "unexpected serve error: {serve_err}"
+    );
+
+    // A separate process (the CLI) must also observe the held lock file.
+    let (ok, _, err) = run_cli(&[
+        "--db",
+        &f.db_path,
+        "restore-backup",
+        "--file",
+        &file,
+        "--target",
+        &f.db_path,
+        "--replace",
+    ]);
+    assert!(!ok, "restore apply must fail while service lock is held");
+    assert!(err.contains("invalid_state"), "unexpected error: {err}");
+    assert_eq!(project_ids(&f.db_path), vec!["alpha", "beta"]);
+
+    drop(guard);
+    let restored = restore_backup(&file, &f.db_path, true, false).unwrap();
+    assert_eq!(restored["restored"], true);
+    assert_eq!(project_ids(&f.db_path), vec!["alpha"]);
 }
 
 fn bin() -> &'static str {
