@@ -357,6 +357,133 @@ fn service_lock_is_exclusive_and_blocks_cli_restore() {
     assert_eq!(project_ids(&f.db_path), vec!["alpha"]);
 }
 
+#[test]
+fn service_lock_path_shares_lock_across_symlink_aliases() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let out_dir = f.tmp.join("backups");
+    let created = create_sqlite_backup(&f.db_path, &out_dir.to_string_lossy()).unwrap();
+    let file = created["file"].as_str().unwrap().to_string();
+    f.register_project("beta");
+
+    let real = Path::new(&f.db_path).to_path_buf();
+    let file_alias = f.tmp.join("alias.db");
+    std::os::unix::fs::symlink(&real, &file_alias).unwrap();
+    let dir_alias = f.tmp.join("alias-dir");
+    std::os::unix::fs::symlink(&f.tmp, &dir_alias).unwrap();
+    let via_dir = dir_alias.join("orchestrator.db");
+    let odd = dir_alias.join("missing").join("..").join("orchestrator.db");
+
+    let expected_lock = orchestrator::backup::service_lock_path(&f.db_path);
+    assert!(expected_lock.is_absolute());
+    for alias in [&file_alias, &via_dir, &odd] {
+        assert_eq!(
+            orchestrator::backup::service_lock_path(&alias.to_string_lossy()),
+            expected_lock,
+            "alias {} did not resolve to the same lock",
+            alias.display()
+        );
+    }
+
+    let guard = orchestrator::backup::acquire_service_lock(&f.db_path).unwrap();
+    for alias in [&file_alias, &via_dir, &odd] {
+        let alias_str = alias.to_string_lossy().to_string();
+        let err = orchestrator::backup::acquire_service_lock(&alias_str).unwrap_err();
+        assert_eq!(err.status, 409, "alias {}", alias.display());
+        assert_eq!(err.code, "invalid_state", "alias {}", alias.display());
+        assert!(err.message.contains("stop"), "{}", err.message);
+    }
+
+    // A restore attempted through an alias must observe the lock held by the
+    // real service path.
+    let alias_str = via_dir.to_string_lossy().to_string();
+    let err = restore_backup(&file, &alias_str, true, false).unwrap_err();
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, "invalid_state");
+    assert!(err.message.contains("stop"));
+    assert_eq!(project_ids(&f.db_path), vec!["alpha", "beta"]);
+
+    // Dry-run through the alias remains read-only even while the service lock
+    // is held and must not create or touch the lock target.
+    let dry = restore_backup(&file, &alias_str, true, true).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["restored"], false);
+    assert_eq!(project_ids(&f.db_path), vec!["alpha", "beta"]);
+
+    drop(guard);
+    assert_eq!(
+        project_ids(&f.db_path),
+        vec!["alpha", "beta"],
+        "dry-run or failed restore must not modify the database"
+    );
+}
+
+#[test]
+fn service_lock_path_resolves_nonexistent_targets_under_symlinked_parents() {
+    let tmp = std::env::temp_dir().join(format!(
+        "orch-u4b-lock-{}-{}",
+        std::process::id(),
+        random_hex(6)
+    ));
+    let real_parent = tmp.join("real-parent");
+    let nested = real_parent.join("nested").join("deep");
+    fs::create_dir_all(&real_parent).unwrap();
+    let alias_parent = tmp.join("alias-parent");
+    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+
+    let real_target = nested.join("new.db");
+    let alias_target = alias_parent.join("nested").join("deep").join("new.db");
+    let odd_target = alias_parent
+        .join("missing")
+        .join("..")
+        .join("nested")
+        .join("deep")
+        .join("new.db");
+
+    let real_lock = orchestrator::backup::service_lock_path(&real_target.to_string_lossy());
+    assert_eq!(
+        real_lock,
+        PathBuf::from(format!("{}.lock", real_target.to_string_lossy()))
+    );
+    for alias in [&alias_target, &odd_target] {
+        assert_eq!(
+            orchestrator::backup::service_lock_path(&alias.to_string_lossy()),
+            real_lock,
+            "alias {} did not resolve stably",
+            alias.display()
+        );
+    }
+    // Resolving the lock path never creates the target, parents or lock file.
+    assert!(!real_parent.join("nested").exists());
+    assert!(!real_lock.exists());
+
+    // Dry-run through the alias has the same no-create guarantee.
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let created = create_sqlite_backup(&f.db_path, &tmp.join("backups").to_string_lossy()).unwrap();
+    let file = created["file"].as_str().unwrap().to_string();
+    let dry = restore_backup(&file, &alias_target.to_string_lossy(), false, true).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["target_existed"], false);
+    assert!(!nested.exists());
+    assert!(!real_lock.exists());
+    assert!(!alias_target.exists());
+
+    // Acquiring the lock through the alias and through the real path contend
+    // on the same lock file without creating the database target itself.
+    let guard =
+        orchestrator::backup::acquire_service_lock(&alias_target.to_string_lossy()).unwrap();
+    assert!(real_lock.is_file());
+    assert!(!real_target.exists());
+    let err =
+        orchestrator::backup::acquire_service_lock(&real_target.to_string_lossy()).unwrap_err();
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, "invalid_state");
+    assert!(err.message.contains("stop"));
+    drop(guard);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_orchestrator")
 }

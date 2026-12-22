@@ -531,3 +531,275 @@ fn archive_counts_only_unexpired_leases_as_blocking() {
     assert_eq!(blocked.status, 409);
     assert!(blocked.message.contains("active_leases=1"));
 }
+
+const ALL_TABLES: &[&str] = &[
+    "admins",
+    "projects",
+    "workspace_operators",
+    "workspace_audit_log",
+    "profiles",
+    "workers",
+    "tickets",
+    "chat_messages",
+    "prs",
+    "reviews",
+    "ci_runs",
+    "private_notes",
+    "smoke_runs",
+    "audit_log",
+    "leases",
+    "bolt_generations",
+    "agent_runs",
+    "approval_requests",
+    "validations",
+    "artifacts",
+    "decisions",
+    "claim_requests",
+    "review_tasks",
+    "merge_queue",
+    "mutation_requests",
+];
+
+fn full_table_snapshot(f: &Fixture) -> Vec<(String, Vec<String>)> {
+    ALL_TABLES
+        .iter()
+        .map(|table| {
+            let rows = f
+                .service
+                .db
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                        .map_err(orchestrator::db::db_err)?;
+                    let columns = stmt.column_count();
+                    let mapped = stmt
+                        .query_map([], |row| {
+                            let mut parts = Vec::new();
+                            for index in 0..columns {
+                                let value: rusqlite::types::Value = row.get(index)?;
+                                parts.push(format!("{value:?}"));
+                            }
+                            Ok(parts.join("|"))
+                        })
+                        .map_err(orchestrator::db::db_err)?;
+                    let mut out = Vec::new();
+                    for row in mapped {
+                        out.push(row.map_err(orchestrator::db::db_err)?);
+                    }
+                    Ok(out)
+                })
+                .unwrap();
+            (table.to_string(), rows)
+        })
+        .collect()
+}
+
+fn assert_archived_rejected(err: OrchestratorError, label: &str) {
+    assert_eq!(err.code, "invalid_state", "{label}: {}", err.message);
+    assert_eq!(err.status, 409, "{label}: {}", err.message);
+    assert!(
+        err.message.contains("archived") && err.message.contains("read-only"),
+        "{label}: unexpected message: {}",
+        err.message
+    );
+}
+
+#[test]
+fn archived_project_rejects_direct_admin_network_and_merge_mutations() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let ticket = f.ticket("alpha", "finished work", "done");
+    let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
+
+    // Seed a PR and a pending CI run so complete_ci/push_observed/merge paths
+    // would mutate real rows if the archived guard were missing.
+    f.service
+        .db
+        .with_tx(|conn| {
+            conn.execute(
+                "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, title, description, head_sha, diff_text, status, ci_status, merge_conflict, created_at, updated_at) \
+                 VALUES('alpha', 'PR-1', ?1, 'worker-1', 'feat/T-0001', 'main', 'title', 'desc', 'sha1', 'diff', 'closed', 'pending', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![ticket_id],
+            )
+            .map_err(orchestrator::db::db_err)?;
+            conn.execute(
+                "INSERT INTO ci_runs(project_id, ci_id, pr_id, head_sha, status, logs_text, started_at) \
+                 VALUES('alpha', 'CI-1', 'PR-1', 'sha1', 'pending', '', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(orchestrator::db::db_err)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let archived = f
+        .service
+        .call_tool(
+            &f.admin,
+            "archive_project",
+            &json!({"project_id": "alpha", "confirm_project_id": "alpha"}),
+        )
+        .unwrap();
+    assert_eq!(archived["status"], "archived");
+    let before = full_table_snapshot(&f);
+
+    assert_archived_rejected(
+        f.service
+            .run_smoke_test(&f.admin, "alpha", "fail", "must not run")
+            .unwrap_err(),
+        "run_smoke_test",
+    );
+    assert_archived_rejected(
+        f.service
+            .complete_ci(&f.admin, "alpha", "CI-1", "pass", "must not store")
+            .unwrap_err(),
+        "complete_ci",
+    );
+    assert_archived_rejected(f.service.standup(&f.admin, "alpha").unwrap_err(), "standup");
+    assert_archived_rejected(
+        f.service
+            .push_observed(&f.admin, "alpha", "PR-1", "sha2", "diff2", false)
+            .unwrap_err(),
+        "push_observed",
+    );
+    assert_archived_rejected(
+        f.service.merge_pr(&f.admin, "alpha", "PR-1").unwrap_err(),
+        "merge_pr",
+    );
+    assert_archived_rejected(
+        f.service
+            .merge_pr_git(&f.admin, "alpha", "PR-1")
+            .unwrap_err(),
+        "merge_pr_git",
+    );
+    assert_archived_rejected(
+        f.service.tick(&f.admin, "alpha", Some(1)).unwrap_err(),
+        "tick",
+    );
+    assert_archived_rejected(
+        f.service
+            .github_sync_pr(&f.admin, "alpha", "PR-1")
+            .unwrap_err(),
+        "github_sync_pr",
+    );
+    assert_archived_rejected(
+        f.service
+            .github_pull_pr_state(&f.admin, "alpha", "PR-1")
+            .unwrap_err(),
+        "github_pull_pr_state",
+    );
+    assert_archived_rejected(
+        f.service
+            .open_pr(
+                &json!({
+                    "project_id": "alpha",
+                    "ticket_id": ticket_id,
+                    "branch": "feat/blocked",
+                    "title": "blocked",
+                    "description": "blocked"
+                }),
+                &f.admin,
+            )
+            .unwrap_err(),
+        "open_pr",
+    );
+    assert_archived_rejected(
+        f.service
+            .review_pr(
+                &json!({
+                    "project_id": "alpha",
+                    "pr_id": "PR-1",
+                    "reviewer_id": "reviewer-1",
+                    "decision": "approve",
+                    "comments": []
+                }),
+                &f.admin,
+            )
+            .unwrap_err(),
+        "review_pr",
+    );
+    assert_archived_rejected(
+        f.service
+            .enqueue_merge(&json!({"project_id": "alpha", "pr_id": "PR-1"}), &f.admin)
+            .unwrap_err(),
+        "enqueue_merge",
+    );
+    assert_archived_rejected(
+        f.service
+            .process_merge_queue(&json!({"project_id": "alpha"}), &f.admin)
+            .unwrap_err(),
+        "process_merge_queue",
+    );
+
+    assert_eq!(
+        full_table_snapshot(&f),
+        before,
+        "rejected archived-project mutations must not write any table or audit entry"
+    );
+}
+
+#[test]
+fn archived_guard_runs_inside_the_write_transaction() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+
+    // Simulate an archive transaction that has updated the project status but
+    // not yet committed. Readers still observe "active"; the mutation precheck
+    // therefore passes, and only the guard inside the BEGIN IMMEDIATE write
+    // transaction can observe the committed archive.
+    let writer = rusqlite::Connection::open(&f.service.db.path).unwrap();
+    writer
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute(
+            "UPDATE projects SET status = 'archived' WHERE project_id = 'alpha'",
+            [],
+        )
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let service = &f.service;
+        let admin = &f.admin;
+        let handle = scope.spawn(move || {
+            let result = service.run_smoke_test(admin, "alpha", "fail", "raced archive");
+            let _ = tx.send(());
+            result
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "mutation did not block on the archive write transaction"
+        );
+        writer.execute_batch("COMMIT").unwrap();
+        let result = handle.join().unwrap();
+        assert_archived_rejected(result.unwrap_err(), "raced run_smoke_test");
+    });
+
+    let rows: Vec<String> = f
+        .service
+        .db
+        .with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT status FROM projects WHERE project_id = 'alpha'")
+                .map_err(orchestrator::db::db_err)?;
+            let status: String = stmt
+                .query_row([], |r| r.get(0))
+                .map_err(orchestrator::db::db_err)?;
+            let smoke: i64 = conn
+                .query_row("SELECT COUNT(*) FROM smoke_runs", [], |r| r.get(0))
+                .map_err(orchestrator::db::db_err)?;
+            let audit: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'run_smoke_test'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(orchestrator::db::db_err)?;
+            Ok(vec![status, smoke.to_string(), audit.to_string()])
+        })
+        .unwrap();
+    assert_eq!(rows, vec!["archived", "0", "0"]);
+}

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::db::Database;
@@ -253,9 +253,77 @@ fn write_manifest_atomic(path: &Path, content: &str) -> Result<(), OrchestratorE
     result
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(component.as_os_str());
+                }
+            }
+            _ => out.push(component.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves symlinks in the existing prefix of `path` and keeps the remaining
+/// (not yet created) components stable. This maps a database path and a
+/// symlink alias to the same canonical target without creating anything.
+fn canonicalize_target_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return normalize_lexical(path),
+        }
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut prefix = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(mut canon) = fs::canonicalize(&prefix) {
+            for part in tail.iter().rev() {
+                canon.push(part);
+            }
+            return normalize_lexical(&canon);
+        }
+        let mut components: Vec<Component<'_>> = prefix.components().collect();
+        let Some(last) = components.pop() else {
+            return normalize_lexical(&abs);
+        };
+        match last {
+            Component::RootDir | Component::Prefix(_) => return normalize_lexical(&abs),
+            Component::CurDir => {}
+            Component::ParentDir => tail.push(std::ffi::OsString::from("..")),
+            Component::Normal(name) => tail.push(name.to_os_string()),
+        }
+        let mut parent = PathBuf::new();
+        for component in components {
+            parent.push(component.as_os_str());
+        }
+        prefix = parent;
+    }
+}
+
 /// Path of the exclusive service/restore lock file for `db_path`.
+///
+/// The target path is canonicalized first (resolving symlinks in its existing
+/// prefix and keeping missing trailing components) so `serve`, CLI commands and
+/// `restore-backup` share one lock when addressed through aliases or relative
+/// paths. Canonicalization does not create the target or its parent directories.
 pub fn service_lock_path(db_path: &str) -> PathBuf {
-    PathBuf::from(format!("{db_path}.lock"))
+    let target = canonicalize_target_path(Path::new(db_path));
+    let mut lock = target.into_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
 }
 
 /// Guard holding an exclusive advisory lock on `<db>.lock`. Long-running
