@@ -445,11 +445,29 @@ fn profile_role_baseline(role: &str) -> &'static [&'static str] {
 }
 
 fn validate_profile_body(body: &Value) -> Result<(), OrchestratorError> {
-    if let Some(permissions) = body.get("permissions").and_then(Value::as_object) {
+    if let Some(permissions) = body.get("permissions") {
+        let Some(permissions) = permissions.as_object() else {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "profile permissions must be an object mapping roles to tool lists",
+                400,
+            ));
+        };
         for (role, list) in permissions {
             let Some(items) = list.as_array() else {
-                continue;
+                return Err(OrchestratorError::new(
+                    "validation_error",
+                    format!("profile permissions for role {role} must be an array of tool names"),
+                    400,
+                ));
             };
+            if items.iter().any(|item| !item.is_string()) {
+                return Err(OrchestratorError::new(
+                    "validation_error",
+                    format!("profile permissions for role {role} must contain only tool names"),
+                    400,
+                ));
+            }
             let missing: Vec<&str> = profile_role_baseline(role)
                 .iter()
                 .copied()
@@ -482,6 +500,61 @@ fn validate_profile_body(body: &Value) -> Result<(), OrchestratorError> {
     Ok(())
 }
 
+/// Validates the operator-selected snapshot stored in `projects.profile_json`.
+/// The snapshot is an authority boundary for commands, prompts, validation
+/// phases and permissions: metadata must match the project columns, the body
+/// must satisfy the profile schema and baselines, and the recomputed content
+/// hash must match the snapshot metadata.
+fn validate_project_profile_snapshot(
+    profile_id: &str,
+    profile_version: i64,
+    snapshot: &Value,
+) -> Result<Value, String> {
+    let Some(object) = snapshot.as_object() else {
+        return Err("project selected profile snapshot is not a JSON object".into());
+    };
+    let snapshot_profile_id = object.get("profile_id").and_then(Value::as_str);
+    if snapshot_profile_id != Some(profile_id) {
+        return Err(format!(
+            "project selected profile snapshot profile_id {snapshot_profile_id:?} does not match project profile_id {profile_id:?}"
+        ));
+    }
+    if object.get("version").and_then(Value::as_i64) != Some(profile_version) {
+        return Err(format!(
+            "project selected profile snapshot version does not match project profile_version {profile_version}"
+        ));
+    }
+    if object.get("status").and_then(Value::as_str) != Some("approved") {
+        return Err("project selected profile snapshot status is not approved".into());
+    }
+    if object.get("source").and_then(Value::as_str) != Some("snapshot") {
+        return Err("project selected profile snapshot source is not snapshot".into());
+    }
+    let Some(recorded_hash) = object.get("content_hash").and_then(Value::as_str) else {
+        return Err("project selected profile snapshot content_hash is missing".into());
+    };
+    let mut body = object.clone();
+    for key in ["profile_id", "version", "status", "source", "content_hash"] {
+        body.remove(key);
+    }
+    let body = Value::Object(body);
+    if let Err(ValidationError(msg)) = validate(&profile_schema(), &body, "$.effective_profile") {
+        return Err(format!(
+            "project selected profile snapshot failed schema validation: {msg}"
+        ));
+    }
+    if let Err(err) = validate_profile_body(&body) {
+        return Err(format!(
+            "project selected profile snapshot failed validation: {}",
+            err.message
+        ));
+    }
+    if recorded_hash != sha256_hex(&dumps(&body)) {
+        return Err("project selected profile snapshot content_hash mismatch".into());
+    }
+    Ok(snapshot.clone())
+}
+
 fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
     let ci_config_json: String = row.get("ci_config_json")?;
     let model_policy_json: String = row.get("model_policy_json")?;
@@ -508,12 +581,9 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
             ));
         }
         let loaded = loads(&profile_json, Value::Null);
-        if loaded.is_object() {
-            loaded
-        } else {
-            return Err(snapshot_error(
-                "project selected profile snapshot is not a JSON object",
-            ));
+        match validate_project_profile_snapshot(&profile_id, profile_version, &loaded) {
+            Ok(profile) => profile,
+            Err(reason) => return Err(snapshot_error(&reason)),
         }
     };
     Ok(json!({
@@ -2117,16 +2187,73 @@ impl OrchestratorService {
     }
 
     fn project(&self, conn: &Connection, project_id: &str) -> Result<Value, OrchestratorError> {
-        conn.query_row(
-            "SELECT * FROM projects WHERE project_id = ?1",
-            params![project_id],
-            row_to_project,
-        )
-        .optional()
-        .map_err(db_err)?
-        .ok_or_else(|| {
-            OrchestratorError::new("not_found", format!("project not found: {project_id}"), 404)
-        })
+        let project = conn
+            .query_row(
+                "SELECT * FROM projects WHERE project_id = ?1",
+                params![project_id],
+                row_to_project,
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                OrchestratorError::new("not_found", format!("project not found: {project_id}"), 404)
+            })?;
+        self.validate_project_profile(conn, &project)?;
+        Ok(project)
+    }
+
+    /// Verifies that a selected project snapshot still matches its immutable
+    /// approved stored profile row. This catches a tampered `profile_json`
+    /// whose metadata and content hash were also rewritten.
+    fn validate_project_profile(
+        &self,
+        conn: &Connection,
+        project: &Value,
+    ) -> Result<(), OrchestratorError> {
+        let profile_id = project["profile_id"].as_str().unwrap_or("");
+        if profile_id.is_empty() {
+            return Ok(());
+        }
+        let project_id = project["project_id"].as_str().unwrap_or("");
+        let version = project["profile_version"].as_i64().unwrap_or(0);
+        let row = conn
+            .query_row(
+                "SELECT * FROM profiles WHERE project_id = ?1 AND profile_id = ?2 AND version = ?3",
+                params![project_id, profile_id, version],
+                row_to_profile,
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    "internal_error",
+                    format!(
+                        "selected profile {profile_id} v{version} is missing from the profiles table"
+                    ),
+                    500,
+                )
+            })?;
+        validate_stored_profile(&row, profile_id, version)?;
+        if row["status"].as_str() != Some("approved") {
+            return Err(OrchestratorError::new(
+                "internal_error",
+                format!("selected profile {profile_id} v{version} is not approved"),
+                500,
+            ));
+        }
+        let snapshot_hash = project["effective_profile"]["content_hash"]
+            .as_str()
+            .unwrap_or("");
+        if row["content_hash"].as_str() != Some(snapshot_hash) {
+            return Err(OrchestratorError::new(
+                "internal_error",
+                format!(
+                    "selected profile {profile_id} v{version} snapshot hash does not match stored profile"
+                ),
+                500,
+            ));
+        }
+        Ok(())
     }
 
     fn require_admin(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
@@ -2152,6 +2279,28 @@ impl OrchestratorService {
                 "operation exclusive to operator/admin or owner (OpenBot)",
                 403,
             ))
+        }
+    }
+
+    /// Role-exclusive tools enforced statically before profile permission
+    /// evaluation so a wrong role receives the fatal `forbidden` auth error
+    /// even when the project has a restricted profile snapshot.
+    fn role_exclusive_tool_allows(role: &str, name: &str) -> bool {
+        if role == "admin" {
+            return true;
+        }
+        match name {
+            "update_ticket" | "list_files" | "read_file" | "search_code" => {
+                matches!(role, "pm")
+            }
+            "claim_review" | "release_review" => matches!(role, "reviewer"),
+            "claim_ticket" | "renew_lease" | "release_lease" => matches!(role, "worker"),
+            "claim_validation" | "record_validation" | "register_artifact" => {
+                matches!(role, "validator")
+            }
+            "read_artifact" => matches!(role, "pm" | "owner"),
+            "decide_approval" => matches!(role, "owner"),
+            _ => true,
         }
     }
 
@@ -2239,9 +2388,30 @@ impl OrchestratorService {
             if project["profile_id"].as_str().unwrap_or("").is_empty() {
                 return Ok(());
             }
-            let permitted = project["effective_profile"]["permissions"]
-                .get(&ctx.role)
-                .and_then(Value::as_array);
+            let permitted = match project["effective_profile"].get("permissions") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(permissions)) => match permissions.get(&ctx.role) {
+                    None => None,
+                    Some(Value::Array(list)) => Some(list.clone()),
+                    Some(_) => {
+                        return Err(OrchestratorError::new(
+                            "internal_error",
+                            format!(
+                                "approved profile permissions for role {} are malformed",
+                                ctx.role
+                            ),
+                            500,
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return Err(OrchestratorError::new(
+                        "internal_error",
+                        "approved profile permissions are malformed",
+                        500,
+                    ));
+                }
+            };
             if let Some(list) = permitted {
                 if !list.iter().any(|item| item.as_str() == Some(name)) {
                     // Distinct from `forbidden`, which consumers treat as a
@@ -2598,7 +2768,9 @@ impl OrchestratorService {
                 .map_err(db_err)?;
             if let Some((old_hash, status)) = existing {
                 if old_hash == content_hash && status != "archived" {
-                    return self.profile_row(conn, project_id, profile_id, version);
+                    let row = self.profile_row(conn, project_id, profile_id, version)?;
+                    validate_stored_profile(&row, profile_id, version)?;
+                    return Ok(row);
                 }
                 return Err(OrchestratorError::new(
                     "conflict",
@@ -2660,6 +2832,11 @@ impl OrchestratorService {
                 .query_map(params![project_id, profile_id, status], row_to_profile)
                 .map_err(db_err)?;
             let profiles = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
+            for row in &profiles {
+                let row_profile_id = row["profile_id"].as_str().unwrap_or("");
+                let row_version = row["version"].as_i64().unwrap_or(0);
+                validate_stored_profile(row, row_profile_id, row_version)?;
+            }
             Ok(Value::Array(profiles))
         })
     }
@@ -2672,7 +2849,9 @@ impl OrchestratorService {
         let version = i(args, "version");
         self.db.with_conn(|conn| {
             self.project(conn, project_id)?;
-            self.profile_row(conn, project_id, profile_id, version)
+            let row = self.profile_row(conn, project_id, profile_id, version)?;
+            validate_stored_profile(&row, profile_id, version)?;
+            Ok(row)
         })
     }
 
@@ -2736,6 +2915,7 @@ impl OrchestratorService {
         self.db.with_tx(|conn| {
             let project = self.project(conn, project_id)?;
             let row = self.profile_row(conn, project_id, profile_id, version)?;
+            validate_stored_profile(&row, profile_id, version)?;
             if row["status"].as_str() == Some("archived") {
                 return Ok(row);
             }
@@ -2857,6 +3037,9 @@ impl OrchestratorService {
                     .map_err(db_err)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
             };
+            for project in &projects {
+                self.validate_project_profile(conn, project)?;
+            }
             Ok(Value::Array(projects))
         })
     }
@@ -9244,6 +9427,13 @@ impl OrchestratorService {
             return Err(OrchestratorError::new(
                 "forbidden",
                 format!("tool {name} is exclusive to operator/admin"),
+                403,
+            ));
+        }
+        if !Self::role_exclusive_tool_allows(&ctx.role, name) {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                format!("tool {name} not allowed for role {}", ctx.role),
                 403,
             ));
         }

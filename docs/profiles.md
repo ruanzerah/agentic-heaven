@@ -26,6 +26,18 @@ permission lists in a PR, a repository file or an ordinary project update are
 never treated as an approved profile; only the operator-approved stored
 version can become effective.
 
+Stored profile rows and selected project snapshots are validated fail-closed
+when read: the body must satisfy the profile schema and role baselines, the
+recomputed `content_hash` must match, snapshot metadata must match the project
+columns and the approved stored profile row must agree with the snapshot.
+Corrupted or tampered rows or snapshots return `internal_error` and are not
+used to execute commands or validation phases. Malformed permission shapes
+(for example a role mapped to a string instead of a tool list) are rejected at
+registration and selection. Role-exclusive tools still return the fatal
+`forbidden` error for the wrong role even when a restricted profile omits
+them; `profile_forbidden` is reserved for tools the caller's role is allowed
+to use.
+
 ## MCP tools
 
 - `register_profile` — admin registers `{profile_id, version, profile}` as
