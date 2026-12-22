@@ -1,9 +1,16 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { Type } from "@earendil-works/pi-ai";
+
+const contentText = value => typeof value === "string" ? value
+  : Array.isArray(value) ? value.map(part => part?.text ?? "").join("") : "";
 
 // Each bwrap instance has its own loopback and /tmp. No credentials or remote models.
 export default async function fixture(pi) {
+  if (existsSync("/mcp.mjs")) {
+    pi.registerMcpServer("lab", { command: "/usr/bin/node", args: ["/mcp.mjs"], exposure: "direct" });
+  }
   pi.registerTool({
     name: "lab_diagnostic", label: "Diagnostic", description: "Local diagnostic",
     parameters: Type.Object({}), exposure: "deferred",
@@ -15,14 +22,33 @@ export default async function fixture(pi) {
     let body = "";
     for await (const chunk of req) body += chunk;
     const { messages, tools } = JSON.parse(body);
-    const prompt = messages.find(m => m.role === "user")?.content;
-    const label = typeof prompt === "string" ? prompt : prompt?.[0]?.text;
-    if (!["alpha", "beta", "crash", "bridge", "repeat"].includes(label)) return res.writeHead(400).end();
+    const label = contentText(messages.find(m => m.role === "user")?.content);
+    if (!["alpha", "beta", "crash", "bridge", "context", "mcp", "repeat"].includes(label)) return res.writeHead(400).end();
+    const toolNames = tools.map(t => t.function.name);
+    const mcpTools = ["mcp__lab__echo", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+    const hasAllMcp = mcpTools.every(name => toolNames.includes(name));
+    const hasAnyMcp = mcpTools.some(name => toolNames.includes(name));
+    if (label === "mcp" ? !hasAllMcp : hasAnyMcp) {
+      return res.writeHead(400).end(`unexpected MCP exposure for ${label}: ${JSON.stringify(toolNames)}`);
+    }
+    if (label === "context") {
+      const system = contentText(messages.find(m => m.role === "system")?.content);
+      const required = ['path="/trial/AGENTS.md"', "LAB_CONTEXT_MARKER", "<name>demo</name>",
+        "Lab project skill marker", "<location>/trial/.pi/skills/demo/SKILL.md</location>"];
+      const missing = required.filter(marker => !system.includes(marker));
+      if (missing.length || system.includes("BODY_MARKER")) {
+        return res.writeHead(400).end(`unexpected context prompt: missing=${JSON.stringify(missing)} body=${system.includes("BODY_MARKER")}`);
+      }
+    }
     const path = "sample.txt";
-    const calls = label === "repeat" ? [
+    const calls = label === "context" ? [] : label === "repeat" ? [
       ["codemode", { code: 'return "constant-ok"' }],
       ["codemode", { code: 'return "constant-ok"' }],
       ["codemode", { code: 'await tools.write({path:"sample.txt",content:"read-ok\\n"});return await tools.read({path:"sample.txt"})' }],
+    ] : label === "mcp" ? [
+      ["mcp__lab__echo", {}],
+      ["list_mcp_resources", { server: "lab" }],
+      ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
     ] : label === "bridge" ? [["lab_effect", {}]] : label === "crash"
       ? [["bash", { command: "printf once >> /trial/effect && echo effect-written && sleep 60" }]]
       : [

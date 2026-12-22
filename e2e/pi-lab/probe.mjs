@@ -13,17 +13,21 @@ function launch(runtime, experiment) {
   const command = bolt ? ["/runtime/pi"] : ["node", "/node_modules/.bin/pi"];
   const durable = experiment?.label === "checkpoint";
   const bridge = experiment?.label === "bridge";
-  const extension = durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
+  const mcp = experiment?.label === "mcp";
+  const context = experiment?.label === "context";
+  const extension = experiment?.label === "parity" ? "./parity.ts"
+    : durable ? "./checkpoint.ts" : experiment ? "./fixture.ts" : "./inventory.ts";
   // Lab AOT: the extension is compiled into the Bolt binary. The agent
   // directory with its source must stay visible and writable for trust locks.
   const aotAgentDir = process.env.PI_LAB_AOT === "1" && bolt ? process.env.PI_LAB_AGENT_DIR : undefined;
   if (process.env.PI_LAB_AOT === "1" && bolt) {
     if (!aotAgentDir) throw new Error("PI_LAB_AOT=1 requires PI_LAB_AGENT_DIR");
-    if (!experiment || experiment.label === "checkpoint" || experiment.label === "bridge") {
-      throw new Error("PI_LAB_AOT requires a fixture experiment (turn/codemode)");
+    if (!experiment || durable || bridge || mcp || context || experiment.label === "parity") {
+      throw new Error("PI_LAB_AOT supports only the turn/codemode fixture experiments");
     }
   }
   const mounts = { runtime: realpathSync(dir), trial: experiment?.dir && realpathSync(experiment.dir) };
+  const cwd = context ? "/trial" : "/tmp";
   const { file, args, state, cleanup } = sandboxCommand();
   args.push(
     "--ro-bind", mounts.runtime, bolt ? "/runtime" : "/node_modules",
@@ -35,14 +39,18 @@ function launch(runtime, experiment) {
     ...(bridge ? ["--ro-bind", fileURLToPath(new URL("./bridge.ts", import.meta.url)), "/bridge.ts"] : []),
     ...(mounts.trial ? ["--bind", mounts.trial, "/trial"] : []),
     ...(durable && experiment.id !== undefined ? ["--setenv", "TASK_ID", JSON.stringify(experiment.id)] : []),
-    ...command, "--mode", "rpc", "--offline", "--no-mcp",
+    ...(mcp ? ["--ro-bind", fileURLToPath(new URL("./mcp.mjs", import.meta.url)), "/mcp.mjs"] : []),
+    // runsc's bwrap ignores --chdir; enter the directory before exec.
+    "/bin/sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", cwd,
+    ...command, "--mode", "rpc", "--offline", ...(mcp ? [] : ["--no-mcp"]),
     ...(aotAgentDir ? ["--agent-dir", realpathSync(aotAgentDir)] : []),
     ...(experiment?.dir && !durable && !bridge ? ["--session", "/trial/session.jsonl"] : ["--no-session"]),
     ...(experiment && !durable ? ["--model", "fixture/local"] : []),
-    "--no-context-files", "--no-skills",
+    ...(context ? ["--approve"] : ["--no-context-files", "--no-skills"]),
     ...(aotAgentDir ? [] : ["--no-extensions"]),
     "-e", "builtin:codemode", "-e", "builtin:tool-search",
     ...(aotAgentDir ? [] : ["-e", "/lab.ts"]),
+    ...(mcp ? ["-e", "builtin:mcp"] : []),
     ...(bridge ? ["-e", "/bridge.ts"] : []),
     "--tools", experiment ? "+grep,+find,+ls,+codemode,+tool_search"
       : "read,write,edit,bash,grep,find,ls,codemode,tool_search",
@@ -86,6 +94,81 @@ async function* rpc(runtime, experiment) {
       } else child.kill("SIGKILL");
     } finally {
       try { await closed; } finally { clearTimeout(force); cleanup(); }
+    }
+  }
+}
+
+export async function runParity(runtime) {
+  const data = { starts: 0, notices: [] };
+  const steps = [
+    { id: "lab", type: "get_state" },
+    { id: "commands", type: "get_commands" },
+    { id: "invoke", type: "prompt", message: "/lab-id probe" },
+    { id: "level", type: "set_thinking_level", level: "high" },
+    { id: "configured", type: "get_state" },
+    { id: "reset", type: "new_session" },
+    { id: "fresh", type: "get_state" },
+    { id: "sync", type: "get_state" },
+  ];
+  let fresh, synced = false;
+  const complete = () => fresh && synced && data.starts >= 2 &&
+    data.notices.some((notice) => notice.message === "command:probe");
+  for await (const { event, send } of rpc(runtime, { label: "parity" })) {
+    if (event.type === "extension_ui_request" && event.method === "notify") {
+      data.notices.push({ message: event.message, notifyType: event.notifyType });
+      if (event.message === "started") data.starts++;
+      if (complete()) return { ...data, fresh };
+    }
+    if (event.type !== "response") continue;
+    const expected = steps.shift();
+    if (!expected || event.id !== expected.id || event.command !== expected.type || !event.success) {
+      throw new Error(`unexpected response for ${expected?.id ?? event.id}`);
+    }
+    if (event.id === "lab") data.initial = event.data;
+    if (event.id === "commands") data.commands = event.data.commands;
+    if (event.id === "configured") data.configured = event.data;
+    if (event.id === "fresh") {
+      fresh = event.data;
+      send(steps[0]);
+      continue;
+    }
+    if (event.id === "sync") {
+      synced = true;
+      if (complete()) return { ...data, fresh };
+      continue;
+    }
+    send(steps[0]);
+  }
+}
+
+export async function runContext(runtime, dir) {
+  const deltas = [];
+  const steps = [
+    { id: "lab", type: "get_state" },
+    { id: "commands", type: "get_commands" },
+    { id: "context", type: "prompt", message: "context" },
+  ];
+  let commands;
+  for await (const { event, send } of rpc(runtime, { label: "context", dir })) {
+    if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
+      deltas.push(event.assistantMessageEvent.delta);
+    }
+    if (event.type === "message_end" && event.message.stopReason === "error") {
+      throw new Error(event.message.errorMessage);
+    }
+    if (event.type === "agent_settled") {
+      if (steps.length) throw new Error(`${runtime}: settled before expected RPC responses`);
+      return { commands, deltas };
+    }
+    if (event.type !== "response") continue;
+    const expected = steps.shift();
+    if (!expected || event.id !== expected.id || event.command !== expected.type || !event.success) {
+      throw new Error(`unexpected response for ${expected?.id ?? event.id}`);
+    }
+    if (event.id === "lab") send(steps[0]);
+    if (event.id === "commands") {
+      commands = event.data.commands;
+      send(steps[0]);
     }
   }
 }

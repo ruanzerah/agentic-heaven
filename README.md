@@ -724,6 +724,12 @@ temporary workers; both Bolt workers must overlap sessions. Chat and local
 PRs are independent per worker, and `PHASE_S_BOLT_OK` confirms delivery.
 The production image continues to use Q.
 
+On Ubuntu runners with AppArmor, `docker-default` may deny Bubblewrap mount
+propagation. The `phase-h` job loads an E2E-only profile on the disposable
+runner and verifies a mount before the full build. The profile is not applied
+in deployment. Keep the isolation tests active; if the mount is denied, CI
+must fail.
+
 In deployment, start without the profile; the target architecture is one worker
 with the ticket queue. The `second` profile and the steps below are kept only
 for historical two-worker test evidence. To upgrade an earlier environment,
