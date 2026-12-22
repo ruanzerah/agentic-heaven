@@ -108,7 +108,7 @@ impl Database {
             &conn,
             "projects",
             "profile_version",
-            "INTEGER NOT NULL DEFAULT 0",
+            "INTEGER NOT NULL DEFAULT 0 CHECK (profile_version >= 0)",
         )?;
         add_column_if_missing(
             &conn,

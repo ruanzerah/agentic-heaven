@@ -131,6 +131,33 @@ impl Fixture {
     }
 }
 
+fn pm_permissions() -> Value {
+    json!([
+        "list_projects",
+        "create_ticket",
+        "get_tickets",
+        "update_ticket",
+        "update_ticket_status",
+        "read_chat",
+        "post_chat",
+        "list_prs",
+        "get_pr_diff",
+        "wait_for_ci",
+        "list_approvals",
+        "list_validations",
+        "list_review_tasks",
+        "list_merge_queue",
+        "list_artifacts",
+        "read_artifact",
+        "log_private_note",
+        "list_decisions",
+        "select_model",
+        "list_files",
+        "read_file",
+        "search_code"
+    ])
+}
+
 #[test]
 fn profile_schema_rejects_unapproved_surfaces_and_invalid_commands() {
     let f = Fixture::new();
@@ -181,6 +208,19 @@ fn profile_schema_rejects_unapproved_surfaces_and_invalid_commands() {
         (
             "pm permissions missing baseline",
             json!({"display_name": "X", "permissions": {"pm": ["get_tickets"]}}),
+        ),
+        (
+            "pm permissions missing runtime tools",
+            json!({
+                "display_name": "X",
+                "permissions": {
+                    "pm": [
+                        "list_projects", "get_tickets", "list_prs", "list_approvals",
+                        "list_validations", "list_review_tasks", "list_merge_queue",
+                        "read_chat", "select_model", "post_chat"
+                    ]
+                }
+            }),
         ),
         (
             "validator permissions missing baseline",
@@ -364,19 +404,7 @@ fn profile_versions_require_operator_approval_and_are_immutable() {
             "phases": [{"name": "build", "kind": "build", "cmd": "true"}]
         },
         "permissions": {
-            "pm": [
-                "list_projects",
-                "get_tickets",
-                "list_prs",
-                "list_approvals",
-                "list_validations",
-                "list_review_tasks",
-                "list_merge_queue",
-                "read_chat",
-                "select_model",
-                "post_chat",
-                "list_files"
-            ]
+            "pm": pm_permissions()
         }
     });
 
@@ -540,18 +568,7 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
             ]
         },
         "permissions": {
-            "pm": [
-                "list_projects",
-                "get_tickets",
-                "list_prs",
-                "list_approvals",
-                "list_validations",
-                "list_review_tasks",
-                "list_merge_queue",
-                "read_chat",
-                "select_model",
-                "post_chat"
-            ],
+            "pm": pm_permissions(),
             "worker": [
                 "list_projects",
                 "claim_ticket",
@@ -709,7 +726,9 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
         .call_tool(&pm, "list_projects", &json!({}))
         .unwrap();
     assert_eq!(pm_projects.as_array().unwrap().len(), 1);
-    let denied = f
+    // The PM runtime baseline includes the PM mutation and repository-read
+    // tools, so a valid profile list must keep create_ticket available.
+    let created = f
         .service
         .call_tool(
             &pm,
@@ -717,13 +736,18 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
             &json!({
                 "project_id": "proj",
                 "payload": {
-                    "type": "feature", "title": "denied", "description": "d",
+                    "type": "feature", "title": "pm ticket", "description": "d",
                     "acceptance_criteria": ["x"], "depends_on": []
                 }
             }),
         )
-        .unwrap_err();
-    assert_eq!(denied.code, "profile_forbidden");
+        .unwrap();
+    assert!(created["ticket_id"].is_string());
+    let artifacts = f
+        .service
+        .call_tool(&pm, "list_artifacts", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert!(artifacts.as_array().is_some());
     // Worker permission list does not include claim_validation.
     let denied_validator = f
         .service
@@ -1273,4 +1297,47 @@ fn corrupted_project_profile_snapshot_fails_closed() {
             .unwrap_err();
         assert_eq!(err.code, "internal_error", "snapshot {corrupt_json:?}");
     }
+}
+
+#[test]
+fn migrated_project_profile_version_keeps_nonnegative_check() {
+    let tmp = std::env::temp_dir().join(format!(
+        "orch-phase-u4a-mig-{}-{}",
+        std::process::id(),
+        random_hex(6)
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("old.db").to_string_lossy().to_string();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (
+               project_id TEXT NOT NULL PRIMARY KEY,
+               repo_path TEXT NOT NULL,
+               ci_config_json TEXT NOT NULL,
+               smoke_test_cmd TEXT NOT NULL,
+               required_approvals INTEGER NOT NULL DEFAULT 1,
+               ticket_ready_mode TEXT NOT NULL DEFAULT 'manual',
+               human_approval_required INTEGER NOT NULL DEFAULT 1,
+               github_repo TEXT NOT NULL DEFAULT '',
+               round INTEGER NOT NULL DEFAULT 0,
+               status TEXT NOT NULL DEFAULT 'active',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, round, status, created_at, updated_at)
+             VALUES('old', '/tmp/old', '{}', 'true', 1, 'auto', 1, '', 0, 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+    OrchestratorService::new(&db_path).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let err = conn
+        .execute(
+            "UPDATE projects SET profile_version = -1 WHERE project_id = 'old'",
+            [],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
 }

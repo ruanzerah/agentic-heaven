@@ -111,9 +111,12 @@ validator.
     `release_lease`, `open_pr`, `list_prs`, `wait_for_ci`, `post_chat`.
   - `reviewer`: `claim_review`, `review_pr`, `release_review`.
   - `validator`: `claim_validation`, `register_artifact`, `record_validation`.
-  - `pm`: `list_projects`, `get_tickets`, `list_prs`, `list_approvals`,
-    `list_validations`, `list_review_tasks`, `list_merge_queue`, `read_chat`,
-    `select_model`, `post_chat`.
+  - `pm`: `list_projects`, `create_ticket`, `get_tickets`, `update_ticket`,
+    `update_ticket_status`, `read_chat`, `post_chat`, `list_prs`,
+    `get_pr_diff`, `wait_for_ci`, `list_approvals`, `list_validations`,
+    `list_review_tasks`, `list_merge_queue`, `list_artifacts`, `read_artifact`,
+    `log_private_note`, `list_decisions`, `select_model`, `list_files`,
+    `read_file`, `search_code`.
   - `owner`: `list_projects`, `get_tickets`, `list_prs`, `get_pr_diff`,
     `wait_for_ci`, `list_approvals`, `decide_approval`,
     `update_ticket_status`, `list_validations`, `list_review_tasks`,
