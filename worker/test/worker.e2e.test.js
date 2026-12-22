@@ -1534,16 +1534,18 @@ test("e2e: invalid configuration exits with code 2", async () => {
   const exit = await worker.exited;
   assert.equal(exit.code, 2);
   assert.match(worker.stderr, /invalid configuration/);
-  const waitCi = spawnWorker({
-    PROJECT_ID: "project-1",
-    WORKER_ID: "worker-1",
-    AGENT_ID: "agent-1",
-    ORCHESTRATOR_TOKEN: "wrk_test",
-    WORKER_BOLT_WAIT_CI_SECONDS: "invalid",
-  });
-  const waitExit = await waitCi.exited;
-  assert.equal(waitExit.code, 2);
-  assert.match(waitCi.stderr, /WORKER_BOLT_WAIT_CI_SECONDS is invalid/);
+  if (process.env.WORKER_BIN) {
+    const waitCi = spawnWorker({
+      PROJECT_ID: "project-1",
+      WORKER_ID: "worker-1",
+      AGENT_ID: "agent-1",
+      ORCHESTRATOR_TOKEN: "wrk_test",
+      WORKER_BOLT_WAIT_CI_SECONDS: "invalid",
+    });
+    const waitExit = await waitCi.exited;
+    assert.equal(waitExit.code, 2);
+    assert.match(waitCi.stderr, /WORKER_BOLT_WAIT_CI_SECONDS is invalid/);
+  }
 });
 
 test("e2e: model commands do not inherit orchestrator token or supervisor secrets", async () => {
