@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  WORKER_ROOT,
   createSourceRepo,
   git,
   makeTempDir,
@@ -471,9 +472,27 @@ wait
       : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "done" } }] };
     const waitEnv = ctx => ({ ...ctx.env, WORKER_EXECUTOR: "bolt",
       WORKER_BOLT_WAIT_CI_SECONDS: "60", WORKER_BOLT_BIN: boltBin });
-    const ciDbFiles = ctx => fs.readdirSync(path.join(ctx.dataDir, "agent"), { recursive: true })
+    const agentDir = ctx => path.join(ctx.dataDir, "agent");
+    const ciDbFiles = ctx => fs.readdirSync(agentDir(ctx), { recursive: true })
       .map(String)
       .filter(f => /(^|\/)ci-[^/]+\.sqlite(?:-(?:wal|shm|journal))?$/.test(f));
+    function snapshotTerminal(ctx, outcome, dbName) {
+      const dir = path.join(ctx.tmp, "ci-snapshot");
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir);
+      for (const name of ciDbFiles(ctx)) {
+        fs.copyFileSync(path.join(agentDir(ctx), name), path.join(dir, path.basename(name)));
+      }
+      execFileSync(process.execPath,
+        [path.join(WORKER_ROOT, "test", "ci-terminal.mjs"), path.join(dir, dbName), outcome],
+        { cwd: WORKER_ROOT, stdio: "pipe" });
+      return dir;
+    }
+    function restoreSnapshot(ctx, dir) {
+      for (const name of fs.readdirSync(dir)) {
+        fs.copyFileSync(path.join(dir, name), path.join(agentDir(ctx), name));
+      }
+    }
     async function parkWait(ctx) {
       const file = path.join(ctx.dataDir, "state.json");
       const read = () => JSON.parse(fs.readFileSync(file));
@@ -496,6 +515,8 @@ wait
         const ctx = await setup({ handler: ciHandler });
         try {
           const { file, read, state } = await parkWait(ctx);
+          const snapshot = snapshotTerminal(ctx, outcome,
+            `ci-${state.job.ci_wait.id}.sqlite`);
           const polled = ctx.mcp.calls("wait_for_ci").length;
           if (outcome === "timeout") {
             state.job.ci_wait.deadline = Date.now() + 400;
@@ -522,7 +543,9 @@ wait
           }
           assert.equal(read().job, null);
           assert.deepEqual(ciDbFiles(ctx), []);
-          // Simulate a crash after the Durable commit but before clearing state.json.
+          // Simulate a crash after the Durable commit but before clearing state.json,
+          // restoring an existing terminal Durable database.
+          restoreSnapshot(ctx, snapshot);
           state.job.ci_wait.status = outcome;
           fs.writeFileSync(file, JSON.stringify(state));
           const before = ctx.mcp.state.calls.length;
@@ -534,9 +557,39 @@ wait
           assert.equal(ctx.model.requests.length, 2);
           assert.equal(ctx.mcp.state.prs.length, 1);
           assert.equal(ctx.mcp.state.runs.length, 1);
+          // A mismatched result must fail closed and preserve state and database.
+          restoreSnapshot(ctx, snapshot);
+          const mismatch = outcome === "pass" ? "fail" : "pass";
+          state.job.ci_wait.status = mismatch;
+          fs.writeFileSync(file, JSON.stringify(state));
+          const bad = spawnWorker(ctx.env);
+          assert.equal((await bad.exited).code, 1, bad.stderr);
+          assert.equal(ctx.mcp.state.calls.length, before);
+          assert.ok(read().job, "state preserved on result mismatch");
+          assert.equal(read().job.ci_wait.status, mismatch);
+          assert.ok(ciDbFiles(ctx).length > 0, "database preserved on result mismatch");
         } finally { await ctx.cleanup(); }
       });
     }
+
+    test("Bolt Durable: startup sweep removes orphan CI databases", async () => {
+      const ctx = await setup({ tickets: [makeTicket({ status: "in_review" })] });
+      try {
+        const dir = agentDir(ctx);
+        fs.mkdirSync(dir, { recursive: true });
+        const id = "11111111-2222-4333-8444-555555555555";
+        for (const name of [`ci-${id}.sqlite`, `ci-${id}.sqlite-wal`, `ci-${id}.sqlite-shm`]) {
+          fs.writeFileSync(path.join(dir, name), "orphan");
+        }
+        fs.writeFileSync(path.join(dir, "keep.txt"), "keep");
+        const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
+          WORKER_BOLT_BIN: boltBin });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        assert.deepEqual(ciDbFiles(ctx), []);
+        assert.equal(fs.readFileSync(path.join(dir, "keep.txt"), "utf8"), "keep");
+        assert.equal(ctx.model.requests.length, 0);
+      } finally { await ctx.cleanup(); }
+    });
 
     test("Bolt Durable: expired CI deadline returns timeout without polling", async () => {
       const ctx = await setup({ handler: ciHandler });
@@ -606,7 +659,7 @@ wait
       } finally { await ctx.cleanup(); }
     });
 
-    test("Bolt Durable: CI identity, status and transport failures preserve state", async () => {
+    test("Bolt Durable: CI identity, head, status and transport failures preserve state", async () => {
       const ctx = await setup({ handler: ciHandler });
       try {
         const { file, read } = await parkWait(ctx);
@@ -618,6 +671,9 @@ wait
           } },
           { label: "PR identity", error: /CI identity mismatch/, setup: () => {
             ctx.mcp.state.ciResponses = [{ pr_id: "PR-9999", status: "pass" }];
+          } },
+          { label: "missing head", error: /invalid CI head/, setup: () => {
+            ctx.mcp.state.ciResponses = [{ head_sha: null, status: "pass" }];
           } },
           { label: "invalid status", error: /invalid CI status/, setup: () => {
             ctx.mcp.state.ciResponses = [{ status: "bogus" }];

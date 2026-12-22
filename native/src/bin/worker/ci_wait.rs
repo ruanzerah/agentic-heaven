@@ -36,6 +36,13 @@ impl Worker {
                         ci["project_id"] == m.project && ci["pr_id"] == j["ci_wait"]["pr"],
                         "CI identity mismatch"
                     );
+                    let head = text(&ci, "head_sha");
+                    ensure!(
+                        ci["head_sha"].is_string()
+                            && head.len() == 40
+                            && head.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "invalid CI head"
+                    );
                     if ci["head_sha"] != j["bolt_commit"]["head"] {
                         return Ok::<_, anyhow::Error>("stale");
                     }
@@ -58,12 +65,22 @@ impl Worker {
             j["ci_wait"]["status"] = json!(status);
             self.persist(j)?;
         }
-        let wait = j["ci_wait"].clone();
         self.ci_task(j).await?;
         log(&format!("Bolt CI: {}", text(&j["ci_wait"], "status")));
         self.persist(&Value::Null)?;
-        self.cleanup_ci_db(&wait);
         Ok(true)
+    }
+
+    pub(super) async fn sweep_ci_dbs(&self) -> Result<()> {
+        let dir = PathBuf::from(text(&self.config, "dataDir")).join("agent");
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let mut children = AttemptChildren::begin()?;
+        let mut cmd = child("WORKER", &worker_node());
+        cmd.arg("bolt/ci-clean.js").arg(dir);
+        communicate(cmd, b"", 10000, 1024).await?;
+        children.finish()
     }
 
     fn ci_db(&self, w: &Value) -> Result<PathBuf> {
@@ -71,20 +88,6 @@ impl Worker {
         Ok(PathBuf::from(text(&self.config, "dataDir"))
             .join("agent")
             .join(format!("ci-{id}.sqlite")))
-    }
-
-    fn cleanup_ci_db(&self, w: &Value) {
-        let Ok(db) = self.ci_db(w) else { return };
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut name = db.as_os_str().to_os_string();
-            name.push(suffix);
-            let path = PathBuf::from(name);
-            if let Err(e) = fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    log(&format!("failed to remove {}: {e}", path.display()));
-                }
-            }
-        }
     }
 
     async fn ci_task(&self, j: &Value) -> Result<()> {
