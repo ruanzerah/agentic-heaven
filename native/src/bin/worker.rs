@@ -829,6 +829,11 @@ async fn run(w: Worker) -> Result<()> {
     } else {
         fs::create_dir_all(data)?;
     }
+    match load(&w.file, json!({"version":1,"job":null})) {
+        Ok(state) if state["job"].get("ci_wait").is_none() => w.sweep_ci_dbs().await?,
+        Ok(_) => {}
+        Err(e) => log(&format!("state unreadable; skipping CI sweep: {e}")),
+    }
     let m = Mcp::new("WORKER", "ORCHESTRATOR_TOKEN").await?;
     let once = flag("WORKER_ONCE");
     loop {
