@@ -750,10 +750,14 @@ and commits. Agent commands test the database and display and write
 markers at the same path in each private volume.
 
 To exercise the [Bolt candidate](docs/bolt-worker.md) after the two Q
-rounds, set `BOLT_ARCHIVE` to the path of
-`pi-bolt-linux-x64-jit.tar.xz` from the [verified version](e2e/pi-lab/README.md)
-and `BOLT_VARIANT=jit` (or `default` with the corresponding standard `.tar.xz`).
-The test verifies the SHA-256 and mounts the package read-only in the
+rounds, choose `BOLT_VARIANT=jit` (default; `pi-bolt-linux-x64-jit.tar.xz`) or
+`BOLT_VARIANT=default` (`pi-bolt-linux-x64.tar.xz`) and set `BOLT_ARCHIVE` to
+the verified archive path printed by
+`BOLT_VARIANT=jit bash e2e/bolt-runtime.sh --archive`. The helper resolves the
+latest stable official signed Pi-Bolt release dynamically, verifies the release
+key fingerprint and the Ed25519 signature on `SHA256SUMS`, and returns the
+archive after checking its signed SHA-256; no version is pinned. The test
+verifies the signed SHA-256 and mounts the package read-only in the
 temporary workers; both Bolt workers must overlap sessions. Chat and local
 PRs are independent per worker, and `PHASE_S_BOLT_OK` confirms delivery.
 The production image continues to use Q.

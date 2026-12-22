@@ -80,16 +80,21 @@ check pair
 if [[ -n ${BOLT_ARCHIVE:-} ]]; then
   bolt_tmp=$(mktemp -d)
   cp -- "$BOLT_ARCHIVE" "$bolt_tmp/bolt.tar.xz"
-  case "${BOLT_VARIANT:-default}" in
-    default)
-      bolt_dir=pi-bolt-linux-x64
-      bolt_sha=2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51 ;;
-    jit)
-      bolt_dir=pi-bolt-linux-x64-jit
-      bolt_sha=1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c ;;
+  variant="${BOLT_VARIANT:-jit}"
+  case "$variant" in
+    default) bolt_dir=pi-bolt-linux-x64 ;;
+    jit) bolt_dir=pi-bolt-linux-x64-jit ;;
     *) echo "invalid BOLT_VARIANT" >&2; exit 1 ;;
   esac
-  echo "$bolt_sha  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
+  expected_sha=$(BOLT_VARIANT="$variant" bash e2e/bolt-runtime.sh --sha) || {
+    echo "failed to resolve expected Pi-Bolt checksum" >&2
+    exit 1
+  }
+  if [[ ! $expected_sha =~ ^[0-9a-f]{64}$ ]]; then
+    echo "invalid expected Pi-Bolt checksum" >&2
+    exit 1
+  fi
+  echo "$expected_sha  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
   tar --no-same-owner -xf "$bolt_tmp/bolt.tar.xz" -C "$bolt_tmp"
   check bolt-start
   bolt_worker() {

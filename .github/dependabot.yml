@@ -1,0 +1,78 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/native", "/orchestrator"]
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: America/Sao_Paulo
+    open-pull-requests-limit: 2
+    groups:
+      rust-compatible:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      rust-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directories: ["/model-proxy", "/openbot", "/pm", "/reviewer", "/validator", "/worker"]
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:30"
+      timezone: America/Sao_Paulo
+    open-pull-requests-limit: 2
+    versioning-strategy: increase
+    groups:
+      # Pi packages are released in lockstep and depend on each other at the
+      # same exact version; update them together, including new major lines.
+      pi-runtime:
+        patterns: ["@earendil-works/*"]
+      npm-compatible:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories: ["/native", "/orchestrator", "/validator", "/worker"]
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: America/Sao_Paulo
+    open-pull-requests-limit: 2
+    groups:
+      base-images-compatible:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:30"
+      timezone: America/Sao_Paulo
+    open-pull-requests-limit: 1
+    # The other Compose images are local builds.
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "10:00"
+      timezone: America/Sao_Paulo
+    open-pull-requests-limit: 2
+    groups:
+      actions-compatible:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+    # Pi-Bolt is not an npm or Cargo package. e2e/bolt-runtime.sh resolves
+    # the latest signed release dynamically and the scheduled infra-ci run
+    # validates it on main without a pinned version.
