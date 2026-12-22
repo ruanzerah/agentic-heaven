@@ -6,7 +6,7 @@ for (const runtime of ["pi", "bolt"]) {
   test(`${runtime}: repeated Code Mode calls in one RPC session`, async () => {
     const { tools, toolMs, deltas, startupMs, rssBytes, cpuMs, elapsedMs } =
       await runTurn(runtime, { label: "repeat" });
-    assert.deepEqual(deltas, ["Concluído: ", "repeat"]);
+    assert.deepEqual(deltas, ["Done: ", "repeat"]);
     assert.deepEqual(tools.map(t => t.toolName), [
       "codemode", "codemode", "write", "read", "codemode",
     ]);

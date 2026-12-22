@@ -77,7 +77,7 @@ impl Fixture {
                         "type": "feature",
                         "title": "feature github",
                         "description": "desc",
-                        "acceptance_criteria": ["funciona"],
+                        "acceptance_criteria": ["works"],
                         "depends_on": [],
                         "status": "ready"
                     }
@@ -107,7 +107,7 @@ fn git_in(repo: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {:?} falhou: {}",
+        "git {:?} failed: {}",
         args,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -182,64 +182,12 @@ fn migrate_adds_github_columns_to_existing_db() {
     for expected in ["title", "description", "github_pr_number", "github_pr_url"] {
         assert!(
             pr_cols.iter().any(|c| c == expected),
-            "coluna {expected} ausente em prs: {pr_cols:?}"
+            "column {expected} missing in prs: {pr_cols:?}"
         );
     }
     let ci_cols = columns("ci_runs");
     assert!(ci_cols.iter().any(|c| c == "github_check_run_id"));
     let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn checkpoint_requires_exact_local_head_before_open_pr() {
-    check_local_head(false);
-    check_local_head(true);
-}
-
-fn check_local_head(bolt: bool) {
-    let f = Fixture::new();
-    f.register_project("localproj", "");
-    let repo = f.tmp.join("localproj");
-    init_git_project(&repo);
-    git_in(&repo, &["branch", "feat/T-0001"]);
-    let head = git_in(&repo, &["rev-parse", "HEAD"]);
-    let worker = f.token("localproj", "agent-w", "worker");
-    let ticket_id = f.ready_ticket(&worker, "localproj");
-    if bolt {
-        f.service.call_tool(&worker,"renew_lease",&json!({
-        "project_id":"localproj","ticket_id":ticket_id,"begin_bolt":true,"expected_attempt":1
-    })).unwrap();
-    }
-    let mut args = json!({
-        "project_id":"localproj", "ticket_id":ticket_id, "branch":"feat/T-0001",
-        "title":"checkpoint", "description":"local", "expected_local_head":"a".repeat(40), "expected_attempt":1
-    });
-    if bolt {
-        args["bolt_checkpoint"] = json!(true);
-    }
-    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
-    assert_eq!(err.code, "checkpoint_mismatch");
-    args["expected_local_head"] = json!(head);
-    args["expected_attempt"] = json!(2);
-    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
-    assert_eq!(err.code, "checkpoint_mismatch");
-    let prs = f
-        .service
-        .call_tool(&worker, "list_prs", &json!({"project_id":"localproj"}))
-        .unwrap();
-    assert_eq!(prs, json!([]));
-    args["expected_attempt"] = json!(1);
-    let mut wrong = args.clone();
-    wrong["bolt_checkpoint"] = json!(!bolt);
-    assert_eq!(
-        f.service
-            .call_tool(&worker, "open_pr", &wrong)
-            .unwrap_err()
-            .code,
-        "checkpoint_mismatch"
-    );
-    let pr = f.service.call_tool(&worker, "open_pr", &args).unwrap();
-    assert_eq!(pr["head_sha"], head);
 }
 
 #[test]
@@ -257,21 +205,107 @@ fn open_pr_local_only_marks_github_sync_local_only_and_persists_title() {
                 "project_id": "localproj",
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
-                "title": "Titulo local",
-                "description": "Descricao local"
+                "title": "Local Title",
+                "description": "Local Description"
             }),
         )
         .expect("open_pr");
     assert_eq!(pr["github_sync"]["status"], "local_only");
     assert!(pr["github_pr_number"].is_null());
     assert!(pr["github_pr_url"].is_null());
-    assert_eq!(pr["title"], "Titulo local");
-    assert_eq!(pr["description"], "Descricao local");
+    assert_eq!(pr["title"], "Local Title");
+    assert_eq!(pr["description"], "Local Description");
+}
+
+#[test]
+fn checkpoint_requires_exact_local_head_before_open_pr() {
+    check_local_head(false);
+    check_local_head(true);
+}
+
+fn check_local_head(bolt: bool) {
+    let f = Fixture::new();
+    f.register_project("localproj", "");
+    let repo = f.tmp.join("localproj");
+    init_git_project(&repo);
+    git_in(&repo, &["branch", "feat/T-0001"]);
+    let head = git_in(&repo, &["rev-parse", "HEAD"]);
+    let worker = f.token("localproj", "agent-w", "worker");
+    let ticket_id = f.ready_ticket(&worker, "localproj");
+    let runs = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_agent_runs",
+            &json!({"project_id":"localproj"}),
+        )
+        .unwrap();
+    let run = &runs[0]["run_id"];
+    if bolt {
+        f.service
+            .call_tool(
+                &worker,
+                "renew_lease",
+                &json!({
+                    "project_id": "localproj",
+                    "ticket_id": ticket_id,
+                    "begin_bolt": true,
+                    "expected_run_id": run,
+                    "expected_attempt": 1
+                }),
+            )
+            .unwrap();
+    }
+    let mut args = json!({
+        "project_id": "localproj",
+        "ticket_id": ticket_id,
+        "branch": "feat/T-0001",
+        "title": "checkpoint",
+        "description": "local",
+        "expected_local_head": "a".repeat(40),
+        "expected_attempt": 1
+    });
+    if bolt {
+        args["bolt_checkpoint"] = json!(true);
+        args["expected_run_id"] = run.clone();
+    }
+    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    args["expected_local_head"] = json!(head);
+    args["expected_attempt"] = json!(2);
+    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    let prs = f
+        .service
+        .call_tool(&worker, "list_prs", &json!({"project_id": "localproj"}))
+        .unwrap();
+    assert_eq!(prs, json!([]));
+    args["expected_attempt"] = json!(1);
+    let mut wrong = args.clone();
+    wrong["bolt_checkpoint"] = json!(!bolt);
+    assert_eq!(
+        f.service
+            .call_tool(&worker, "open_pr", &wrong)
+            .unwrap_err()
+            .code,
+        "checkpoint_mismatch"
+    );
+    wrong = args.clone();
+    wrong["expected_run_id"] = json!("wrong-run");
+    assert_eq!(
+        f.service
+            .call_tool(&worker, "open_pr", &wrong)
+            .unwrap_err()
+            .code,
+        "lease_expired"
+    );
+    let pr = f.service.call_tool(&worker, "open_pr", &args).unwrap();
+    assert_eq!(pr["head_sha"], head);
 }
 
 #[test]
 fn open_pr_with_github_repo_fails_closed_without_credentials() {
-    // Ambiente de teste sem App configurado (valores vazios contam como ausentes).
+    // Test environment without App configured (empty values count as absent).
     std::env::set_var("GITHUB_APP_ID", "");
     std::env::set_var("GITHUB_APP_INSTALLATION_ID", "");
     std::env::set_var("GITHUB_APP_PRIVATE_KEY", "");
@@ -289,14 +323,14 @@ fn open_pr_with_github_repo_fails_closed_without_credentials() {
                 "project_id": "ghproj",
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
-                "title": "Titulo",
+                "title": "Title",
                 "description": "desc"
             }),
         )
         .unwrap_err();
     assert_eq!(err.code, "github_not_configured");
     assert_eq!(err.status, 503);
-    // Nada foi gravado localmente (sem PR orfa e ticket continua in_progress).
+    // Nothing was written locally (no orphan PR and ticket stays in_progress).
     let prs = f
         .service
         .call_tool(&f.admin, "list_prs", &json!({"project_id": "ghproj"}))
@@ -332,7 +366,7 @@ fn github_admin_sync_requires_github_repo_and_credentials() {
                 "project_id": "localproj2",
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
-                "title": "Titulo",
+                "title": "Title",
                 "description": "desc"
             }),
         )
@@ -343,13 +377,13 @@ fn github_admin_sync_requires_github_repo_and_credentials() {
         .github_sync_pr(&f.admin, "localproj2", pr_id)
         .unwrap_err();
     assert_eq!(err.code, "validation_error");
-    assert!(err.message.contains("sem github_repo"));
+    assert!(err.message.contains("without github_repo"));
     let err = f
         .service
         .github_pr_status(&f.admin, "localproj2", pr_id)
         .unwrap_err();
     assert_eq!(err.code, "validation_error");
-    // Garante que a checagem de credenciais nao vazou para o fluxo local.
+    // Ensures the credential check did not leak into the local flow.
     let prs = f
         .service
         .call_tool(&f.admin, "list_prs", &json!({"project_id": "localproj2"}))
@@ -371,7 +405,7 @@ fn merge_pr_git_rejects_branch_commits_after_review() {
     git_in(&repo, &["checkout", "main"]);
     let main_before = git_in(&repo, &["rev-parse", "HEAD"]);
 
-    // Atualiza human_approval_required para false (dev local).
+    // Set human_approval_required to false (local dev).
     f.service
         .call_tool(
             &f.admin,
@@ -425,7 +459,7 @@ fn merge_pr_git_rejects_branch_commits_after_review() {
         )
         .unwrap();
 
-    // Novo commit na branch sem tick/review: merge deve falhar fechado.
+    // New commit on the branch without tick/review: merge must fail closed.
     git_in(&repo, &["checkout", "feat/t1"]);
     fs::write(repo.join("app.txt"), "v3\n").unwrap();
     git_in(&repo, &["commit", "-am", "unreviewed"]);

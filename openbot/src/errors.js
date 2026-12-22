@@ -36,11 +36,11 @@ export class McpToolError extends Error {
 export function isAuthError(error) {
   if (error instanceof McpTransportError && error.status === 401) return true;
   if (error instanceof McpRpcError) {
-    // Falha de autenticacao do orchestrator via JSON-RPC: -32001 com
-    // data.code=unauthorized. Outros erros RPC sao transitorios/de protocolo.
+    // Orchestrator authentication failure via JSON-RPC: -32001 with
+    // data.code=unauthorized. Other RPC errors are transient/protocol errors.
     return error.code === -32001 || error.data?.code === "unauthorized";
   }
-  // Token invalido/sem permissao: 401. `forbidden`/`cross_project` de tool
-  // (papel/escopo) e tratado como erro de tool -> 403 no servidor HTTP.
+  // Invalid token/no permission: 401. Tool `forbidden`/`cross_project`
+  // (role/scope) is treated as a tool error -> 403 in the HTTP server.
   return error instanceof McpToolError && error.code === "unauthorized";
 }

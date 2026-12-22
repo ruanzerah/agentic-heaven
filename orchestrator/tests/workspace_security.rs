@@ -34,7 +34,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {args:?} falhou: {}",
+        "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -188,8 +188,8 @@ impl Fixture {
         git(&wt, &["commit", "-m", "malicious change"]);
         let sha = git(&wt, &["rev-parse", "HEAD"]);
 
-        // Config local do checkout gravavel pelo agente: qualquer git do
-        // control plane que entre nesse worktree executaria um destes comandos.
+        // Local config of the agent-writable checkout: any control plane git
+        // that enters this worktree would execute one of these commands.
         let hooks = wt.join("evil-hooks");
         fs::create_dir_all(&hooks).unwrap();
         let names = [
@@ -249,25 +249,26 @@ impl Fixture {
             .collect();
         assert!(
             entries.is_empty(),
-            "comando malicioso do worktree executou ({context}): {entries:?}"
+            "malicious worktree command executed ({context}): {entries:?}"
         );
     }
 }
 
 #[test]
 fn orchestrator_never_executes_git_in_agent_writable_worktree() {
+    rejected_checkpoints_preserve_the_cache(&Fixture::new());
     let f = Fixture::new();
     let (ticket_a, worker) = f.ready_ticket();
 
-    // Cenario A: branch existe apenas no worktree malicioso (sem bundle).
-    // O control plane nao deve nem resolver a branch por ele.
+    // Scenario A: the branch exists only in the malicious worktree (no bundle).
+    // The control plane must not even resolve the branch through it.
     let (_wt_a, _sha_a) = f.make_malicious_worktree("agent-1", "feat/sec-worktree");
     assert!(
         f.service
             .resolve_branch(&f.source.to_string_lossy(), "exodus", "feat/sec-worktree")
             .unwrap()
             .is_none(),
-        "resolve_branch nao pode ler worktree do agente"
+        "resolve_branch must not read the agent worktree"
     );
 
     let pr = f
@@ -295,7 +296,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
             .unwrap()
             .iter()
             .any(|a| a["action"] == "ci_checkout_failed"),
-        "CI nao pode rodar sem branch/head confiavel: {tick}"
+        "CI cannot run without a trusted branch/head: {tick}"
     );
     f.assert_no_markers("tick worktree-only");
 
@@ -322,8 +323,8 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert_eq!(merge_err.code, "branch_not_found");
     f.assert_no_markers("merge_pr_git worktree-only");
 
-    // Cenario B: worker exporta bundle em incoming/; o control plane importa
-    // para o cache root-owned e faz diff/merge-tree/tick so no cache.
+    // Scenario B: the worker exports a bundle into incoming/; the control plane
+    // imports it into the root-owned cache and does diff/merge-tree/tick only in the cache.
     let (ticket_b, worker2) = f.ready_ticket();
     let (wt_b, sha_b) = f.make_malicious_worktree("agent-2", "feat/sec-bundle");
     let bundle = f
@@ -347,7 +348,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .service
         .resolve_branch(&f.source.to_string_lossy(), "exodus", "feat/sec-bundle")
         .unwrap()
-        .expect("bundle importado resolve a branch");
+        .expect("imported bundle resolves the branch");
     let expected_cache = f.workspace.join("repos").join("exodus");
     assert_eq!(PathBuf::from(&resolved.0), expected_cache);
     assert_eq!(resolved.1, sha_b);
@@ -380,12 +381,12 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
             .unwrap()
             .iter()
             .any(|a| a["action"] == "ci" && a["status"] == "pass"),
-        "CI deve rodar no checkout root-owned da branch (v2), nao em main: {tick_b}"
+        "CI must run in the root-owned checkout of the branch (v2), not in main: {tick_b}"
     );
     f.assert_no_markers("tick bundle");
 
-    // Merge local (sem github_repo) no cache root-owned, com o worktree
-    // malicioso presente: o git merge roda apenas no cache, sob safe config.
+    // Local merge (no github_repo) in the root-owned cache, with the malicious
+    // worktree present: git merge runs only in the cache, under safe config.
     let pr_b_id = pr_b["pr_id"].as_str().unwrap();
     let push_b = f
         .service
@@ -402,7 +403,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .unwrap();
     let reviewer_b = f.reviewer("agent-rev-b");
     f.approve(&reviewer_b, "agent-rev-b", pr_b_id);
-    // Migracao: o autor antigo ja nao tem inbox, mas o head aprovado existe.
+    // Migration: the old author no longer has an inbox, but the approved head exists.
     let (ticket_c, _) = f.ready_ticket();
     let inboxes = f.tmp.join("inboxes");
     fs::create_dir(&inboxes).unwrap();
@@ -412,8 +413,8 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert_eq!(merged["git_merged"], true);
     f.assert_no_markers("merge_pr_git bundle");
 
-    // O repo cache continua confiavel: o merge-tree/diff/merge usam safe
-    // config e o .git/config malicioso do worktree nunca e consultado.
+    // The repo cache remains trusted: merge-tree/diff/merge use safe
+    // config and the worktree's malicious .git/config is never consulted.
     let cache = f.workspace.join("repos").join("exodus");
     assert_eq!(
         git(&cache, &["rev-parse", "refs/heads/feat/sec-bundle"]),
@@ -436,4 +437,64 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert!(!inboxes.join("admin").exists());
     std::env::remove_var("ORCHESTRATOR_INBOXES");
     f.assert_no_markers("final");
+}
+
+fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
+    let (ticket, worker) = f.ready_ticket();
+    let runs = f
+        .service
+        .call_tool(&f.admin, "list_agent_runs", &json!({"project_id":"exodus"}))
+        .unwrap();
+    let run = &runs[0]["run_id"];
+    let branch = "feat/checkpoint";
+    let cache = f.workspace.join("repos/exodus");
+    git(&cache, &["branch", branch]);
+    let original = git(&cache, &["rev-parse", branch]);
+    let (wt, head) = f.make_malicious_worktree("checkpoint", branch);
+    let bundle = f.workspace.join("incoming/exodus/feat%2Fcheckpoint.bundle");
+    fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+    git(
+        &wt,
+        &[
+            "bundle",
+            "create",
+            &bundle.to_string_lossy(),
+            "refs/heads/feat/checkpoint",
+        ],
+    );
+    f.service
+        .call_tool(
+            &worker,
+            "renew_lease",
+            &json!({"project_id":"exodus","ticket_id":ticket,
+        "begin_bolt":true,"expected_run_id":run,"expected_attempt":1}),
+        )
+        .unwrap();
+    let args = json!({"project_id":"exodus","ticket_id":ticket,"branch":branch,"title":"checkpoint",
+        "description":"test","expected_local_head":head,"expected_attempt":1,"expected_run_id":run,"bolt_checkpoint":true});
+    let db = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
+    for field in ["expected_run_id", "expected_local_head", "expired"] {
+        let mut wrong = args.clone();
+        match field {
+            "expired" => {
+                db.execute("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'", [])
+                    .unwrap();
+            }
+            "expected_run_id" => wrong[field] = json!("stale"),
+            _ => wrong[field] = json!(original),
+        }
+        assert!(f.service.call_tool(&worker, "open_pr", &wrong).is_err());
+        assert_eq!(git(&cache, &["rev-parse", branch]), original, "{field}");
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM bolt_generations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM prs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
 }

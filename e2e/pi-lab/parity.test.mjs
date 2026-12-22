@@ -11,7 +11,7 @@ for (const runtime of ["pi", "bolt"]) {
     assert.match(JSON.stringify(tools[0].result.content), /echo-ok/);
     assert.match(JSON.stringify(tools[1].result.content), /fixture:\/\/sample/);
     assert.match(JSON.stringify(tools[2].result.content), /resource-ok/);
-    assert.deepEqual(deltas, ["Concluído: ", "mcp"]);
+    assert.deepEqual(deltas, ["Done: ", "mcp"]);
   });
   test(`${runtime}: extension command, hooks, reasoning and fresh RPC session`, async () => {
     const { initial, commands, notice, configured, fresh, starts } = await runParity(runtime);

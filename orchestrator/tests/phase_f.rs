@@ -69,7 +69,7 @@ impl Fixture {
             "type": "feature",
             "title": title,
             "description": "desc",
-            "acceptance_criteria": ["funciona"],
+            "acceptance_criteria": ["works"],
             "depends_on": [],
             "status": "ready"
         });
@@ -123,7 +123,7 @@ fn git_in(repo: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(
         out.status.success(),
-        "git {:?} falhou: {}",
+        "git {:?} failed: {}",
         args,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -218,7 +218,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
     let worker_self = f.token("proj", "w-2", "agent-self", "worker");
     let reviewer_self = f.token("proj", "r-3", "agent-self", "reviewer");
 
-    let t1 = f.ticket("proj", "primeiro", json!({}));
+    let t1 = f.ticket("proj", "first", json!({}));
     f.service
         .call_tool(
             &worker,
@@ -234,7 +234,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         "feat/t1",
     );
     let pr1_id = pr1["pr_id"].as_str().unwrap().to_string();
-    // Branch inexistente: head_sha pending -> sem tarefa de revisao ainda.
+    // Missing branch: head_sha pending -> no review task yet.
     let none = f
         .service
         .call_tool(
@@ -257,7 +257,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .to_string();
     assert_eq!(task1_id, "RT-0001");
 
-    // Worker nao pode reivindicar revisao.
+    // Worker cannot claim a review.
     let err = f
         .service
         .call_tool(&worker, "claim_review", &json!({"project_id": "proj"}))
@@ -289,7 +289,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .unwrap()
         .starts_with("RUN-"));
 
-    // Retomada idempotente pelo mesmo reviewer; outro reviewer nao rouba.
+    // Idempotent resume by the same reviewer; another reviewer cannot steal it.
     let resumed = f
         .service
         .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
@@ -303,7 +303,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .unwrap();
     assert_eq!(other["claimed"], false);
 
-    // PR cujo autor e o proprio reviewer nao e elegivel para ele.
+    // A PR whose author is the reviewer themself is not eligible for them.
     let t_self = f.ticket("proj", "self", json!({}));
     f.service
         .call_tool(
@@ -366,8 +366,8 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
 
-    // Reviewer2 reivindica a task do PR self; reviewer original nao pode
-    // concluir a task alheia.
+    // Reviewer2 claims the task for the self PR; the original reviewer cannot
+    // complete someone else's task.
     let claim2 = f
         .service
         .call_tool(&reviewer2, "claim_review", &json!({"project_id": "proj"}))
@@ -388,7 +388,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
 
-    // Completa a task1 via review_pr com review_task_id.
+    // Completes task1 via review_pr with review_task_id.
     let review = f
         .service
         .call_tool(
@@ -431,7 +431,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .iter()
         .any(|r| r["role"] == "reviewer" && r["status"] == "completed"));
 
-    // Novo push invalida tarefas pendentes/reivindicadas e cria nova tarefa.
+    // A new push invalidates pending/claimed tasks and creates a new task.
     let push2 = f
         .service
         .push_observed(&f.admin, "proj", &pr1_id, "sha2", "diff2", false)
@@ -489,7 +489,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
         .unwrap()
         .to_string();
 
-    // release pending -> reivindicavel de novo, com novo attempt/decisao.
+    // release pending -> claimable again, with a new attempt/decision.
     let claim4 = f
         .service
         .call_tool(&reviewer, "claim_review", &json!({"project_id": "proj"}))
@@ -518,7 +518,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
     assert_eq!(claim5["model_decision"]["model_alias"], "reviewer-deep");
     assert_eq!(claim5["model_decision"]["effort"], "high");
 
-    // Decisoes de modelo do reviewer registradas.
+    // Reviewer model decisions registered.
     let decisions = f
         .service
         .call_tool(
@@ -532,7 +532,7 @@ fn review_queue_claim_complete_resume_model_decision_and_staleness() {
     assert!(decisions
         .iter()
         .all(|d| d["role"] == "reviewer" && d["effort"] == "high"));
-    // Falha explicita encerra a task como failed.
+    // An explicit failure ends the task as failed.
     let failed = f
         .service
         .call_tool(
@@ -557,17 +557,17 @@ fn merge_queue_default_off_manual_sequential_merge() {
     assert_eq!(project["auto_merge"], false);
     let repo = f.tmp.join("gitproj");
     init_git_project(&repo);
-    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "um\n");
-    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "dois\n");
+    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "one\n");
+    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "two\n");
 
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
-    let t1 = f.ticket("gitproj", "um", json!({}));
-    let t2 = f.ticket("gitproj", "dois", json!({}));
+    let t1 = f.ticket("gitproj", "one", json!({}));
+    let t2 = f.ticket("gitproj", "two", json!({}));
     let pr1_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha1);
     let pr2_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t2, "feat/t2", &sha2);
 
-    // Sem auto_merge nao ha entrada automatica; estado explicito permanece.
+    // Without auto_merge there is no automatic entry; explicit state remains.
     let queue = f
         .service
         .call_tool(
@@ -578,7 +578,7 @@ fn merge_queue_default_off_manual_sequential_merge() {
         .unwrap();
     assert_eq!(queue.as_array().unwrap().len(), 0);
 
-    // Worker nao enfileira/processa.
+    // Worker cannot enqueue/process.
     let err = f
         .service
         .call_tool(
@@ -656,8 +656,8 @@ fn merge_queue_default_off_manual_sequential_merge() {
     let queue = queue.as_array().unwrap();
     assert_eq!(queue.len(), 2);
     assert!(queue.iter().all(|e| e["status"] == "merged"));
-    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
-    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "dois\n");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "two\n");
     let tickets = f
         .service
         .call_tool(
@@ -683,16 +683,16 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
     assert_eq!(project["auto_merge"], true);
     let repo = f.tmp.join("gitproj");
     init_git_project(&repo);
-    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "um\n");
-    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "dois\n");
-    let sha3 = make_branch(&repo, "feat/t3", "c.txt", "tres\n");
-    let sha4 = make_branch(&repo, "feat/t4", "d.txt", "quatro\n");
+    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "one\n");
+    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "two\n");
+    let sha3 = make_branch(&repo, "feat/t3", "c.txt", "three\n");
+    let sha4 = make_branch(&repo, "feat/t4", "d.txt", "four\n");
 
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
 
-    // PR1: auto-enqueue no review approve e auto-process no tick.
-    let t1 = f.ticket("gitproj", "um", json!({}));
+    // PR1: auto-enqueue on review approve and auto-process on tick.
+    let t1 = f.ticket("gitproj", "one", json!({}));
     f.service
         .call_tool(
             &worker,
@@ -740,10 +740,10 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
         .unwrap()
         .iter()
         .any(|a| a["action"] == "merge_queue" && a["status"] == "merged"));
-    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
 
-    // PR2: enfileirada automaticamente, push novo torna entrada stale.
-    let t2 = f.ticket("gitproj", "dois", json!({}));
+    // PR2: automatically enqueued, a new push makes the entry stale.
+    let t2 = f.ticket("gitproj", "two", json!({}));
     f.service
         .call_tool(
             &worker,
@@ -798,10 +798,10 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
     assert_eq!(queue2[0]["status"], "stale");
     assert_eq!(queue2[0]["reason"], "head_changed");
 
-    // PR3 enfileirada mas com gate quebrado (CI alterada) -> blocked, e a
-    // PR4 seguinte continua sendo processada e mergeada.
-    let t3 = f.ticket("gitproj", "tres", json!({}));
-    let t4 = f.ticket("gitproj", "quatro", json!({}));
+    // PR3 enqueued but with a broken gate (CI altered) -> blocked, and the
+    // following PR4 is still processed and merged.
+    let t3 = f.ticket("gitproj", "three", json!({}));
+    let t4 = f.ticket("gitproj", "four", json!({}));
     let pr3_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t3, "feat/t3", &sha3);
     let pr4_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t4, "feat/t4", &sha4);
     let queue3 = f
@@ -846,7 +846,7 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
     assert_eq!(actions[1]["pr_id"], pr4_id);
     assert_eq!(actions[1]["status"], "merged");
     assert_eq!(fs::read_to_string(repo.join("c.txt")).is_err(), true);
-    assert_eq!(fs::read_to_string(repo.join("d.txt")).unwrap(), "quatro\n");
+    assert_eq!(fs::read_to_string(repo.join("d.txt")).unwrap(), "four\n");
 }
 
 #[test]
@@ -866,10 +866,10 @@ fn auto_merge_enqueues_after_human_approval_and_validation() {
     let sha = make_branch(&repo, "feat/v1", "v.txt", "v\n");
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
-    let t = f.ticket("gitproj", "validado", json!({}));
+    let t = f.ticket("gitproj", "validated", json!({}));
     let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t, "feat/v1", &sha);
 
-    // Review aprovada, mas gate humano/validacao pendentes: sem entrada ainda.
+    // Review approved, but human/validation gates pending: no entry yet.
     let queue = f
         .service
         .call_tool(
@@ -900,7 +900,7 @@ fn auto_merge_enqueues_after_human_approval_and_validation() {
             }),
         )
         .unwrap();
-    // Validacao obrigatoria ainda ausente -> ainda nao enfileira.
+    // Required validation still missing -> still not enqueued.
     assert!(batch["results"][0].get("merge_queue").is_none());
 
     let val = f
@@ -922,7 +922,7 @@ fn auto_merge_enqueues_after_human_approval_and_validation() {
         )
         .unwrap();
     assert_eq!(claim["validation"]["validation_id"], val_id);
-    // Ainda pending/running: gate bloqueia enfileiramento.
+    // Still pending/running: gate blocks enqueuing.
     let record = f
         .service
         .call_tool(
@@ -956,12 +956,12 @@ fn merge_queue_recovers_expired_processing_entries() {
     );
     let repo = f.tmp.join("gitproj");
     init_git_project(&repo);
-    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "um\n");
-    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "dois\n");
+    let sha1 = make_branch(&repo, "feat/t1", "a.txt", "one\n");
+    let sha2 = make_branch(&repo, "feat/t2", "b.txt", "two\n");
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
-    let t1 = f.ticket("gitproj", "um", json!({}));
-    let t2 = f.ticket("gitproj", "dois", json!({}));
+    let t1 = f.ticket("gitproj", "one", json!({}));
+    let t2 = f.ticket("gitproj", "two", json!({}));
     let pr1_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha1);
     let pr2_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t2, "feat/t2", &sha2);
     let e1 = f
@@ -983,7 +983,7 @@ fn merge_queue_recovers_expired_processing_entries() {
         .unwrap();
     let q2 = e2["entry"]["queue_id"].as_i64().unwrap();
 
-    // Simula crash apos marcar processing: lease recente ainda nao expira.
+    // Simulates a crash after marking processing: a recent lease has not expired yet.
     {
         let conn = f.raw_conn();
         conn.execute(
@@ -1012,7 +1012,7 @@ fn merge_queue_recovers_expired_processing_entries() {
         .unwrap();
     assert_eq!(queue[0]["status"], "processing");
 
-    // Lease expirado: process_merge_queue recupera a entry e conclui o merge.
+    // Lease expired: process_merge_queue recovers the entry and completes the merge.
     {
         let conn = f.raw_conn();
         conn.execute(
@@ -1036,13 +1036,13 @@ fn merge_queue_recovers_expired_processing_entries() {
     assert_eq!(actions[0]["status"], "merged");
     assert_eq!(actions[1]["queue_id"], q2);
     assert_eq!(actions[1]["status"], "merged");
-    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
-    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "dois\n");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "two\n");
 
-    // enqueue_merge apenas observa a entry processing existente (nao recupera
-    // fora do lock); process_merge_queue recupera e conclui o merge.
-    let sha3 = make_branch(&repo, "feat/t3", "c.txt", "tres\n");
-    let t3 = f.ticket("gitproj", "tres", json!({}));
+    // enqueue_merge only observes the existing processing entry (does not recover
+    // outside the lock); process_merge_queue recovers and completes the merge.
+    let sha3 = make_branch(&repo, "feat/t3", "c.txt", "three\n");
+    let t3 = f.ticket("gitproj", "three", json!({}));
     let pr3_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t3, "feat/t3", &sha3);
     let e3 = f
         .service
@@ -1083,7 +1083,7 @@ fn merge_queue_recovers_expired_processing_entries() {
         )
         .unwrap();
     assert_eq!(processed["actions"][0]["status"], "merged");
-    assert_eq!(fs::read_to_string(repo.join("c.txt")).unwrap(), "tres\n");
+    assert_eq!(fs::read_to_string(repo.join("c.txt")).unwrap(), "three\n");
 }
 
 #[test]
@@ -1095,10 +1095,10 @@ fn merge_queue_finalize_requires_claim_ownership() {
     );
     let repo = f.tmp.join("gitproj");
     init_git_project(&repo);
-    let sha = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let sha = make_branch(&repo, "feat/t1", "a.txt", "one\n");
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
-    let t1 = f.ticket("gitproj", "um", json!({}));
+    let t1 = f.ticket("gitproj", "one", json!({}));
     let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha);
     let enq = f
         .service
@@ -1110,8 +1110,8 @@ fn merge_queue_finalize_requires_claim_ownership() {
         .unwrap();
     let qid = enq["entry"]["queue_id"].as_i64().unwrap();
 
-    // Hook segura o merge ate o teste simular perda de posse (outro dono do
-    // claim_token) antes da finalizacao.
+    // Hook holds the merge until the test simulates loss of ownership (a different
+    // claim_token owner) before finalization.
     let sentinel = f.tmp.join("release-merge");
     let started = f.tmp.join("merge-started");
     let hook = repo.join(".git/hooks/post-merge");
@@ -1138,9 +1138,9 @@ fn merge_queue_finalize_requires_claim_ownership() {
                 &json!({"project_id": "gitproj"}),
             )
         });
-        // Espera a entry ser reivindicada (processing) e o merge chegar ao
-        // hook post-merge; so entao troca o dono do claim_token, simulando
-        // perda de posse depois que o efeito git ja comecou.
+        // Waits for the entry to be claimed (processing) and the merge to reach the
+        // post-merge hook; only then swaps the claim_token owner, simulating
+        // loss of ownership after the git effect has already started.
         let mut claimed = false;
         for _ in 0..500 {
             let conn = f.raw_conn();
@@ -1157,7 +1157,7 @@ fn merge_queue_finalize_requires_claim_ownership() {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(claimed, "entry nao entrou em processing");
+        assert!(claimed, "entry did not enter processing");
         for _ in 0..500 {
             if started.exists() {
                 break;
@@ -1166,7 +1166,7 @@ fn merge_queue_finalize_requires_claim_ownership() {
         }
         assert!(
             started.exists(),
-            "merge nao chegou ao hook post-merge antes da troca de posse"
+            "merge did not reach the post-merge hook before the ownership swap"
         );
         {
             let conn = f.raw_conn();
@@ -1180,7 +1180,7 @@ fn merge_queue_finalize_requires_claim_ownership() {
         let outcome = handle.join().unwrap();
         outcome
     });
-    let err = result.expect_err("finalizacao sem posse deveria falhar");
+    let err = result.expect_err("finalization without ownership should fail");
     assert_eq!(err.code, "claim_lost");
     let conn = f.raw_conn();
     let (status, token): (String, String) = conn
@@ -1203,10 +1203,10 @@ fn merge_queue_file_lock_fences_active_processing_after_lease_expiry() {
     );
     let repo = f.tmp.join("gitproj");
     init_git_project(&repo);
-    let sha = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let sha = make_branch(&repo, "feat/t1", "a.txt", "one\n");
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
-    let t1 = f.ticket("gitproj", "um", json!({}));
+    let t1 = f.ticket("gitproj", "one", json!({}));
     let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha);
     let enq = f
         .service
@@ -1258,9 +1258,9 @@ fn merge_queue_file_lock_fences_active_processing_after_lease_expiry() {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(processing, "entry nao entrou em processing");
-        // Simula lease vencido enquanto o merge ainda esta ativo e tenta
-        // processar de novo; o flock exclusivo deve impedir recuperacao/claim.
+        assert!(processing, "entry did not enter processing");
+        // Simulates an expired lease while the merge is still active and tries to
+        // process again; the exclusive flock must prevent recovery/claim.
         {
             let conn = f.raw_conn();
             conn.execute(
@@ -1303,7 +1303,7 @@ fn merge_queue_file_lock_fences_active_processing_after_lease_expiry() {
         )
         .unwrap();
     assert_eq!(queue[0]["status"], "merged");
-    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
 }
 
 #[test]
@@ -1315,10 +1315,10 @@ fn manual_merge_pr_git_serializes_with_merge_queue_lock() {
     );
     let repo = f.tmp.join("gitproj");
     init_git_project(&repo);
-    let sha = make_branch(&repo, "feat/t1", "a.txt", "um\n");
+    let sha = make_branch(&repo, "feat/t1", "a.txt", "one\n");
     let worker = f.token("gitproj", "w-1", "agent-w", "worker");
     let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
-    let t1 = f.ticket("gitproj", "um", json!({}));
+    let t1 = f.ticket("gitproj", "one", json!({}));
     let pr_id = prepare_pr_with_review(&f, &worker, &reviewer, "gitproj", &t1, "feat/t1", &sha);
     f.service
         .call_tool(
@@ -1370,8 +1370,8 @@ fn manual_merge_pr_git_serializes_with_merge_queue_lock() {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(processing, "entry nao entrou em processing");
-        // Da tempo do merge chegar ao hook e entao tenta o merge manual.
+        assert!(processing, "entry did not enter processing");
+        // Gives the merge time to reach the hook and then tries the manual merge.
         std::thread::sleep(std::time::Duration::from_millis(100));
         let (tx, rx) = std::sync::mpsc::channel();
         let manual_handle = scope.spawn(move || {
@@ -1379,11 +1379,11 @@ fn manual_merge_pr_git_serializes_with_merge_queue_lock() {
             let _ = tx.send(res.is_err());
             res
         });
-        // Enquanto o merge da fila esta ativo, o merge manual fica no lock.
+        // While the queue merge is active, the manual merge waits on the lock.
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(200))
                 .is_err(),
-            "merge manual nao deveria concluir durante o processamento da fila"
+            "manual merge should not complete while the queue is processing"
         );
         fs::write(&sentinel, "go").unwrap();
         let queue_out = queue_handle.join().unwrap().unwrap();
@@ -1391,7 +1391,7 @@ fn manual_merge_pr_git_serializes_with_merge_queue_lock() {
         let manual_err = manual_handle
             .join()
             .unwrap()
-            .expect_err("merge manual tardio deveria falhar com PR ja mesclada");
+            .expect_err("late manual merge should fail with the PR already merged");
         assert_eq!(manual_err.code, "invalid_state");
     });
     let queue = f
@@ -1403,7 +1403,7 @@ fn manual_merge_pr_git_serializes_with_merge_queue_lock() {
         )
         .unwrap();
     assert_eq!(queue[0]["status"], "merged");
-    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "um\n");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
     let log = git_in(&repo, &["log", "--oneline", "--merges"]);
-    assert!(log.contains("feat/t1"), "merge commit ausente: {log}");
+    assert!(log.contains("feat/t1"), "merge commit missing: {log}");
 }

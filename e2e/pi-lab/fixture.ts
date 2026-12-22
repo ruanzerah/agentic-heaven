@@ -64,7 +64,7 @@ export default async function fixture(pi) {
         function: { name, arguments: JSON.stringify(args) } }] });
       emit({}, "tool_calls");
     } else {
-      emit({ content: "Concluído: " });
+      emit({ content: "Done: " });
       emit({ content: label });
       emit({}, "stop");
     }

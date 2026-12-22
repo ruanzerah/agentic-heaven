@@ -34,16 +34,16 @@ impl AuthContext {
     }
 }
 
-/// Remove o checkout temporario root-owned usado pela CI mesmo em erro/panic
-/// do loop; nunca e um diretorio gravavel pelo worker.
-/// Tempo maximo que uma entrada da merge queue pode ficar em `processing`
-/// antes de ser considerada orfa (processo caiu no meio do merge) e voltar
-/// para `queued` na proxima recuperacao.
+/// Removes the temporary root-owned checkout used by CI even on loop error/panic;
+/// it is never a worker-writable directory.
+/// Maximum time a merge queue entry may stay in `processing`
+/// before being considered orphaned (process crashed mid-merge) and returning
+/// to `queued` on the next recovery.
 const MERGE_PROCESSING_LEASE_SECS: u64 = 300;
 
-/// Renova o lease `started_at` da entrada da merge queue enquanto o merge
-/// esta em andamento. Ao sair do escopo (inclusive panic), para a thread e
-/// espera ela terminar; atualiza somente a entrada com o `claim_token` dono.
+/// Renews the `started_at` lease of the merge queue entry while the merge
+/// is in progress. When leaving scope (including panic), stops the thread and
+/// waits for it to finish; updates only the entry owned by the `claim_token`.
 struct MergeLeaseGuard {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -100,11 +100,11 @@ impl Drop for MergeLeaseGuard {
     }
 }
 
-/// Lock de arquivo exclusivo (flock) por projeto ao redor de todo o
-/// processamento da merge queue. Garante exclusao mesmo se o lease SQLite
-/// vencer com o processo antigo ainda vivo/pausado: enquanto o lock estiver
-/// preso, outra execucao nao recupera nem reivindica entradas; se o processo
-/// morrer, o kernel libera o lock e a proxima execucao recupera o `processing`.
+/// Exclusive per-project file lock (flock) around all merge queue
+/// processing. Guarantees exclusivity even if the SQLite lease expires while
+/// the old process is still alive/paused: while the lock is held, another
+/// execution does not recover or claim entries; if the process dies, the
+/// kernel releases the lock and the next execution recovers `processing`.
 struct MergeQueueFileLock {
     file: fs::File,
 }
@@ -116,7 +116,7 @@ impl MergeQueueFileLock {
                 fs::create_dir_all(parent).map_err(|err| {
                     OrchestratorError::new(
                         "internal_error",
-                        format!("nao consegui criar diretorio do lock da merge queue: {err}"),
+                        format!("failed to create merge queue lock directory: {err}"),
                         500,
                     )
                 })?;
@@ -131,16 +131,16 @@ impl MergeQueueFileLock {
             .map_err(|err| {
                 OrchestratorError::new(
                     "internal_error",
-                    format!("nao consegui abrir lock da merge queue: {err}"),
+                    format!("failed to open merge queue lock: {err}"),
                     500,
                 )
             })
     }
 
-    /// Adquire o lock bloqueando ate o processamento ativo terminar. Usado
-    /// por mutacoes que precisam serializar com um merge em andamento
-    /// (push_observed/enqueue_merge/request_changes), para nunca alterar uma
-    /// entrada `processing` de outra execucao viva.
+    /// Acquires the lock, blocking until active processing finishes. Used
+    /// by mutations that need to serialize with an in-progress merge
+    /// (push_observed/enqueue_merge/request_changes), so they never alter a
+    /// `processing` entry of another live execution.
     fn acquire(path: &Path) -> Result<Self, OrchestratorError> {
         let file = Self::open_file(path)?;
         use std::os::unix::io::AsRawFd;
@@ -155,7 +155,7 @@ impl MergeQueueFileLock {
             }
             return Err(OrchestratorError::new(
                 "internal_error",
-                format!("falha ao travar lock da merge queue: {err}"),
+                format!("failed to acquire merge queue lock: {err}"),
                 500,
             ));
         }
@@ -174,7 +174,7 @@ impl MergeQueueFileLock {
         } else {
             Err(OrchestratorError::new(
                 "internal_error",
-                format!("falha ao travar lock da merge queue: {err}"),
+                format!("failed to acquire merge queue lock: {err}"),
                 500,
             ))
         }
@@ -361,7 +361,7 @@ fn bolt_generation(
 fn reconcile_bolt() -> OrchestratorError {
     OrchestratorError::new(
         "reconciliation_required",
-        "geracao Bolt pendente de reconciliacao",
+        "pending Bolt generation requires reconciliation",
         409,
     )
 }
@@ -373,11 +373,42 @@ fn match_attempt(args: &Value, lease: &Value) -> Result<(), OrchestratorError> {
     {
         return Err(OrchestratorError::new(
             "checkpoint_mismatch",
-            "tentativa divergente",
+            "attempt mismatch",
             409,
         ));
     }
     Ok(())
+}
+
+fn run_on_lease(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+    ctx: &AuthContext,
+    lease: &Value,
+) -> Result<bool, OrchestratorError> {
+    let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
+    let attempt = lease["attempt"].as_i64().unwrap_or(0);
+    let durable = lease["durable_task_id"].as_str().unwrap_or("");
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN leases l \
+         USING(project_id, ticket_id, attempt, agent_id, worker_id, durable_task_id) \
+         WHERE r.project_id=?1 AND r.run_id=?2 AND r.role='worker' \
+         AND r.status='running' AND r.agent_id=?3 AND r.worker_id=?4 \
+         AND r.attempt=?5 AND r.durable_task_id=?6 AND r.ticket_id=?7 AND l.expires_at>?8)",
+        params![
+            project_id,
+            run_id,
+            ctx.agent_id,
+            worker,
+            attempt,
+            durable,
+            s(lease, "ticket_id"),
+            now_utc()
+        ],
+        |row| row.get(0),
+    )
+    .map_err(db_err)
 }
 
 fn row_to_lease(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -647,7 +678,7 @@ fn ticket_text_visual(ticket: &Value) -> bool {
         "render",
         "sprite",
         "interface",
-        "tela",
+        "screen",
         "pixel",
         "print",
     ]
@@ -746,11 +777,11 @@ fn latest_pr_for_ticket(
     }
 }
 
-/// Comando git do control plane sempre com ambiente isolado e config
-/// global/system neutra: nunca le HOME/config de diretorios gravaveis pelo
-/// worker; so a config local do repo confiavel (cache/fixture) e aplicada,
-/// mais `safe.directory=*` via ambiente. Diffs usam `--no-ext-diff
-/// --no-textconv --no-color` nos chamadores.
+/// Control plane git command always with an isolated environment and
+/// neutral global/system config: never reads HOME/config from worker-writable
+/// directories; only the trusted repo local config (cache/fixture) is applied,
+/// plus `safe.directory=*` via environment. Diffs use `--no-ext-diff
+/// --no-textconv --no-color` in callers.
 fn safe_git_command(repo_path: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_path).args(args);
@@ -792,8 +823,8 @@ fn git_diff(repo_path: &str, base: &str, head: &str) -> String {
     )
 }
 
-/// Detecta conflito real de merge da branch contra a base atual usando
-/// `git merge-tree --write-tree` no repo confiavel (cache/fixture).
+/// Detects a real merge conflict of the branch against the current base using
+/// `git merge-tree --write-tree` in the trusted repo (cache/fixture).
 fn detect_merge_conflict(repo_path: &str, base_branch: &str, head_sha: &str) -> bool {
     let base_ref = format!("refs/heads/{base_branch}");
     let mut cmd = safe_git_command(
@@ -820,7 +851,7 @@ fn git_run(repo_path: &str, args: &[&str]) -> (bool, String) {
             }
             (out.status.success(), text.chars().take(4000).collect())
         }
-        Err(err) => (false, format!("falha ao executar git: {err}")),
+        Err(err) => (false, format!("failed to execute git: {err}")),
     }
 }
 
@@ -848,7 +879,7 @@ fn truncate_chars(value: &str, max: usize) -> String {
 
 fn github_pr_body(description: &str, ticket_id: &str, head_sha: &str) -> String {
     format!(
-        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR gerenciada pelo orchestrator (app-exodus-bot); aprovacao e merge sao controlados pelo plano de controle."
+        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR managed by the orchestrator (app-exodus-bot); approval and merge are controlled by the control plane."
     )
 }
 
@@ -874,9 +905,9 @@ impl OrchestratorService {
         GitHubApp::from_env_optional().map_err(github_config_err)
     }
 
-    /// Resolve o contexto GitHub do projeto. Projeto sem `github_repo` e
-    /// local-only (`Ok(None)`); com `github_repo`, exige credenciais validas
-    /// do App (falha fechado em vez de publicar silenciosamente so local).
+    /// Resolves the project's GitHub context. A project without `github_repo` is
+    /// local-only (`Ok(None)`); with `github_repo`, requires valid App
+    /// credentials (fails closed instead of silently publishing local only).
     fn project_github_context(
         &self,
         project_id: &str,
@@ -895,14 +926,14 @@ impl OrchestratorService {
         let app = self.github_app_optional()?.ok_or_else(|| {
             OrchestratorError::new(
                 "github_not_configured",
-                "projeto tem github_repo configurado mas o GitHub App nao esta configurado (GITHUB_APP_ID/GITHUB_APP_INSTALLATION_ID/GITHUB_APP_PRIVATE_KEY[_B64])",
+                "project has github_repo configured but the GitHub App is not configured (GITHUB_APP_ID/GITHUB_APP_INSTALLATION_ID/GITHUB_APP_PRIVATE_KEY[_B64])",
                 503,
             )
         })?;
         Ok(Some((repo, app)))
     }
 
-    // ------------------------------------------------- modelos / rule engine
+    // ------------------------------------------------- models / rule engine
     fn model_proxy_status_url() -> Option<String> {
         if let Ok(value) = std::env::var("MODEL_PROXY_ADMIN_URL") {
             let trimmed = value.trim();
@@ -925,11 +956,11 @@ impl OrchestratorService {
         Some(format!("{base}/admin/status"))
     }
 
-    /// Consulta `/admin/status` do model-proxy (best-effort). `None` significa
-    /// que o proxy nao esta configurado ou nao respondeu; o engine entao segue
-    /// apenas com as regras deterministicas. Quando o snapshot e obtido, o
-    /// engine respeita budget e disponibilidade dos aliases (falha fechado se
-    /// nenhum alias estiver disponivel).
+    /// Queries the model-proxy `/admin/status` (best-effort). `None` means
+    /// the proxy is not configured or did not respond; the engine then proceeds
+    /// with deterministic rules only. When the snapshot is obtained, the
+    /// engine respects budget and alias availability (fails closed if
+    /// no alias is available).
     fn model_proxy_availability(&self) -> (Option<Availability>, Value) {
         let Some(url) = Self::model_proxy_status_url() else {
             return (None, json!({"configured": false, "checked": false}));
@@ -987,7 +1018,7 @@ impl OrchestratorService {
         let Some(aliases_obj) = body.get("aliases").and_then(Value::as_object) else {
             return (
                 None,
-                json!({"configured": true, "checked": false, "error": "resposta sem mapa de aliases"}),
+                json!({"configured": true, "checked": false, "error": "response without aliases map"}),
             );
         };
         let mut aliases = BTreeMap::new();
@@ -1109,9 +1140,9 @@ impl OrchestratorService {
         }
     }
 
-    /// Monta URL HTTPS + header temporario de installation token. O token so
-    /// vive na memoria do processo e no ambiente do git filho (via
-    /// `http.<scope>.extraheader`), nunca em URL/remote/config persistido.
+    /// Builds an HTTPS URL + temporary installation token header. The token only
+    /// lives in process memory and in the child git environment (via
+    /// `http.<scope>.extraheader`), never in a URL/remote/persisted config.
     fn github_remote(
         &self,
         app: &GitHubApp,
@@ -1123,13 +1154,13 @@ impl OrchestratorService {
             .map_err(github_api_err)?;
         let header = github::git_authorization_header(&token);
         let auth = RemoteAuth::for_url(&url, header).ok_or_else(|| {
-            OrchestratorError::new("github_error", "url de clone do GitHub invalida", 500)
+            OrchestratorError::new("github_error", "invalid GitHub clone URL", 500)
         })?;
         Ok((url, auth))
     }
 
-    /// Importa a branch do checkout do worker para o cache do control plane
-    /// (se necessario) e publica no GitHub App via RemoteAuth.
+    /// Imports the branch from the worker checkout into the control plane cache
+    /// (if needed) and publishes it to GitHub App via RemoteAuth.
     fn push_branch_to_github(
         &self,
         author: &str,
@@ -1144,7 +1175,7 @@ impl OrchestratorService {
         let wm = self.workspace_manager()?.ok_or_else(|| {
             OrchestratorError::new(
                 "workspace_not_configured",
-                "ORCHESTRATOR_WORKSPACE_ROOT ausente; necessario para push no GitHub",
+                "ORCHESTRATOR_WORKSPACE_ROOT missing; required for push to GitHub",
                 500,
             )
         })?;
@@ -1158,7 +1189,7 @@ impl OrchestratorService {
                 if Path::new(&path) != cache.as_path() {
                     return Err(OrchestratorError::new(
                         "internal_error",
-                        "branch resolvida fora do cache confiavel do control plane",
+                        "branch resolved outside the trusted control plane cache",
                         500,
                     ));
                 }
@@ -1166,7 +1197,7 @@ impl OrchestratorService {
             None => {
                 return Err(OrchestratorError::new(
                     "branch_not_found",
-                    format!("branch {branch} nao encontrada para push no GitHub"),
+                    format!("branch {branch} not found for push to GitHub"),
                     404,
                 ))
             }
@@ -1186,7 +1217,7 @@ impl OrchestratorService {
         let wm = self.workspace_manager()?.ok_or_else(|| {
             OrchestratorError::new(
                 "workspace_not_configured",
-                "ORCHESTRATOR_WORKSPACE_ROOT ausente; necessario para sync com GitHub",
+                "ORCHESTRATOR_WORKSPACE_ROOT missing; required for sync with GitHub",
                 500,
             )
         })?;
@@ -1206,7 +1237,7 @@ impl OrchestratorService {
         let wm = self.workspace_manager()?.ok_or_else(|| {
             OrchestratorError::new(
                 "workspace_not_configured",
-                "ORCHESTRATOR_WORKSPACE_ROOT ausente; necessario para sync com GitHub",
+                "ORCHESTRATOR_WORKSPACE_ROOT missing; required for sync with GitHub",
                 500,
             )
         })?;
@@ -1219,8 +1250,8 @@ impl OrchestratorService {
             .map_err(workspace_err)
     }
 
-    /// Diff e conflito da branch no cache do control plane (usado depois de
-    /// importar/puxar a branch do GitHub ou do worker).
+    /// Branch diff and conflict in the control plane cache (used after
+    /// importing/pulling the branch from GitHub or from the worker).
     fn cache_diff_state(&self, project_id: &str, base: &str, head: &str) -> (String, bool) {
         if let Ok(Some(wm)) = self.workspace_manager() {
             if let Ok(cache) = wm.repo_cache_path(project_id) {
@@ -1235,8 +1266,8 @@ impl OrchestratorService {
         (String::new(), false)
     }
 
-    /// Cria/atualiza check run `orchestrator/ci` no GitHub. Best-effort: a CI
-    /// local continua sendo o gate; falhas de escrita viram auditoria.
+    /// Creates/updates the `orchestrator/ci` check run on GitHub. Best-effort: local
+    /// CI remains the gate; write failures become audit entries.
     fn github_ci_check(
         &self,
         project_id: &str,
@@ -1319,8 +1350,8 @@ impl OrchestratorService {
                 "in_progress",
                 None,
                 None,
-                Some("CI em execucao"),
-                Some("CI local em execucao no orchestrator."),
+                Some("CI running"),
+                Some("Local CI running in the orchestrator."),
             ),
             Some((status, logs)) => {
                 let conclusion = if status == "pass" {
@@ -1329,9 +1360,9 @@ impl OrchestratorService {
                     "failure"
                 };
                 let title = if status == "pass" {
-                    "CI passou"
+                    "CI passed"
                 } else {
-                    "CI falhou"
+                    "CI failed"
                 };
                 let summary = truncate_chars(logs, 60000);
                 if let Some(id) = check_id {
@@ -1402,8 +1433,8 @@ impl OrchestratorService {
         }
     }
 
-    /// Espelha a revisao local como comentario na PR do GitHub (best-effort;
-    /// a revisao local e o gate e nao depende do GitHub estar no ar).
+    /// Mirrors the local review as a comment on the GitHub PR (best-effort;
+    /// the local review is the gate and does not depend on GitHub being up).
     fn github_mirror_review(
         &self,
         project_id: &str,
@@ -1442,7 +1473,7 @@ impl OrchestratorService {
         };
         let comments_text = truncate_chars(&dumps(comments), 30000);
         let body = format!(
-            "Revisao independente (`{reviewer_id}`): **{decision}** para head `{head_sha}`.\n\nComentarios (JSON):\n```json\n{comments_text}\n```"
+            "Independent review (`{reviewer_id}`): **{decision}** for head `{head_sha}`.\n\nComments (JSON):\n```json\n{comments_text}\n```"
         );
         match app.post_comment(&repo, number as u64, &body) {
             Ok(value) => json!({
@@ -1468,9 +1499,9 @@ impl OrchestratorService {
         }
     }
 
-    /// O servico MCP de longa duracao usa o cache git `repos/<project>` quando
-    /// ele existe no volume do control plane (fonte de verdade para
-    /// git/PM/merge/CI). Sem cache (testes/unidades), usa o repo_path informado.
+    /// The long-running MCP service uses the `repos/<project>` git cache when
+    /// it exists in the control plane volume (source of truth for
+    /// git/PM/merge/CI). Without cache (tests/units), uses the informed repo_path.
     pub fn effective_repo_path(&self, project_id: &str, repo_path: &str) -> String {
         if let Some(root) = self.workspace_root() {
             let cache = root.join("repos").join(project_id);
@@ -1481,12 +1512,12 @@ impl OrchestratorService {
         repo_path.to_string()
     }
 
-    /// Resolve a branch somente em repo confiavel do control plane: quando o
-    /// workspace esta configurado, importa o bundle exportado pelo worker
-    /// (`incoming/<project>/<branch>.bundle`) para o cache root-owned e usa
-    /// exclusivamente o cache; nunca executa git em worktrees gravaveis pelo
-    /// agente. Sem workspace (testes/unidades), usa repo_path como fixture
-    /// confiavel. Retorna (path, head_sha), ou Err se o bundle for invalido.
+    /// Resolves the branch only in a trusted control plane repo: when the
+    /// workspace is configured, imports the bundle exported by the worker
+    /// (`incoming/<project>/<branch>.bundle`) into the root-owned cache and uses
+    /// exclusively the cache; never runs git in agent-writable worktrees.
+    /// Without workspace (tests/units), uses repo_path as a trusted fixture.
+    /// Returns (path, head_sha), or Err if the bundle is invalid.
     pub fn resolve_branch(
         &self,
         repo_path: &str,
@@ -1511,8 +1542,8 @@ impl OrchestratorService {
             if !cache.join(".git").is_dir() {
                 return Ok(None);
             }
-            // Administracao e PRs de autores removidos podem usar refs locais.
-            // Se houver inbox, sempre atualize antes de conferir o SHA aprovado.
+            // Administration and PRs from removed authors can use local refs.
+            // If an inbox exists, always update before checking the approved SHA.
             let cache_only = match std::env::var_os("ORCHESTRATOR_INBOXES") {
                 Some(base) => {
                     author.is_empty()
@@ -1529,7 +1560,7 @@ impl OrchestratorService {
                 if sha.is_empty() {
                     return Err(OrchestratorError::new(
                         "branch_not_found",
-                        "branch ausente no cache e autor sem volume de entrega",
+                        "branch missing in cache and author without delivery volume",
                         404,
                     ));
                 }
@@ -1566,7 +1597,7 @@ impl OrchestratorService {
             Ok(true) => Ok(()),
             Ok(false) => Err(OrchestratorError::new(
                 "unknown_tool",
-                format!("tool nao permitida para agentes: {name}"),
+                format!("tool not allowed for agents: {name}"),
                 404,
             )),
             Err(ValidationError(msg)) => Err(OrchestratorError::new("validation_error", msg, 400)),
@@ -1599,7 +1630,7 @@ impl OrchestratorService {
         if !matches!(role, "worker" | "reviewer" | "pm" | "validator" | "owner") {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "role invalido",
+                "invalid role",
                 400,
             ));
         }
@@ -1634,7 +1665,7 @@ impl OrchestratorService {
 
     pub fn authenticate(&self, token: Option<&str>) -> Result<AuthContext, OrchestratorError> {
         let Some(token) = token.filter(|t| !t.is_empty()) else {
-            return Err(OrchestratorError::new("unauthorized", "token ausente", 401));
+            return Err(OrchestratorError::new("unauthorized", "missing token", 401));
         };
         let digest = token_hash(token);
         self.db.with_conn(|conn| {
@@ -1678,11 +1709,7 @@ impl OrchestratorService {
                     role,
                 });
             }
-            Err(OrchestratorError::new(
-                "unauthorized",
-                "token invalido",
-                401,
-            ))
+            Err(OrchestratorError::new("unauthorized", "invalid token", 401))
         })
     }
 
@@ -1722,7 +1749,7 @@ impl OrchestratorService {
             return Err(OrchestratorError::new(
                 "conflict",
                 format!(
-                    "request_id {request_id} ja usado por outra chamada ({stored_tool} com argumentos diferentes)"
+                    "request_id {request_id} already used by another call ({stored_tool} with different arguments)"
                 ),
                 409,
             ));
@@ -1801,11 +1828,7 @@ impl OrchestratorService {
         .optional()
         .map_err(db_err)?
         .ok_or_else(|| {
-            OrchestratorError::new(
-                "not_found",
-                format!("projeto nao encontrado: {project_id}"),
-                404,
-            )
+            OrchestratorError::new("not_found", format!("project not found: {project_id}"), 404)
         })
     }
 
@@ -1815,28 +1838,28 @@ impl OrchestratorService {
         } else {
             Err(OrchestratorError::new(
                 "forbidden",
-                "operacao exclusiva do operador/admin",
+                "operation exclusive to operator/admin",
                 403,
             ))
         }
     }
 
-    /// Operador humano via OpenBot (role owner) ou admin: aprovacoes e gate
-    /// manual de ready. Sempre combinado com require_project/require_pm.
+    /// Human operator via OpenBot (role owner) or admin: approvals and manual
+    /// ready gate. Always combined with require_project/require_pm.
     fn require_operator(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
         if ctx.is_admin() || ctx.role == "owner" {
             Ok(())
         } else {
             Err(OrchestratorError::new(
                 "forbidden",
-                "operacao exclusiva do operador/admin ou owner (OpenBot)",
+                "operation exclusive to operator/admin or owner (OpenBot)",
                 403,
             ))
         }
     }
 
-    /// Lista fechada de tools por papel para os papeis com superficie propria.
-    /// Os demais papeis mantem as verificacoes especificas de cada tool.
+    /// Closed list of tools per role for roles with their own surface.
+    /// Other roles keep the specific checks for each tool.
     fn role_allows_tool(role: &str, name: &str) -> bool {
         match role {
             "pm" => matches!(
@@ -1898,7 +1921,7 @@ impl OrchestratorService {
         if ctx.project_id.as_deref() != Some(project_id) {
             return Err(OrchestratorError::new(
                 "cross_project",
-                "token nao autorizado para este project_id",
+                "token not authorized for this project_id",
                 403,
             ));
         }
@@ -1959,11 +1982,7 @@ impl OrchestratorService {
         .optional()
         .map_err(db_err)?
         .ok_or_else(|| {
-            OrchestratorError::new(
-                "not_found",
-                format!("ticket nao encontrado: {ticket_id}"),
-                404,
-            )
+            OrchestratorError::new("not_found", format!("ticket not found: {ticket_id}"), 404)
         })
     }
 
@@ -1980,9 +1999,7 @@ impl OrchestratorService {
         )
         .optional()
         .map_err(db_err)?
-        .ok_or_else(|| {
-            OrchestratorError::new("not_found", format!("PR nao encontrado: {pr_id}"), 404)
-        })
+        .ok_or_else(|| OrchestratorError::new("not_found", format!("PR not found: {pr_id}"), 404))
     }
 
     // --------------------------------------------------------------- tools
@@ -2033,7 +2050,7 @@ impl OrchestratorService {
             if exists.is_some() {
                 return Err(OrchestratorError::new(
                     "conflict",
-                    "project_id ja registrado",
+                    "project_id already registered",
                     409,
                 ));
             }
@@ -2100,7 +2117,7 @@ impl OrchestratorService {
         if changed.is_empty() {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "informe ao menos um campo para atualizar",
+                "provide at least one field to update",
                 400,
             ));
         }
@@ -2259,7 +2276,7 @@ impl OrchestratorService {
                 if !ctx.is_admin() && !pm_auto {
                     return Err(OrchestratorError::new(
                         "invalid_state",
-                        "ticket ready exige admin ou PM em projeto com ticket_ready_mode=auto",
+                        "ticket ready requires admin or PM in a project with ticket_ready_mode=auto",
                         409,
                     ));
                 }
@@ -2277,7 +2294,7 @@ impl OrchestratorService {
                 if exists.is_none() {
                     return Err(OrchestratorError::new(
                         "validation_error",
-                        format!("depends_on inexistente no projeto: {dep}"),
+                        format!("depends_on does not exist in project: {dep}"),
                         400,
                     ));
                 }
@@ -2381,7 +2398,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "pm") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "update_ticket exige admin ou PM",
+                "update_ticket requires admin or PM",
                 403,
             ));
         }
@@ -2395,7 +2412,7 @@ impl OrchestratorService {
         if changes.is_empty() {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "changes nao pode ser vazio",
+                "changes cannot be empty",
                 400,
             ));
         }
@@ -2409,7 +2426,7 @@ impl OrchestratorService {
             if !matches!(status.as_str(), "backlog" | "ready" | "blocked") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    format!("ticket em {status} nao pode ser editado"),
+                    format!("ticket in {status} cannot be edited"),
                     400,
                 ));
             }
@@ -2419,7 +2436,7 @@ impl OrchestratorService {
                     if dep == ticket_id {
                         return Err(OrchestratorError::new(
                             "validation_error",
-                            "ticket nao pode depender de si mesmo",
+                            "ticket cannot depend on itself",
                             400,
                         ));
                     }
@@ -2434,7 +2451,7 @@ impl OrchestratorService {
                     if exists.is_none() {
                         return Err(OrchestratorError::new(
                             "validation_error",
-                            format!("depends_on inexistente no projeto: {dep}"),
+                            format!("depends_on does not exist in project: {dep}"),
                             400,
                         ));
                     }
@@ -2527,7 +2544,7 @@ impl OrchestratorService {
             if !allowed.contains(&target.as_str()) {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    format!("transicao invalida: {current} -> {target}"),
+                    format!("invalid transition: {current} -> {target}"),
                     400,
                 ));
             }
@@ -2538,7 +2555,7 @@ impl OrchestratorService {
                 return Err(OrchestratorError::new(
                     "invalid_state",
                     format!(
-                        "papel {} so pode promover ticket backlog -> ready",
+                        "role {} can only promote ticket backlog -> ready",
                         ctx.role
                     ),
                     409,
@@ -2552,7 +2569,7 @@ impl OrchestratorService {
                 if !pm_auto && !owner_operator {
                     return Err(OrchestratorError::new(
                         "invalid_state",
-                        "gate backlog -> ready exige operador/admin (ou PM em ticket_ready_mode=auto)",
+                        "gate backlog -> ready requires operator/admin (or PM in ticket_ready_mode=auto)",
                         409,
                     ));
                 }
@@ -2579,7 +2596,7 @@ impl OrchestratorService {
                     if dep_status.as_deref() != Some("done") {
                         return Err(OrchestratorError::new(
                             "dependency_pending",
-                            format!("dependencia {dep} ainda nao esta done"),
+                            format!("dependency {dep} is not done yet"),
                             409,
                         ));
                     }
@@ -2588,23 +2605,37 @@ impl OrchestratorService {
             if target == "done" {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "conclusao (done) ocorre apenas pelo merge gate",
+                    "completion (done) happens only through the merge gate",
                     409,
                 ));
             }
-            let mut assignee: Option<String> =
-                ticket["assignee"].as_str().map(|value| value.to_string());
-            if target != "blocked" && bolt_generation(conn,project_id,ticket_id)?.is_some() {
-                let active: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 AND expires_at>?3)",
-                    params![project_id,ticket_id,now_utc()],|r| r.get(0)).map_err(db_err)?;
+            if target != "blocked" && bolt_generation(conn, project_id, ticket_id)?.is_some() {
+                let active: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 AND expires_at>?3)",
+                        params![project_id, ticket_id, now_utc()],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
                 if !ctx.is_admin() || current != "blocked" || target != "ready" || active {
                     return Err(reconcile_bolt());
                 }
-                conn.execute("DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
-                    params![project_id,ticket_id]).map_err(db_err)?;
-                self.audit(conn,project_id,&ctx.agent_id,"bolt_reconciled",Some(ticket_id),&json!({}))?;
+                conn.execute(
+                    "DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
+                    params![project_id, ticket_id],
+                )
+                .map_err(db_err)?;
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "bolt_reconciled",
+                    Some(ticket_id),
+                    &json!({}),
+                )?;
             }
+            let mut assignee: Option<String> =
+                ticket["assignee"].as_str().map(|value| value.to_string());
             if target == "in_progress" && !ctx.is_admin() {
                 assignee = Some(ctx.agent_id.clone());
             }
@@ -2672,27 +2703,31 @@ impl OrchestratorService {
         if ctx.role == "owner" && sender != "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "token owner (OpenBot) so publica como sender=owner",
+                "owner token (OpenBot) only posts as sender=owner",
                 403,
             ));
         }
         if ctx.role == "pm" && sender != "pm" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "token pm so publica como sender=pm",
+                "pm token only posts as sender=pm",
                 403,
             ));
         }
         if !ctx.is_admin() && ctx.role != "owner" && sender == "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "sender=owner e reservado ao operador (owner/admin)",
+                "sender=owner is reserved for the operator (owner/admin)",
                 403,
             ));
         }
         let expected_run = args.get("expected_run_id").and_then(Value::as_str);
         if expected_run.is_some() && (ctx.role != "worker" || sender != ctx.agent_id) {
-            return Err(OrchestratorError::new("forbidden", "remetente do run invalido", 403));
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "invalid run sender",
+                403,
+            ));
         }
         let request_id = args.get("request_id").and_then(Value::as_str);
         self.db.with_tx(|conn| {
@@ -2704,16 +2739,22 @@ impl OrchestratorService {
             // made by the supervisor can race with reassignment.
             if let Some(run_id) = expected_run {
                 let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
-                let active: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN leases l \
-                     USING(project_id, ticket_id, attempt, agent_id, worker_id, durable_task_id) \
-                     WHERE r.project_id=?1 AND r.run_id=?2 AND r.role='worker' \
-                     AND r.status='running' AND r.agent_id=?3 AND r.worker_id=?4 AND l.expires_at>?5)",
-                    params![project_id, run_id, ctx.agent_id, worker, now_utc()],
-                    |row| row.get(0),
-                ).map_err(db_err)?;
+                let active: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN leases l \
+                         USING(project_id, ticket_id, attempt, agent_id, worker_id, durable_task_id) \
+                         WHERE r.project_id=?1 AND r.run_id=?2 AND r.role='worker' \
+                         AND r.status='running' AND r.agent_id=?3 AND r.worker_id=?4 AND l.expires_at>?5)",
+                        params![project_id, run_id, ctx.agent_id, worker, now_utc()],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
                 if !active {
-                    return Err(OrchestratorError::new("lease_expired", "execucao de chat inativa", 409));
+                    return Err(OrchestratorError::new(
+                        "lease_expired",
+                        "chat run inactive",
+                        409,
+                    ));
                 }
             }
             let message_id = self.next_int(conn, "chat_messages", "message_id", project_id)?;
@@ -2747,10 +2788,14 @@ impl OrchestratorService {
         self.check("open_pr", args)?;
         let checkpoint = args.get("expected_local_head").and_then(Value::as_str);
         let attempt = args.get("expected_attempt").and_then(Value::as_i64);
+        let expected_run = args.get("expected_run_id").and_then(Value::as_str);
         let mismatch =
-            || OrchestratorError::new("checkpoint_mismatch", "checkpoint local divergente", 409);
+            || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
         let bolt = args["bolt_checkpoint"] == true;
-        if checkpoint.is_some() != attempt.is_some() || (bolt && attempt.is_none()) {
+        if checkpoint.is_some() != attempt.is_some()
+            || (bolt && expected_run.is_none())
+            || (expected_run.is_some() && attempt.is_none())
+        {
             return Err(mismatch());
         }
         let expected_generation = if bolt { attempt } else { None };
@@ -2762,8 +2807,8 @@ impl OrchestratorService {
         let description = s(args, "description").to_string();
         let base = "main".to_string();
 
-        // Pre-validacao fora da transacao: chamadas de rede ao GitHub App nao
-        // devem segurar o lock do SQLite.
+        // Pre-validation outside the transaction: network calls to GitHub App
+        // must not hold the SQLite lock.
         let project = self.db.with_conn(|conn| {
             self.project(conn, project_id)?;
             self.ticket(conn, project_id, &ticket_id)?;
@@ -2780,7 +2825,7 @@ impl OrchestratorService {
             if status != "in_progress" && status != "changes_requested" {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR exige ticket in_progress ou changes_requested",
+                    "PR requires ticket in_progress or changes_requested",
                     400,
                 ));
             }
@@ -2795,7 +2840,7 @@ impl OrchestratorService {
             if exists.is_some() {
                 return Err(OrchestratorError::new(
                     "conflict",
-                    "ja existe PR aberta para essa branch",
+                    "an open PR already exists for this branch",
                     409,
                 ));
             }
@@ -2803,24 +2848,46 @@ impl OrchestratorService {
         })?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
-        let (head_sha, diff, conflict) =
-            match self.resolve_agent_branch(&repo_path, project_id, &branch, &ctx.agent_id)? {
-                Some((path, sha)) => {
-                    let diff = git_diff(&path, &base, &sha);
-                    let conflict = detect_merge_conflict(&path, &base, &sha);
-                    (sha, diff, conflict)
+        let staged = if let Some(expected) = checkpoint {
+            if !s(&project, "github_repo").is_empty() {
+                return Err(mismatch());
+            }
+            if let Some(wm) = self.agent_workspace(&ctx.agent_id)? {
+                let cache = wm.repo_cache_path(project_id).map_err(workspace_err)?;
+                if !wm
+                    .fetch_bundle(project_id, &branch, Some(expected))
+                    .map_err(workspace_err)?
+                {
+                    return Err(mismatch());
                 }
-                None => ("pending".to_string(), String::new(), false),
-            };
-
+                Some((cache.to_string_lossy().into_owned(), expected.to_owned()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (head_sha, diff, conflict) = match if staged.is_some() {
+            staged.clone()
+        } else {
+            self.resolve_agent_branch(&repo_path, project_id, &branch, &ctx.agent_id)?
+        } {
+            Some((path, sha)) => {
+                let diff = git_diff(&path, &base, &sha);
+                let conflict = detect_merge_conflict(&path, &base, &sha);
+                (sha, diff, conflict)
+            }
+            None => ("pending".to_string(), String::new(), false),
+        };
         if let Some(expected) = checkpoint {
             if expected != head_sha || !s(&project, "github_repo").is_empty() {
                 return Err(mismatch());
             }
         }
-        // Publica no GitHub App antes de gravar a PR local: credenciais
-        // ausentes ou falha de push/PR abortam sem deixar estado local
-        // inconsistente. Retry e idempotente (find_open_pr por branch).
+
+        // Publish to GitHub App before saving the local PR: missing credentials
+        // or push/PR failure abort without leaving inconsistent local state.
+        // Retry is idempotent (find_open_pr per branch).
         let github_context = self.project_github_context(project_id)?;
         let mut github_pr: Option<(i64, String)> = None;
         if checkpoint.is_some() && github_context.is_some() {
@@ -2830,7 +2897,7 @@ impl OrchestratorService {
             if !is_hex_sha(&head_sha) {
                 return Err(OrchestratorError::new(
                     "branch_not_found",
-                    format!("branch {branch} sem commit resolvivel para abrir PR no GitHub"),
+                    format!("branch {branch} has no resolvable commit to open PR on GitHub"),
                     404,
                 ));
             }
@@ -2853,11 +2920,7 @@ impl OrchestratorService {
                 .and_then(Value::as_i64)
                 .filter(|n| *n > 0)
                 .ok_or_else(|| {
-                    OrchestratorError::new(
-                        "github_error",
-                        "resposta do GitHub sem numero de PR",
-                        502,
-                    )
+                    OrchestratorError::new("github_error", "GitHub response without PR number", 502)
                 })?;
             let url = pr
                 .get("html_url")
@@ -2869,23 +2932,54 @@ impl OrchestratorService {
 
         let (result, ci_id) = self.db.with_tx(|conn| {
             let project = self.project(conn, project_id)?;
-            if bolt_generation(conn,project_id,&ticket_id)? != expected_generation {
+            if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
             }
             if let Some(attempt) = attempt {
                 let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
-                let owned: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
-                     AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
-                    params![project_id,ticket_id,worker,ctx.agent_id,attempt,now_utc()],
-                    |row| row.get(0),
-                ).map_err(db_err)?;
-                if ctx.role != "worker" || !owned || !s(&project, "github_repo").is_empty() {
+                let owned: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
+                         AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
+                        params![
+                            project_id,
+                            ticket_id,
+                            worker,
+                            ctx.agent_id,
+                            attempt,
+                            now_utc()
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                if ctx.role != "worker"
+                    || !owned
+                    || !s(&project, "github_repo").is_empty()
+                {
                     return Err(mismatch());
                 }
+                let lease = conn
+                    .query_row(
+                        "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+                        params![project_id, ticket_id],
+                        row_to_lease,
+                    )
+                    .map_err(db_err)?;
+                if let Some(run_id) = expected_run {
+                    if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+                        return Err(OrchestratorError::new(
+                            "lease_expired",
+                            "lease run inactive",
+                            409,
+                        ));
+                    }
+                }
                 if bolt {
-                    conn.execute("DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
-                        params![project_id,ticket_id]).map_err(db_err)?;
+                    conn.execute(
+                        "DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
+                        params![project_id, ticket_id],
+                    )
+                    .map_err(db_err)?;
                 }
             }
             let ticket = self.ticket(conn, project_id, &ticket_id)?;
@@ -2893,7 +2987,7 @@ impl OrchestratorService {
             if status != "in_progress" && status != "changes_requested" {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR exige ticket in_progress ou changes_requested",
+                    "PR requires ticket in_progress or changes_requested",
                     400,
                 ));
             }
@@ -2908,7 +3002,7 @@ impl OrchestratorService {
             if exists.is_some() {
                 return Err(OrchestratorError::new(
                     "conflict",
-                    "ja existe PR aberta para essa branch",
+                    "an open PR already exists for this branch",
                     409,
                 ));
             }
@@ -2968,6 +3062,12 @@ impl OrchestratorService {
             if let Some(map) = result.as_object_mut() {
                 map.insert("ci_id".to_string(), json!(ci_id));
                 map.insert("review_task".to_string(), review_task.unwrap_or(Value::Null));
+            }
+            if let Some((cache, sha)) = &staged {
+                // BEGIN IMMEDIATE serializes promotion against lease changes.
+                let status = safe_git_command(cache, &["update-ref", &format!("refs/heads/{branch}"), sha])
+                    .status().map_err(|_| mismatch())?;
+                if !status.success() { return Err(mismatch()); }
             }
             Ok((result, ci_id))
         })?;
@@ -3092,8 +3192,8 @@ impl OrchestratorService {
         let decision_db = decision.clone();
         let comments_db = comments.clone();
         let review_task_db = review_task_id.clone();
-        // request_changes cancela entradas da merge queue; serializa com um
-        // merge ativo para nao alterar a posse de uma entry processing viva.
+        // request_changes cancels merge queue entries; serialize with an
+        // active merge so we do not alter the ownership of a live processing entry.
         let _queue_lock = if decision_db == "request_changes" {
             Some(MergeQueueFileLock::acquire(
                 &self.merge_queue_lock_path(project_id),
@@ -3106,21 +3206,21 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR nao esta aberta",
+                    "PR is not open",
                     400,
                 ));
             }
             if reviewer_db == pr["author_agent_id"].as_str().unwrap_or("") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "autor nao pode revisar o proprio PR",
+                    "author cannot review their own PR",
                     409,
                 ));
             }
             if !ctx.is_admin() && reviewer_db != ctx.agent_id {
                 return Err(OrchestratorError::new(
                     "forbidden",
-                    "reviewer_id deve ser o agente autenticado",
+                    "reviewer_id must be the authenticated agent",
                     403,
                 ));
             }
@@ -3137,21 +3237,21 @@ impl OrchestratorService {
                     .ok_or_else(|| {
                         OrchestratorError::new(
                             "not_found",
-                            format!("review task nao encontrada: {review_task_db}"),
+                            format!("review task not found: {review_task_db}"),
                             404,
                         )
                     })?;
                 if task["pr_id"].as_str() != Some(pr_id) {
                     return Err(OrchestratorError::new(
                         "validation_error",
-                        "review_task_id nao pertence a PR informada",
+                        "review_task_id does not belong to the informed PR",
                         400,
                     ));
                 }
                 if task["status"].as_str() == Some("stale") {
                     return Err(OrchestratorError::new(
                         "stale",
-                        "review task esta stale (head_sha da PR mudou)",
+                        "review task is stale (PR head_sha changed)",
                         409,
                     ));
                 }
@@ -3159,7 +3259,7 @@ impl OrchestratorService {
                     return Err(OrchestratorError::new(
                         "invalid_state",
                         format!(
-                            "review task precisa estar claimed (status={})",
+                            "review task must be claimed (status={})",
                             task["status"].as_str().unwrap_or("")
                         ),
                         409,
@@ -3168,14 +3268,14 @@ impl OrchestratorService {
                 if task["claimed_by"].as_str() != Some(reviewer_db.as_str()) {
                     return Err(OrchestratorError::new(
                         "forbidden",
-                        "review task reivindicada por outro reviewer",
+                        "review task claimed by another reviewer",
                         403,
                     ));
                 }
                 if task["head_sha"].as_str().unwrap_or("") != head_sha {
                     return Err(OrchestratorError::new(
                         "stale",
-                        "head_sha da PR mudou depois do claim da revisao",
+                        "PR head_sha changed after the review claim",
                         409,
                     ));
                 }
@@ -3231,8 +3331,8 @@ impl OrchestratorService {
                     .map_err(db_err)?;
                 }
             }
-            // Qualquer outra tarefa pendente/reivindicada para o mesmo PR/head
-            // fica obsoleta: a revisao ja foi registrada.
+            // Any other pending/claimed task for the same PR/head
+            // becomes obsolete: the review has already been recorded.
             conn.execute(
                 "UPDATE review_tasks SET status = 'stale', claimed_by = '', lease_expires_at = NULL, updated_at = ?1 \
                  WHERE project_id = ?2 AND pr_id = ?3 AND head_sha = ?4 AND status IN ('pending','claimed') AND review_task_id <> ?5",
@@ -3290,7 +3390,7 @@ impl OrchestratorService {
         Ok(review)
     }
 
-    // ---------------------------------------------- fila de revisao (Fase F)
+    // ---------------------------------------------- review queue (Phase F)
     fn ensure_review_task(
         &self,
         conn: &Connection,
@@ -3378,7 +3478,7 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "fila de revisao exige PR aberta",
+                    "review queue requires an open PR",
                     400,
                 ));
             }
@@ -3386,7 +3486,7 @@ impl OrchestratorService {
             if head_sha.is_empty() || head_sha == "pending" {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR ainda sem head_sha observado",
+                    "PR has no observed head_sha yet",
                     400,
                 ));
             }
@@ -3531,7 +3631,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "reviewer") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "claim_review exige admin ou reviewer",
+                "claim_review requires admin or reviewer",
                 403,
             ));
         }
@@ -3544,8 +3644,8 @@ impl OrchestratorService {
             .get("lease_seconds")
             .and_then(Value::as_u64)
             .unwrap_or(600);
-        // Evita consultar /admin/status do model-proxy em polls ociosos: so
-        // consulta quando ha indicio de nova tarefa para reivindicar.
+        // Avoid querying the model-proxy /admin/status on idle polls: only
+        // query when there is an indication of a new task to claim.
         let needs_decision = self.db.with_conn(|conn| {
             self.project(conn, project_id)?;
             let now = now_utc();
@@ -3601,7 +3701,7 @@ impl OrchestratorService {
         self.db.with_tx(|conn| {
             let project = self.project(conn, project_id)?;
             let now = now_utc();
-            // Expira claims vencidos (volta para pending; run vira abandoned).
+            // Expires overdue claims (back to pending; run becomes abandoned).
             let expired: Vec<(String, String)> = {
                 let mut stmt = conn
                     .prepare(
@@ -3641,7 +3741,7 @@ impl OrchestratorService {
                     &json!({"run_id": run_id}),
                 )?;
             }
-            // Tarefas cujo PR fechou ou o head_sha mudou ficam stale.
+            // Tasks whose PR closed or whose head_sha changed become stale.
             let stale: Vec<(String, String)> = {
                 let mut stmt = conn
                     .prepare(
@@ -3695,7 +3795,7 @@ impl OrchestratorService {
                     .ok_or_else(|| {
                         OrchestratorError::new(
                             "not_found",
-                            format!("review task nao encontrada: {task_id}"),
+                            format!("review task not found: {task_id}"),
                             404,
                         )
                     })?;
@@ -3708,14 +3808,14 @@ impl OrchestratorService {
                     "stale" => {
                         return Err(OrchestratorError::new(
                             "stale",
-                            format!("review task {task_id} esta stale"),
+                            format!("review task {task_id} is stale"),
                             409,
                         ));
                     }
                     other => {
                         return Err(OrchestratorError::new(
                             "invalid_state",
-                            format!("review task {task_id} nao esta reivindicavel ({other})"),
+                            format!("review task {task_id} is not claimable ({other})"),
                             409,
                         ));
                     }
@@ -3755,15 +3855,15 @@ impl OrchestratorService {
                     "task": Value::Null,
                 }));
             };
-            // Nunca permitir que o autor revise o proprio PR, inclusive quando
-            // a task e solicitada explicitamente por review_task_id.
+            // Never allow the author to review their own PR, including when
+            // the task is explicitly requested by review_task_id.
             {
                 let pr_id_check = task["pr_id"].as_str().unwrap_or("");
                 let pr_check = self.pr(conn, project_id, pr_id_check)?;
                 if pr_check["author_agent_id"].as_str() == Some(ctx.agent_id.as_str()) {
                     return Err(OrchestratorError::new(
                         "invalid_state",
-                        "autor nao pode reivindicar revisao do proprio PR",
+                        "author cannot claim review of their own PR",
                         409,
                     ));
                 }
@@ -3772,7 +3872,7 @@ impl OrchestratorService {
                 {
                     return Err(OrchestratorError::new(
                         "stale",
-                        "review task nao corresponde ao head_sha atual da PR",
+                        "review task does not match the PR's current head_sha",
                         409,
                     ));
                 }
@@ -3896,7 +3996,7 @@ impl OrchestratorService {
             if updated != 1 {
                 return Err(OrchestratorError::new(
                     "conflict",
-                    "review task foi alterada concorrentemente",
+                    "review task was changed concurrently",
                     409,
                 ));
             }
@@ -3939,7 +4039,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "reviewer") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "release_review exige admin ou reviewer",
+                "release_review requires admin or reviewer",
                 403,
             ));
         }
@@ -3959,14 +4059,14 @@ impl OrchestratorService {
                 .ok_or_else(|| {
                     OrchestratorError::new(
                         "not_found",
-                        format!("review task nao encontrada: {task_id}"),
+                        format!("review task not found: {task_id}"),
                         404,
                     )
                 })?;
             if !ctx.is_admin() && task["claimed_by"].as_str() != Some(ctx.agent_id.as_str()) {
                 return Err(OrchestratorError::new(
                     "forbidden",
-                    "reviewer so libera review task reivindicada por ele",
+                    "reviewer can only release a review task claimed by them",
                     403,
                 ));
             }
@@ -3974,7 +4074,7 @@ impl OrchestratorService {
                 return Err(OrchestratorError::new(
                     "invalid_state",
                     format!(
-                        "review task precisa estar claimed (status={})",
+                        "review task must be claimed (status={})",
                         task["status"].as_str().unwrap_or("")
                     ),
                     409,
@@ -4080,7 +4180,7 @@ impl OrchestratorService {
         if !ctx.is_admin() && agent_id != ctx.agent_id {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "agent_id deve ser o agente autenticado",
+                "agent_id must be the authenticated agent",
                 403,
             ));
         }
@@ -4123,7 +4223,7 @@ impl OrchestratorService {
         if ctx.role != "worker" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "claim_ticket exige token de worker",
+                "claim_ticket requires a worker token",
                 403,
             ));
         }
@@ -4147,9 +4247,9 @@ impl OrchestratorService {
             .get("claim_key")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
-        // Garante os unicos diretorios gravaveis pelo worker para o projeto
-        // (worktrees/<project> e incoming/<project>, root:infra 2770) antes de
-        // conceder o lease que levara o agente a preparar checkout/exportar.
+        // Ensures the only worker-writable directories for the project
+        // (worktrees/<project> and incoming/<project>, root:infra 2770) before
+        // granting the lease that will lead the agent to prepare checkout/export.
         if let Some(wm) = self.agent_workspace(&ctx.agent_id)? {
             wm.ensure_worker_dirs(project_id).map_err(workspace_err)?;
         }
@@ -4159,7 +4259,7 @@ impl OrchestratorService {
             let project = self.project(conn, project_id)?;
             let now = now_utc();
 
-            // Leases expirados sao abandonados e liberados antes de escolher o proximo ticket.
+            // Expired leases are abandoned and released before choosing the next ticket.
             let expired = {
                 let mut stmt = conn
                     .prepare(
@@ -4196,11 +4296,11 @@ impl OrchestratorService {
                 )?;
             }
 
-            // Replay idempotente de claim: se a resposta original se perdeu,
-            // o retry com a mesma claim_key devolve o mesmo ticket/lease/run
-            // enquanto o lease original ainda estiver ativo. Se o lease ja
-            // saiu (expirado/encerrado), a chave antiga e descartada e o
-            // claim segue como uma operacao nova.
+            // Idempotent claim replay: if the original response was lost,
+            // retrying with the same claim_key returns the same ticket/lease/run
+            // while the original lease is still active. If the lease already
+            // left (expired/ended), the old key is discarded and the
+            // claim proceeds as a new operation.
             if let Some(key) = claim_key {
                 let existing: Option<(String, String, String, String, String)> = conn
                     .query_row(
@@ -4225,7 +4325,7 @@ impl OrchestratorService {
                     if owner_worker != worker_id || owner_agent != ctx.agent_id {
                         return Err(OrchestratorError::new(
                             "conflict",
-                            "claim_key ja utilizada por outro worker/agente",
+                            "claim_key already used by another worker/agent",
                             409,
                         ));
                     }
@@ -4264,7 +4364,7 @@ impl OrchestratorService {
                             if !model_decision.is_object() {
                                 return Err(OrchestratorError::new(
                                     "internal_error",
-                                    "model_decision_json invalido em claim_requests",
+                                    "invalid model_decision_json in claim_requests",
                                     500,
                                 ));
                             }
@@ -4311,7 +4411,7 @@ impl OrchestratorService {
             };
 
             let selected = if let Some(ticket_id) = requested_ticket {
-                if bolt_generation(conn,project_id,ticket_id)?.is_some() {
+                if bolt_generation(conn, project_id, ticket_id)?.is_some() {
                     return Err(reconcile_bolt());
                 }
                 let ticket = self.ticket(conn, project_id, ticket_id)?;
@@ -4319,7 +4419,7 @@ impl OrchestratorService {
                 if !matches!(status, "ready" | "in_progress" | "changes_requested") {
                     return Err(OrchestratorError::new(
                         "invalid_state",
-                        format!("ticket {ticket_id} nao pode ser reivindicado no estado {status}"),
+                        format!("ticket {ticket_id} cannot be claimed in state {status}"),
                         400,
                     ));
                 }
@@ -4334,14 +4434,14 @@ impl OrchestratorService {
                 if active.is_some() {
                     return Err(OrchestratorError::new(
                         "lease_active",
-                        format!("ticket {ticket_id} ja possui lease ativo"),
+                        format!("ticket {ticket_id} already has an active lease"),
                         409,
                     ));
                 }
                 if status == "ready" && !deps_done(&ticket)? {
                     return Err(OrchestratorError::new(
                         "dependency_pending",
-                        format!("ticket {ticket_id} tem dependencia pendente"),
+                        format!("ticket {ticket_id} has a pending dependency"),
                         409,
                     ));
                 }
@@ -4374,7 +4474,7 @@ impl OrchestratorService {
             let Some(ticket) = selected else {
                 return Err(OrchestratorError::new(
                     "no_ready_ticket",
-                    "nenhum ticket elegivel para claim",
+                    "no eligible ticket to claim",
                     404,
                 ));
             };
@@ -4385,8 +4485,8 @@ impl OrchestratorService {
                 .unwrap_or_else(|| format!("{project_id}/{ticket_id}/attempt-{attempt}"));
             let expires_at = now_plus_secs(lease_seconds);
 
-            // Selecao deterministica de modelo/effort registrada em `decisions`
-            // na mesma transacao do claim (se falhar, o ticket nao e reivindicado).
+            // Deterministic model/effort selection recorded in `decisions`
+            // in the same claim transaction (if it fails, the ticket is not claimed).
             let failures = count_ticket_failures(conn, project_id, &ticket_id)?;
             let latest_diff = latest_pr_for_ticket(conn, project_id, &ticket_id)?
                 .and_then(|pr| pr["diff"].as_str().map(|v| v.to_string()))
@@ -4551,7 +4651,7 @@ impl OrchestratorService {
         if ctx.role != "worker" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "renew_lease exige token de worker",
+                "renew_lease requires a worker token",
                 403,
             ));
         }
@@ -4575,14 +4675,14 @@ impl OrchestratorService {
                 .optional()
                 .map_err(db_err)?
                 .ok_or_else(|| {
-                    OrchestratorError::new("not_found", format!("lease inexistente para {ticket_id}"), 404)
+                    OrchestratorError::new("not_found", format!("lease does not exist for {ticket_id}"), 404)
                 })?;
             if lease["worker_id"].as_str() != Some(worker_id.as_str())
                 || lease["agent_id"].as_str() != Some(ctx.agent_id.as_str())
             {
                 return Err(OrchestratorError::new(
                     "forbidden",
-                    "lease pertence a outro worker/agente",
+                    "lease belongs to another worker/agent",
                     403,
                 ));
             }
@@ -4590,22 +4690,45 @@ impl OrchestratorService {
             if lease["expires_at"].as_str().unwrap_or("") <= now.as_str() {
                 return Err(OrchestratorError::new(
                     "lease_expired",
-                    "lease expirado; faca claim novamente",
+                    "lease expired; claim again",
                     409,
                 ));
             }
-            match_attempt(args,&lease)?;
+            match_attempt(args, &lease)?;
+            if let Some(run_id) = args.get("expected_run_id").and_then(Value::as_str) {
+                if ctx.role != "worker" || !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+                    return Err(OrchestratorError::new(
+                        "lease_expired",
+                        "lease run inactive",
+                        409,
+                    ));
+                }
+            }
             if args["begin_bolt"] == true {
-                let project = self.project(conn,project_id)?;
-                if args["expected_attempt"] != 1 || !s(&project,"github_repo").is_empty()
-                    || self.ticket(conn,project_id,ticket_id)?["status"] != "in_progress" {
+                let project = self.project(conn, project_id)?;
+                if args.get("expected_run_id").is_none() || args.get("expected_attempt") != Some(&json!(1))
+                    || !s(&project, "github_repo").is_empty()
+                    || self.ticket(conn, project_id, ticket_id)?["status"] != "in_progress"
+                {
                     return Err(reconcile_bolt());
                 }
-                let inserted = conn.execute(
-                    "INSERT OR IGNORE INTO bolt_generations(project_id,ticket_id,attempt) VALUES(?1,?2,1)",
-                    params![project_id,ticket_id]).map_err(db_err)?;
-                if inserted != 1 { return Err(reconcile_bolt()); }
-                self.audit(conn,project_id,&ctx.agent_id,"bolt_started",Some(ticket_id),&json!({"attempt":1}))?;
+                let inserted = conn
+                    .execute(
+                        "INSERT OR IGNORE INTO bolt_generations(project_id,ticket_id,attempt) VALUES(?1,?2,1)",
+                        params![project_id, ticket_id],
+                    )
+                    .map_err(db_err)?;
+                if inserted != 1 {
+                    return Err(reconcile_bolt());
+                }
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "bolt_started",
+                    Some(ticket_id),
+                    &json!({"attempt": 1}),
+                )?;
             }
             let expires_at = now_plus_secs(lease_seconds);
             conn.execute(
@@ -4647,7 +4770,7 @@ impl OrchestratorService {
         if ctx.role != "worker" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "release_lease exige token de worker",
+                "release_lease requires a worker token",
                 403,
             ));
         }
@@ -4657,11 +4780,17 @@ impl OrchestratorService {
             .and_then(Value::as_str)
             .unwrap_or("completed");
         let note = s(args, "note");
+        let request_id = args.get("request_id").and_then(Value::as_str);
         let worker_id = ctx
             .worker_id
             .clone()
             .unwrap_or_else(|| ctx.agent_id.clone());
         self.db.with_tx(|conn| {
+            if let Some(prev) =
+                self.mutation_request(conn, project_id, request_id, "release_lease", args)?
+            {
+                return Ok(prev);
+            }
             self.project(conn, project_id)?;
             let lease = conn
                 .query_row(
@@ -4672,20 +4801,29 @@ impl OrchestratorService {
                 .optional()
                 .map_err(db_err)?
                 .ok_or_else(|| {
-                    OrchestratorError::new("not_found", format!("lease inexistente para {ticket_id}"), 404)
+                    OrchestratorError::new("not_found", format!("lease does not exist for {ticket_id}"), 404)
                 })?;
             if lease["worker_id"].as_str() != Some(worker_id.as_str())
                 || lease["agent_id"].as_str() != Some(ctx.agent_id.as_str())
             {
                 return Err(OrchestratorError::new(
                     "forbidden",
-                    "lease pertence a outro worker/agente",
+                    "lease belongs to another worker/agent",
                     403,
                 ));
             }
             let now = now_utc();
-            match_attempt(args,&lease)?;
-            if bolt_generation(conn,project_id,ticket_id)?.is_some() {
+            match_attempt(args, &lease)?;
+            if let Some(run_id) = args.get("expected_run_id").and_then(Value::as_str) {
+                if ctx.role != "worker" || !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+                    return Err(OrchestratorError::new(
+                        "lease_expired",
+                        "lease run inactive",
+                        409,
+                    ));
+                }
+            }
+            if bolt_generation(conn, project_id, ticket_id)?.is_some() {
                 return Err(reconcile_bolt());
             }
             if final_status == "failed" {
@@ -4714,7 +4852,7 @@ impl OrchestratorService {
                 params![project_id, ticket_id],
             )
             .map_err(db_err)?;
-            // Chaves de claim so servem para replay enquanto o lease existe.
+            // Claim keys are only useful for replay while the lease exists.
             conn.execute(
                 "DELETE FROM claim_requests WHERE project_id = ?1 AND ticket_id = ?2",
                 params![project_id, ticket_id],
@@ -4729,14 +4867,25 @@ impl OrchestratorService {
                 &json!({"final_status": final_status, "note": note, "runs_updated": updated_runs}),
             )?;
             let ticket = self.ticket(conn, project_id, ticket_id)?;
-            Ok(json!({
+            let released = json!({
                 "project_id": project_id,
                 "ticket_id": ticket_id,
                 "released": true,
+                "run_id": args["expected_run_id"],
+                "attempt": lease["attempt"],
                 "final_status": final_status,
                 "ticket_status": ticket["status"],
                 "runs_updated": updated_runs,
-            }))
+            });
+            self.store_mutation_request(
+                conn,
+                project_id,
+                request_id,
+                "release_lease",
+                args,
+                &released,
+            )?;
+            Ok(released)
         })
     }
 
@@ -4794,7 +4943,7 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "aprovacao exige PR aberta",
+                    "approval requires an open PR",
                     400,
                 ));
             }
@@ -4802,7 +4951,7 @@ impl OrchestratorService {
             if head_sha.is_empty() || head_sha == "pending" {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR ainda sem head_sha observado",
+                    "PR has no observed head_sha yet",
                     400,
                 ));
             }
@@ -4818,7 +4967,7 @@ impl OrchestratorService {
             if existing.is_some() {
                 return Err(OrchestratorError::new(
                     "conflict",
-                    "ja existe pedido de aprovacao pendente/aprovado para este head_sha",
+                    "an approval request already exists pending/approved for this head_sha",
                     409,
                 ));
             }
@@ -4958,7 +5107,7 @@ impl OrchestratorService {
                     conn.execute(
                         "UPDATE approval_requests SET status = 'stale', decided_at = ?1, decision_note = ?2 \
                          WHERE project_id = ?3 AND approval_id = ?4",
-                        params![now, "stale: PR fechada ou head_sha mudou", project_id, approval_id],
+                        params![now, "stale: PR closed or head_sha changed", project_id, approval_id],
                     )
                     .map_err(db_err)?;
                     self.audit(
@@ -5032,7 +5181,7 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "validacao exige PR aberta",
+                    "validation requires an open PR",
                     400,
                 ));
             }
@@ -5040,7 +5189,7 @@ impl OrchestratorService {
             if head_sha.is_empty() || head_sha == "pending" {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR ainda sem head_sha observado",
+                    "PR has no observed head_sha yet",
                     400,
                 ));
             }
@@ -5088,7 +5237,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "validator") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "claim_validation exige admin ou validator",
+                "claim_validation requires admin or validator",
                 403,
             ));
         }
@@ -5113,7 +5262,7 @@ impl OrchestratorService {
                     .ok_or_else(|| {
                         OrchestratorError::new(
                             "not_found",
-                            format!("validacao nao encontrada: {validation_id}"),
+                            format!("validation not found: {validation_id}"),
                             404,
                         )
                     })?;
@@ -5126,15 +5275,15 @@ impl OrchestratorService {
                     _ => {
                         return Err(OrchestratorError::new(
                             "invalid_state",
-                            format!("validacao {validation_id} nao esta pendente"),
+                            format!("validation {validation_id} is not pending"),
                             409,
                         ));
                     }
                 }
             } else {
-                // Um validator que reinicia retoma primeiro a propria validacao
-                // em running antes de pegar uma nova pendente; os demais pegam
-                // a proxima pendente em ordem.
+                // A restarting validator resumes its own running validation
+                // first before taking a new pending one; the others take
+                // the next pending one in order.
                 let own_running = conn
                     .query_row(
                         "SELECT * FROM validations WHERE project_id = ?1 AND status = 'running' \
@@ -5215,19 +5364,19 @@ impl OrchestratorService {
                 .map_err(db_err)?;
             let pr = self.pr(conn, project_id, validation["pr_id"].as_str().unwrap_or(""))?;
             let raw_repo_path = project["repo_path"].as_str().unwrap_or("");
-            // A validacao roda sempre sobre uma copia confiavel do cache do
-            // control plane, nunca no worktree gravavel do worker. Quando o
-            // workspace esta configurado, devolve o caminho relativo a raiz
-            // do workspace (o validator monta o volume em source_root read-only
-            // e clona em seu proprio /work); sem workspace (testes/unidades)
-            // usa o repo_path confiavel.
+            // Validation always runs on a trusted copy from the control plane
+            // cache, never in the worker-writable worktree. When the
+            // workspace is configured, returns the path relative to the workspace
+            // root (the validator mounts the volume at source_root read-only
+            // and clones into its own /work); without workspace (tests/units)
+            // uses the trusted repo_path.
             let (repo_path, checkout_source, checkout_source_relative) =
                 if let Some(root) = self.workspace_root() {
                     let cache = root.join("repos").join(project_id);
                     if !cache.join(".git").is_dir() {
                         return Err(OrchestratorError::new(
                             "workspace_not_configured",
-                            format!("cache git confiavel do projeto {project_id} ausente em /workspace/repos"),
+                            format!("trusted git cache for project {project_id} missing in /workspace/repos"),
                             409,
                         ));
                     }
@@ -5268,7 +5417,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "validator") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "record_validation exige admin ou validator",
+                "record_validation requires admin or validator",
                 403,
             ));
         }
@@ -5285,31 +5434,31 @@ impl OrchestratorService {
                 .optional()
                 .map_err(db_err)?
                 .ok_or_else(|| {
-                    OrchestratorError::new("not_found", format!("validacao nao encontrada: {validation_id}"), 404)
+                    OrchestratorError::new("not_found", format!("validation not found: {validation_id}"), 404)
                 })?;
             let existing_status = existing["status"].as_str().unwrap_or("");
             if !ctx.is_admin() {
-                // Token validator so atualiza validacao que ele mesmo
-                // reivindicou, e nao reabre/reescreve resultado terminal.
+                // Validator token only updates a validation it claimed itself,
+                // and does not reopen/rewrite a terminal result.
                 let claimed_by = existing["claimed_by"].as_str().unwrap_or("");
                 if claimed_by != ctx.agent_id {
                     return Err(OrchestratorError::new(
                         "forbidden",
-                        "validator so pode registrar validacao reivindicada por ele",
+                        "validator can only record a validation claimed by them",
                         403,
                     ));
                 }
                 if existing_status == "pass" || existing_status == "fail" {
                     return Err(OrchestratorError::new(
                         "invalid_state",
-                        format!("validacao {validation_id} ja foi finalizada ({existing_status})"),
+                        format!("validation {validation_id} was already finalized ({existing_status})"),
                         409,
                     ));
                 }
                 if existing_status != "running" {
                     return Err(OrchestratorError::new(
                         "invalid_state",
-                        format!("validacao {validation_id} precisa estar running (claim_validation)"),
+                        format!("validation {validation_id} must be running (claim_validation)"),
                         409,
                     ));
                 }
@@ -5438,7 +5587,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "validator") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "register_artifact exige admin ou validator",
+                "register_artifact requires admin or validator",
                 403,
             ));
         }
@@ -5457,7 +5606,7 @@ impl OrchestratorService {
                 if pr["ticket_id"].as_str() != Some(ticket_id) {
                     return Err(OrchestratorError::new(
                         "validation_error",
-                        "pr_id nao pertence ao ticket informado",
+                        "pr_id does not belong to the informed ticket",
                         400,
                     ));
                 }
@@ -5475,21 +5624,21 @@ impl OrchestratorService {
                     None => {
                         return Err(OrchestratorError::new(
                             "not_found",
-                            format!("validacao nao encontrada: {validation_id}"),
+                            format!("validation not found: {validation_id}"),
                             404,
                         ));
                     }
                     Some((vt, _)) if vt != ticket_id => {
                         return Err(OrchestratorError::new(
                             "validation_error",
-                            "validation_id nao pertence ao ticket informado",
+                            "validation_id does not belong to the informed ticket",
                             400,
                         ));
                     }
                     Some((_, claimed_by)) if !ctx.is_admin() && claimed_by != ctx.agent_id => {
                         return Err(OrchestratorError::new(
                             "forbidden",
-                            "validator so registra artefatos de validacao reivindicada por ele",
+                            "validator only registers artifacts of a validation claimed by them",
                             403,
                         ));
                     }
@@ -5576,7 +5725,7 @@ impl OrchestratorService {
         if !(ctx.is_admin() || ctx.role == "pm" || ctx.role == "owner") {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "read_artifact exige admin, PM ou operador (owner)",
+                "read_artifact requires admin, PM or operator (owner)",
                 403,
             ));
         }
@@ -5593,7 +5742,7 @@ impl OrchestratorService {
             .ok_or_else(|| {
                 OrchestratorError::new(
                     "not_found",
-                    format!("artefato nao encontrado: {artifact_id}"),
+                    format!("artifact not found: {artifact_id}"),
                     404,
                 )
             })
@@ -5603,21 +5752,21 @@ impl OrchestratorService {
         if root_raw.is_empty() {
             return Err(OrchestratorError::new(
                 "artifacts_not_configured",
-                "ORCHESTRATOR_ARTIFACTS_ROOT nao configurado",
+                "ORCHESTRATOR_ARTIFACTS_ROOT not configured",
                 503,
             ));
         }
         let root = fs::canonicalize(root_raw).map_err(|_| {
             OrchestratorError::new(
                 "artifacts_not_configured",
-                "ORCHESTRATOR_ARTIFACTS_ROOT nao existe",
+                "ORCHESTRATOR_ARTIFACTS_ROOT does not exist",
                 503,
             )
         })?;
         if !root.is_dir() {
             return Err(OrchestratorError::new(
                 "artifacts_not_configured",
-                "ORCHESTRATOR_ARTIFACTS_ROOT nao e diretorio",
+                "ORCHESTRATOR_ARTIFACTS_ROOT is not a directory",
                 503,
             ));
         }
@@ -5625,7 +5774,7 @@ impl OrchestratorService {
         if raw_path.trim().is_empty() {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "artefato sem path",
+                "artifact without path",
                 400,
             ));
         }
@@ -5638,7 +5787,7 @@ impl OrchestratorService {
         }) {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "path de artefato invalido",
+                "invalid artifact path",
                 400,
             ));
         }
@@ -5648,7 +5797,7 @@ impl OrchestratorService {
         {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "path de artefato invalido",
+                "invalid artifact path",
                 400,
             ));
         }
@@ -5660,35 +5809,35 @@ impl OrchestratorService {
         let meta = fs::symlink_metadata(&candidate).map_err(|_| {
             OrchestratorError::new(
                 "not_found",
-                format!("arquivo de artefato nao encontrado: {raw_path}"),
+                format!("artifact file not found: {raw_path}"),
                 404,
             )
         })?;
         if meta.file_type().is_symlink() {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "artefato nao pode ser symlink",
+                "artifact cannot be a symlink",
                 400,
             ));
         }
         if !meta.is_file() {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "artefato nao e arquivo regular",
+                "artifact is not a regular file",
                 400,
             ));
         }
         let resolved = fs::canonicalize(&candidate).map_err(|_| {
             OrchestratorError::new(
                 "not_found",
-                format!("arquivo de artefato nao encontrado: {raw_path}"),
+                format!("artifact file not found: {raw_path}"),
                 404,
             )
         })?;
         if !resolved.starts_with(&root) {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "artefato fora do diretorio de artefatos configurado",
+                "artifact outside the configured artifacts directory",
                 400,
             ));
         }
@@ -5697,14 +5846,14 @@ impl OrchestratorService {
         if byte_len > max_bytes {
             return Err(OrchestratorError::new(
                 "too_large",
-                format!("artefato excede {max_bytes} bytes: {byte_len}"),
+                format!("artifact exceeds {max_bytes} bytes: {byte_len}"),
                 413,
             ));
         }
         let bytes = fs::read(&resolved).map_err(|err| {
             OrchestratorError::new(
                 "internal_error",
-                format!("falha ao ler artefato: {err}"),
+                format!("failed to read artifact: {err}"),
                 500,
             )
         })?;
@@ -5768,10 +5917,10 @@ impl OrchestratorService {
                 return Err(OrchestratorError::new(
                     "forbidden",
                     format!(
-                        "token {} so pode selecionar modelo para o proprio papel ({})",
+                        "token {} can only select a model for its own role ({})",
                         ctx.role,
                         if own_role.is_empty() {
-                            "sem papel"
+                            "no role"
                         } else {
                             own_role
                         }
@@ -5787,7 +5936,7 @@ impl OrchestratorService {
             {
                 return Err(OrchestratorError::new(
                     "forbidden",
-                    "manual_override exige token admin",
+                    "manual_override requires an admin token",
                     403,
                 ));
             }
@@ -6078,19 +6227,19 @@ impl OrchestratorService {
         if head_sha.is_empty() || head_sha.len() > 128 {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "head_sha invalido",
+                "invalid head_sha",
                 400,
             ));
         }
-        // Serializa com a merge queue: invalidacao por head novo nao pode
-        // mudar a posse de uma entry processing viva.
+        // Serializes with the merge queue: invalidation for a new head cannot
+        // change the ownership of a live processing entry.
         let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.db.with_tx(|conn| {
             let pr = self.pr(conn, project_id, pr_id)?;
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR nao esta aberta",
+                    "PR is not open",
                     400,
                 ));
             }
@@ -6114,9 +6263,9 @@ impl OrchestratorService {
                 )
                 .map_err(db_err)? as i64;
             let now = now_utc();
-            // Tarefas de revisao de heads anteriores tornam-se obsoletas e
-            // entradas da merge queue sao invalidadas (push invalida reviews e
-            // aprovacoes).
+            // Review tasks for previous heads become obsolete and
+            // merge queue entries are invalidated (push invalidates reviews and
+            // approvals).
             let old_tasks: Vec<(String, String, String)> = {
                 let mut stmt = conn
                     .prepare(
@@ -6133,8 +6282,8 @@ impl OrchestratorService {
             };
             for (task_id, task_head, run_id) in old_tasks {
                 if task_head == head_sha {
-                    // Mesmo head re-observado (ex.: re-review manual): mantem
-                    // a tarefa se ainda pendente; senao stale.
+                    // Same head re-observed (e.g. manual re-review): keeps
+                    // the task if still pending; otherwise stale.
                     continue;
                 }
                 conn.execute(
@@ -6218,7 +6367,7 @@ impl OrchestratorService {
         if status != "pass" && status != "fail" {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "status de CI deve ser pass ou fail",
+                "CI status must be pass or fail",
                 400,
             ));
         }
@@ -6237,7 +6386,7 @@ impl OrchestratorService {
                 .optional()
                 .map_err(db_err)?
                 .ok_or_else(|| {
-                    OrchestratorError::new("not_found", "CI nao encontrada", 404)
+                    OrchestratorError::new("not_found", "CI not found", 404)
                 })?;
             let (pr_id, head_sha) = row;
             let now = now_utc();
@@ -6300,14 +6449,14 @@ impl OrchestratorService {
         if pr["status"].as_str() != Some("open") {
             return Err(OrchestratorError::new(
                 "invalid_state",
-                "PR nao esta aberta",
+                "PR is not open",
                 400,
             ));
         }
         if pr["merge_conflict"].as_bool() == Some(true) {
             return Err(OrchestratorError::new(
                 "merge_conflict",
-                "PR tem conflito com main; rebase/re-review obrigatorios",
+                "PR has a conflict with main; rebase/re-review required",
                 409,
             ));
         }
@@ -6324,13 +6473,13 @@ impl OrchestratorService {
         if ci.as_deref() != Some("pass") || pr["ci_status"].as_str() != Some("pass") {
             return Err(OrchestratorError::new(
                 "ci_pending",
-                "merge exige CI pass para o head_sha atual",
+                "merge requires CI pass for the current head_sha",
                 409,
             ));
         }
-        // Validacoes sao opcionais por padrao, mas quando requisitadas (ou
-        // quando validation_config.required=true) a ultima validacao do
-        // head_sha atual precisa ter passado; pendentes/running bloqueiam.
+        // Validations are optional by default, but when requested (or
+        // when validation_config.required=true) the latest validation for the
+        // current head_sha must have passed; pending/running block.
         let validation_rows: Vec<(String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -6357,7 +6506,7 @@ impl OrchestratorService {
             return Err(OrchestratorError::new(
                 "validation_pending",
                 format!(
-                    "merge exige validacao concluida para o head_sha atual (pendente: {validation_id}, status={status})"
+                    "merge requires a completed validation for the current head_sha (pending: {validation_id}, status={status})"
                 ),
                 409,
             ));
@@ -6366,7 +6515,7 @@ impl OrchestratorService {
             Some((validation_id, status)) if status == "fail" => {
                 return Err(OrchestratorError::new(
                     "validation_failed",
-                    format!("ultima validacao falhou para o head_sha atual ({validation_id})"),
+                    format!("last validation failed for the current head_sha ({validation_id})"),
                     409,
                 ));
             }
@@ -6374,7 +6523,7 @@ impl OrchestratorService {
             None if validation_required => {
                 return Err(OrchestratorError::new(
                     "validation_required",
-                    "merge exige validacao pass para o head_sha atual",
+                    "merge requires validation pass for the current head_sha",
                     409,
                 ));
             }
@@ -6400,14 +6549,14 @@ impl OrchestratorService {
         if approvals < required {
             return Err(OrchestratorError::new(
                 "approval_required",
-                format!("merge exige {required} aprovacao(oes) valida(s); atual={approvals}"),
+                format!("merge requires {required} valid approval(s); current={approvals}"),
                 409,
             ));
         }
         if changes > 0 {
             return Err(OrchestratorError::new(
                 "changes_requested",
-                "ha review request_changes valido para o head_sha atual",
+                "there is a valid request_changes review for the current head_sha",
                 409,
             ));
         }
@@ -6427,21 +6576,21 @@ impl OrchestratorService {
                 Some("pending") => {
                     return Err(OrchestratorError::new(
                         "approval_pending",
-                        "PR aguardando aprovacao humana para o head_sha atual",
+                        "PR awaiting human approval for the current head_sha",
                         409,
                     ));
                 }
                 Some("rejected") => {
                     return Err(OrchestratorError::new(
                         "approval_rejected",
-                        "aprovacao humana rejeitada para o head_sha atual",
+                        "human approval rejected for the current head_sha",
                         403,
                     ));
                 }
                 _ => {
                     return Err(OrchestratorError::new(
                         "human_approval_required",
-                        "merge exige aprovacao humana valida para o head_sha atual",
+                        "merge requires valid human approval for the current head_sha",
                         409,
                     ));
                 }
@@ -6467,12 +6616,12 @@ impl OrchestratorService {
         ))
     }
 
-    /// Recupera entradas `processing` cujo lease de processamento expirou
-    /// (ex.: crash do processo depois de marcar `processing` e antes de
-    /// finalizar o merge). So pode ser chamada com o lock por projeto da merge
-    /// queue adquirido (process_merge_queue_actions); volta para `queued`
-    /// preservando a ordem FIFO para que a proxima execucao revalide
-    /// PR/head/gate antes de tentar o merge.
+    /// Recovers `processing` entries whose processing lease expired
+    /// (e.g. process crash after marking `processing` and before
+    /// finalizing the merge). May only be called with the per-project merge
+    /// queue lock held (process_merge_queue_actions); returns to `queued`
+    /// preserving FIFO order so the next execution revalidates
+    /// PR/head/gate before attempting the merge.
     fn recover_expired_merge_processing(
         &self,
         conn: &Connection,
@@ -6518,9 +6667,9 @@ impl OrchestratorService {
         Ok(recovered)
     }
 
-    /// Enfileira automaticamente a PR na merge queue quando o projeto tem
-    /// `auto_merge` habilitado e o merge gate atual passa. Idempotente para o
-    /// mesmo (pr_id, head_sha) enquanto houver entrada ativa.
+    /// Automatically enqueues the PR in the merge queue when the project has
+    /// `auto_merge` enabled and the current merge gate passes. Idempotent for the
+    /// same (pr_id, head_sha) while there is an active entry.
     fn maybe_enqueue_merge(
         &self,
         conn: &Connection,
@@ -6597,9 +6746,9 @@ impl OrchestratorService {
         self.require_admin(ctx)?;
         let project_id = s(args, "project_id");
         let pr_id = s(args, "pr_id");
-        // Serializa com processamento ativo: enqueue_merge pode marcar
-        // entradas antigas como stale e nunca deve alterar uma entry
-        // processing dona de outra execucao.
+        // Serialize with active processing: enqueue_merge can mark
+        // old entries as stale and must never alter a processing entry
+        // owned by another execution.
         let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.db.with_tx(|conn| {
             self.project(conn, project_id)?;
@@ -6607,7 +6756,7 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "merge queue exige PR aberta",
+                    "merge queue requires an open PR",
                     400,
                 ));
             }
@@ -6615,7 +6764,7 @@ impl OrchestratorService {
             if head_sha.is_empty() || !is_hex_sha(&head_sha) {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR ainda sem head_sha observado",
+                    "PR has no observed head_sha yet",
                     400,
                 ));
             }
@@ -6638,7 +6787,7 @@ impl OrchestratorService {
             let gate = self.check_merge_gate(conn, project_id, pr_id)?;
             let _ = gate;
             let now = now_utc();
-            // Entradas de head anterior tornam-se obsoletas.
+            // Entries from a previous head become obsolete.
             conn.execute(
                 "UPDATE merge_queue SET status = 'stale', reason = 'head_changed', finished_at = ?1 \
                  WHERE project_id = ?2 AND pr_id = ?3 AND head_sha <> ?4 AND status IN ('queued','processing')",
@@ -6735,9 +6884,9 @@ impl OrchestratorService {
     ) -> Result<Value, OrchestratorError> {
         self.db.with_tx(|conn| {
             let now = now_utc();
-            // So a execucao que ainda e dona do claim pode finalizar; se o
-            // lease expirou e outra execucao recuperou a entrada, nao
-            // sobrescreve o estado dela.
+            // Only the execution that still owns the claim can finalize; if the
+            // lease expired and another execution recovered the entry, do not
+            // overwrite its state.
             let updated = conn
                 .execute(
                     "UPDATE merge_queue SET status = ?1, reason = ?2, result_json = ?3, finished_at = ?4, \
@@ -6757,7 +6906,7 @@ impl OrchestratorService {
             if updated != 1 {
                 return Err(OrchestratorError::new(
                     "claim_lost",
-                    "entrada da merge queue perdeu a posse do processamento; finalizacao ignorada",
+                    "merge queue entry lost processing ownership; finalization ignored",
                     409,
                 ));
             }
@@ -6778,9 +6927,9 @@ impl OrchestratorService {
         })
     }
 
-    /// Processa a merge queue FIFO: cada entrada e revalidada contra gate,
-    /// head_sha e status atual da PR; entradas invalidas viram stale/blocked e
-    /// o processamento segue para a proxima. O merge e sempre sequencial.
+    /// Processes the merge queue FIFO: each entry is revalidated against gate,
+    /// head_sha and current PR status; invalid entries become stale/blocked and
+    /// processing continues to the next. The merge is always sequential.
     fn process_merge_queue_actions(
         &self,
         ctx: &AuthContext,
@@ -6797,8 +6946,8 @@ impl OrchestratorService {
             let next: Option<(Value, String)> = self.db.with_tx(|conn| {
                 self.project(conn, project_id)?;
                 self.recover_expired_merge_processing(conn, project_id, &ctx.agent_id)?;
-                // Fila estritamente sequencial: enquanto houver entrada em
-                // processing (lease valido), as seguintes aguardam.
+                // Strictly sequential queue: while there is an entry in
+                // processing (valid lease), the following ones wait.
                 let busy: Option<i64> = conn
                     .query_row(
                         "SELECT queue_id FROM merge_queue WHERE project_id = ?1 AND status = 'processing' ORDER BY queue_id LIMIT 1",
@@ -6856,9 +7005,9 @@ impl OrchestratorService {
             let pr_id = entry["pr_id"].as_str().unwrap_or("").to_string();
             let entry_head = entry["head_sha"].as_str().unwrap_or("").to_string();
 
-            // Revalida estado da PR e gate antes de tocar no git.
-            // Codigo no formato "<status>|<code>" para preservar o tipo
-            // OrchestratorError exigido por with_conn.
+            // Revalidates PR state and gate before touching git.
+            // Code in the "<status>|<code>" format to preserve the
+            // OrchestratorError type required by with_conn.
             let precheck: Result<(), OrchestratorError> = self.db.with_conn(|conn| {
                 let pr = self.pr(conn, project_id, &pr_id).map_err(|err| {
                     OrchestratorError::new(&format!("stale|{}", err.code), err.message.clone(), 409)
@@ -6866,14 +7015,14 @@ impl OrchestratorService {
                 if pr["status"].as_str() != Some("open") {
                     return Err(OrchestratorError::new(
                         "stale|pr_not_open",
-                        "PR nao esta mais aberta",
+                        "PR is no longer open",
                         409,
                     ));
                 }
                 if pr["head_sha"].as_str().unwrap_or("") != entry_head {
                     return Err(OrchestratorError::new(
                         "stale|head_mismatch",
-                        "head_sha da PR mudou desde o enfileiramento",
+                        "PR head_sha changed since enqueueing",
                         409,
                     ));
                 }
@@ -6919,8 +7068,8 @@ impl OrchestratorService {
                 continue;
             }
 
-            // Fencing: antes do efeito externo (merge), confirma que ainda
-            // somos donos do claim; se nao, nao toca no git/API.
+            // Fencing: before the external effect (merge), confirms we still
+            // own the claim; if not, does not touch git/API.
             let still_owner = self.db.with_conn(|conn| {
                 let found: Option<i64> = conn
                     .query_row(
@@ -7099,7 +7248,7 @@ impl OrchestratorService {
         if status != "pass" && status != "fail" {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "status de smoke deve ser pass ou fail",
+                "smoke status must be pass or fail",
                 400,
             ));
         }
@@ -7119,8 +7268,8 @@ impl OrchestratorService {
                 let title = format!("Hotfix: smoke test failure (round {round})");
                 let description: String = logs.chars().take(19000).collect();
                 let acceptance = json!([
-                    "Smoke test passa apos o hotfix",
-                    "Mesmo fluxo PR+CI+review+merge"
+                    "Smoke test passes after the hotfix",
+                    "Same PR+CI+review+merge flow"
                 ]);
                 conn.execute(
                     "INSERT INTO tickets(project_id, ticket_id, type, title, description, target_files_json, contracts_json, acceptance_json, depends_on_json, assignee, status, created_at, updated_at) \
@@ -7138,7 +7287,7 @@ impl OrchestratorService {
                 .map_err(db_err)?;
                 let excerpt: String = logs.chars().take(4000).collect();
                 let msg = format!(
-                    "EMERGENCY MEETING: smoke test falhou (run {run_id}); ticket {ticket_id} criado para RCA/hotfix. Logs:\n{excerpt}"
+                    "EMERGENCY MEETING: smoke test failed (run {run_id}); ticket {ticket_id} created for RCA/hotfix. Logs:\n{excerpt}"
                 );
                 let message_id =
                     self.next_int(conn, "chat_messages", "message_id", project_id)?;
@@ -7292,7 +7441,7 @@ impl OrchestratorService {
         let root = fs::canonicalize(&root).map_err(|_| {
             OrchestratorError::new(
                 "not_found",
-                format!("repo_path do projeto nao existe: {raw}"),
+                format!("project repo_path does not exist: {raw}"),
                 404,
             )
         })?;
@@ -7311,18 +7460,18 @@ impl OrchestratorService {
         {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "path fora do repositorio do projeto",
+                "path outside the project repository",
                 400,
             ));
         }
         let candidate = root.join(rel_path);
         let resolved = fs::canonicalize(&candidate).map_err(|_| {
-            OrchestratorError::new("not_found", format!("arquivo nao encontrado: {rel}"), 404)
+            OrchestratorError::new("not_found", format!("file not found: {rel}"), 404)
         })?;
         if !resolved.starts_with(root) {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "path fora do repositorio do projeto",
+                "path outside the project repository",
                 400,
             ));
         }
@@ -7335,7 +7484,7 @@ impl OrchestratorService {
         } else {
             Err(OrchestratorError::new(
                 "forbidden",
-                "tool exclusiva do PM agent (role pm) ou operador",
+                "tool exclusive to PM agent (role pm) or operator",
                 403,
             ))
         }
@@ -7399,7 +7548,7 @@ impl OrchestratorService {
             if !base.is_dir() {
                 return Err(OrchestratorError::new(
                     "validation_error",
-                    "path nao e diretorio",
+                    "path is not a directory",
                     400,
                 ));
             }
@@ -7427,19 +7576,19 @@ impl OrchestratorService {
             if !meta.is_file() {
                 return Err(OrchestratorError::new(
                     "validation_error",
-                    "path nao e arquivo",
+                    "path is not a file",
                     400,
                 ));
             }
             if meta.len() > 256 * 1024 {
                 return Err(OrchestratorError::new(
                     "validation_error",
-                    "arquivo muito grande (>256KiB)",
+                    "file too large (>256KiB)",
                     400,
                 ));
             }
             let content = fs::read_to_string(&path).map_err(|e| {
-                OrchestratorError::new("validation_error", format!("arquivo nao textual: {e}"), 400)
+                OrchestratorError::new("validation_error", format!("non-text file: {e}"), 400)
             })?;
             Ok(json!({"project_id": project_id, "path": rel, "content": content}))
         })
@@ -7627,8 +7776,8 @@ impl OrchestratorService {
     }
 
     // ----------------------------------------------------- loop / CI sync
-    /// Avanca o loop do projeto: observa novos SHAs das branches dos workers
-    /// (invalidando reviews antigas) e executa/registra a CI pendente.
+    /// Advances the project loop: observes new SHAs from worker branches
+    /// (invalidating old reviews) and runs/records pending CI.
     pub fn tick(
         &self,
         ctx: &AuthContext,
@@ -7681,9 +7830,9 @@ impl OrchestratorService {
             {
                 Ok(value) => value,
                 Err(err) => {
-                    // Bundle invalido/symlink/oversize nao pode derrubar o tick
-                    // dos demais PRs; a PR fica sem push/CI ate um bundle
-                    // valido ser exportado pelo worker.
+                    // Invalid/symlink/oversize bundle cannot crash the tick
+                    // for other PRs; the PR stays without push/CI until a valid
+                    // bundle is exported by the worker.
                     actions.push(json!({
                         "action": "bundle_invalid",
                         "pr_id": pr_id,
@@ -7757,7 +7906,7 @@ impl OrchestratorService {
                     }));
                 }
             }
-            // Localiza a CI mais recente para o head_sha atual do PR.
+            // Locates the most recent CI for the PR's current head_sha.
             let pr_now = self
                 .db
                 .with_conn(|conn| self.pr(conn, project_id, &pr_id))?;
@@ -7773,9 +7922,9 @@ impl OrchestratorService {
             })?;
             if let Some((ci_id, status, ci_sha)) = ci {
                 if status == "pending" {
-                    // A CI roda numa copia root-owned da branch/head exportada
-                    // do cache confiavel; nunca no worktree do agente nem no
-                    // working tree do cache (que pode estar em main).
+                    // CI runs on a root-owned copy of the branch/head exported
+                    // from the trusted cache; never in the agent worktree nor in
+                    // the cache working tree (which may be on main).
                     let checkout_guard = match self.workspace_manager()? {
                         Some(wm) => match wm.export_branch_checkout(project_id, &branch, &ci_sha) {
                             Ok(path) => Some(CiCheckoutGuard::new(path)),
@@ -7806,7 +7955,7 @@ impl OrchestratorService {
                         },
                     };
                     let result = run_ci(&path, &ci_config, timeout_secs, None).map_err(|e| {
-                        OrchestratorError::new("ci_error", format!("falha na CI: {e}"), 500)
+                        OrchestratorError::new("ci_error", format!("CI failure: {e}"), 500)
                     })?;
                     drop(checkout_guard);
                     let ci_status = result["status"].as_str().unwrap_or("fail").to_string();
@@ -7843,9 +7992,9 @@ impl OrchestratorService {
         }))
     }
 
-    /// Merge gate + integracao git obrigatoria no repo canonico: o estado so
-    /// e marcado como merged/done depois do git merge bem-sucedido; em falha
-    /// de finalizacao o merge git e revertido.
+    /// Merge gate + mandatory git integration in the canonical repo: state is only
+    /// marked as merged/done after a successful git merge; on finalization
+    /// failure the git merge is reverted.
     pub fn merge_pr_git(
         &self,
         ctx: &AuthContext,
@@ -7855,8 +8004,8 @@ impl OrchestratorService {
         self.require_admin(ctx)?;
         self.db
             .with_conn(|conn| self.project(conn, project_id).map(|_| ()))?;
-        // Todo caminho que executa merge real (inclusive o comando manual
-        // merge-pr) serializa no mesmo lock por projeto da merge queue.
+        // Every path that executes a real merge (including the manual
+        // merge-pr command) serializes on the same per-project merge queue lock.
         let _queue_lock = MergeQueueFileLock::acquire(&self.merge_queue_lock_path(project_id))?;
         self.merge_pr_git_locked(ctx, project_id, pr_id)
     }
@@ -7875,7 +8024,7 @@ impl OrchestratorService {
         let branch = pr["branch"].as_str().unwrap_or("").to_string();
         let base = pr["base_branch"].as_str().unwrap_or("main").to_string();
 
-        // Valida o gate sem mutar estado antes de tocar no git.
+        // Validates the gate without mutating state before touching git.
         self.db
             .with_conn(|conn| self.check_merge_gate(conn, project_id, pr_id).map(|_| ()))?;
 
@@ -7884,7 +8033,7 @@ impl OrchestratorService {
             .ok_or_else(|| {
                 OrchestratorError::new(
                     "branch_not_found",
-                    format!("branch {branch} nao encontrada para merge"),
+                    format!("branch {branch} not found for merge"),
                     404,
                 )
             })?;
@@ -7892,13 +8041,13 @@ impl OrchestratorService {
             return Err(OrchestratorError::new(
                 "head_mismatch",
                 format!(
-                    "branch {branch} avancou depois do ultimo push observado; rode tick e aguarde CI/review do novo head"
+                    "branch {branch} advanced after the last observed push; run tick and wait for CI/review of the new head"
                 ),
                 409,
             ));
         }
         if detect_merge_conflict(&source, &base, &sha) {
-            // Atualiza o flag para o gate de merge reportar o conflito.
+            // Updates the flag so the merge gate reports the conflict.
             let _ = self.db.with_tx(|conn| {
                 conn.execute(
                     "UPDATE prs SET merge_conflict = 1, updated_at = ?1 WHERE project_id = ?2 AND pr_id = ?3",
@@ -7909,12 +8058,12 @@ impl OrchestratorService {
             });
             return Err(OrchestratorError::new(
                 "merge_conflict",
-                "PR tem conflito com main; rebase/re-review obrigatorios",
+                "PR has a conflict with main; rebase/re-review required",
                 409,
             ));
         }
-        // Projeto com github_repo faz o merge pela API do GitHub (com
-        // expected_head_sha) e sincroniza o cache com a base remota depois.
+        // A project with github_repo merges via the GitHub API (with
+        // expected_head_sha) and syncs the cache with the remote base afterwards.
         if let Some((repo, app)) = self.project_github_context(project_id)? {
             let number = pr["github_pr_number"]
                 .as_i64()
@@ -7922,12 +8071,12 @@ impl OrchestratorService {
                 .ok_or_else(|| {
                     OrchestratorError::new(
                         "github_pr_not_linked",
-                        "PR local sem github_pr_number; rode github-sync-pr antes do merge",
+                        "local PR without github_pr_number; run github-sync-pr before merge",
                         409,
                     )
                 })?;
-            // Publica a branch atual antes do merge (idempotente) e confere
-            // que o head remoto e exatamente o head revisado.
+            // Publishes the current branch before merging (idempotent) and checks
+            // that the remote head is exactly the reviewed head.
             self.push_branch_to_github(
                 s(&pr, "author_agent_id"),
                 &app,
@@ -7947,14 +8096,14 @@ impl OrchestratorService {
                 return Err(OrchestratorError::new(
                     "github_head_mismatch",
                     format!(
-                        "head remoto da PR #{number} ({remote_head}) difere do head revisado ({sha}); rode github-sync-pr"
+                        "remote head of PR #{number} ({remote_head}) differs from reviewed head ({sha}); run github-sync-pr"
                     ),
                     409,
                 ));
             }
-            // Recuperacao pos-crash: se o merge remoto ja foi aplicado no
-            // mesmo head, nao chama a API de merge de novo; apenas sincroniza
-            // o estado local.
+            // Post-crash recovery: if the remote merge was already applied on the
+            // same head, do not call the merge API again; just sync
+            // the local state.
             let already_merged = remote.get("merged").and_then(Value::as_bool) == Some(true);
             let merge_res = if already_merged {
                 json!({
@@ -8003,15 +8152,15 @@ impl OrchestratorService {
             return Ok(result);
         }
 
-        // O merge local so acontece no repo confiavel resolvido (cache ou
-        // fixture sem workspace); a branch ja foi importada via bundle.
+        // The local merge only happens in the resolved trusted repo (cache or
+        // fixture without workspace); the branch was already imported via bundle.
         let repo_path = source;
         if !(Path::new(&repo_path).join(".git").exists()
             || Path::new(&repo_path).join("HEAD").exists())
         {
             return Err(OrchestratorError::new(
                 "git_unavailable",
-                "merge exige repo git canonico; use --no-git apenas para simular estado",
+                "merge requires a canonical git repo; use --no-git only to simulate state",
                 409,
             ));
         }
@@ -8021,7 +8170,7 @@ impl OrchestratorService {
         if before_merge.is_empty() {
             return Err(OrchestratorError::new(
                 "git_merge_failed",
-                "repositorio canonico sem HEAD para merge",
+                "canonical repository without HEAD for merge",
                 409,
             ));
         }
@@ -8043,7 +8192,7 @@ impl OrchestratorService {
             let _ = git_run(&repo_path, &["merge", "--abort"]);
             return Err(OrchestratorError::new(
                 "git_merge_failed",
-                format!("git merge falhou para {branch}: {out}"),
+                format!("git merge failed for {branch}: {out}"),
                 409,
             ));
         }
@@ -8051,14 +8200,14 @@ impl OrchestratorService {
         let mut result = match self.merge_pr_locked(ctx, project_id, pr_id) {
             Ok(result) => result,
             Err(err) => {
-                // Estado do banco nao foi marcado como merged; desfaz o merge
-                // git para manter repo e banco consistentes.
+                // Database state was not marked as merged; undoes the git
+                // merge to keep repo and database consistent.
                 let (reset_ok, reset_out) =
                     git_run(&repo_path, &["reset", "--hard", &before_merge]);
                 if !reset_ok {
                     return Err(OrchestratorError::new(
                         "internal_error",
-                        format!("{}; rollback git tambem falhou: {reset_out}", err.message),
+                        format!("{}; git rollback also failed: {reset_out}", err.message),
                         500,
                     ));
                 }
@@ -8077,9 +8226,9 @@ impl OrchestratorService {
     }
 
     // ------------------------------------------------------ GitHub App sync
-    /// Sincroniza uma PR local aberta com o GitHub: garante a branch no cache,
-    /// publica no remoto, abre/atualiza a PR e atualiza head_sha local (com
-    /// invalidacao de reviews/aprovacoes) se a branch tiver avancado.
+    /// Syncs an open local PR with GitHub: ensures the branch in cache,
+    /// publishes to the remote, opens/updates the PR and updates local head_sha (with
+    /// invalidation of reviews/approvals) if the branch has advanced.
     pub fn github_sync_pr(
         &self,
         ctx: &AuthContext,
@@ -8092,7 +8241,7 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR nao esta aberta",
+                    "PR is not open",
                     400,
                 ));
             }
@@ -8102,7 +8251,7 @@ impl OrchestratorService {
         let github = self.project_github_context(project_id)?.ok_or_else(|| {
             OrchestratorError::new(
                 "validation_error",
-                "projeto sem github_repo configurado",
+                "project without github_repo configured",
                 400,
             )
         })?;
@@ -8151,7 +8300,7 @@ impl OrchestratorService {
             .and_then(Value::as_i64)
             .filter(|n| *n > 0)
             .ok_or_else(|| {
-                OrchestratorError::new("github_error", "resposta do GitHub sem numero de PR", 502)
+                OrchestratorError::new("github_error", "GitHub response without PR number", 502)
             })?;
         let url = gh_pr
             .get("html_url")
@@ -8198,9 +8347,9 @@ impl OrchestratorService {
         }))
     }
 
-    /// Puxa o estado da PR do GitHub (head remoto) para o control plane. Se o
-    /// head remoto mudou, atualiza a branch no cache e aplica `push_observed`
-    /// (invalida reviews/aprovacoes e agenda CI para o novo head).
+    /// Pulls the PR state from GitHub (remote head) into the control plane. If the
+    /// remote head changed, updates the branch in cache and applies `push_observed`
+    /// (invalidates reviews/approvals and schedules CI for the new head).
     pub fn github_pull_pr_state(
         &self,
         ctx: &AuthContext,
@@ -8213,7 +8362,7 @@ impl OrchestratorService {
             if pr["status"].as_str() != Some("open") {
                 return Err(OrchestratorError::new(
                     "invalid_state",
-                    "PR nao esta aberta",
+                    "PR is not open",
                     400,
                 ));
             }
@@ -8222,7 +8371,7 @@ impl OrchestratorService {
         let github = self.project_github_context(project_id)?.ok_or_else(|| {
             OrchestratorError::new(
                 "validation_error",
-                "projeto sem github_repo configurado",
+                "project without github_repo configured",
                 400,
             )
         })?;
@@ -8239,7 +8388,7 @@ impl OrchestratorService {
                 .ok_or_else(|| {
                     OrchestratorError::new(
                         "github_pr_not_linked",
-                        "PR local sem github_pr_number e sem PR aberta correspondente no GitHub; rode github-sync-pr",
+                        "local PR without github_pr_number and without a corresponding open PR on GitHub; run github-sync-pr",
                         409,
                     )
                 })?,
@@ -8254,7 +8403,7 @@ impl OrchestratorService {
         if remote_head.is_empty() {
             return Err(OrchestratorError::new(
                 "github_error",
-                "PR remota sem head.sha",
+                "remote PR without head.sha",
                 502,
             ));
         }
@@ -8322,7 +8471,7 @@ impl OrchestratorService {
         }))
     }
 
-    /// Le estado remoto da PR (dados, reviews e check-runs) via GitHub App.
+    /// Reads the PR remote state (data, reviews and check-runs) via GitHub App.
     pub fn github_pr_status(
         &self,
         ctx: &AuthContext,
@@ -8334,7 +8483,7 @@ impl OrchestratorService {
         let github = self.project_github_context(project_id)?.ok_or_else(|| {
             OrchestratorError::new(
                 "validation_error",
-                "projeto sem github_repo configurado",
+                "project without github_repo configured",
                 400,
             )
         })?;
@@ -8345,7 +8494,7 @@ impl OrchestratorService {
             .ok_or_else(|| {
                 OrchestratorError::new(
                     "github_pr_not_linked",
-                    "PR local sem github_pr_number; rode github-sync-pr",
+                    "local PR without github_pr_number; run github-sync-pr",
                     409,
                 )
             })?;
@@ -8389,7 +8538,7 @@ impl OrchestratorService {
         if !Self::role_allows_tool(&ctx.role, name) {
             return Err(OrchestratorError::new(
                 "forbidden",
-                format!("tool {name} nao permitida para o papel {}", ctx.role),
+                format!("tool {name} not allowed for role {}", ctx.role),
                 403,
             ));
         }
@@ -8439,7 +8588,7 @@ impl OrchestratorService {
             "search_code" => self.pm_search_code(arguments, ctx),
             _ => Err(OrchestratorError::new(
                 "unknown_tool",
-                format!("tool nao permitida para agentes: {name}"),
+                format!("tool not allowed for agents: {name}"),
                 404,
             )),
         }
@@ -8489,7 +8638,7 @@ mod merge_lease_tests {
                 if started != "2000-01-01T00:00:00Z" {
                     break;
                 }
-                assert!(Instant::now() < deadline, "lease nao renovado");
+                assert!(Instant::now() < deadline, "lease not renewed");
                 std::thread::sleep(Duration::from_millis(10));
             }
         }

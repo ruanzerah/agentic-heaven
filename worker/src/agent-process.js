@@ -11,9 +11,9 @@ import {
 
 const CHILD_ENTRY = fileURLToPath(new URL("./agent-child.js", import.meta.url));
 const ALLOWED_CHILD_TOOLS = new Set(["open_pr", "list_prs", "post_chat"]);
-// Variaveis explicitamente uteis ao agente (display privado do worker e banco
-// de desenvolvimento dedicado do worker). Nunca inclui tokens/credenciais da
-// infra; o ambiente do filho continua fechado (sem herdar process.env).
+// Variables explicitly useful to the agent (worker private display and
+// worker dedicated development database). Never includes infra tokens/
+// credentials; the child environment remains closed (does not inherit process.env).
 const AGENT_ENV_PASSTHROUGH = [
   "DISPLAY",
   "WORKER_DB_HOST",
@@ -85,10 +85,10 @@ function filterPatch(patch) {
 }
 
 /**
- * Processo filho do agente (Pi Durable + tools). Roda sem o token do
- * orquestrador no ambiente/memoria; chamadas MCP privilegiadas passam por
- * este processo pai via pipe, e no container o filho executa com uid/gid
- * 10001 (grupo infra) enquanto o supervisor root nao tem DAC/PTRACE.
+ * Agent child process (Pi Durable + tools). Runs without the
+ * orchestrator token in environment/memory; privileged MCP calls go through
+ * this parent process via pipe, and in the container the child runs with uid/gid
+ * 10001 (infra group) while the root supervisor has no DAC/PTRACE.
  */
 export class AgentProcess {
   constructor({
@@ -122,7 +122,7 @@ export class AgentProcess {
   #send(message) {
     const child = this.child;
     if (!child || !child.stdin || child.stdin.destroyed) {
-      throw new WorkerError("processo do agente indisponivel", {
+      throw new WorkerError("agent process unavailable", {
         code: "agent_unavailable",
       });
     }
@@ -133,7 +133,7 @@ export class AgentProcess {
     try {
       this.#send(message);
     } catch {
-      // processo filho ja encerrou; os waiters sao rejeitados no evento exit
+      // child process already exited; waiters are rejected on the exit event
     }
   }
 
@@ -147,9 +147,9 @@ export class AgentProcess {
     let args = [CHILD_ENTRY];
     const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
     if (isRoot) {
-      // setpriv (util-linux, presente na imagem node:bookworm-slim) limpa os
-      // grupos suplementares herdados do root alem de trocar uid/gid. Fallback
-      // para uid/gid do spawn caso setpriv nao exista no host local.
+      // setpriv (util-linux, present in the node:bookworm-slim image) clears
+      // supplementary groups inherited from root in addition to switching uid/gid. Fallback
+      // to spawn uid/gid if setpriv does not exist on the local host.
       const setpriv = ["/usr/bin/setpriv", "/bin/setpriv"].find((candidate) =>
         fs.existsSync(candidate),
       );
@@ -172,7 +172,7 @@ export class AgentProcess {
       this.config.childGid !== process.getgid()
     ) {
       this.logger?.debug(
-        "sem root para rebaixar uid do processo do agente; executando localmente com uid atual",
+        "not root, cannot drop uid for agent process; running locally with current uid",
         { uid: process.getuid(), expected_uid: this.config.childUid },
       );
     }
@@ -185,7 +185,7 @@ export class AgentProcess {
         this.exited = true;
         this.exitInfo = { code, signal };
         const error = new WorkerError(
-          `processo do agente encerrou inesperadamente (code=${code} signal=${signal})`,
+          `agent process exited unexpectedly (code=${code} signal=${signal})`,
           { code: "agent_exited" },
         );
         if (this.pendingOpen) {
@@ -204,7 +204,7 @@ export class AgentProcess {
     child.on("error", (error) => {
       this.exited = true;
       const wrapped = new WorkerError(
-        `falha ao iniciar processo do agente: ${error?.message ?? error}`,
+        `failed to start agent process: ${error?.message ?? error}`,
         { code: "agent_spawn_failed" },
       );
       if (this.pendingOpen) {
@@ -238,7 +238,7 @@ export class AgentProcess {
       try {
         message = JSON.parse(line);
       } catch {
-        this.logger?.warn("mensagem invalida do processo do agente", {
+        this.logger?.warn("invalid message from agent process", {
           line: line.slice(0, 200),
         });
         continue;
@@ -251,7 +251,7 @@ export class AgentProcess {
     if (!message || typeof message !== "object") return;
     switch (message.type) {
       case "opened": {
-        this.logger?.debug("processo do agente aberto", {
+        this.logger?.debug("agent process opened", {
           ticket_id: this.job.ticket_id,
           checkout_dir: message.checkoutDir,
           reused: message.reused,
@@ -273,7 +273,7 @@ export class AgentProcess {
           this.pendingOpen = undefined;
           pending.reject(error);
         } else {
-          this.logger?.error("processo do agente falhou ao abrir", {
+          this.logger?.error("agent process failed to open", {
             ticket_id: this.job.ticket_id,
             error: error.message,
           });
@@ -286,7 +286,7 @@ export class AgentProcess {
           try {
             this.onJobPatch?.(patch);
           } catch (error) {
-            this.logger?.warn("falha ao persistir patch do agente no state", {
+            this.logger?.warn("failed to persist agent patch in state", {
               ticket_id: this.job.ticket_id,
               error: error?.message ?? String(error),
             });
@@ -328,7 +328,7 @@ export class AgentProcess {
       if (!ALLOWED_CHILD_TOOLS.has(message.name)) {
         throw new McpToolError(
           "forbidden",
-          `ferramenta ${message.name} nao permitida`,
+          `tool ${message.name} is not allowed`,
         );
       }
       const raw =
@@ -337,8 +337,8 @@ export class AgentProcess {
           : {};
       let args;
       if (message.name === "open_pr") {
-        // O supervisor nao confia em ticket/branch vindos do processo do
-        // modelo: vincula sempre ao job/claim atual.
+        // The supervisor does not trust ticket/branch from the
+        // model process: always binds to the current job/claim.
         args = {
           project_id: this.config.projectId,
           ticket_id: this.job.ticket_id,
@@ -360,7 +360,7 @@ export class AgentProcess {
       } else {
         throw new McpToolError(
           "forbidden",
-          `ferramenta ${message.name} nao permitida`,
+          `tool ${message.name} is not allowed`,
         );
       }
       const result = await this.mcp.callTool(message.name, args);
@@ -368,7 +368,7 @@ export class AgentProcess {
         try {
           this.onPrOpened?.(result);
         } catch (error) {
-          this.logger?.warn("falha ao persistir pr_id no state", {
+          this.logger?.warn("failed to persist pr_id in state", {
             ticket_id: this.job.ticket_id,
             error: error?.message ?? String(error),
           });
@@ -393,7 +393,7 @@ export class AgentProcess {
   async open() {
     if (this.pendingOpen || this.exited) {
       if (this.exited) {
-        throw new WorkerError("processo do agente ja encerrou", {
+        throw new WorkerError("agent process already exited", {
           code: "agent_exited",
         });
       }
@@ -421,7 +421,7 @@ export class AgentProcess {
 
   async run() {
     if (this.exited) {
-      throw new WorkerError("processo do agente encerrou antes de executar", {
+      throw new WorkerError("agent process exited before running", {
         code: "agent_exited",
       });
     }
@@ -446,7 +446,7 @@ export class AgentProcess {
     this.closed = true;
     const child = this.child;
     if (!child) return;
-    const closeError = new WorkerError("processo do agente encerrado pelo supervisor", {
+    const closeError = new WorkerError("agent process closed by the supervisor", {
       code: "agent_closed",
     });
     if (this.pendingOpen) {

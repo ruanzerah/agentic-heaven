@@ -9,12 +9,12 @@ RUN --mount=type=cache,id=infra-cargo-registry,sharing=locked,target=/usr/local/
 
 FROM debian:bookworm-slim
 
-# Runner deterministico de validacao (fora do repo do Exodus). O supervisor
-# roda como root (apenas SETUID/SETGID no compose) segurando o token MCP; git,
-# fases e harness visual rodam rebaixados para uid/gid 10001 (infra) via
-# setpriv, com ambiente explicito sem token/credenciais. A imagem inclui o
-# basico para build/C++/Lua/server-side/smoke e o display virtual Xvfb + XFCE
-# leve (xfwm4) + scrot para cenarios visuais.
+# Deterministic validation runner (outside the Exodus repo). The supervisor
+# runs as root (only SETUID/SETGID in compose) holding the MCP token; git,
+# phases and the visual harness run dropped to uid/gid 10001 (infra) via
+# setpriv, with an explicit environment without token/credentials. The image includes the
+# basics for build/C++/Lua/server-side/smoke and the virtual display Xvfb + lightweight
+# XFCE (xfwm4) + scrot for visual scenarios.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       bash build-essential ca-certificates cmake curl dbus fonts-dejavu-core git \

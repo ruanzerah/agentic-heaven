@@ -54,7 +54,7 @@ export async function callPmModel({ pending, config, logger }) {
     logger,
   });
   if (result.timedOut) {
-    throw new PmError(`filho do pm excedeu timeout de ${config.requestTimeoutMs}ms`, {
+    throw new PmError(`pm child exceeded timeout of ${config.requestTimeoutMs}ms`, {
       code: "child_timeout",
     });
   }
@@ -64,7 +64,7 @@ export async function callPmModel({ pending, config, logger }) {
       1200,
     );
     throw new PmError(
-      `filho do pm falhou (exit=${result.code}${result.signal ? ` signal=${result.signal}` : ""}): ${detail || "sem detalhe"}`,
+      `pm child failed (exit=${result.code}${result.signal ? ` signal=${result.signal}` : ""}): ${detail || "no detail"}`,
       { code: "child_failed" },
     );
   }
@@ -80,7 +80,7 @@ function compactToolResult(result, maxChars) {
   try {
     text = JSON.stringify(result);
   } catch {
-    text = JSON.stringify({ error: "resultado nao serializavel" });
+    text = JSON.stringify({ error: "non-serializable result" });
   }
   return truncateText(text, maxChars);
 }
@@ -93,7 +93,7 @@ async function initialStatus(mcp, projectId, logger) {
     } catch (error) {
       if (isAuthError(error)) throw error;
       if (!(error instanceof McpToolError)) throw error;
-      logger.warn("falha ao carregar status inicial do PM", {
+      logger.warn("failed to load initial PM status", {
         tool,
         code: error.code,
         error: truncateText(error.message, 300),
@@ -125,9 +125,9 @@ function compactTickets(tickets) {
 }
 
 /**
- * Monta o turno (contexto limpo) a partir de uma mensagem nova do dono.
- * O estado pendente e persistido antes de qualquer chamada ao modelo para
- * permitir retomada apos crash sem reler a mesma mensagem como novo turno.
+ * Builds the turn (clean context) from a new owner message.
+ * The pending state is persisted before any model call to allow resume after
+ * a crash without re-reading the same message as a new turn.
  */
 export async function buildPendingTurn({ owner, chatBatch, config, mcp, logger }) {
   const status = await initialStatus(mcp, config.projectId, logger);
@@ -198,7 +198,7 @@ async function ensureModelDecision({ pending, config, mcp, logger, persist }) {
     failures: attempts,
   });
   if (!decision || typeof decision !== "object" || typeof decision.model_alias !== "string") {
-    throw new PmError("select_model nao retornou model_alias", {
+    throw new PmError("select_model did not return model_alias", {
       code: "invalid_model_decision",
     });
   }
@@ -211,7 +211,7 @@ async function ensureModelDecision({ pending, config, mcp, logger, persist }) {
     reason: decision.reason ?? decision.reasoning,
   };
   persist();
-  logger.info("decisao de modelo do PM registrada", {
+  logger.info("PM model decision recorded", {
     message_id: pending.message_id,
     model_alias: pending.model_decision.model_alias,
     effort: pending.model_decision.effort,
@@ -232,7 +232,7 @@ async function executeAction({ action, pending, config, mcp, logger }) {
   } catch (error) {
     if (isAuthError(error)) throw error;
     if (error instanceof McpToolError || error?.code === "forbidden_tool") {
-      logger.warn("acao do PM rejeitada pelo orquestrador", {
+      logger.warn("PM action rejected by orchestrator", {
         message_id: pending.message_id,
         tool,
         code: error.code,
@@ -249,33 +249,33 @@ async function executeAction({ action, pending, config, mcp, logger }) {
 }
 
 /**
- * Executa o turno pendente ate obter uma resposta final (sem actions) e
- * publica a reply no canal como `pm`. Cada acao e persistida antes da proxima;
- * mutacoes usam request_id deterministico (`pm:<msg>:act-<seq>`) para replay
- * idempotente apos crash/restart.
+ * Runs the pending turn until obtaining a final response (without actions)
+ * and posts the reply to the channel as `pm`. Each action is persisted before
+ * the next; mutations use a deterministic request_id (`pm:<msg>:act-<seq>`)
+ * for idempotent replay after crash/restart.
  */
 export async function runPmTurn({ state, config, mcp, logger, persist }) {
   const pending = state.pending;
-  if (!pending) throw new PmError("runPmTurn sem turno pendente");
+  if (!pending) throw new PmError("runPmTurn without pending turn");
   await ensureModelDecision({ pending, config, mcp, logger, persist });
 
   const maxRounds = config.maxTools;
   for (;;) {
     if (Number(pending.round ?? 0) >= maxRounds) {
-      throw new PmError(`limite de ${maxRounds} rodadas de ferramentas excedido`, {
+      throw new PmError(`limit of ${maxRounds} tool rounds exceeded`, {
         code: "max_tool_rounds",
       });
     }
-    // Retomada: acoes/resposta ja decididas pelo modelo sao persistidas antes
-    // da execucao e reexecutadas com os mesmos argumentos/request_id, sem
-    // chamar o modelo de novo (que poderia divergir da mutacao ja aplicada).
+    // Resume: actions/reply already decided by the model are persisted before
+    // execution and re-executed with the same arguments/request_id, without
+    // calling the model again (which could diverge from the mutation already applied).
     let stagedReply = pending.staged_reply ?? null;
     let stagedActions = Array.isArray(pending.staged_actions) ? pending.staged_actions : [];
     const resumed = stagedReply !== null || stagedActions.length > 0;
     if (!resumed) {
       persist();
       const parsed = await callPmModel({ pending, config, logger });
-      logger.info("resposta do modelo PM obtida", {
+      logger.info("PM model response obtained", {
         message_id: pending.message_id,
         round: pending.round,
         actions: parsed.actions.length,
@@ -340,14 +340,14 @@ export async function runPmTurn({ state, config, mcp, logger, persist }) {
 
 export async function finalizeFailedTurn({ pending, config, mcp, logger, error }) {
   const reason = truncateText(scrubSecret(error?.message ?? String(error), config.pmToken), 900);
-  logger.error("turno do PM falhou definitivamente", {
+  logger.error("PM turn failed permanently", {
     message_id: pending.message_id,
     attempts: pending.attempts,
     code: error?.code,
     error: reason,
   });
   const reply =
-    "Nao consegui processar sua mensagem agora. Tente novamente em instantes ou reformule o pedido.";
+    "I could not process your message right now. Try again in a moment or rephrase your request.";
   let posted = null;
   try {
     posted = await mcp.callTool("post_chat", {
@@ -358,7 +358,7 @@ export async function finalizeFailedTurn({ pending, config, mcp, logger, error }
     });
   } catch (postError) {
     if (isAuthError(postError)) throw postError;
-    logger.error("falha ao publicar aviso de falha do PM", {
+    logger.error("failed to post PM failure notice", {
       message_id: pending.message_id,
       code: postError?.code,
       error: truncateText(scrubSecret(postError?.message ?? String(postError), config.pmToken), 300),

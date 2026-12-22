@@ -2,7 +2,7 @@
   "providers": [
     {
       "id": "provider-a",
-      "name": "Provider A (exemplo chat-completions)",
+      "name": "Provider A (chat-completions example)",
       "base_url": "https://api.provider-a.example/v1",
       "wire": "chat",
       "api_key_env": "PROVIDER_A_API_KEY",
@@ -12,7 +12,7 @@
     },
     {
       "id": "provider-b",
-      "name": "Provider B (exemplo responses-only)",
+      "name": "Provider B (responses-only example)",
       "base_url": "https://api.provider-b.example/v1",
       "wire": "responses",
       "api_key_env": "PROVIDER_B_API_KEY",
@@ -22,7 +22,7 @@
     },
     {
       "id": "provider-c",
-      "name": "Provider C (fallback barato)",
+      "name": "Provider C (cheap fallback)",
       "base_url": "https://api.provider-c.example/v1",
       "wire": "chat",
       "api_key_env": "PROVIDER_C_API_KEY",
@@ -33,33 +33,33 @@
   ],
   "aliases": {
     "planner": [
-      { "provider": "provider-b", "model": "modelo-forte", "effort": "high" },
-      { "provider": "provider-a", "model": "modelo-forte", "effort": "high" }
+      { "provider": "provider-b", "model": "strong-model", "effort": "high" },
+      { "provider": "provider-a", "model": "strong-model", "effort": "high" }
     ],
     "worker-fast": [
-      { "provider": "provider-c", "model": "modelo-barato", "effort": "low" }
+      { "provider": "provider-c", "model": "cheap-model", "effort": "low" }
     ],
     "worker-standard": [
-      { "provider": "provider-a", "model": "modelo-padrao", "effort": "medium" },
-      { "provider": "provider-c", "model": "modelo-barato", "effort": "medium" }
+      { "provider": "provider-a", "model": "default-model", "effort": "medium" },
+      { "provider": "provider-c", "model": "cheap-model", "effort": "medium" }
     ],
     "worker-deep": [
-      { "provider": "provider-b", "model": "modelo-forte", "effort": "high" },
-      { "provider": "provider-a", "model": "modelo-padrao", "effort": "high" }
+      { "provider": "provider-b", "model": "strong-model", "effort": "high" },
+      { "provider": "provider-a", "model": "default-model", "effort": "high" }
     ],
     "reviewer": [
-      { "provider": "provider-b", "model": "modelo-revisor", "effort": "high" },
-      { "provider": "provider-a", "model": "modelo-padrao", "effort": "high" }
+      { "provider": "provider-b", "model": "reviewer-model", "effort": "high" },
+      { "provider": "provider-a", "model": "default-model", "effort": "high" }
     ],
     "reviewer-deep": [
-      { "provider": "provider-b", "model": "modelo-forte", "effort": "high" },
-      { "provider": "provider-a", "model": "modelo-forte", "effort": "high" }
+      { "provider": "provider-b", "model": "strong-model", "effort": "high" },
+      { "provider": "provider-a", "model": "strong-model", "effort": "high" }
     ],
     "validator": [
-      { "provider": "provider-c", "model": "modelo-barato", "effort": "low" }
+      { "provider": "provider-c", "model": "cheap-model", "effort": "low" }
     ],
     "budget": [
-      { "provider": "provider-c", "model": "modelo-barato", "effort": "low" }
+      { "provider": "provider-c", "model": "cheap-model", "effort": "low" }
     ]
   }
 }

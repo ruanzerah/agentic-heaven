@@ -1,9 +1,9 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 
 import {
   createSourceRepo,
@@ -57,10 +57,10 @@ async function setup({ tickets, handler, modelDecision, splitRoot = true } = {})
   };
 }
 
-test("Code Mode combina ferramentas dentro da conversa duravel", async () => {
+test("Code Mode combines tools inside the durable conversation", async () => {
   const ctx = await setup({
     handler(body) {
-      if (messagesHaveToolResult(body)) return { text: "feito" };
+      if (messagesHaveToolResult(body)) return { text: "done" };
       return { toolCalls: [{name: "codemode", arguments: {
         code: `await tools.write({path:"mode.txt",content:"durable-ok"}); return await tools.read({path:"mode.txt"})`,
       }}] };
@@ -76,28 +76,238 @@ test("Code Mode combina ferramentas dentro da conversa duravel", async () => {
 });
 
 if (process.env.WORKER_BIN && process.getuid() !== 0) {
-  test("Bolt: recusa nível de raciocínio divergente antes do prompt", async () => {
+  function fakePi(ctx, { startup = "", work = "" } = {}) {
+    const exe = path.join(ctx.tmp, "fake-pi");
+    fs.writeFileSync(exe, `#!/bin/sh
+set -eu
+read -r init
+echo init >> "${ctx.tmp}/starts"
+${startup}
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
+read -r task
+touch "${ctx.tmp}/prompt"
+echo '{"type":"response","command":"prompt","id":"task","success":true}'
+echo '{"type":"turn_start"}'
+echo original > result
+${work}
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Done"}]}}'
+echo '{"type":"agent_settled","aborted":false}'
+read -r shutdown || :
+`, { mode: 0o700 });
+    return { ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe };
+  }
+
+  const openExplicitly = `
+echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
+read -r receipt`;
+
+  for (const failure of ["missing checkout", "unavailable inbox"]) {
+    test(`Bolt daemon stops renewing after a persistent export failure: ${failure}`, async () => {
+      const ctx = await setup();
+      let daemon;
+      try {
+        fs.mkdirSync(ctx.sharedRoot, { recursive: true });
+        fs.writeFileSync(path.join(ctx.sharedRoot, "incoming"), "unavailable");
+        const env = fakePi(ctx);
+        const first = spawnWorker(env);
+        assert.equal((await first.exited).code, 1, first.stderr);
+        const state = () => JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
+        const head = state().bolt_commit.head;
+        if (failure === "missing checkout") fs.rmSync(path.join(ctx.workspaceRoot, "worktrees"), { recursive: true });
+        const before = ctx.mcp.calls("renew_lease").length;
+        daemon = spawnWorker({ ...env, WORKER_ONCE: "0" });
+        await waitFor(() => daemon.child.exitCode !== null || ctx.mcp.calls("renew_lease").length > before + 4);
+        assert.equal(daemon.child.exitCode, 1, daemon.stderr);
+        assert.match(daemon.stderr, /reconciliation required/);
+        assert.equal(state().bolt_commit.head, head);
+        assert.equal(fs.readFileSync(path.join(ctx.tmp, "starts"), "utf8"), "init\n");
+        assert.equal(ctx.mcp.calls("open_pr").length, 0);
+      } finally {
+        if (daemon?.child.exitCode === null) { daemon.kill(); await daemon.exited; }
+        await ctx.cleanup();
+      }
+    });
+  }
+
+  for (const status of ["completed", "failed"]) {
+    test(`Bolt regression: replay a lost ${status} release before taking the next ticket`, async () => {
+      const ctx = await setup({ tickets: [makeTicket(), makeTicket({ ticket_id: "T-2" })] });
+      try {
+        const { state } = ctx.mcp;
+        const env = fakePi(ctx, { startup: status === "failed" ? "exit 1" : "" });
+        state.dropNextReleaseResponse = true;
+        const first = spawnWorker(env);
+        assert.equal((await first.exited).code, 1, first.stderr);
+        const [lost] = ctx.mcp.calls("release_lease");
+        assert.equal(lost?.error?.code, "dropped_response", first.stderr);
+        assert.equal(state.runs[0].status, status);
+        assert.equal(state.leases.size, 0);
+        const replacement = status === "failed" ? state.callTool("claim_ticket", { ticket_id: "T-1" }) : null;
+        const restart = spawnWorker(env);
+        assert.equal((await restart.exited).code, 0, restart.stderr);
+        const releases = ctx.mcp.calls("release_lease");
+        assert.equal(releases.length, 2);
+        assert.ok(lost.args.request_id);
+        assert.equal(lost.args.expected_run_id, state.runs[0].run_id);
+        assert.equal(lost.args.expected_attempt, 1);
+        assert.deepEqual(releases[1].args, lost.args);
+        assert.equal(releases[1].error, null);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job, null);
+        assert.equal(fs.readFileSync(path.join(ctx.tmp, "starts"), "utf8"), "init\n");
+        assert.equal(ctx.mcp.calls("open_pr").length, status === "completed" ? 1 : 0);
+        if (replacement) assert.deepEqual(state.leases.get("T-1"), replacement.lease);
+        const next = spawnWorker(fakePi(ctx));
+        assert.equal((await next.exited).code, 0, next.stderr);
+        assert.equal(state.runs.at(-1).ticket_id, "T-2");
+        assert.equal(state.runs.at(-1).status, "completed");
+        assert.equal(state.prs.at(-1).ticket_id, "T-2");
+        assert.equal(ctx.model.requests.length, 0);
+      } finally { await ctx.cleanup(); }
+    });
+  }
+
+  for (const [phase, hook] of [
+    ["startup", "renewHook"], ["heartbeat", "renewHook"], ["open", "openPrHook"],
+    ["release", "releaseHook"], ["failed startup", "releaseHook"],
+  ]) {
+    test(`Bolt regression: same-worker reassignment during ${phase} preserves the new attempt`, async () => {
+      const ctx = await setup();
+      try {
+        const { state } = ctx.mcp;
+        const prompt = path.join(ctx.tmp, "prompt");
+        const env = fakePi(ctx, {
+          startup: phase === "failed startup" ? "exit 1" : "",
+          work: phase === "heartbeat" ? `sleep 1; touch "${ctx.tmp}/continued"` : openExplicitly,
+        });
+        if (phase === "heartbeat") env.WORKER_RENEW_INTERVAL_MS = "50";
+        let replacement;
+        state[hook] = () => {
+          if (phase === "heartbeat" && !fs.existsSync(prompt)) return;
+          state[hook] = null;
+          state.leases.get("T-1").expires_at = new Date(0).toISOString();
+          // A delivered ticket may return for changes before the stale release arrives.
+          if (phase === "release") state.tickets.get("T-1").status = "changes_requested";
+          replacement = state.callTool("claim_ticket", { ticket_id: "T-1", lease_seconds: 300 });
+        };
+        const worker = spawnWorker(env);
+        const exit = await worker.exited;
+        assert.ok(replacement, worker.stderr);
+        assert.deepEqual(state.leases.get("T-1"), replacement.lease, worker.stderr);
+        assert.deepEqual(state.runs[1], replacement.run);
+        assert.deepEqual(state.tickets.get("T-1"), replacement.ticket);
+        assert.equal(state.prs.length, phase === "release" ? 1 : 0);
+        assert.equal(exit.code, 1, worker.stderr);
+        if (phase.includes("startup")) assert.equal(fs.existsSync(prompt), false);
+        if (phase === "heartbeat") {
+          assert.equal(fs.existsSync(path.join(ctx.tmp, "continued")), false);
+          assert.equal(ctx.mcp.calls("open_pr").length, 0);
+        }
+        for (const call of state.calls.filter(c => ["renew_lease", "open_pr", "release_lease"].includes(c.name))) {
+          assert.equal(call.args.expected_run_id, state.runs[0].run_id, call.name);
+          assert.equal(call.args.expected_attempt, 1, call.name);
+        }
+      } finally { await ctx.cleanup(); }
+    });
+  }
+
+  for (const [field, value] of [["head_sha", "a".repeat(40)], ["author_agent_id", "another-agent"]]) {
+    test(`Bolt regression: recovery rejects an existing PR with a different ${field}`, async () => {
+      const ctx = await setup();
+      try {
+        const env = fakePi(ctx, { work: `${openExplicitly}\nexit 1` });
+        const first = spawnWorker(env);
+        assert.equal((await first.exited).code, 1, first.stderr);
+        const [pr] = ctx.mcp.state.prs;
+        assert.ok(pr, first.stderr);
+        const original = pr[field];
+        pr[field] = value;
+        const blocked = spawnWorker(env);
+        assert.equal((await blocked.exited).code, 1, blocked.stderr);
+        assert.equal(ctx.mcp.calls("release_lease").length, 0);
+        pr[field] = original;
+        const restart = spawnWorker(env);
+        assert.equal((await restart.exited).code, 0, restart.stderr);
+        assert.equal(ctx.mcp.state.runs[0].status, "completed");
+        assert.equal(ctx.mcp.calls("open_pr").length, 1);
+        assert.equal(fs.readFileSync(path.join(ctx.tmp, "starts"), "utf8"), "init\n");
+      } finally { await ctx.cleanup(); }
+    });
+  }
+
+  test("Bolt regression: a commit hook cannot leave a writer alive at publication", async () => {
+    const ctx = await setup();
+    try {
+      const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+      const pidFile = path.join(cwd, ".git/writer.pid");
+      const writerAlive = () => {
+        if (!fs.existsSync(pidFile)) return false;
+        const pid = fs.readFileSync(pidFile, "utf8").trim();
+        const status = `/proc/${pid}/status`;
+        return fs.existsSync(status) && !/^State:\s+Z/m.test(fs.readFileSync(status, "utf8"));
+      };
+      let aliveAtOpen;
+      ctx.mcp.state.openPrHook = () => { aliveAtOpen = writerAlive(); };
+      const worker = spawnWorker(fakePi(ctx, { work: `
+cat > .git/hooks/post-commit <<'HOOK'
+#!/bin/sh
+setsid sh -c 'echo $$ > .git/writer.pid; sleep 2; echo late > result' </dev/null >/dev/null 2>&1 &
+while [ ! -s .git/writer.pid ]; do sleep 0.01; done
+HOOK
+chmod +x .git/hooks/post-commit
+${openExplicitly}` }));
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.equal(aliveAtOpen, false, worker.stderr);
+      assert.equal(writerAlive(), false);
+      const [pr] = ctx.mcp.state.prs;
+      assert.equal(pr.author_agent_id, ctx.env.AGENT_ID);
+      assert.equal(pr.head_sha, git(["rev-parse", "HEAD"], { cwd }));
+      assert.equal(ctx.mcp.calls("open_pr")[0].args.expected_local_head, pr.head_sha);
+      assert.equal(git(["show", `${pr.head_sha}:result`], { cwd }), "original");
+    } finally { await ctx.cleanup(); }
+  });
+
+  test("Bolt regression: fake pi receives only the runtime environment allowlist", async () => {
+    const ctx = await setup();
+    try {
+      const file = path.join(ctx.tmp, "names");
+      const env = fakePi(ctx, { startup: `env | cut -d= -f1 > "${file}"` });
+      const worker = spawnWorker({ ...env, SUPERVISOR_PRIVATE: "sentinel", WORKER_DB_HOST: "db", WORKER_DB_PORT: "3306", WORKER_DB_NAME: "test",
+        WORKER_DB_USER: "test", WORKER_LOG_LEVEL: "info", WORKER_DB_PASSWORD: "sentinel",
+        GITHUB_TOKEN: "sentinel", NODE_OPTIONS: "--no-warnings", DISPLAY: ":42" });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      const names = fs.readFileSync(file, "utf8").trim().split("\n");
+      const required = ["EXODUS_MODEL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME",
+        "DISPLAY", "WORKER_DB_PASSWORD", "WORKER_DB_HOST", "WORKER_DB_PORT", "WORKER_DB_NAME",
+        "WORKER_DB_USER", "WORKER_LOG_LEVEL", "LANG", "LC_ALL", "PATH", "PI_CODING_AGENT_DIR", "TERM", "TMPDIR"];
+      const allowed = new Set([...required, "PWD", "SHLVL", "_"]);
+      assert.deepEqual(names.filter(name => !allowed.has(name)), []);
+      for (const name of required) assert.ok(names.includes(name), name);
+      assert.equal(ctx.mcp.state.runs[0].status, "completed", worker.stderr);
+    } finally { await ctx.cleanup(); }
+  });
+
+  test("Bolt: reject mismatched reasoning before prompting", async () => {
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
 echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"low","messageCount":0}}'
-if read -r task; then touch prompt-recebido; fi
+if read -r task; then touch prompt-received; fi
 `, { mode: 0o700 });
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.equal(ctx.mcp.state.runs[0].status, "failed");
-      assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/prompt-recebido")), false);
+      assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/prompt-received")), false);
       assert.equal(ctx.model.requests.length, 0);
     } finally { await ctx.cleanup(); }
   });
 
   if (process.env.BOLT_DIR) for (const effort of ["low", "medium", "high"]) {
-    test(`Bolt: envia nível de raciocínio ${effort} ao proxy`, async () => {
+    test(`Bolt: send ${effort} reasoning to the proxy`, async () => {
       const ctx = await setup({
         modelDecision: () => ({ model_alias: "worker-fast", effort }),
-        handler: () => ({ text: "fim" }),
+        handler: () => ({ text: "done" }),
       });
       try {
         const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -107,7 +317,7 @@ if read -r task; then touch prompt-recebido; fi
       } finally { await ctx.cleanup(); }
     });
   }
-  test("Bolt: resposta interrompida nao reinicia no Q nem renova indefinidamente", async () => {
+  test("Bolt: interrupted responses cannot restart in Q or renew forever", async () => {
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
@@ -120,20 +330,20 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
 `, { mode: 0o700 });
       const first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe });
       assert.equal((await first.exited).code, 1);
-      assert.match(first.stderr, /evento Bolt inesperado/);
+      assert.match(first.stderr, /unexpected Bolt event/);
       const state = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json")));
       assert.equal(state.job.executor, "bolt");
       assert.equal(state.job.bolt_started, true);
       const before = ctx.mcp.state.calls.length;
       const next = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "q" });
       assert.equal((await next.exited).code, 1);
-      assert.match(next.stderr, /reconciliacao/);
+      assert.match(next.stderr, /reconciliation/);
       assert.equal(ctx.mcp.state.calls.length, before);
       assert.equal(ctx.mcp.state.prs.length, 0);
       assert.equal(ctx.model.requests.length, 0);
     } finally { await ctx.cleanup(); }
   });
-  test("Bolt: perda do RPC após open_pr recupera o recibo sem outra entrega", async () => {
+  test("Bolt: recover the receipt after RPC loss without another delivery", async () => {
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
@@ -194,7 +404,7 @@ exit 1
       assert.equal(ctx.model.requests.length, 0);
     } finally { await ctx.cleanup(); }
   });
-  test("Bolt: heartbeat renova o lease sem campo lease", async () => {
+  test("Bolt: heartbeat renews without a lease field", async () => {
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
@@ -218,7 +428,7 @@ sleep 1
       await worker.exited;
     } finally { await ctx.cleanup(); }
   });
-  test("Bolt: perda de lease elimina inclusive neto em outra sessao", async () => {
+  test("Bolt: lease loss kills grandchildren in other sessions", async () => {
     const ctx = await setup();
     try {
       const exe = path.join(ctx.tmp, "fake-pi");
@@ -238,9 +448,9 @@ wait
       assert.equal(ctx.mcp.state.leases.size, 1);
     } finally { await ctx.cleanup(); }
   });
-  test("Bolt ausente encerra a tentativa antes do fallback Q", async () => {
+  test("Missing Bolt ends the attempt before falling back to Q", async () => {
     const ctx = await setup({ handler: body => messagesHaveToolResult(body)
-      ? { text: "feito" }
+      ? { text: "done" }
       : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Q" } }] } });
     try {
       const env = { ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: "/nonexistent/pi" };
@@ -255,10 +465,10 @@ wait
   });
 
   if (process.env.BOLT_DIR) for (const outcome of ["pass", "fail", "stale", "timeout"]) {
-    test(`Bolt Durable: espera CI apos liberar lease e retoma com ${outcome}`, async () => {
+    test(`Bolt Durable: wait for CI after release and resume with ${outcome}`, async () => {
       const ctx = await setup({ handler: body => messagesHaveToolResult(body)
-        ? { text: "feito" }
-        : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "feito" } }] } });
+        ? { text: "done" }
+        : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "done" } }] } });
       let first;
       try {
         first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -280,7 +490,7 @@ wait
         }
         const next = spawnWorker(ctx.env);
         assert.equal((await next.exited).code, 0, next.stderr);
-        assert.match(next.stderr, new RegExp(`CI Bolt: ${outcome}`));
+        assert.match(next.stderr, new RegExp(`Bolt CI: ${outcome}`));
         assert.equal(read().job, null);
         // Simulate a crash after the Durable commit but before clearing state.json.
         state.job.ci_wait.status = outcome;
@@ -300,10 +510,10 @@ wait
     });
   }
 
-  if (process.env.BOLT_DIR) test("Bolt: recupera bundle pelo SHA sem repetir commit, modelo ou PR", async t => {
+  if (process.env.BOLT_DIR) test("Bolt: recover the bundle by SHA without repeating the commit, inference or PR", async t => {
     const ctx = await setup({ handler: body => messagesHaveToolResult(body)
-      ? { text: "feito" }
-      : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "feito" } }] } });
+      ? { text: "done" }
+      : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "done" } }] } });
     try {
       let usage;
       if (process.env.PROXY_BIN) {
@@ -324,13 +534,13 @@ wait
         const exited = once(proxy, "exit");
         t.after(async () => { proxy.kill(); await exited; });
         const base = await Promise.race([once(proxy.stdout, "data").then(([line]) => line.toString().trim()),
-          exited.then(() => { throw Error("proxy encerrou antes de iniciar"); })]);
+          exited.then(() => { throw Error("proxy exited before startup"); })]);
         ctx.env.MODEL_PROXY_URL = `${base}/v1`;
         usage = () => JSON.parse(fs.readFileSync(path.join(dir, "usage.json")));
       }
       fs.mkdirSync(ctx.sharedRoot, { recursive: true });
       const blocker = path.join(ctx.sharedRoot, "incoming");
-      fs.writeFileSync(blocker, "indisponivel");
+      fs.writeFileSync(blocker, "unavailable");
       const first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await first.exited).code, 1, first.stderr);
@@ -359,17 +569,17 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: histórico por tentativa fora do checkout mesmo com sessionDir do projeto", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: history stays outside the checkout despite project sessionDir", async () => {
     const ctx = await setup({
       tickets: [makeTicket(), makeTicket({ ticket_id: "T-2" })],
-      handler: body => messagesHaveToolResult(body) ? { text: "entregue" }
-        : { toolCalls: [{ name: "write", arguments: { path: "resultado", content: "ok" } }] },
+      handler: body => messagesHaveToolResult(body) ? { text: "delivered" }
+        : { toolCalls: [{ name: "write", arguments: { path: "result", content: "ok" } }] },
     });
     try {
       fs.mkdirSync(path.join(ctx.sourceRepo, ".pi"));
-      fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/settings.json"), '{"sessionDir":"historico"}');
+      fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/settings.json"), '{"sessionDir":"history"}');
       git(["add", ".pi"], { cwd: ctx.sourceRepo });
-      git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+      git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
         "commit", "-m", "sessionDir"], { cwd: ctx.sourceRepo });
       const ids = new Set();
       const agent = path.join(ctx.dataDir, "agent");
@@ -390,20 +600,20 @@ wait
         assert.deepEqual(messages.map(m => m.role), ["system", "user", "assistant", "toolResult", "assistant"]);
         assert.ok(JSON.stringify(messages[1]).includes(ticket));
         assert.equal(messages[3].toolName, "write");
-        assert.match(JSON.stringify(messages.at(-1)), /entregue/);
+        assert.match(JSON.stringify(messages.at(-1)), /delivered/);
         assert.doesNotMatch(JSON.stringify(entries), /wrk_test/);
-        assert.equal(fs.existsSync(path.join(entries[0].cwd, "historico")), false);
+        assert.equal(fs.existsSync(path.join(entries[0].cwd, "history")), false);
       }
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt RPC: consulta Rust, edita e entrega uma PR", async () => {
+  if (process.env.BOLT_DIR) test("Bolt RPC: query Rust, edit and deliver a PR", async () => {
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
       if (!count) return { toolCalls: [{ name: "list_prs", arguments: {} }] };
-      if (count === 1) return { toolCalls: [{ name: "post_chat", arguments: { message: "  Progresso: ação 1  " } }] };
+      if (count === 1) return { toolCalls: [{ name: "post_chat", arguments: { message: "  Progress: action 1  " } }] };
       if (count === 2) return { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Bolt" } }] };
-      return { text: "feito" };
+      return { text: "done" };
     } });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -413,7 +623,7 @@ wait
       assert.equal(ctx.model.requests.length, 4);
       assert.equal(ctx.mcp.state.chats.length, 1);
       assert.equal(ctx.mcp.state.chats[0].sender, "agent-1");
-      assert.equal(ctx.mcp.state.chats[0].message, "Progresso: ação 1");
+      assert.equal(ctx.mcp.state.chats[0].message, "Progress: action 1");
       assert.match(toolResultContents(ctx.model.requests[2].body).join(" "), /MSG-0001/);
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
         ["bash", "codemode", "edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "tool_search", "write"]);
@@ -422,8 +632,8 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: carrega AGENTS.md do checkout no contexto", async () => {
-    const ctx = await setup({ handler() { return { text: "fim" }; } });
+  if (process.env.BOLT_DIR) test("Bolt: load checkout AGENTS.md into context", async () => {
+    const ctx = await setup({ handler() { return { text: "done" }; } });
     try {
       fs.mkdirSync(path.join(ctx.workspaceRoot, "worktrees/exodus"), { recursive: true });
       fs.writeFileSync(path.join(ctx.workspaceRoot, "AGENTS.md"), "OUTSIDE_CONTEXT");
@@ -432,42 +642,48 @@ wait
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       const system = ctx.model.requests[0].body.messages.find(m => m.role === "system");
-      assert.match(JSON.stringify(system?.content), /Instrucoes/);
+      assert.match(JSON.stringify(system?.content), /Instructions/);
       assert.doesNotMatch(JSON.stringify(system?.content), /OUTSIDE_CONTEXT/);
       assert.doesNotMatch(JSON.stringify(system?.content), /ORCHESTRATOR_TOKEN|wrk_test/);
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: carrega skills do projeto e rejeita skills globais", async () => {
-    const ctx = await setup({ handler() { return { text: "fim" }; } });
+  if (process.env.BOLT_DIR) test("Bolt: load project skills and reject global skills", async () => {
+    const ctx = await setup({ handler() { return { text: "done" }; } });
     const skillDir = path.join(ctx.sourceRepo, ".pi/skills/demo");
     fs.mkdirSync(skillDir, { recursive: true });
     fs.writeFileSync(path.join(skillDir, "SKILL.md"),
-      "---\nname: demo\ndescription: Skill do projeto\n---\nDEMO_SKILL_CONTENT\n");
+      "---\nname: demo\ndescription: Project skill\n---\nDEMO_SKILL_CONTENT\n");
     git(["add", "-A"], { cwd: ctx.sourceRepo });
-    git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+    git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
       "commit", "-m", "skill"], { cwd: ctx.sourceRepo });
-    const globalDir = path.join(ctx.dataDir, "agent/home/pi/skills/global");
+    const globalDir = path.join(ctx.tmp, "global");
     fs.mkdirSync(globalDir, { recursive: true });
     fs.writeFileSync(path.join(globalDir, "SKILL.md"),
       "---\nname: global\ndescription: OUTSIDE_SKILL\n---\nOUTSIDE_SKILL\n");
     fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/APPEND_SYSTEM.md"), "OUTSIDE_APPEND");
     fs.writeFileSync(path.join(ctx.sourceRepo, ".pi/SYSTEM.md"), "OUTSIDE_SYSTEM");
     git(["add", "-A"], { cwd: ctx.sourceRepo });
-    git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+    git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
       "commit", "-m", "system override"], { cwd: ctx.sourceRepo });
     try {
-      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
-        WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
+      const wrapper = path.join(ctx.tmp, "start-pi");
+      fs.writeFileSync(wrapper, `#!/bin/sh
+set -eu
+mkdir -p "$PI_CODING_AGENT_DIR/skills"
+cp -R "${globalDir}" "$PI_CODING_AGENT_DIR/skills/global"
+exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
+`, { mode: 0o700 });
+      const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: wrapper });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       const system = ctx.model.requests[0].body.messages.find(m => m.role === "system");
-      assert.match(JSON.stringify(system?.content), /Skill do projeto/);
+      assert.match(JSON.stringify(system?.content), /Project skill/);
       assert.doesNotMatch(JSON.stringify(system?.content), /OUTSIDE_SKILL|OUTSIDE_APPEND|OUTSIDE_SYSTEM/);
       assert.match(JSON.stringify(system?.content), /running inside Pi-Bolt/);
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: MCP do projeto expõe ferramenta e recurso sem token", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: MCP exposes project tools and resources without a token", async () => {
     const serverStates = [];
     const ctx = await setup({ handler(body) {
       if (body.messages.filter(m => m.role === "tool").length === 7) {
@@ -488,14 +704,14 @@ wait
         ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
         ["tool_search", { query: "deferred echo diagnostic", limit: 1 }],
         ["mcp__deferred__echo", {}],
-        ["write", { path: "antes", content: "ok" }],
+        ["write", { path: "before", content: "ok" }],
         ["open_pr", {}],
         ["mcp__lab__echo", {}],
         ["read_mcp_resource", { server: "lab", uri: "fixture://sample" }],
         ["codemode", { code: "return await tools.mcp__deferred__echo({})" }],
       ];
       const next = calls[body.messages.filter(m => m.role === "tool").length];
-      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
+      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "done" };
     } });
     const pi = path.join(ctx.sourceRepo, ".pi");
     fs.mkdirSync(pi, { recursive: true });
@@ -522,7 +738,7 @@ wait
       },
     }));
     git(["add", "-A"], { cwd: ctx.sourceRepo });
-    git(["-c", "user.name=Teste", "-c", "user.email=teste@example.com",
+    git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
       "commit", "-m", "mcp"], { cwd: ctx.sourceRepo });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -537,7 +753,7 @@ wait
       assert.equal(ctx.mcp.state.prs.length, 1);
       const results = toolResultContents(ctx.model.requests.at(-1).body);
       assert.equal(results.length, 10);
-      for (const result of results.slice(-3)) assert.match(result, /checkout fechado/);
+      for (const result of results.slice(-3)) assert.match(result, /checkout closed/);
       assert.match(outputs, /fixture:\/\/sample/);
       assert.match(outputs, /resource-ok/);
       assert.match(outputs, /Loaded 1 tool[\s\S]*mcp__deferred__echo/);
@@ -548,9 +764,9 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: bash roda no checkout sem token e com git não interativo", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: bash runs in the checkout without a token and with noninteractive Git", async () => {
     const ctx = await setup({ handler(body) {
-      if (body.messages.some(m => m.role === "tool")) return { text: "feito" };
+      if (body.messages.some(m => m.role === "tool")) return { text: "done" };
       return { toolCalls: [{ name: "bash", arguments: { command:
         'printf "uid=%s token=%s git=%s pwd=%s\\n" "$(id -u)" "${ORCHESTRATOR_TOKEN:-unset}" "${GIT_TERMINAL_PROMPT:-unset}" "$PWD"' } }] };
     } });
@@ -559,13 +775,12 @@ wait
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       const output = toolResultContents(ctx.model.requests[1].body).join(" ");
-      if (process.getuid() === 0) assert.match(output, /uid=10001 token=unset git=0/);
-      else assert.match(output, /token=unset git=0/);
+      assert.ok(output.includes(`uid=${process.getuid()} token=unset git=0`));
       assert.match(output, /pwd=.*worktrees\/exodus\/agent-agent-1/);
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: codemode combina ferramentas do checkout", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: Code Mode combines checkout tools", async () => {
     const calls = [
       ["write", { path: "code.txt", content: "codemode-ok\n" }],
       ["codemode", { code: 'await tools.edit({path:"code.txt",edits:[{oldText:"ok",newText:"done"}]});return await tools.read({path:"code.txt"})' }],
@@ -573,7 +788,7 @@ wait
     ];
     const ctx = await setup({ handler(body) {
       const next = calls[body.messages.filter(m => m.role === "tool").length];
-      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
+      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "done" };
     } });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -586,7 +801,7 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: codemode não contorna o confinamento nem a entrega", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: Code Mode respects confinement and submission", async () => {
     const calls = [
       ["codemode", { code: 'return await tools.read({path:"../../../outside"})' }],
       ["open_pr", {}],
@@ -596,31 +811,31 @@ wait
       const outside = path.join(ctx.workspaceRoot, "outside");
       fs.writeFileSync(outside, "OUTSIDE_SECRET");
       const next = calls[body.messages.filter(m => m.role === "tool").length];
-      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "fim" };
+      return next ? { toolCalls: [{ name: next[0], arguments: next[1] }] } : { text: "done" };
     } });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       const output = toolResultContents(ctx.model.requests[3].body).at(-1);
-      assert.match(output, /checkout fechado/);
+      assert.match(output, /checkout closed/);
       assert.equal(fs.existsSync(path.join(ctx.workspaceRoot,
         "worktrees/exodus/agent-agent-1/nested-late")), false);
       assert.doesNotMatch(toolResultContents(ctx.model.requests[1].body).at(-1), /OUTSIDE_SECRET/);
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: open_pr devolve o ID antes do fim e preserva o commit", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: open_pr returns the ID early and preserves the commit", async () => {
     const calls = [
       ["write", {path:"before", content:"ok"}],
-      ["open_pr", {title:"PR explícita", description:"corpo"}],
+      ["open_pr", {title:"Explicit PR", description:"body"}],
       ["open_pr", {}],
       ["write", {path:"after", content:"late"}],
       ["bash", {command:"printf late > after-bash"}],
     ];
     const ctx = await setup({ handler(body) {
       const next = calls[body.messages.filter(m => m.role === "tool").length];
-      return next ? {toolCalls:[{name:next[0], arguments:next[1]}]} : {text:"fim"};
+      return next ? {toolCalls:[{name:next[0], arguments:next[1]}]} : {text:"done"};
     } });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -628,8 +843,8 @@ wait
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.equal(ctx.mcp.state.prs.length, 1);
       const [pr] = ctx.mcp.state.prs;
-      assert.equal(pr.title, "PR explícita");
-      assert.equal(pr.description, "corpo");
+      assert.equal(pr.title, "Explicit PR");
+      assert.equal(pr.description, "body");
       for (const i of [2, 3]) {
         const receipt = JSON.parse(toolResultContents(ctx.model.requests[i].body).at(-1));
         assert.equal(receipt.pr_id, pr.pr_id);
@@ -638,20 +853,20 @@ wait
       const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
       assert.equal(fs.existsSync(path.join(cwd, "after")), false);
       assert.equal(fs.existsSync(path.join(cwd, "after-bash")), false);
-      assert.match(toolResultContents(ctx.model.requests[5].body).at(-1), /checkout fechado/);
+      assert.match(toolResultContents(ctx.model.requests[5].body).at(-1), /checkout closed/);
       assert.equal(git(["rev-parse", "HEAD"], {cwd}).trim(), pr.head_sha);
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: SIGKILL após recibo real não repete modelo nem publicação", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: SIGKILL after a real receipt cannot repeat inference or publication", async () => {
     let first;
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
       if (!count) return { toolCalls: [{ name: "write", arguments: { path: "once", content: "ok" } }] };
       if (count === 1) return { toolCalls: [{ name: "open_pr", arguments: {} }] };
-      // O provedor recebeu a confirmação da ferramenta, mas ainda não respondeu.
+      // The provider has received the tool receipt but has not responded yet.
       first.kill("SIGKILL");
-      return { text: "fim" };
+      return { text: "done" };
     } });
     try {
       first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -669,10 +884,10 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: troca de tentativa impede post_chat", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: attempt change prevents post_chat", async () => {
     const ctx = await setup({ handler() {
       ctx.mcp.state.leases.get("T-1").attempt++;
-      return { toolCalls: [{ name: "post_chat", arguments: { message: "obsoleta" } }] };
+      return { toolCalls: [{ name: "post_chat", arguments: { message: "stale" } }] };
     } });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -683,25 +898,25 @@ wait
     } finally { await ctx.cleanup(); }
   });
 
-  if (process.env.BOLT_DIR) test("Bolt: bloqueia caminhos e symlinks fora do checkout", async () => {
+  if (process.env.BOLT_DIR) test("Bolt: block paths and symlinks outside the checkout", async () => {
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
       if (!count) {
         const checkout = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
-        fs.writeFileSync(path.join(ctx.tmp, "secret.txt"), "SEGREDO-EXTERNO");
+        fs.writeFileSync(path.join(ctx.tmp, "secret.txt"), "EXTERNAL-SECRET");
         fs.symlinkSync(path.join(ctx.tmp, "secret.txt"), path.join(checkout, "escape"));
         fs.symlinkSync(ctx.tmp, path.join(checkout, "escape-dir"));
         return { toolCalls: [
           { name: "read", arguments: { path: "escape" } },
           { name: "ls", arguments: { path: "escape-dir" } },
           { name: "find", arguments: { path: "escape-dir", pattern: "*.txt" } },
-          { name: "grep", arguments: { path: "escape", pattern: "SEGREDO" } },
+          { name: "grep", arguments: { path: "escape", pattern: "SECRET" } },
           { name: "read", arguments: { path: "../../../../secret.txt" } },
-          { name: "write", arguments: { path: "escape-dir/escape-out.txt", content: "fora" } },
+          { name: "write", arguments: { path: "escape-dir/escape-out.txt", content: "outside" } },
           { name: "write", arguments: { path: "allowed.txt", content: "ok" } },
         ] };
       }
-      return { text: "feito" };
+      return { text: "done" };
     } });
     try {
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
@@ -709,17 +924,17 @@ wait
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.equal(ctx.mcp.state.prs.length, 1, worker.stderr);
       const results = toolResultContents(ctx.model.requests[1].body).join(" ");
-      assert.doesNotMatch(results, /SEGREDO-EXTERNO/);
-      assert.equal((results.match(/fora do checkout/g) ?? []).length, 6);
-      assert.match(results, /fora do checkout/);
+      assert.doesNotMatch(results, /EXTERNAL-SECRET/);
+      assert.equal((results.match(/outside the checkout/g) ?? []).length, 6);
+      assert.match(results, /outside the checkout/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/allowed.txt"), "utf8"), "ok");
       assert.equal(fs.existsSync(path.join(ctx.tmp, "escape-out.txt")), false);
-      assert.equal(fs.readFileSync(path.join(ctx.tmp, "secret.txt"), "utf8"), "SEGREDO-EXTERNO");
+      assert.equal(fs.readFileSync(path.join(ctx.tmp, "secret.txt"), "utf8"), "EXTERNAL-SECRET");
     } finally { await ctx.cleanup(); }
   });
 }
 
-test("e2e: implementa com write, abre PR automaticamente e libera completed", async () => {
+test("e2e: implements with write, opens PR automatically and releases completed", async () => {
   const ctx = await setup({
     handler(body) {
       if (!messagesHaveToolResult(body)) {
@@ -727,12 +942,12 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
           toolCalls: [
             {
               name: "write",
-              arguments: { path: "hello.txt", content: "Ola do worker\n" },
+              arguments: { path: "hello.txt", content: "Hello from worker\n" },
             },
           ],
         };
       }
-      return { text: "Implementei hello.txt e validei o conteudo." };
+      return { text: "Implemented hello.txt and validated the content." };
     },
   });
   try {
@@ -751,8 +966,8 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
     const pr = ctx.mcp.state.prs[0];
     assert.equal(pr.branch, "feat/T-1-attempt-1");
     assert.equal(pr.title, ticket.title);
-    assert.match(pr.description, /Resultado do worker:/);
-    assert.match(pr.description, /Implementei hello\.txt/);
+    assert.match(pr.description, /Worker result:/);
+    assert.match(pr.description, /Implemented hello\.txt/);
     assert.match(pr.head_sha, /^[0-9a-f]{40}$/);
 
     const checkout = path.join(
@@ -763,10 +978,10 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
     );
     assert.equal(
       fs.readFileSync(path.join(checkout, "hello.txt"), "utf8"),
-      "Ola do worker\n",
+      "Hello from worker\n",
     );
-    // Fase H: worktree fica no volume privado do worker; bundle e cache
-    // compartilhado vivem em sharedRoot, nunca na workspaceRoot privada.
+    // Phase H: worktree stays on the worker's private volume; bundle and shared
+    // cache live in sharedRoot, never in the private workspaceRoot.
     assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "incoming")), false);
     const sharedBundle = path.join(
       ctx.sharedRoot,
@@ -814,23 +1029,23 @@ test("e2e: implementa com write, abre PR automaticamente e libera completed", as
       .filter((message) => message.role === "system")
       .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
       .join("\n");
-    assert.match(systemText, /worker de implementacao/);
+    assert.match(systemText, /implementation worker/);
     assert.match(systemText, /T-1/);
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer nao duplica PR", async () => {
+test("e2e: explicit open_pr commits, post_chat uses agent sender and finalizer does not duplicate PR", async () => {
   const ctx = await setup({
-    tickets: [makeTicket({ ticket_id: "T-2", title: "Ticket dois" })],
+    tickets: [makeTicket({ ticket_id: "T-2", title: "Ticket two" })],
     modelDecision: () => ({
       decision_id: "DEC-2",
       role: "worker",
       stage: "implement",
       model_alias: "worker-deep",
       effort: "medium",
-      rationale: "teste",
+      rationale: "test",
     }),
     handler(body) {
       const toolCount = (body.messages ?? []).filter((message) => message.role === "tool").length;
@@ -844,7 +1059,7 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
       if (toolCount === 1) {
         return {
           toolCalls: [
-            { name: "post_chat", arguments: { message: "implementando src.txt" } },
+            { name: "post_chat", arguments: { message: "implementing src.txt" } },
           ],
         };
       }
@@ -854,14 +1069,14 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
             {
               name: "open_pr",
               arguments: {
-                title: "Titulo custom",
-                description: "Descricao custom",
+                title: "Custom title",
+                description: "Custom description",
               },
             },
           ],
         };
       }
-      return { text: "Trabalho concluido." };
+      return { text: "Work completed." };
     },
   });
   try {
@@ -875,15 +1090,15 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
 
     assert.equal(ctx.mcp.state.prs.length, 1);
     const pr = ctx.mcp.state.prs[0];
-    assert.equal(pr.title, "Titulo custom");
-    assert.equal(pr.description, "Descricao custom");
+    assert.equal(pr.title, "Custom title");
+    assert.equal(pr.description, "Custom description");
     assert.equal(pr.branch, "feat/T-2-attempt-1");
     assert.match(pr.head_sha, /^[0-9a-f]{40}$/);
     assert.equal(ctx.mcp.calls("open_pr").length, 1);
 
     assert.equal(ctx.mcp.state.chats.length, 1);
     assert.equal(ctx.mcp.state.chats[0].sender, "agent-1");
-    assert.equal(ctx.mcp.state.chats[0].message, "implementando src.txt");
+    assert.equal(ctx.mcp.state.chats[0].message, "implementing src.txt");
     assert.equal(ctx.mcp.calls("post_chat")[0].args.sender, "agent-1");
 
     const checkout = path.join(
@@ -895,7 +1110,7 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
     assert.equal(fs.readFileSync(path.join(checkout, "src.txt"), "utf8"), "abc\n");
     assert.equal(
       git(["log", "-1", "--pretty=%s"], { cwd: checkout }),
-      "Implement T-2: Ticket dois",
+      "Implement T-2: Ticket two",
     );
     assert.equal(ctx.mcp.state.tickets.get("T-2").status, "in_review");
     assert.equal(ctx.mcp.state.runs.at(-1).status, "completed");
@@ -904,7 +1119,7 @@ test("e2e: open_pr explicito commita, post_chat usa sender do agente e finalizer
   }
 });
 
-test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
+test("e2e: turn_limit releases failed and returns ticket to ready", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-3" })],
     modelDecision: () => ({
@@ -913,7 +1128,7 @@ test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
       stage: "implement",
       model_alias: "worker-fast",
       effort: "low",
-      rationale: "teste",
+      rationale: "test",
     }),
     handler() {
       return {
@@ -940,7 +1155,7 @@ test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
     const releases = ctx.mcp.calls("release_lease");
     assert.equal(releases.length, 1);
     assert.equal(releases[0].args.final_status, "failed");
-    assert.match(releases[0].args.note, /resultado=turn_limit/);
+    assert.match(releases[0].args.note, /result=turn_limit/);
 
     assert.equal(ctx.model.requests.length, 1);
     assert.equal(ctx.model.requests[0].body.reasoning_effort, "low");
@@ -950,11 +1165,11 @@ test("e2e: turn_limit libera failed e devolve ticket para ready", async () => {
   }
 });
 
-test("e2e: sem ticket pronto em WORKER_ONCE sai 0 sem estado", async () => {
+test("e2e: no ready ticket in WORKER_ONCE exits 0 without state", async () => {
   const ctx = await setup({
     tickets: [],
     handler() {
-      return { text: "nao deveria chamar modelo" };
+      return { text: "should not call model" };
     },
   });
   try {
@@ -971,13 +1186,13 @@ test("e2e: sem ticket pronto em WORKER_ONCE sai 0 sem estado", async () => {
     const statePath = path.join(ctx.dataDir, "state.json");
     assert.equal(fs.existsSync(statePath), false);
     const logs = worker.logs();
-    assert.ok(logs.some((entry) => /nenhum ticket pronto/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /no ready ticket/.test(entry.msg ?? "")));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("e2e: renova lease durante execucao longa", async () => {
+test("e2e: renews lease during long execution", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-4" })],
     handler(body) {
@@ -994,7 +1209,7 @@ test("e2e: renova lease durante execucao longa", async () => {
           ],
         };
       }
-      return { text: "Feito apos sleep." };
+      return { text: "Done after sleep." };
     },
   });
   try {
@@ -1004,7 +1219,7 @@ test("e2e: renova lease durante execucao longa", async () => {
     assert.equal(exit.code, 0, worker.stderr);
 
     const renews = ctx.mcp.calls("renew_lease");
-    assert.ok(renews.length >= 1, `esperava renovacoes, recebeu ${renews.length}`);
+    assert.ok(renews.length >= 1, `expected renewals, got ${renews.length}`);
     for (const call of renews) {
       assert.equal(call.error, null);
     }
@@ -1017,7 +1232,7 @@ test("e2e: renova lease durante execucao longa", async () => {
   }
 });
 
-test("e2e: perda de lease aborta execucao e preserva estado local", async () => {
+test("e2e: lease loss aborts execution and preserves local state", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-5" })],
     handler(body) {
@@ -1027,21 +1242,21 @@ test("e2e: perda de lease aborta execucao e preserva estado local", async () => 
             {
               name: "bash",
               arguments: {
-                command: "sleep 5; echo nunca > nao.txt",
+                command: "sleep 5; echo never > no.txt",
                 timeout: 20,
               },
             },
           ],
         };
       }
-      return { text: "nao deveria completar" };
+      return { text: "should not complete" };
     },
   });
   try {
     ctx.env.WORKER_RENEW_INTERVAL_MS = "100";
     ctx.mcp.state.renewFailWith = {
       code: "forbidden",
-      message: "lease pertence a outro worker/agente",
+      message: "lease belongs to another worker/agent",
     };
     const worker = spawnWorker(ctx.env);
     const exit = await worker.exited;
@@ -1055,25 +1270,25 @@ test("e2e: perda de lease aborta execucao e preserva estado local", async () => 
     assert.equal(state.job.ticket_id, "T-5");
     assert.ok(state.job.conversation_id !== null);
     const logs = worker.logs();
-    assert.ok(logs.some((entry) => /lease perdido/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /lease lost/.test(entry.msg ?? "")));
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("e2e: configuracao invalida sai com codigo 2", async () => {
+test("e2e: invalid configuration exits with code 2", async () => {
   const worker = spawnWorker({
-    PROJECT_ID: "Invalido",
+    PROJECT_ID: "Invalid",
     WORKER_ID: "worker-1",
     AGENT_ID: "agent-1",
     ORCHESTRATOR_TOKEN: "wrk_test",
   });
   const exit = await worker.exited;
   assert.equal(exit.code, 2);
-  assert.match(worker.stderr, /configuracao invalida/);
+  assert.match(worker.stderr, /invalid configuration/);
 });
 
-test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do supervisor", async () => {
+test("e2e: model commands do not inherit orchestrator token or supervisor secrets", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-8" })],
     handler(body) {
@@ -1091,7 +1306,7 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
           ],
         };
       }
-      return { text: "Ambiente conferido." };
+      return { text: "Environment checked." };
     },
   });
   try {
@@ -1124,7 +1339,7 @@ test("e2e: comandos do modelo nao herdam token do orquestrador ou segredos do su
   }
 });
 
-test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplicar ticket", async () => {
+test("e2e: claim with lost response reuses persisted claim_key without duplicating ticket", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({ ticket_id: "T-6" }),
@@ -1138,7 +1353,7 @@ test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplica
           ],
         };
       }
-      return { text: "Trabalho concluido apos retry de claim." };
+      return { text: "Work completed after claim retry." };
     },
   });
   try {
@@ -1178,7 +1393,7 @@ test("e2e: claim com resposta perdida reutiliza claim_key persistido sem duplica
     );
     assert.equal(finalState.job, null);
     assert.equal(finalState.pending_claim, null);
-    assert.ok(second.logs().some((entry) => /claim pendente/.test(entry.msg ?? "")));
+    assert.ok(second.logs().some((entry) => /pending claim/.test(entry.msg ?? "")));
   } finally {
     await ctx.cleanup();
   }

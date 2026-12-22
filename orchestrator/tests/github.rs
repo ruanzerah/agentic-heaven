@@ -1,4 +1,4 @@
-//! Fase B: testes do adaptador GitHub App (API mockada localmente, sem rede).
+//! Phase B: GitHub App adapter tests (API mocked locally, no network).
 
 use base64::Engine as _;
 use orchestrator::github::{git_authorization_header, validate_repo, GitHubApp};
@@ -13,9 +13,15 @@ fn test_key() -> &'static str {
     static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
         let output = std::process::Command::new("openssl")
-            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
             .output()
-            .expect("openssl necessário para gerar a chave descartável de teste");
+            .expect("openssl required to generate the throwaway test key");
         assert!(output.status.success());
         String::from_utf8(output.stdout).expect("PEM")
     })
@@ -76,7 +82,7 @@ fn read_request(stream: &mut TcpStream) -> (String, String, HashMap<String, Stri
             }
         }
     }
-    panic!("requisicao HTTP incompleta");
+    panic!("incomplete HTTP request");
 }
 
 impl MockServer {
@@ -188,7 +194,7 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
     assert_eq!(token, "inst-token-1");
 
     let pr = app
-        .create_or_update_pr("o/r", "feat/T-1/x", "main", "Titulo da PR", "Corpo da PR")
+        .create_or_update_pr("o/r", "feat/T-1/x", "main", "PR title", "PR body")
         .expect("create pr");
     assert_eq!(pr["number"], 7);
     assert_eq!(pr["html_url"], "https://github.com/o/r/pull/7");
@@ -200,8 +206,8 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
         "in_progress",
         None,
         None,
-        Some("CI em execucao"),
-        Some("rodando"),
+        Some("CI running"),
+        Some("running"),
     )
     .expect("create check");
     app.update_check_run(
@@ -209,12 +215,12 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
         123,
         "completed",
         Some("success"),
-        Some("CI passou"),
+        Some("CI passed"),
         Some("ok"),
     )
     .expect("update check");
-    app.post_comment("o/r", 7, "comentario").expect("comment");
-    app.create_review("o/r", 7, "REQUEST_CHANGES", "ajuste necessario", None)
+    app.post_comment("o/r", 7, "comment").expect("comment");
+    app.create_review("o/r", 7, "REQUEST_CHANGES", "adjustment needed", None)
         .expect("review");
     app.create_commit_status("o/r", "abc123", "success", "orchestrator/ci", "ok", None)
         .expect("status");
@@ -233,7 +239,7 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
     let recorded = server.finish();
     assert_eq!(recorded.len(), 13);
 
-    // 1a chamada: JWT RS256 do App para trocar por installation token.
+    // 1st call: App RS256 JWT exchanged for an installation token.
     let first = &recorded[0];
     assert_eq!(first.method, "POST");
     assert_eq!(first.path, "/app/installations/42/access_tokens");
@@ -251,18 +257,18 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
     assert!(first.body.contains("\"repositories\":[\"r\"]"));
     assert!(!first.body.contains("inst-token-1"));
 
-    // Demais chamadas usam o installation token de curta duracao.
+    // Remaining calls use the short-lived installation token.
     for req in &recorded[1..] {
         assert_eq!(
             req.headers.get("authorization").map(String::as_str),
             Some("Bearer inst-token-1"),
-            "{} {} sem installation token",
+            "{} {} without installation token",
             req.method,
             req.path
         );
     }
 
-    // Query da PR e codificada (branch com / nao quebra o filtro head/base).
+    // PR query is encoded (branch with / does not break the head/base filter).
     let find_req = &recorded[1];
     assert_eq!(find_req.method, "GET");
     assert!(find_req.path.contains("head=o:feat%2FT-1%2Fx&base=main"));
@@ -272,7 +278,7 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
     let create_body: Value = serde_json::from_str(&create_req.body).unwrap();
     assert_eq!(create_body["head"], "feat/T-1/x");
     assert_eq!(create_body["base"], "main");
-    assert_eq!(create_body["title"], "Titulo da PR");
+    assert_eq!(create_body["title"], "PR title");
 
     let merge_req = recorded
         .iter()
@@ -289,7 +295,7 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
         .expect("review call");
     let review_body: Value = serde_json::from_str(&review_req.body).unwrap();
     assert_eq!(review_body["event"], "REQUEST_CHANGES");
-    assert_eq!(review_body["body"], "ajuste necessario");
+    assert_eq!(review_body["body"], "adjustment needed");
 }
 
 #[test]
@@ -320,7 +326,7 @@ fn updates_existing_pr_and_rejects_unmerged_merge_response() {
     });
     let app = test_app(&server);
     let updated = app
-        .create_or_update_pr("o/r", "feat/x", "main", "Novo titulo", "Novo corpo")
+        .create_or_update_pr("o/r", "feat/x", "main", "New title", "New body")
         .expect("update existing");
     assert_eq!(updated["number"], 9);
     let err = app
@@ -328,7 +334,7 @@ fn updates_existing_pr_and_rejects_unmerged_merge_response() {
         .expect_err("merge should fail");
     assert!(
         err.0.contains("Base branch was modified") || err.0.contains("HTTP 405"),
-        "erro inesperado: {}",
+        "unexpected error: {}",
         err.0
     );
     let recorded = server.finish();
@@ -337,22 +343,22 @@ fn updates_existing_pr_and_rejects_unmerged_merge_response() {
         .find(|r| r.method == "PATCH" && r.path == "/repos/o/r/pulls/9")
         .expect("patch existing");
     let body: Value = serde_json::from_str(&patch_req.body).unwrap();
-    assert_eq!(body["title"], "Novo titulo");
-    assert_eq!(body["body"], "Novo corpo");
+    assert_eq!(body["title"], "New title");
+    assert_eq!(body["body"], "New body");
 }
 
 #[test]
 fn rejects_invalid_private_key_and_repo_names() {
     let err = GitHubApp::from_config_for_tests(
         1,
-        "nao-e-uma-chave",
+        "not-a-key",
         Some(2),
         "https://api.github.com",
         "https://github.com",
     )
     .err()
     .expect("invalid key");
-    assert!(err.0.contains("chave privada"));
+    assert!(err.0.contains("private key"));
     assert!(validate_repo("owner/repo").is_ok());
     assert!(validate_repo("owner/../repo").is_err());
     assert!(git_authorization_header("tok").starts_with("Authorization: Basic "));

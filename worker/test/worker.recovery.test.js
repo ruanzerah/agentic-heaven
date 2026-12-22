@@ -118,7 +118,7 @@ function writeStaleState(dataDir, job) {
 }
 
 for (const tool of ["bash", "codemode"]) {
-test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, async () => {
+test(`recovery: SIGKILL in the middle of ${tool} resumes conversation without repeating effect`, async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-10" })],
     handler(body) {
@@ -137,7 +137,7 @@ test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, 
           ],
         };
       }
-      return { text: "Retomei apos crash sem duplicar comando." };
+      return { text: "Resumed after crash without duplicating command." };
     },
   });
   try {
@@ -152,7 +152,7 @@ test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, 
         const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
         return state.job?.conversation_id !== null && state.job?.conversation_id !== undefined;
       },
-      { label: "efeito do bash + estado duravel" },
+      { label: "bash effect + durable state" },
     );
     assert.equal(counterLines(counterPath), 1);
     const jobBeforeKill = readState(ctx.dataDir).job;
@@ -164,7 +164,7 @@ test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, 
     const secondExit = await second.exited;
     assert.equal(secondExit.code, 0, second.stderr);
 
-    assert.equal(counterLines(counterPath), 1, "bash interrompido nao deve rodar de novo");
+    assert.equal(counterLines(counterPath), 1, "interrupted bash must not run again");
     assert.equal(ctx.model.requests.length, 2);
     assert.equal(messagesHaveToolResult(ctx.model.requests[0].body), false);
     assert.equal(messagesHaveToolResult(ctx.model.requests[1].body), true);
@@ -180,8 +180,8 @@ test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, 
     assert.equal(ctx.mcp.state.runs[0].status, "completed");
 
     const secondLogs = second.logs();
-    assert.ok(secondLogs.some((entry) => /conversa duravel reaberta/.test(entry.msg ?? "")));
-    const reopened = secondLogs.find((entry) => /conversa duravel reaberta/.test(entry.msg ?? ""));
+    assert.ok(secondLogs.some((entry) => /durable conversation reopened/.test(entry.msg ?? "")));
+    const reopened = secondLogs.find((entry) => /durable conversation reopened/.test(entry.msg ?? ""));
     assert.equal(reopened.conversation_id, jobBeforeKill.conversation_id);
     assert.equal(readState(ctx.dataDir).job, null);
   } finally {
@@ -191,7 +191,7 @@ test(`recovery: SIGKILL no meio de ${tool} retoma conversa sem repetir efeito`, 
 
 }
 
-test("recovery: lease expirado durante crash faz re-claim explicito preservando task/branch", async () => {
+test("recovery: lease expired during crash performs explicit re-claim preserving task/branch", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-11" })],
     handler(body) {
@@ -208,7 +208,7 @@ test("recovery: lease expirado durante crash faz re-claim explicito preservando 
           ],
         };
       }
-      return { text: "Retomei apos lease expirado." };
+      return { text: "Resumed after expired lease." };
     },
   });
   try {
@@ -223,7 +223,7 @@ test("recovery: lease expirado durante crash faz re-claim explicito preservando 
         const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
         return state.job?.conversation_id !== null && state.job?.conversation_id !== undefined;
       },
-      { label: "efeito do bash + estado duravel" },
+      { label: "bash effect + durable state" },
     );
     first.kill("SIGKILL");
     await first.exited;
@@ -261,21 +261,21 @@ test("recovery: lease expirado durante crash faz re-claim explicito preservando 
     assert.equal(runs[1].durable_task_id, "exodus/T-11/attempt-1");
 
     const logs = second.logs();
-    assert.ok(logs.some((entry) => /lease re-adquirido/.test(entry.msg ?? "")));
-    assert.ok(logs.some((entry) => /conversa duravel reaberta/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /lease reacquired/.test(entry.msg ?? "")));
+    assert.ok(logs.some((entry) => /durable conversation reopened/.test(entry.msg ?? "")));
     assert.equal(readState(ctx.dataDir).job, null);
   } finally {
     await ctx.cleanup();
   }
 });
 
-test("recovery: lease transferido fica intacto e o worker atende outro ticket", async () => {
+test("recovery: transferred lease stays intact and worker handles another ticket", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({ ticket_id: "T-18", status: "in_progress", assignee: "agent-2" }),
       makeTicket({ ticket_id: "T-19", status: "ready" }),
     ],
-    handler() { return { text: "feito" }; },
+    handler() { return { text: "done" }; },
   });
   try {
     const job = staleJob("T-18");
@@ -297,8 +297,8 @@ test("recovery: lease transferido fica intacto e o worker atende outro ticket", 
   }
 });
 
-// O supervisor Rust persiste delivery para repetir apenas a finalizacao.
-if (process.env.WORKER_BIN) test("recovery: release sem lease preserva a conversa enquanto o ticket esta in_progress", async () => {
+// The Rust supervisor persists delivery to repeat only finalization.
+if (process.env.WORKER_BIN) test("recovery: release without lease preserves conversation while ticket is in_progress", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-17" })],
     handler() {
@@ -307,7 +307,7 @@ if (process.env.WORKER_BIN) test("recovery: release sem lease preserva a convers
   });
   try {
     ctx.env.WORKER_MAX_TURNS = "1";
-    ctx.mcp.state.releaseFailWith = { code: "not_found", message: "lease removido" };
+    ctx.mcp.state.releaseFailWith = { code: "not_found", message: "lease removed" };
     const first = spawnWorker(ctx.env);
     await first.exited;
     assert.equal(ctx.mcp.calls("release_lease")[0].error.code, "not_found");
@@ -329,7 +329,7 @@ if (process.env.WORKER_BIN) test("recovery: release sem lease preserva a convers
   }
 });
 
-test("recovery: estado obsoleto pos-release e encerrado de forma idempotente", async () => {
+test("recovery: stale post-release state is closed idempotently", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({
@@ -340,7 +340,7 @@ test("recovery: estado obsoleto pos-release e encerrado de forma idempotente", a
       }),
     ],
     handler() {
-      return { text: "modelo nao deveria ser chamado" };
+      return { text: "model should not be called" };
     },
   });
   try {
@@ -363,7 +363,7 @@ test("recovery: estado obsoleto pos-release e encerrado de forma idempotente", a
   }
 });
 
-test("recovery: lease expirado com PR ja aberta finaliza run completed e limpa estado", async () => {
+test("recovery: expired lease with PR already open finalizes run completed and clears state", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({
@@ -374,7 +374,7 @@ test("recovery: lease expirado com PR ja aberta finaliza run completed e limpa e
       }),
     ],
     handler() {
-      return { text: "modelo nao deveria ser chamado" };
+      return { text: "model should not be called" };
     },
   });
   try {
@@ -428,7 +428,7 @@ test("recovery: lease expirado com PR ja aberta finaliza run completed e limpa e
   }
 });
 
-test("recovery: ticket changes_requested com estado antigo nao faz re-claim indevido", async () => {
+test("recovery: changes_requested ticket with old state does not perform undue re-claim", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({
@@ -439,7 +439,7 @@ test("recovery: ticket changes_requested com estado antigo nao faz re-claim inde
       }),
     ],
     handler() {
-      return { text: "modelo nao deveria ser chamado" };
+      return { text: "model should not be called" };
     },
   });
   try {
@@ -457,7 +457,7 @@ test("recovery: ticket changes_requested com estado antigo nao faz re-claim inde
   }
 });
 
-test("recovery: SIGTERM encerra com estado preservado para retomar depois", async () => {
+test("recovery: SIGTERM exits with state preserved to resume later", async () => {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-15" })],
     handler(body) {
@@ -474,14 +474,14 @@ test("recovery: SIGTERM encerra com estado preservado para retomar depois", asyn
           ],
         };
       }
-      return { text: "nao deveria completar aqui" };
+      return { text: "should not complete here" };
     },
   });
   try {
     const counterPath = path.join(ctx.checkoutDir, "counter.log");
     const worker = spawnWorker({ ...ctx.env, WORKER_ONCE: "0" });
     await waitFor(() => counterLines(counterPath) >= 1, {
-      label: "efeito do bash antes do SIGTERM",
+      label: "bash effect before SIGTERM",
     });
     worker.kill("SIGTERM");
     const exit = await worker.exited;

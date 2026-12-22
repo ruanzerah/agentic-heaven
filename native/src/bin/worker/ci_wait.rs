@@ -10,10 +10,10 @@ impl Worker {
                 && j["delivery"]["status"] == "done"
                 && j["bolt_commit"]["head"].is_string()
                 && !text(&j["ci_wait"], "pr").is_empty(),
-            "espera CI fora de escopo"
+            "CI wait outside job scope"
         );
         if j["ci_wait"]["released"] != true {
-            release(m, j, "completed", text(&j["ci_wait"], "note")).await?;
+            release_bolt(m, j).await?;
             j["ci_wait"]["released"] = json!(true);
             self.persist(j)?;
         }
@@ -23,7 +23,7 @@ impl Worker {
             self.persist(j)?;
         }
         if j["ci_wait"]["status"].is_null() {
-            let deadline = j["ci_wait"]["deadline"].as_i64().context("prazo CI")?;
+            let deadline = j["ci_wait"]["deadline"].as_i64().context("CI deadline")?;
             let left = deadline
                 .saturating_sub(chrono::Utc::now().timestamp_millis())
                 .clamp(0, 86400000);
@@ -34,7 +34,7 @@ impl Worker {
                         .await?;
                     ensure!(
                         ci["project_id"] == m.project && ci["pr_id"] == j["ci_wait"]["pr"],
-                        "CI divergente"
+                        "CI identity mismatch"
                     );
                     if ci["head_sha"] != j["bolt_commit"]["head"] {
                         return Ok::<_, anyhow::Error>("stale");
@@ -43,7 +43,7 @@ impl Worker {
                         "pass" => return Ok("pass"),
                         "fail" => return Ok("fail"),
                         "pending" | "running" => time::sleep(Duration::from_secs(2)).await,
-                        _ => anyhow::bail!("status CI invalido"),
+                        _ => anyhow::bail!("invalid CI status"),
                     }
                 }
             };
@@ -59,7 +59,7 @@ impl Worker {
             self.persist(j)?;
         }
         self.ci_task(j).await?;
-        log(&format!("CI Bolt: {}", text(&j["ci_wait"], "status")));
+        log(&format!("Bolt CI: {}", text(&j["ci_wait"], "status")));
         self.persist(&Value::Null)?;
         Ok(true)
     }

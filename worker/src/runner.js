@@ -26,26 +26,26 @@ function sleep(ms) {
 
 export function createJobFromClaim(claim, config) {
   if (!claim || typeof claim !== "object") {
-    throw new WorkerError("claim_ticket retornou resposta vazia", { fatal: true });
+    throw new WorkerError("claim_ticket returned an empty response", { fatal: true });
   }
   const ticket = claim.ticket;
   const lease = claim.lease;
   const run = claim.run;
   const decision = claim.model_decision;
   if (!ticket || typeof ticket !== "object" || typeof ticket.ticket_id !== "string") {
-    throw new WorkerError("claim_ticket sem ticket valido", { fatal: true });
+    throw new WorkerError("claim_ticket without a valid ticket", { fatal: true });
   }
   if (!lease || typeof lease !== "object" || !run || typeof run !== "object") {
-    throw new WorkerError("claim_ticket sem lease/run validos", { fatal: true });
+    throw new WorkerError("claim_ticket without valid lease/run", { fatal: true });
   }
   const modelAlias = decision?.model_alias;
   if (typeof modelAlias !== "string" || modelAlias.trim() === "") {
-    throw new WorkerError("claim_ticket sem model_decision.model_alias", { fatal: true });
+    throw new WorkerError("claim_ticket without model_decision.model_alias", { fatal: true });
   }
   const effort = typeof decision.effort === "string" ? decision.effort : "low";
   const attempt = Number(run.attempt ?? lease.attempt ?? ticket.attempts ?? 1);
   if (!Number.isInteger(attempt) || attempt < 1) {
-    throw new WorkerError(`attempt invalido no claim: ${attempt}`, { fatal: true });
+    throw new WorkerError(`invalid attempt in claim: ${attempt}`, { fatal: true });
   }
   const durableTaskId = String(
     run.durable_task_id ?? lease.durable_task_id ?? `${config.projectId}/${ticket.ticket_id}/attempt-${attempt}`,
@@ -99,12 +99,12 @@ export class WorkerRunner {
   async fetchProject() {
     const projects = await this.mcp.callTool("list_projects", {});
     if (!Array.isArray(projects)) {
-      throw new WorkerError("list_projects retornou formato inesperado", { fatal: true });
+      throw new WorkerError("list_projects returned unexpected format", { fatal: true });
     }
     const project = projects.find((item) => item?.project_id === this.config.projectId);
     if (!project) {
       throw new WorkerError(
-        `projeto ${this.config.projectId} nao visivel para o token do worker`,
+        `project ${this.config.projectId} is not visible to the worker token`,
         { fatal: true },
       );
     }
@@ -147,11 +147,11 @@ export class WorkerRunner {
   }
 
   async finalizeStaleCompleted(job, ticket) {
-    // O ticket saiu de in_progress (PR aberta e revisao/merge encaminhados),
-    // mas o worker caiu antes de liberar o lease/limpar o estado local.
-    // Tenta encerrar o run como completed de forma idempotente para nao
-    // deixar lease/run pendurados; qualquer recusa de ferramenta e ignorada
-    // porque o ticket ja nao pertence a este job.
+    // The ticket left in_progress (PR opened and review/merge underway),
+    // but the worker crashed before releasing the lease/clearing local state.
+    // Tries to finish the run as completed idempotently so it does not
+    // leave lease/run dangling; any tool rejection is ignored
+    // because the ticket no longer belongs to this job.
     try {
       await releaseLease({
         mcp: this.mcp,
@@ -166,7 +166,7 @@ export class WorkerRunner {
     } catch (error) {
       if (isAuthError(error)) throw error;
       if (!(error instanceof McpToolError)) throw error;
-      this.logger?.debug("release_lease de estado obsoleto recusado", {
+      this.logger?.debug("release_lease for stale state rejected", {
         ticket_id: job.ticket_id,
         ticket_status: ticket?.status,
         code: errorCode(error),
@@ -197,9 +197,9 @@ export class WorkerRunner {
       }
     }
 
-    // Sem lease valido: distingue job que morreu no meio do trabalho
-    // (re-claim explicito preservando task/branch/conversa) de job que ja
-    // tinha chegado ao estado final antes do crash (limpa estado local).
+    // No valid lease: distinguish a job that died mid-work
+    // (explicit re-claim preserving task/branch/conversation) from a job that had
+    // already reached a final state before the crash (clears local state).
     const ticket = await this.getTicket(job.ticket_id);
     if (!ticket) {
       return { status: "closed", reason: "not_found" };
@@ -211,7 +211,7 @@ export class WorkerRunner {
       return { status: "closed", reason: `ticket_${ticket.status}`, ticket };
     }
 
-    this.logger?.warn("lease ausente/expirado na retomada; tentando re-claim explicito", {
+    this.logger?.warn("lease missing/expired on resume; attempting explicit re-claim", {
       ticket_id: job.ticket_id,
       durable_task_id: job.durable_task_id,
       ticket_status: ticket.status,
@@ -248,7 +248,7 @@ export class WorkerRunner {
     } catch (error) {
       if (isAuthError(error)) throw error;
       if (error instanceof McpToolError) {
-        this.logger?.error("release_lease failed recusado; limpando estado local", {
+        this.logger?.error("release_lease failed rejected; clearing local state", {
           ticket_id: job.ticket_id,
           code: errorCode(error),
           error: error.message,
@@ -259,7 +259,7 @@ export class WorkerRunner {
       throw error;
     }
     this.state.clearJob();
-    this.logger?.warn("ticket liberado como failed", {
+    this.logger?.warn("ticket released as failed", {
       ticket_id: job.ticket_id,
       reason,
       note,
@@ -273,7 +273,7 @@ export class WorkerRunner {
     if (!fresh) {
       const leaseResult = await this.ensureLease(job);
       if (leaseResult.status === "lost" || leaseResult.status === "closed") {
-        this.logger?.warn("worker perdeu posse do ticket; descartando job local", {
+        this.logger?.warn("worker lost ownership of ticket; discarding local job", {
           ticket_id: job.ticket_id,
           status: leaseResult.status,
           reason: leaseResult.reason,
@@ -293,13 +293,13 @@ export class WorkerRunner {
           patch.ticket = claim.ticket;
         }
         job = this.state.updateJob(patch);
-        this.logger?.info("lease re-adquirido para a mesma task duravel", {
+        this.logger?.info("lease reacquired for the same durable task", {
           ticket_id: job.ticket_id,
           durable_task_id: job.durable_task_id,
           run_id: job.run_id,
         });
       } else {
-        this.logger?.debug("lease retomado ainda valido", { ticket_id: job.ticket_id });
+        this.logger?.debug("resumed lease still valid", { ticket_id: job.ticket_id });
         job = this.state.updateJob({
           lease: leaseResult.lease ?? job.lease,
           lease_expires_at: leaseResult.lease?.expires_at ?? job.lease_expires_at ?? null,
@@ -351,7 +351,7 @@ export class WorkerRunner {
         onLost: (reason, detail) => {
           if (leaseLost) return;
           leaseLost = { reason, detail };
-          this.logger?.warn("lease perdido durante o trabalho; abortando execucao", {
+          this.logger?.warn("lease lost during work; aborting execution", {
             ticket_id: this.state.getJob()?.ticket_id,
             reason,
             detail,
@@ -366,7 +366,7 @@ export class WorkerRunner {
 
       if (this.shuttingDown) {
         await session.abort();
-        this.logger?.info("shutdown solicitado; estado duravel preservado", {
+        this.logger?.info("shutdown requested; durable state preserved", {
           ticket_id: this.state.getJob()?.ticket_id,
         });
         return { kind: "shutdown" };
@@ -384,14 +384,14 @@ export class WorkerRunner {
       if (result.status === "done") {
         if (result.commitError) {
           const commitError = result.commitError;
-          this.logger?.error("falha definitiva ao commitar checkout do worker", {
+          this.logger?.error("permanent failure committing worker checkout", {
             ticket_id: job.ticket_id,
             code: errorCode(commitError),
             error: commitError?.message ?? String(commitError),
           });
           return await this.finalizeFailure(
             job,
-            `ticket=${job.ticket_id}\nbranch=${job.branch}\nresultado=pr_failed\ndetalhe=${
+            `ticket=${job.ticket_id}\nbranch=${job.branch}\nresult=pr_failed\ndetail=${
               commitError?.message ?? String(commitError)
             }`,
             "pr_failed",
@@ -408,14 +408,14 @@ export class WorkerRunner {
         } catch (error) {
           if (isAuthError(error)) throw error;
           if (isRetryableTransport(error)) throw error;
-          this.logger?.error("falha definitiva ao abrir PR", {
+          this.logger?.error("permanent failure opening PR", {
             ticket_id: job.ticket_id,
             code: errorCode(error),
             error: error?.message ?? String(error),
           });
           return await this.finalizeFailure(
             job,
-            `ticket=${job.ticket_id}\nbranch=${job.branch}\nresultado=pr_failed\ndetalhe=${
+            `ticket=${job.ticket_id}\nbranch=${job.branch}\nresult=pr_failed\ndetail=${
               error?.message ?? String(error)
             }`,
             "pr_failed",
@@ -437,7 +437,7 @@ export class WorkerRunner {
         } catch (error) {
           if (isAuthError(error)) throw error;
           if (error instanceof McpToolError) {
-            this.logger?.error("release_lease completed recusado; limpando estado local", {
+            this.logger?.error("release_lease completed rejected; clearing local state", {
               ticket_id: finalJob.ticket_id,
               code: errorCode(error),
               error: error.message,
@@ -448,7 +448,7 @@ export class WorkerRunner {
           throw error;
         }
         this.state.clearJob();
-        this.logger?.info("ticket concluido e PR encaminhada", {
+        this.logger?.info("ticket completed and PR forwarded", {
           ticket_id: finalJob.ticket_id,
           pr_id: prResult?.pr?.pr_id,
           pr_status: prResult?.status,
@@ -467,7 +467,7 @@ export class WorkerRunner {
         return { kind: "lease_lost", reason: "aborted" };
       }
 
-      throw new WorkerError(`resultado inesperado da sessao duravel: ${result.status}`);
+      throw new WorkerError(`unexpected durable session result: ${result.status}`);
     } catch (error) {
       if (leaseLost && !(error instanceof McpToolError)) {
         return { kind: "lease_lost", reason: leaseLost.reason, detail: leaseLost.detail };
@@ -485,7 +485,7 @@ export class WorkerRunner {
 
     const existing = this.state.load();
     if (existing) {
-      this.logger?.info("retomando job duravel persistido", {
+      this.logger?.info("resuming persisted durable job", {
         ticket_id: existing.ticket_id,
         durable_task_id: existing.durable_task_id,
         branch: existing.branch,
@@ -493,7 +493,7 @@ export class WorkerRunner {
     }
     const pendingAtStart = this.state.getPendingClaim();
     if (pendingAtStart) {
-      this.logger?.info("retomando claim pendente com a mesma claim_key", {
+      this.logger?.info("resuming pending claim with the same claim_key", {
         claim_key: pendingAtStart.key,
         ticket_id: pendingAtStart.ticket_id,
       });
@@ -514,7 +514,7 @@ export class WorkerRunner {
             continue;
           }
           if (outcome.kind === "lease_lost") {
-            this.logger?.warn("recuperando job apos perda de lease", {
+            this.logger?.warn("recovering job after lease loss", {
               ticket_id: job.ticket_id,
               reason: outcome.reason,
             });
@@ -526,20 +526,20 @@ export class WorkerRunner {
           continue;
         } catch (error) {
           if (isAuthError(error)) {
-            this.logger?.error("token do worker rejeitado pelo orquestrador", {
+            this.logger?.error("worker token rejected by orchestrator", {
               error: error.message,
             });
             return 1;
           }
           if (error instanceof WorkerError && error.fatal) {
-            this.logger?.error("erro fatal ao processar job", {
+            this.logger?.error("fatal error processing job", {
               ticket_id: job.ticket_id,
               error: error.message,
             });
             return 1;
           }
           if (isRetryableTransport(error)) {
-            this.logger?.warn("falha transitoria no processamento; preservando estado", {
+            this.logger?.warn("transient processing failure; preserving state", {
               ticket_id: job.ticket_id,
               error: error?.message ?? String(error),
             });
@@ -548,7 +548,7 @@ export class WorkerRunner {
             backoffMs = Math.min(backoffMs * 2, 30_000);
             continue;
           }
-          this.logger?.error("erro ao processar job", {
+          this.logger?.error("error processing job", {
             ticket_id: job.ticket_id,
             error: error?.stack ?? error?.message ?? String(error),
           });
@@ -572,7 +572,7 @@ export class WorkerRunner {
         const claim = await this.claimNext(pendingClaim.key, pendingClaim);
         const newJob = createJobFromClaim(claim, this.config);
         this.state.completeClaim(newJob);
-        this.logger?.info("ticket reivindicado", {
+        this.logger?.info("ticket claimed", {
           ticket_id: newJob.ticket_id,
           branch: newJob.branch,
           durable_task_id: newJob.durable_task_id,
@@ -591,23 +591,23 @@ export class WorkerRunner {
         if (this.config.once) return 0;
       } catch (error) {
         if (isAuthError(error)) {
-          this.logger?.error("token do worker rejeitado pelo orquestrador", {
+          this.logger?.error("worker token rejected by orchestrator", {
             error: error.message,
           });
           return 1;
         }
         if (error instanceof WorkerError && error.fatal) {
-          this.logger?.error("erro fatal ao reivindicar ticket", { error: error.message });
+          this.logger?.error("fatal error claiming ticket", { error: error.message });
           return 1;
         }
         const code = errorCode(error);
         if (code === "no_ready_ticket") {
           this.state.clearPendingClaim();
           if (this.config.once) {
-            this.logger?.info("nenhum ticket pronto para claim; saindo em modo once");
+            this.logger?.info("no ready ticket to claim; exiting in once mode");
             return 0;
           }
-          this.logger?.debug("nenhum ticket pronto; aguardando proxima consulta", {
+          this.logger?.debug("no ready ticket; waiting for next poll", {
             poll_ms: this.config.idlePollMs,
           });
           await sleep(this.config.idlePollMs);
@@ -615,7 +615,7 @@ export class WorkerRunner {
         }
         if (error instanceof McpToolError) {
           this.state.clearPendingClaim();
-          this.logger?.warn("claim_ticket recusado", {
+          this.logger?.warn("claim_ticket rejected", {
             code,
             error: error.message,
           });
@@ -624,7 +624,7 @@ export class WorkerRunner {
           continue;
         }
         if (isRetryableTransport(error)) {
-          this.logger?.warn("falha transitoria no claim; tentando novamente", {
+          this.logger?.warn("transient claim failure; retrying", {
             error: error?.message ?? String(error),
           });
           if (this.config.once) return 1;
@@ -632,7 +632,7 @@ export class WorkerRunner {
           backoffMs = Math.min(backoffMs * 2, 30_000);
           continue;
         }
-        this.logger?.error("erro inesperado no claim", {
+        this.logger?.error("unexpected error in claim", {
           error: error?.stack ?? error?.message ?? String(error),
         });
         if (this.config.once) return 1;

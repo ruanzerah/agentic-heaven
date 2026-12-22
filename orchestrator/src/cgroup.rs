@@ -1,16 +1,16 @@
-//! Acesso ao cgroup v2 delegado para a CI.
+//! Access to the delegated cgroup v2 for CI.
 //!
-//! A CI nunca roda apenas com limites por processo (RLIMIT_*), porque um
-//! processo pode criar filhos e distribuir memoria/CPU/PIDs entre eles. Cada
-//! execucao Bubblewrap recebe um cgroup v2 proprio com `memory.max`,
-//! `memory.swap.max=0`, `memory.oom.group=1`, `pids.max` e `cpu.max`, e o
-//! processo so e liberado para executar depois de entrar nesse cgroup.
+//! CI never runs only with per-process limits (RLIMIT_*), because a
+//! process can fork children and distribute memory/CPU/PIDs among them. Each
+//! Bubblewrap execution gets its own cgroup v2 with `memory.max`,
+//! `memory.swap.max=0`, `memory.oom.group=1`, `pids.max`, and `cpu.max`, and the
+//! process is only released to run after entering that cgroup.
 //!
-//! O root delegado vem de `ORCHESTRATOR_CI_CGROUP_ROOT` (usado no container)
-//! ou e descoberto subindo a arvore do cgroup do proprio processo ate achar um
-//! ancestral gravavel com os controladores `cpu`, `memory` e `pids` ja
-//! habilitados para filhos (sessao systemd do usuario no host). Se nao houver
-//! cgroup delegado, a CI falha fechada.
+//! The delegated root comes from `ORCHESTRATOR_CI_CGROUP_ROOT` (used in the container)
+//! or is discovered by walking up the process's own cgroup tree until a
+//! writable ancestor is found with the `cpu`, `memory`, and `pids` controllers already
+//! enabled for children (the user's systemd session on the host). If there is no
+//! delegated cgroup, CI fails closed.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -58,7 +58,7 @@ fn read_trim(path: &Path) -> Option<String> {
 fn write_cgroup_file(path: &Path, value: &str) -> Result<(), CgroupError> {
     fs::write(path, value).map_err(|e| {
         CgroupError(format!(
-            "falha ao escrever {} em {}: {e}",
+            "failed to write {} to {}: {e}",
             value,
             path.display()
         ))
@@ -68,7 +68,7 @@ fn write_cgroup_file(path: &Path, value: &str) -> Result<(), CgroupError> {
 fn has_controllers(path: &Path, file: &str) -> Result<HashSet<String>, CgroupError> {
     let text = read_trim(&path.join(file)).ok_or_else(|| {
         CgroupError(format!(
-            "{} nao e um cgroup v2 valido (arquivo {file} ausente)",
+            "{} is not a valid cgroup v2 (missing {file} file)",
             path.display()
         ))
     })?;
@@ -93,19 +93,19 @@ fn is_writable_dir(path: &Path) -> bool {
 fn validate_root(path: &Path, enable_controllers: bool) -> Result<(), CgroupError> {
     if !path.is_dir() {
         return Err(CgroupError(format!(
-            "cgroup delegado nao existe ou nao e diretorio: {}",
+            "delegated cgroup does not exist or is not a directory: {}",
             path.display()
         )));
     }
     if !path.join("cgroup.procs").exists() {
         return Err(CgroupError(format!(
-            "{} nao parece ser cgroup v2 (cgroup.procs ausente)",
+            "{} does not appear to be cgroup v2 (missing cgroup.procs)",
             path.display()
         )));
     }
     if !is_writable_dir(path) {
         return Err(CgroupError(format!(
-            "cgroup delegado sem permissao de escrita para uid {}: {}",
+            "delegated cgroup not writable for uid {}: {}",
             unsafe { libc::geteuid() },
             path.display()
         )));
@@ -114,7 +114,7 @@ fn validate_root(path: &Path, enable_controllers: bool) -> Result<(), CgroupErro
     let missing = missing_controllers(&controllers);
     if !missing.is_empty() {
         return Err(CgroupError(format!(
-            "cgroup {} nao disponibiliza controladores obrigatorios: {}",
+            "cgroup {} does not provide required controllers: {}",
             path.display(),
             missing.join(", ")
         )));
@@ -128,7 +128,7 @@ fn validate_root(path: &Path, enable_controllers: bool) -> Result<(), CgroupErro
     if !need_enable.is_empty() {
         if !enable_controllers {
             return Err(CgroupError(format!(
-                "cgroup {} nao tem {} habilitados em cgroup.subtree_control",
+                "cgroup {} does not have {} enabled in cgroup.subtree_control",
                 path.display(),
                 need_enable.join(", ")
             )));
@@ -147,7 +147,7 @@ fn validate_root(path: &Path, enable_controllers: bool) -> Result<(), CgroupErro
             .collect();
         if !still_missing.is_empty() {
             return Err(CgroupError(format!(
-                "nao foi possivel habilitar {} no cgroup {}",
+                "could not enable {} in cgroup {}",
                 still_missing.join(", "),
                 path.display()
             )));
@@ -156,10 +156,10 @@ fn validate_root(path: &Path, enable_controllers: bool) -> Result<(), CgroupErro
     Ok(())
 }
 
-/// Encontra o cgroup delegado onde a CI pode criar sub-cgroups com
-/// cpu/memory/pids. Em producao no container, o caminho e explicito via
-/// ambiente; no host de desenvolvimento, sobe a arvore do cgroup atual ate a
-/// sessao systemd delegada ao usuario.
+/// Finds the delegated cgroup where CI can create sub-cgroups with
+/// cpu/memory/pids. In production in the container, the path is explicit via
+/// the environment; on the development host, walks up the current cgroup tree to
+/// the systemd session delegated to the user.
 pub fn discover_root() -> Result<PathBuf, CgroupError> {
     if let Ok(value) = std::env::var(CGROUP_ROOT_ENV) {
         let trimmed = value.trim();
@@ -167,7 +167,7 @@ pub fn discover_root() -> Result<PathBuf, CgroupError> {
             let root = PathBuf::from(trimmed);
             validate_root(&root, true).map_err(|e| {
                 CgroupError(format!(
-                    "{CGROUP_ROOT_ENV}={} invalido: {e}",
+                    "{CGROUP_ROOT_ENV}={} is invalid: {e}",
                     root.display()
                 ))
             })?;
@@ -176,14 +176,14 @@ pub fn discover_root() -> Result<PathBuf, CgroupError> {
     }
     let proc_cgroup = fs::read_to_string("/proc/self/cgroup").map_err(|e| {
         CgroupError(format!(
-            "nao foi possivel ler /proc/self/cgroup para descobrir cgroup da CI: {e}"
+            "could not read /proc/self/cgroup to discover the CI cgroup: {e}"
         ))
     })?;
     let rel = proc_cgroup
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or_else(|| {
-            CgroupError("cgroup v2 nao detectado em /proc/self/cgroup; CI exige v2".into())
+            CgroupError("cgroup v2 not detected in /proc/self/cgroup; CI requires v2".into())
         })?;
     let mount = Path::new(CGROUP_V2_MOUNT);
     let mut cur = mount.join(rel.trim_start_matches('/'));
@@ -202,8 +202,8 @@ pub fn discover_root() -> Result<PathBuf, CgroupError> {
         }
     }
     Err(CgroupError(format!(
-        "nenhum cgroup v2 delegado gravavel com cpu/memory/pids encontrado. \
-         Defina {CGROUP_ROOT_ENV} ou rode deploy/setup-ci-cgroup.sh. Tentativas: {}",
+        "no writable delegated cgroup v2 with cpu/memory/pids found. \
+         Set {CGROUP_ROOT_ENV} or run deploy/setup-ci-cgroup.sh. Attempts: {}",
         attempts.join("; ")
     )))
 }
@@ -223,7 +223,7 @@ impl CgroupGuard {
         ));
         fs::create_dir(&path).map_err(|e| {
             CgroupError(format!(
-                "falha ao criar cgroup da CI em {}: {e}",
+                "failed to create CI cgroup at {}: {e}",
                 path.display()
             ))
         })?;
@@ -233,17 +233,17 @@ impl CgroupGuard {
         };
         let memory_bytes = limits.memory_mb.saturating_mul(1024 * 1024);
         write_cgroup_file(&guard.path.join("memory.max"), &format!("{memory_bytes}\n"))?;
-        // Sem swap: o limite de memoria e paginas residentes/anonymous reais.
+        // No swap: the memory limit is real resident/anonymous pages.
         write_cgroup_file(&guard.path.join("memory.swap.max"), "0\n")?;
-        // OOM mata o grupo inteiro, nunca so um filho aleatorio da CI.
+        // OOM kills the entire group, never just a random CI child.
         write_cgroup_file(&guard.path.join("memory.oom.group"), "1\n")?;
         write_cgroup_file(
             &guard.path.join("pids.max"),
             &format!("{}\n", limits.max_processes),
         )?;
-        // Teto de banda agregado de 1 CPU para limitar o overshoot entre
-        // leituras de cpu.stat; o orcamento total de cpu_secs e monitorado a
-        // cada 10ms sobre cpu.stat e tambem conferido apos o termino.
+        // Aggregate bandwidth ceiling of 1 CPU to limit overshoot between
+        // cpu.stat reads; the total cpu_secs budget is monitored every
+        // 10ms via cpu.stat and also checked after exit.
         write_cgroup_file(&guard.path.join("cpu.max"), "100000 100000\n")?;
         Ok(guard)
     }
@@ -316,14 +316,14 @@ impl CgroupGuard {
                 }
                 Err(e) => {
                     return Err(CgroupError(format!(
-                        "falha ao remover cgroup {}: {e}",
+                        "failed to remove cgroup {}: {e}",
                         self.path.display()
                     )));
                 }
             }
         }
         Err(CgroupError(format!(
-            "cgroup {} continuou ocupado apos kill: {}",
+            "cgroup {} remained busy after kill: {}",
             self.path.display(),
             last_err
                 .map(|e| e.to_string())
@@ -340,9 +340,9 @@ impl Drop for CgroupGuard {
     }
 }
 
-/// Lista sub-cgroups de CI remanescentes (ex.: apos crash do orchestrator).
-/// O chamador decide a idade minima antes de matar/remover, para nao tocar em
-/// execucoes ativas.
+/// Lists leftover CI sub-cgroups (e.g., after an orchestrator crash).
+/// The caller decides the minimum age before killing/removing, to avoid touching
+/// active executions.
 pub fn run_cgroups(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();

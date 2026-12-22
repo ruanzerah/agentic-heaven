@@ -26,10 +26,10 @@ export function createWorkerToolsExtension({
   const openPrTool = defineTool({
     name: "open_pr",
     description:
-      "Commita todas as mudancas do checkout atual e abre (ou reutiliza) a PR interna do ticket na branch de trabalho. Argumentos opcionais: title e description.",
+      "Commits all changes in the current checkout and opens (or reuses) the ticket's internal PR on the work branch. Optional arguments: title and description.",
     parameters: obj({
-      title: opt(str({ description: "Titulo da PR (opcional)" })),
-      description: opt(str({ description: "Descricao da PR (opcional)" })),
+      title: opt(str({ description: "PR title (optional)" })),
+      description: opt(str({ description: "PR description (optional)" })),
     }),
     executionMode: "sequential",
     async execute(args) {
@@ -50,7 +50,7 @@ export function createWorkerToolsExtension({
           try {
             onPrOpened(result.pr);
           } catch (error) {
-            logger?.warn("falha ao persistir pr_id no state", {
+            logger?.warn("failed to persist pr_id in state", {
               ticket_id: job.ticket_id,
               error: error.message,
             });
@@ -68,7 +68,7 @@ export function createWorkerToolsExtension({
           details: payload,
         };
       } catch (error) {
-        return toolErrorOutput("open_pr falhou", error);
+        return toolErrorOutput("open_pr failed", error);
       }
     },
   });
@@ -76,16 +76,16 @@ export function createWorkerToolsExtension({
   const postChatTool = defineTool({
     name: "post_chat",
     description:
-      "Publica uma mensagem curta no canal do projeto como o agente worker atual.",
+      "Posts a short message to the project channel as the current worker agent.",
     parameters: obj({
-      message: str({ description: "Mensagem para o canal do projeto" }),
+      message: str({ description: "Message for the project channel" }),
     }),
     async execute(args) {
       try {
         const message = truncateText(String(args?.message ?? "").trim(), 20_000);
         if (!message) {
           return {
-            output: [{ type: "text", text: JSON.stringify({ code: "invalid_args", message: "message vazio" }) }],
+            output: [{ type: "text", text: JSON.stringify({ code: "invalid_args", message: "empty message" }) }],
             isError: true,
           };
         }
@@ -104,7 +104,7 @@ export function createWorkerToolsExtension({
           details: payload,
         };
       } catch (error) {
-        return toolErrorOutput("post_chat falhou", error);
+        return toolErrorOutput("post_chat failed", error);
       }
     },
   });

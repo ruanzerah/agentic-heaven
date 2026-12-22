@@ -1,23 +1,23 @@
-# Segurança
+# Security
 
-Para relatar um problema, use **Security → Report a vulnerability** quando
-disponível ou contate o mantenedor em privado. Não publique credenciais,
-logs brutos, dados de tickets ou reproduções com dados reais em issues.
-Informe versão, componente, impacto e como confirmar a correção em um
-ambiente isolado. Revogue imediatamente credenciais expostas.
+To report a problem, use **Security → Report a vulnerability** when
+available or contact the maintainer privately. Do not publish credentials,
+raw logs, ticket data or reproductions with real data in issues.
+Include the version, component, impact and how to confirm the fix in an
+isolated environment. Revoke exposed credentials immediately.
 
-Este software pressupõe um operador confiável. Mantenha MCP, OpenBot e
-model-proxy em redes privadas. Use tokens distintos por função, projeto e
-ambiente. O processo do agente executa código do projeto e recebe acesso
-ao banco de desenvolvimento. Use dados descartáveis. Não entregue acesso
-ao host, chaves do GitHub App ou segredos de produção ao agente.
+This software assumes a trusted operator. Keep MCP, OpenBot and
+model-proxy on private networks. Use distinct tokens per role, project and
+environment. The agent process executes project code and receives access
+to the development database. Use disposable data. Do not give the agent
+host access, GitHub App keys or production secrets.
 
-Para projetos de proprietários diferentes, use instalações, credenciais,
-redes, volumes e caches separados. O Compose atual compartilha o cache de
-fontes entre processos. A montagem somente leitura ainda permite leitura.
-Não use a pilha como serviço público para múltiplos clientes.
+For projects from different owners, use separate installations, credentials,
+networks, volumes and caches. The current Compose shares the source cache
+between processes. A read-only mount still allows reading.
+Do not use the stack as a public service for multiple clients.
 
-Contribuições externas devem executar apenas em runners hospedados
-descartáveis, sem segredos. Mantenha a credencial de publicação de pareceres
-fora do ambiente que analisa o diff ou executa código da PR. Antes de publicar,
-confirme a base e a ponta revisadas e vincule o parecer ao SHA com `commit_id`.
+External contributions must run only on disposable hosted runners, without
+secrets. Keep the review-publication credential out of the environment that
+analyzes the diff or executes PR code. Before publishing,
+confirm the reviewed base and head and link the review to the SHA with `commit_id`.

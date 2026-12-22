@@ -1,6 +1,6 @@
 import http from "node:http";
 
-// Executado pelo CodingTools dentro de cada worker, inclusive na rodada dupla.
+// Executed by CodingTools inside each worker, including during the dual round.
 const command = `set -eu
 test "$(id -u)" = 10001
 test -z "\${ORCHESTRATOR_TOKEN:-}"
@@ -26,7 +26,7 @@ test "$(db 'SELECT display_id FROM marker')" = "$DISPLAY"
 echo "$DISPLAY" > "$(git branch --show-current | cut -d/ -f2).txt"
 echo CHECK_OK`;
 
-// A primeira sessão só recebe resposta quando a outra também está ativa.
+// The first session only receives a response when the other one is active too.
 const arrivals = new Set();
 const pair = Promise.withResolvers();
 http.createServer(async (req, res) => {
@@ -69,9 +69,9 @@ http.createServer(async (req, res) => {
     ["ls", {}, "bolt.txt"],
     ["find", { pattern: "*.txt" }, "bolt.txt"],
     ["grep", { pattern: "BOLT_RPC" }, `BOLT_RPC_OK_${bolt}`],
-    ["bash", { command: "printf BOLT_BASH_OK" }, "BOLT_BASH_OK"],
+    ["bash", { command }, "CHECK_OK"],
     ["codemode", { code: 'return await tools.read({path:"bolt.txt"})' }, `BOLT_RPC_OK_${bolt}`],
-    ["open_pr", { title: `Bolt imediato ${bolt}` }, "pr_id"],
+    ["open_pr", { title: `Immediate Bolt ${bolt}` }, "pr_id"],
   ];
   if (bolt) {
     const failed = results.findIndex((m, i) => !steps[i] || !JSON.stringify(m.content).includes(steps[i][2]));
@@ -90,7 +90,7 @@ http.createServer(async (req, res) => {
   const step = bolt && steps[results.length];
   if (step) send({ tool_calls: [{ index: 0, id: `call_${results.length + 1}`, type: "function",
     function: { name: step[0], arguments: JSON.stringify(step[1]) } }] });
-  else if (result) send({ content: "Verificado." });
+  else if (result) send({ content: "Verified." });
   else send({ tool_calls: [{ index: 0, id: "call_1", type: "function",
     function: { name: "bash", arguments: JSON.stringify({ command }) } }] });
   send({}, result && !step ? "stop" : "tool_calls");

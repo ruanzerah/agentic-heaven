@@ -34,7 +34,7 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
     req.on("data", (chunk) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error("body muito grande"));
+        reject(new Error("body too large"));
         req.destroy();
         return;
       }
@@ -135,7 +135,7 @@ export async function startMockMcp(options = {}) {
       send(toolOk({ review_task_id: args.review_task_id, status: args.status }));
       return;
     }
-    send(toolError("unknown_tool", `ferramenta desconhecida: ${name}`));
+    send(toolError("unknown_tool", `unknown tool: ${name}`));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -176,7 +176,7 @@ export async function startMockModelProxy(options = {}) {
     if (typeof next === "string") next = { content: next };
     if (next.httpStatus && next.httpStatus !== 200) {
       res.writeHead(next.httpStatus, { "content-type": "application/json" });
-      res.end(JSON.stringify(next.body ?? { error: { message: next.error ?? "erro" } }));
+      res.end(JSON.stringify(next.body ?? { error: { message: next.error ?? "error" } }));
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });
@@ -207,7 +207,7 @@ export function makeClaim(overrides = {}) {
   const effort = overrides.effort ?? "high";
   const diff =
     overrides.diff ??
-    "diff --git a/server/src/app.cpp b/server/src/app.cpp\n--- a/server/src/app.cpp\n+++ b/server/src/app.cpp\n@@ -1,2 +1,3 @@\n+int resposta = 42;\n";
+    "diff --git a/server/src/app.cpp b/server/src/app.cpp\n--- a/server/src/app.cpp\n+++ b/server/src/app.cpp\n@@ -1,2 +1,3 @@\n+int answer = 42;\n";
   const claim = {
     project_id: overrides.projectId ?? "exodus",
     claimed: true,
@@ -227,8 +227,8 @@ export function makeClaim(overrides = {}) {
       project_id: overrides.projectId ?? "exodus",
       pr_id: prId,
       ticket_id: "T-1",
-      title: "Implementa resposta",
-      description: "PR de teste",
+      title: "Implements response",
+      description: "Test PR",
       branch: "feat/t1",
       author_agent_id: "worker-1",
       status: "open",
@@ -239,9 +239,9 @@ export function makeClaim(overrides = {}) {
     ticket: {
       ticket_id: "T-1",
       type: "feature",
-      title: "Resposta 42",
-      description: "Deve responder 42",
-      acceptance_criteria: ["responde 42"],
+      title: "Response 42",
+      description: "Must respond 42",
+      acceptance_criteria: ["responds 42"],
       difficulty: "normal",
       priority: "medium",
       status: "in_review",
@@ -265,7 +265,7 @@ export function makeClaim(overrides = {}) {
         pr_id: prId,
         head_sha: headSha,
         status: "pass",
-        summary: "validacao ok",
+        summary: "validation ok",
         phases: [{ name: "build", kind: "build", status: "pass" }],
       },
     ],
@@ -298,7 +298,7 @@ export function makeWorkDir() {
 export function approvalContent(overrides = {}) {
   return JSON.stringify({
     decision: "approve",
-    summary: overrides.summary ?? "diff correto e testado",
+    summary: overrides.summary ?? "diff correct and tested",
     comments: overrides.comments ?? [],
   });
 }
@@ -321,7 +321,7 @@ export function spawnReviewer(env, { timeoutMs = 45_000 } = {}) {
   const exited = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error("timeout aguardando reviewer"));
+      reject(new Error("timeout waiting for reviewer"));
     }, timeoutMs);
     child.on("exit", (code, signal) => {
       clearTimeout(timer);

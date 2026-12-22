@@ -5,7 +5,7 @@ import test from "node:test";
 import { makeTempDir } from "./helpers.js";
 import { resolveConfinedPath } from "../bolt/paths.js";
 
-test("bolt/paths.js restringe leitura e escrita ao checkout real", t => {
+test("bolt/paths.js confines reads and writes to the real checkout", t => {
   const tmp = makeTempDir("bolt-paths-");
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const root = path.join(tmp, "checkout");
@@ -13,7 +13,7 @@ test("bolt/paths.js restringe leitura e escrita ao checkout real", t => {
   const inside = path.join(root, "inside.txt");
   const outside = path.join(tmp, "outside.txt");
   fs.writeFileSync(inside, "ok");
-  fs.writeFileSync(outside, "segredo");
+  fs.writeFileSync(outside, "secret");
   fs.symlinkSync(outside, path.join(root, "escape-link"));
   fs.symlinkSync(inside, path.join(root, "inside-link"));
   fs.symlinkSync(tmp, path.join(root, "escape-dir"));

@@ -17,24 +17,38 @@ fn stop_tree(root: i32, baseline: &[i32]) -> Result<()> {
             }
         }
         if pending.is_empty() {
-            ensure!(stopped.contains(&root), "Bolt ausente na entrega");
+            ensure!(stopped.contains(&root), "Bolt missing at delivery");
             break;
         }
         while let Some((pid, parent)) = pending.pop() {
-            ensure!(std::time::Instant::now() < deadline, "timeout suspendendo escritores");
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out suspending writers"
+            );
             if !stopped.insert(pid) {
                 continue;
             }
             // Pin the target before verifying parentage; never signal a reused PID.
             let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-            ensure!(raw >= 0, "pidfd indisponivel na entrega");
+            ensure!(raw >= 0, "pidfd unavailable at delivery");
             let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
             let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-            ensure!(status.lines().any(|s| s == format!("PPid:\t{parent}")), "pai inesperado");
-            ensure!(unsafe {
-                libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGSTOP,
-                    std::ptr::null::<libc::siginfo_t>(), 0)
-            } == 0, "falha suspendendo escritor");
+            ensure!(
+                status.lines().any(|s| s == format!("PPid:\t{parent}")),
+                "unexpected parent"
+            );
+            ensure!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        libc::SIGSTOP,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                } == 0,
+                "failed to suspend writer"
+            );
             if pid != root {
                 writers.push(fd);
             }
@@ -44,7 +58,10 @@ fn stop_tree(root: i32, baseline: &[i32]) -> Result<()> {
                 for task in fs::read_dir(format!("/proc/{pid}/task"))? {
                     let dir = task?.path();
                     let status = fs::read_to_string(dir.join("status"))?;
-                    if !status.lines().any(|s| s.starts_with("State:\tT") || s.starts_with("State:\tZ")) {
+                    if !status
+                        .lines()
+                        .any(|s| s.starts_with("State:\tT") || s.starts_with("State:\tZ"))
+                    {
                         ready = false;
                         break;
                     }
@@ -56,7 +73,7 @@ fn stop_tree(root: i32, baseline: &[i32]) -> Result<()> {
                     pending.extend(children);
                     break;
                 }
-                ensure!(std::time::Instant::now() < deadline, "escritor ainda ativo");
+                ensure!(std::time::Instant::now() < deadline, "writer still active");
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -64,16 +81,32 @@ fn stop_tree(root: i32, baseline: &[i32]) -> Result<()> {
     // An orphaned, stopped process group can receive SIGHUP + SIGCONT when
     // its parent exits. Terminate writers before Git and before resuming Bolt.
     for fd in writers.iter().rev() {
-        ensure!(unsafe {
-            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(), 0)
-        } == 0, "falha encerrando escritor");
+        ensure!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            } == 0,
+            "failed to terminate writer"
+        );
     }
     for fd in writers {
-        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
-        ensure!(unsafe { libc::poll(&mut poll, 1, ms) } == 1 && poll.revents & libc::POLLIN != 0,
-            "escritor nao terminou");
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as i32;
+        ensure!(
+            unsafe { libc::poll(&mut poll, 1, ms) } == 1 && poll.revents & libc::POLLIN != 0,
+            "writer did not exit"
+        );
     }
     Ok(())
 }
@@ -127,7 +160,9 @@ impl Worker {
             if j.get("bolt_commit").is_none() {
                 self.git_step(node, j, project, &home, "prepare").await?;
                 let mut descendants = AttemptChildren::begin()?;
-                let result = self.rpc(m, j, &home, project, node, &descendants.baseline).await?;
+                let result = self
+                    .rpc(m, j, &home, project, node, &descendants.baseline)
+                    .await?;
                 descendants.finish()?;
                 if !j["pr_id"].is_null() {
                     return Ok(result);
@@ -143,15 +178,15 @@ impl Worker {
                     && head.len() == 40
                     && head.bytes().all(|c| c.is_ascii_hexdigit())
                     && j["bolt_commit"]["result"]["status"] == "done",
-                "checkpoint Bolt invalido"
+                Reconciliation
             );
-            self.git_step(node, j, project, &home, "bundle").await?;
+            self.export_checkpoint(node, j, project, &home).await?;
             Ok(j["bolt_commit"]["result"].clone())
         };
         let outcome = tokio::select! {
             biased;
             e=heartbeat => return Err(e),
-            r=time::timeout(attempt_limit(),work) => r.context("timeout Bolt").and_then(|v|v),
+            r=time::timeout(attempt_limit(),work) => r.context("Bolt timeout").and_then(|v|v),
         };
         match outcome {
             Err(e)
@@ -159,11 +194,27 @@ impl Worker {
                     && !e.is::<Failure>()
                     && !e.is::<Reconciliation>() =>
             {
-                log("falha na inicializacao Bolt; encerrando tentativa");
+                log("Bolt startup failed; ending attempt");
                 Ok(json!({"status":"failed","settled":{"reason":"bolt_startup"}}))
             }
             other => other,
         }
+    }
+
+    async fn export_checkpoint(
+        &self,
+        node: &str,
+        j: &mut Value,
+        project: &Value,
+        home: &str,
+    ) -> Result<()> {
+        // Count before spawning so crashes and timeouts also consume the budget.
+        let attempts = j["bolt_commit"]["exports"].as_u64().unwrap_or(0);
+        ensure!(attempts < 3, Reconciliation);
+        j["bolt_commit"]["exports"] = json!(attempts + 1);
+        self.persist(j)?;
+        self.git_step(node, j, project, home, "bundle").await?;
+        Ok(())
     }
 
     async fn git_step(
@@ -174,6 +225,7 @@ impl Worker {
         home: &str,
         action: &str,
     ) -> Result<String> {
+        let mut helpers = AttemptChildren::begin()?;
         let mut process = child("WORKER", node)
             .arg("bolt/git.js")
             .env("HOME", home)
@@ -189,12 +241,24 @@ impl Worker {
         drop(input);
         let output = read_cap(process.stdout.take().unwrap(), 64).await?;
         let status = process.wait().await?;
-        stop_process_group(&mut process, &mut group).await;
-        ensure!(status.success(), "git Bolt falhou");
+        group.disarm();
+        helpers.finish()?;
+        if status.code() == Some(42) {
+            return Err(Reconciliation.into());
+        }
+        ensure!(status.success(), "Bolt Git helper failed");
         Ok(String::from_utf8(output)?)
     }
 
-    async fn rpc(&self, m: &Mcp, j: &mut Value, home: &str, project: &Value, node: &str, baseline: &[i32]) -> Result<Value> {
+    async fn rpc(
+        &self,
+        m: &Mcp,
+        j: &mut Value,
+        home: &str,
+        project: &Value,
+        node: &str,
+        baseline: &[i32],
+    ) -> Result<Value> {
         let exe = if unsafe { libc::geteuid() } == 0 {
             "/opt/pi-bolt/pi".to_owned()
         } else {
@@ -208,7 +272,7 @@ impl Worker {
         let alias = text(j, "model_alias").to_owned();
         // Command::current_dir runs before setpriv. Only the agent can
         // traverse its private checkout with the Compose capability set.
-        let mut process = child("WORKER", "/usr/bin/env")
+        let mut process = agent_command("/usr/bin/env")
             .arg("-C").arg(cwd).arg("--").arg(&exe)
             .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
@@ -228,7 +292,7 @@ impl Worker {
         let state: Value = serde_json::from_str(
             &time::timeout(Duration::from_secs(30), lines.next())
                 .await?
-                .context("Bolt encerrou")??,
+                .context("Bolt exited")??,
         )?;
         let model = &state["data"]["model"];
         ensure!(
@@ -237,7 +301,7 @@ impl Worker {
                 && model["id"] == alias
                 && state["data"]["thinkingLevel"] == j["effort"]
                 && state["data"]["messageCount"] == 0,
-            "estado Bolt invalido"
+            "invalid Bolt state"
         );
         j["bolt_started"] = json!(true);
         self.persist(j)?;
@@ -248,13 +312,13 @@ impl Worker {
                 "renew_lease",
                 json!({
                     "ticket_id":j["ticket_id"], "lease_seconds":self.lease,
-                    "expected_attempt":j["attempt"], "begin_bolt":true
+                    "expected_attempt":j["attempt"], "expected_run_id":j["run_id"], "begin_bolt":true
                 }),
             )
             .await?;
         verify_lease(j, &lease)?;
         send(&mut input,json!({"type":"prompt","id":"task","message":format!(
-            "Implemente o ticket no checkout atual. Leia AGENTS.md. O supervisor entrega a PR. Resuma o resultado. Dados: {}",j["ticket"])})).await?;
+            "Implement the ticket in this checkout. Read AGENTS.md. The supervisor publishes the PR. Summarize the result. Ticket: {}",j["ticket"])})).await?;
         let mut accepted = false;
         let mut turns = 0;
         let mut answer = None;
@@ -278,15 +342,19 @@ impl Worker {
                     turns += 1;
                     ensure!(
                         turns <= self.config["maxTurns"].as_u64().unwrap(),
-                        "limite de turnos"
+                        "turn limit reached"
                     );
                     answer = None;
                 }
                 "extension_ui_request"
                     if accepted
                         && event["method"] == "input"
-                        && matches!(text(&event, "title"), "exodus:list_prs" | "exodus:post_chat" | "exodus:open_pr")
-                        && (event["title"] != "exodus:open_pr" || (turns > 0 && event["placeholder"].is_string())) =>
+                        && matches!(
+                            text(&event, "title"),
+                            "exodus:list_prs" | "exodus:post_chat" | "exodus:open_pr"
+                        )
+                        && (event["title"] != "exodus:open_pr"
+                            || (turns > 0 && event["placeholder"].is_string())) =>
                 {
                     let id = text(&event, "id");
                     ensure!(
@@ -294,25 +362,31 @@ impl Worker {
                             && id.len() <= 128
                             && queries.len() < 100
                             && queries.insert(id.to_owned()),
-                        "consulta invalida"
+                        "invalid request"
                     );
                     let reply = if event["title"] == "exodus:list_prs" {
-                        m.call("list_prs", bound_args(j, "list_prs", &json!({}))?).await?
+                        m.call("list_prs", bound_args(j, "list_prs", &json!({}))?)
+                            .await?
                     } else if event["title"] == "exodus:open_pr" {
                         let existing = !j["pr_id"].is_null();
                         if !existing {
                             let raw: Value = serde_json::from_str(text(&event, "placeholder"))?;
-                            ensure!(raw.as_object().is_some_and(|fields| fields.iter().all(
-                                |(k, v)| matches!(k.as_str(), "title" | "description") && v.is_string()
-                            )), "dados da PR invalidos");
+                            ensure!(
+                                raw.as_object().is_some_and(|fields| fields
+                                    .iter()
+                                    .all(|(k, v)| matches!(k.as_str(), "title" | "description")
+                                        && v.is_string())),
+                                "invalid PR fields"
+                            );
                             let args = bound_args(j, "open_pr", &raw)?;
-                            j["bolt_pr"] = json!({"title":args["title"],"description":args["description"]});
+                            j["bolt_pr"] =
+                                json!({"title":args["title"],"description":args["description"]});
                             stop_tree(group.pgid, baseline)?;
                             verify_lease(j, &self.renew(m, j).await?)?;
                             let head = self.git_step(node, j, project, home, "commit").await?;
-                            j["bolt_commit"] = json!({"head":head,"result":{"status":"done","answer":"Entrega explícita pelo Bolt"}});
+                            j["bolt_commit"] = json!({"head":head,"result":{"status":"done","answer":"Explicit Bolt delivery"}});
                             self.persist(j)?;
-                            self.git_step(node, j, project, home, "bundle").await?;
+                            self.export_checkpoint(node, j, project, home).await?;
                             verify_lease(j, &self.renew(m, j).await?)?;
                             j["delivery"] = j["bolt_commit"]["result"].clone();
                             self.persist(j)?;
@@ -321,14 +395,16 @@ impl Worker {
                             j["pr_id"] = json!(pr);
                             self.persist(j)?;
                             // The RPC child remains unreaped, so its PID is pinned.
-                            ensure!(unsafe { libc::kill(group.pgid, libc::SIGCONT) } == 0,
-                                "falha retomando Bolt");
+                            ensure!(
+                                unsafe { libc::kill(group.pgid, libc::SIGCONT) } == 0,
+                                "failed to resume Bolt"
+                            );
                         }
                         json!({"status":if existing {"existing"} else {"opened"},
                             "pr_id":j["pr_id"],"ticket_id":j["ticket_id"],"branch":j["branch"]})
                     } else {
                         let message = text(&event, "placeholder").trim();
-                        ensure!(!message.is_empty(), "mensagem vazia");
+                        ensure!(!message.is_empty(), "empty message");
                         let mut args = bound_args(j, "post_chat", &json!({"message":message}))?;
                         chat_seq += 1;
                         let run_id = text(j, "run_id");
@@ -348,18 +424,18 @@ impl Worker {
                 "message_end" => {
                     let msg = &event["message"];
                     if msg["role"] == "assistant" && msg["stopReason"] == "stop" {
-                        let content = msg["content"].as_array().context("resposta Bolt")?;
+                        let content = msg["content"].as_array().context("Bolt response")?;
                         let s: String = content
                             .iter()
                             .filter(|v| v["type"] == "text")
                             .map(|v| text(v, "text"))
                             .collect();
-                        ensure!(!s.is_empty() && s.len() <= 200_000, "texto Bolt invalido");
+                        ensure!(!s.is_empty() && s.len() <= 200_000, "invalid Bolt text");
                         answer = Some(s);
                     }
                 }
                 "agent_settled" if accepted && turns > 0 && event["aborted"] == false => {
-                    let answer = answer.context("Bolt sem resposta final")?;
+                    let answer = answer.context("missing final Bolt answer")?;
                     drop(input);
                     stop_process_group(&mut process, &mut group).await;
                     return Ok(json!({"status":"done","answer":answer}));
@@ -372,10 +448,10 @@ impl Worker {
                 | "tool_execution_start"
                 | "tool_execution_update"
                 | "tool_execution_end" => (),
-                _ => anyhow::bail!("evento Bolt inesperado"),
+                _ => anyhow::bail!("unexpected Bolt event"),
             }
         }
-        anyhow::bail!("Bolt encerrou sem resultado")
+        anyhow::bail!("Bolt exited without a result")
     }
 }
 

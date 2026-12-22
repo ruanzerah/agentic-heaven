@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { BoundedSandbox } from "../src/codemode.js";
 
-test("Code Mode interrompe loop sem timeout mesmo se o modelo pedir mais tempo", {timeout: 5000}, async () => {
+test("Code Mode interrupts loop without timeout even if the model asks for more time", {timeout: 5000}, async () => {
   const sandbox = new BoundedSandbox();
   try {
     for (const timeoutMs of [undefined, 600000]) {

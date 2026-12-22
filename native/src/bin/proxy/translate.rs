@@ -220,13 +220,13 @@ impl Chat {
             "response.output_text.delta" => {
                 ensure!(
                     self.content.len() + text(v, "delta").len() <= 32 << 20,
-                    "texto grande"
+                    "text too large"
                 );
                 self.content.push_str(text(v, "delta"));
                 delta["content"] = v["delta"].clone()
             }
             "response.output_item.added" if item["type"] == "function_call" => {
-                ensure!(self.tools.len() < 1024, "muitas ferramentas");
+                ensure!(self.tools.len() < 1024, "too many tools");
                 let mut call = json!({"type":"function","id":item["call_id"],"function":{"name":item["name"],"arguments":text(item,"arguments")}});
                 self.ids.push(text(item, "id").to_owned());
                 self.tools.push(call.clone());
@@ -246,7 +246,7 @@ impl Chat {
                     .ids
                     .iter()
                     .position(|s| s == id)
-                    .context("call desconhecido")?;
+                    .context("unknown call")?;
                 let f = &mut self.tools[i]["function"];
                 let existing = text(f, "arguments");
                 let part = if v["type"] == "response.function_call_arguments.delta" {
@@ -259,7 +259,7 @@ impl Chat {
                 if part.is_empty() {
                     return Ok(String::new());
                 }
-                ensure!(existing.len() + part.len() <= 4 << 20, "argumentos grandes");
+                ensure!(existing.len() + part.len() <= 4 << 20, "arguments too large");
                 f["arguments"] = json!(format!("{existing}{part}"));
                 delta["tool_calls"] = json!([{"index":i,"function":{"arguments":part}}])
             }

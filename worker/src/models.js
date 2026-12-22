@@ -8,7 +8,7 @@ export function createProxyModels({
   maxTokens = 16_384,
 }) {
   if (!alias || typeof alias !== "string") {
-    throw new Error("model alias ausente");
+    throw new Error("missing model alias");
   }
   const model = {
     id: alias,

@@ -2,7 +2,7 @@
   "name": "exodus-model-proxy",
   "version": "1.0.0",
   "private": true,
-  "description": "Gateway unico de modelos/providers para os agentes da infraestrutura do Exodus",
+  "description": "Single gateway for models/providers for the Exodus infrastructure agents",
   "main": "server.js",
   "engines": {
     "node": ">=20"

@@ -12,24 +12,24 @@ function optional(env, key) {
 
 function parseIntInRange(key, raw, fallback, min, max) {
   if (raw === undefined) return fallback;
-  if (!/^[0-9]+$/.test(raw)) throw new Error(`${key} invalido: ${raw}`);
+  if (!/^[0-9]+$/.test(raw)) throw new Error(`${key} invalid: ${raw}`);
   const value = Number.parseInt(raw, 10);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new Error(`${key} fora do intervalo ${min}..${max}: ${raw}`);
+    throw new Error(`${key} out of range ${min}..${max}: ${raw}`);
   }
   return value;
 }
 
 function requireUrl(key, raw) {
-  if (!raw) throw new Error(`${key} e obrigatorio`);
+  if (!raw) throw new Error(`${key} is required`);
   let parsed;
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`${key} invalido: ${raw}`);
+    throw new Error(`${key} invalid: ${raw}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`${key} deve usar http/https: ${raw}`);
+    throw new Error(`${key} must use http/https: ${raw}`);
   }
   return raw;
 }
@@ -40,23 +40,23 @@ export function loadConfig(env = process.env) {
     optional(env, "ORCHESTRATOR_MCP_URL"),
   );
   const token = optional(env, "OWNER_TOKEN");
-  if (!token) throw new Error("OWNER_TOKEN e obrigatorio");
-  if (/\s/.test(token)) throw new Error("OWNER_TOKEN invalido");
+  if (!token) throw new Error("OWNER_TOKEN is required");
+  if (/\s/.test(token)) throw new Error("OWNER_TOKEN invalid");
   const projectId = optional(env, "OPENBOT_PROJECT_ID") ?? "exodus";
   if (!SAFE_PROJECT_ID.test(projectId)) {
-    throw new Error(`OPENBOT_PROJECT_ID invalido: ${projectId}`);
+    throw new Error(`OPENBOT_PROJECT_ID invalid: ${projectId}`);
   }
   const agentId = optional(env, "OPENBOT_OWNER_AGENT_ID") ?? "owner";
   if (!SAFE_AGENT_ID.test(agentId)) {
-    throw new Error(`OPENBOT_OWNER_AGENT_ID invalido: ${agentId}`);
+    throw new Error(`OPENBOT_OWNER_AGENT_ID invalid: ${agentId}`);
   }
   const accessToken = optional(env, "OPENBOT_ACCESS_TOKEN");
   const bind = optional(env, "OPENBOT_BIND") ?? "127.0.0.1";
   if (!accessToken && !["127.0.0.1", "::1"].includes(bind)) {
-    throw new Error("OPENBOT_ACCESS_TOKEN obrigatório fora de loopback");
+    throw new Error("OPENBOT_ACCESS_TOKEN is required outside loopback");
   }
   if (accessToken && /\s/.test(accessToken)) {
-    throw new Error("OPENBOT_ACCESS_TOKEN invalido");
+    throw new Error("OPENBOT_ACCESS_TOKEN invalid");
   }
   return {
     mcpUrl,

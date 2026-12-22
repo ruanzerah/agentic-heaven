@@ -1,10 +1,10 @@
-//! Rule engine deterministico de selecao de modelo/effort.
+//! Deterministic rule engine for model/effort selection.
 //!
-//! O engine e puro (sem I/O): recebe os fatos do ticket/PR, politica de
-//! override do projeto, override explicito do operador e um snapshot opcional
-//! de disponibilidade/budget do model-proxy, e devolve alias + effort + regra
-//! aplicada. O servico e responsavel por coletar os fatos, consultar o
-//! model-proxy e persistir a decisao em `decisions`.
+//! The engine is pure (no I/O): it receives ticket/PR facts, the project
+//! override policy, an explicit operator override, and an optional
+//! model-proxy availability/budget snapshot, and returns alias + effort + rule
+//! applied. The service is responsible for collecting the facts, querying the
+//! model-proxy, and persisting the decision in `decisions`.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ pub struct ManualOverride {
 
 #[derive(Debug, Clone, Default)]
 pub struct Availability {
-    /// Mapa alias -> disponivel, lido de `/admin/status` do model-proxy.
+    /// Map alias -> available, read from the model-proxy `/admin/status`.
     pub aliases: BTreeMap<String, bool>,
     pub budget_exhausted: bool,
     pub budget_alias: Option<String>,
@@ -83,35 +83,35 @@ pub struct RuleError {
 
 pub fn validate_alias(alias: &str) -> Result<(), String> {
     if alias.is_empty() || alias.len() > 64 {
-        return Err("alias deve ter 1..64 caracteres".to_string());
+        return Err("alias must be 1..64 characters".to_string());
     }
     let mut chars = alias.chars();
     let Some(first) = chars.next() else {
-        return Err("alias vazio".to_string());
+        return Err("empty alias".to_string());
     };
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return Err(format!("alias invalido: {alias}"));
+        return Err(format!("invalid alias: {alias}"));
     }
     if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)) {
-        return Err(format!("alias invalido: {alias}"));
+        return Err(format!("invalid alias: {alias}"));
     }
     Ok(())
 }
 
 pub fn validate_effort(effort: &str) -> Result<(), String> {
     if effort.is_empty() || effort.len() > 32 {
-        return Err("effort deve ter 1..32 caracteres".to_string());
+        return Err("effort must be 1..32 characters".to_string());
     }
     if !effort
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
     {
-        return Err(format!("effort invalido: {effort}"));
+        return Err(format!("invalid effort: {effort}"));
     }
     Ok(())
 }
 
-/// Aceita `alias` ou `alias:effort` (ex.: `worker-deep:high`).
+/// Accepts `alias` or `alias:effort` (e.g., `worker-deep:high`).
 pub fn parse_manual_override(
     spec: &str,
     source: &str,
@@ -121,7 +121,7 @@ pub fn parse_manual_override(
     if raw.is_empty() {
         return Err(RuleError {
             code: "validation_error".to_string(),
-            message: "manual_override vazio".to_string(),
+            message: "empty manual_override".to_string(),
             details: json!({}),
         });
     }
@@ -131,13 +131,13 @@ pub fn parse_manual_override(
     };
     validate_alias(alias).map_err(|e| RuleError {
         code: "validation_error".to_string(),
-        message: format!("manual_override invalido: {e}"),
+        message: format!("invalid manual_override: {e}"),
         details: json!({"manual_override": spec}),
     })?;
     if let Some(effort) = effort {
         validate_effort(effort).map_err(|e| RuleError {
             code: "validation_error".to_string(),
-            message: format!("manual_override invalido: {e}"),
+            message: format!("invalid manual_override: {e}"),
             details: json!({"manual_override": spec}),
         })?;
     }
@@ -342,18 +342,18 @@ fn base_candidate(input: &RuleInput) -> (String, String, String, i64) {
     }
 }
 
-/// Executa a selecao deterministica. A ordem de precedencia e:
-/// 1. regra base por papel/fatos do ticket/PR/diff;
-/// 2. override manual (operador ou politica do projeto);
-/// 3. budget esgotado no proxy -> alias de downgrade + effort low;
-/// 4. disponibilidade no proxy -> cadeia de fallback (falha fechado se
-///    nenhum alias estiver disponivel).
+/// Runs the deterministic selection. The order of precedence is:
+/// 1. base rule by role/ticket/PR/diff facts;
+/// 2. manual override (operator or project policy);
+/// 3. budget exhausted in the proxy -> downgrade alias + low effort;
+/// 4. availability in the proxy -> fallback chain (fails closed if
+///    no alias is available).
 pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
     let role = input.role.trim().to_ascii_lowercase();
     if role.is_empty() {
         return Err(RuleError {
             code: "validation_error".to_string(),
-            message: "role e obrigatorio".to_string(),
+            message: "role is required".to_string(),
             details: json!({}),
         });
     }
@@ -365,13 +365,13 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
     if let Some(ov) = &input.manual_override {
         validate_alias(&ov.alias).map_err(|e| RuleError {
             code: "validation_error".to_string(),
-            message: format!("manual_override invalido: {e}"),
+            message: format!("invalid manual_override: {e}"),
             details: json!({"manual_override": {"alias": ov.alias, "effort": ov.effort, "source": ov.source}}),
         })?;
         if let Some(effort_value) = &ov.effort {
             validate_effort(effort_value).map_err(|e| RuleError {
                 code: "validation_error".to_string(),
-                message: format!("manual_override invalido: {e}"),
+                message: format!("invalid manual_override: {e}"),
                 details: json!({"manual_override": {"alias": ov.alias, "effort": ov.effort, "source": ov.source}}),
             })?;
         }
@@ -402,9 +402,9 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
                 .map(|ov| ov.ignore_budget)
                 .unwrap_or(false);
             if ignore_budget {
-                // Contrato: ignore_budget evita apenas o downgrade local do
-                // rule engine; o model-proxy continua autoritativo e responde
-                // HTTP 402 budget_exhausted para aliases != alias budget.
+                // Contract: ignore_budget only prevents the local rule engine
+                // downgrade; the model-proxy remains authoritative and returns
+                // HTTP 402 budget_exhausted for aliases != budget alias.
                 budget_overridden = true;
             } else {
                 let had_override = input.manual_override.is_some();
@@ -443,7 +443,7 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
                 return Err(RuleError {
                     code: "model_unavailable".to_string(),
                     message: format!(
-                        "nenhum alias de modelo disponivel no model-proxy para substituir {original} (indisponiveis: {})",
+                        "no model alias available in the model-proxy to replace {original} (unavailable: {})",
                         unavailable.join(", ")
                     ),
                     details: json!({
