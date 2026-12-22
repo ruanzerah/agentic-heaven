@@ -150,7 +150,8 @@ services:
   # Project-scoped own token (WORKER1_TOKEN,
   # issued by `orchestrator issue-worker-token`); no provider keys,
   # admin token, GitHub App token or socket. The worker supervisor runs
-  # as read-only root with only SETUID/SETGID: it holds the token and speaks MCP, but
+  # as read-only root with only SETUID/SETGID (and KILL to cancel an agent
+  # running under another UID): it holds the token and speaks MCP, but
   # does not execute model commands; the agent process (Pi Durable/tools)
   # runs as uid/gid 10001 (infra) via setpriv --clear-groups, without the token
   # in the environment, and can only request open_pr/list_prs/post_chat through the
@@ -176,6 +177,7 @@ services:
     cap_add:
       - SETUID
       - SETGID
+      - KILL
     environment: &worker-env
       PROJECT_ID: ${WORKER1_PROJECT_ID:-exodus}
       WORKER_ID: ${WORKER1_ID:-worker-1}

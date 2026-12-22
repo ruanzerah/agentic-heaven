@@ -173,6 +173,15 @@ CREATE TABLE IF NOT EXISTS leases (
   FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
 );
 
+-- Survives lease expiry: losing a heartbeat does not prove a prompt was unused.
+CREATE TABLE IF NOT EXISTS bolt_generations (
+  project_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  PRIMARY KEY (project_id, ticket_id),
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS agent_runs (
   project_id TEXT NOT NULL,
   run_id TEXT NOT NULL,

@@ -14,7 +14,7 @@ FROM node:22-bookworm-slim
 # validate the Exodus checkout (git, bash, C/C++ toolchain, cmake, lua5.1).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux \
+      bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux ripgrep fd-find \
       curl dbus fonts-dejavu-core python3 scrot x11-utils xfwm4 xdotool xvfb mariadb-client \
       libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-regex-dev \
       libboost-iostreams-dev libmariadb-dev-compat libluajit-5.1-dev libpugixml-dev \
@@ -39,6 +39,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY src/agent-child.js src/checkout.js src/codemode.js src/config.js \
     src/durable.js src/errors.js src/git.js src/log.js src/models.js \
     src/pr.js src/prompt.js src/tools.js ./src/
+COPY bolt ./bolt/
 COPY --from=supervisor /worker /usr/local/bin/worker
 COPY --chmod=755 entrypoint.sh /usr/local/bin/worker-start
 
@@ -46,9 +47,10 @@ ENV NODE_ENV=production \
     WORKER_WORKSPACE_ROOT=/workspace \
     WORKER_DATA_DIR=/data
 
-# The supervisor runs as root with only SETUID/SETGID (compose) to
-# start the agent process as uid/gid 10001 (infra), without the worker token
-# in the environment/memory of the process that runs commands/model.
+# The supervisor runs as root with only SETUID/SETGID (and KILL in compose to
+# cancel a process under another UID) to start the agent process as uid/gid
+# 10001 (infra), without the worker token in the environment/memory of the
+# process that runs commands/model.
 # /data is 0750 root:infra (state.json root 0600) and /data/agent belongs
 # to uid/gid 10001 (0700), where durable.sqlite and the agent HOME live.
 USER root

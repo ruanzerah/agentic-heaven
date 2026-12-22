@@ -137,8 +137,35 @@ external inference outside the budget). The image and the opt-in worker continue
 with Bolt JIT and dynamic extension; the AOT build remains a lab
 alternative.
 
-If the supervisor recorded `bolt_started` and did not persist `delivery`, it stops
-before renewing or executing again. Preserve the volume and check the run,
-the checkout, costs and PRs before authorizing a new attempt. Lease expiration
-may make the ticket eligible in another worker. Global reconciliation and
-Durable resumption are missing (phase T). Do not enable in production.
+## Delivery and recovery
+
+Deploy the orchestrator first and drain older experimental attempts. Bolt
+requires a local project without a GitHub remote. Use Q for remote projects.
+Bolt gets the same display, database and logging variables as Q. The Compose
+test checks UID 10001, MariaDB, Xvfb and isolation from the other worker.
+
+Before prompting, the supervisor persists `bolt_started` and reserves the
+generation through `renew_lease` with `begin_bolt`. Heartbeats, delivery and
+release identify the run and attempt. Lease expiry alone cannot authorize
+another generation. Publication replaces the disposable clone's Git config,
+ignores the agent's global config, disables hooks and reaps helper descendants.
+The supervisor saves `bolt_commit` before export and verifies the bundle ref.
+Recovery can export the saved commit without another prompt. The supervisor
+allows three export attempts across restarts and stops on checkout divergence.
+The orchestrator stages objects without moving the cache branch and promotes
+the SHA under the lease transaction. Git and SQLite have separate durability
+boundaries: check the ref and PR if a crash interrupts the database commit.
+The PR must
+match the ticket, branch, author and SHA. Creating it consumes the reservation.
+
+The supervisor saves `release_intent` before releasing the lease. After a
+lost response it replays the same `request_id` and checks the terminal receipt
+before accepting new work. Startup failure before reservation can release
+the attempt as `failed`.
+
+For an ambiguous generation without a commit, stop the worker and preserve
+its volume. Check the run, costs, checkout, PRs and `bolt_started` audit event.
+If a new attempt is safe, an administrator can move the ticket to `blocked`
+and, after lease expiry, to `ready` via `update_ticket_status`. This records
+`bolt_reconciled`. Archive the old `state.json` outside the active path before
+restarting. The next attempt uses Q. Do not enable in production.

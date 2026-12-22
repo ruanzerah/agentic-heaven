@@ -109,7 +109,9 @@ function updateJob(patch) {
   if (!patch || Object.keys(patch).length === 0) return currentJob;
   currentJob = { ...currentJob, ...patch };
   persistContext(currentJob);
-  send({ type: "job_patch", patch });
+  // PR identity comes from the supervisor's MCP response.
+  const durable = Object.fromEntries(Object.entries(patch).filter(([key]) => DURABLE_FIELDS.includes(key)));
+  if (Object.keys(durable).length) send({ type: "job_patch", patch: durable });
   return currentJob;
 }
 

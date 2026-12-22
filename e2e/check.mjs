@@ -100,4 +100,28 @@ if (step === "start") {
     assert.ok(diff.includes(`+:9${pr.author_agent_id.at(-1)}`), diff);
   }
   console.log("PHASE_H_TWO_OK");
+} else if (step === "bolt-start") {
+  await ticket("Bolt RPC A");
+  await ticket("Bolt RPC B");
+} else if (step === "bolt-check") {
+  const tickets = await call("get_tickets");
+  const prs = await call("list_prs", { status: "open" });
+  const messages = await call("read_chat");
+  const deliveries = [];
+  for (const id of ["A", "B"]) {
+    const target = tickets.find(t => t.title === `Bolt RPC ${id}`);
+    assert.equal(target.attempts, 1);
+    const matches = prs.filter(p => p.ticket_id === target.ticket_id);
+    assert.equal(matches.length, 1);
+    const [pr] = matches;
+    deliveries.push(pr);
+    assert.equal(pr.title, `Immediate Bolt ${id}`);
+    const { diff } = await call("get_pr_diff", { pr_id: pr.pr_id });
+    assert.deepEqual(diff.match(/^\+BOLT_RPC_OK_.*$/gm), [`+BOLT_RPC_OK_${id}`]);
+    assert.deepEqual(messages.filter(m => m.message === `BOLT_CHAT_OK_${id}`).map(m => m.sender), [pr.author_agent_id]);
+  }
+  assert.deepEqual(deliveries.map(p => p.author_agent_id).sort(), ["worker-1", "worker-2"]);
+  assert.notEqual(deliveries[0].head_sha, deliveries[1].head_sha);
+  assert.notEqual(deliveries[0].branch, deliveries[1].branch);
+  console.log("PHASE_S_BOLT_OK");
 } else throw Error("unknown step");

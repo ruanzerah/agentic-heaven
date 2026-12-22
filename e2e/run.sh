@@ -22,7 +22,9 @@ cleanup() {
   if (( $? != 0 )); then dc logs model-proxy orchestrator >&2 || true; fi
   dc --profile second down -t 1 -v --remove-orphans
   cg rmdir "/ci/$project"
+  if [[ -n ${bolt_tmp:-} ]]; then rm -rf -- "$bolt_tmp"; fi
 }
+bolt_tmp=
 dc build orchestrator worker-1 reviewer validator pm openbot model-proxy
 cg mkdir "/ci/$project"
 trap cleanup EXIT
@@ -75,3 +77,32 @@ second=$!
 wait "$first"
 wait "$second"
 check pair
+if [[ -n ${BOLT_ARCHIVE:-} ]]; then
+  bolt_tmp=$(mktemp -d)
+  cp -- "$BOLT_ARCHIVE" "$bolt_tmp/bolt.tar.xz"
+  case "${BOLT_VARIANT:-default}" in
+    default)
+      bolt_dir=pi-bolt-linux-x64
+      bolt_sha=2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51 ;;
+    jit)
+      bolt_dir=pi-bolt-linux-x64-jit
+      bolt_sha=1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c ;;
+    *) echo "invalid BOLT_VARIANT" >&2; exit 1 ;;
+  esac
+  echo "$bolt_sha  $bolt_tmp/bolt.tar.xz" | sha256sum -c -
+  tar --no-same-owner -xf "$bolt_tmp/bolt.tar.xz" -C "$bolt_tmp"
+  check bolt-start
+  bolt_worker() {
+    dc run --rm -T --no-deps -e WORKER_ONCE=1 -e WORKER_EXECUTOR=bolt \
+      -v "$bolt_tmp/$bolt_dir:/opt/pi-bolt:ro" "worker-$1"
+  }
+  bolt_worker 1 &
+  first=$!
+  bolt_worker 2 &
+  second=$!
+  rc=0
+  wait "$first" || rc=$?
+  wait "$second" || rc=$?
+  if ((rc)); then exit "$rc"; fi
+  check bolt-check
+fi

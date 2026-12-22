@@ -303,6 +303,15 @@ Pi-Bolt session resumption does not guarantee absence of duplicate effects in
 tool calls; the alternative planned in the blueprint (`pi-agent-core`/`pi-durable`)
 was adopted.
 
+Phase S adds an opt-in Pi-Bolt candidate on the first attempt
+(`WORKER_EXECUTOR=bolt`), keeping Q as the default and as a fallback on
+subsequent attempts. Bolt does not use session resumption yet; history
+stays per attempt and delivery is mediated by the Rust supervisor. Target
+approved on 2026-12-21: a single worker with full Pi-Bolt + Pi Durable and a
+ticket queue; the Q fallback remains only until phase T. Details, parity and
+limits in [docs/bolt-worker.md](docs/bolt-worker.md) and
+[docs/desired-architecture.md](docs/desired-architecture.md).
+
 **Runner** (`native/src/bin/worker.rs`, Node >= 22.19 child in `worker/`):
 
 - The Rust supervisor holds the MCP token and claim state. It starts the child
@@ -324,7 +333,8 @@ was adopted.
   `WORKER_LEASE_SECONDS`, `WORKER_RENEW_INTERVAL_MS`, `WORKER_IDLE_POLL_MS`,
   `WORKER_MCP_TIMEOUT_MS`, `WORKER_MAX_TURNS`,
   `WORKER_MODEL_CONTEXT_WINDOW`, `WORKER_MODEL_MAX_TOKENS`,
-  `WORKER_LOG_LEVEL`.
+  `WORKER_EXECUTOR` (`q` default or `bolt` on the first attempt; see
+  [docs/bolt-worker.md](docs/bolt-worker.md)), `WORKER_LOG_LEVEL`.
 - `claim_ticket` creates atomic `state.json` (`0600`: ticket, branch, attempt,
   `durable_task_id`, lease, run, `model_decision`, deterministic `request_id`
   `worker:<durable_task_id>:initial`). Each ticket/attempt uses its own
@@ -586,8 +596,10 @@ was adopted.
 - Own container, only operator UI/mobile adapter; if it goes down,
   tickets/git/control plane keep working. Env: `ORCHESTRATOR_MCP_URL`,
   `OWNER_TOKEN` (required, `owner` role), `OPENBOT_PROJECT_ID`,
-  `OPENBOT_ACCESS_TOKEN` required outside loopback (only `Authorization: Bearer` or
-  `x-openbot-token` header; never in query string), `OPENBOT_BIND`, `OPENBOT_PORT` (default `8080`), `OPENBOT_LOG_LEVEL`.
+  `OPENBOT_ACCESS_TOKEN` required outside loopback (default `127.0.0.1`).
+  The UI keeps the token in memory until the page reloads or the user leaves
+  (only `Authorization: Bearer` or `x-openbot-token` headers; never in a query
+  string), `OPENBOT_BIND`, `OPENBOT_PORT` (default `8080`), `OPENBOT_LOG_LEVEL`.
 - The Rust backend validates inputs, restricts the owner token tools
   and exposes mobile UI (`public/index.html`) and API:
   `GET /health`, `GET /api/status` (counters + tickets/PRs),
@@ -701,6 +713,15 @@ phases, PNG reading, reviewer, owner-role approval and local merge. Then
 `PHASE_H_TWO_OK` confirms two authors with distinct tickets, branches
 and commits. Agent commands test the database and display and write
 markers at the same path in each private volume.
+
+To exercise the [Bolt candidate](docs/bolt-worker.md) after the two Q
+rounds, set `BOLT_ARCHIVE` to the path of
+`pi-bolt-linux-x64-jit.tar.xz` from the [verified version](e2e/pi-lab/README.md)
+and `BOLT_VARIANT=jit` (or `default` with the corresponding standard `.tar.xz`).
+The test verifies the SHA-256 and mounts the package read-only in the
+temporary workers; both Bolt workers must overlap sessions. Chat and local
+PRs are independent per worker, and `PHASE_S_BOLT_OK` confirms delivery.
+The production image continues to use Q.
 
 In deployment, start without the profile. To upgrade an earlier environment, finish
 active tickets before switching volumes: old checkouts and bundles
