@@ -181,8 +181,9 @@ seconds and validates the project, PR and head before signaling `pass`, `fail`,
 is informational; the orchestrator retains merge authority. The uid-10001
 helper removes the per-wait SQLite database and sidecars after validating a
 terminal result and before `state.json` is cleared; startup also sweeps orphan
-`ci-*.sqlite*` files when no CI wait is active. Preserve the data volume across
-restarts and drain existing waits before rolling back.
+regular `ci-*.sqlite*` files when no CI wait is active, skipping other entries
+created by the agent UID. Preserve the data volume across restarts and drain
+existing waits before rolling back.
 
 With `PROXY_BIN` pointing to the native model proxy, the bundle recovery test
 uses synthetic prices and verifies unchanged usage across restarts. Provider

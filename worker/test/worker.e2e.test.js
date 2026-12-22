@@ -578,16 +578,60 @@ wait
         const dir = agentDir(ctx);
         fs.mkdirSync(dir, { recursive: true });
         const id = "11111111-2222-4333-8444-555555555555";
-        for (const name of [`ci-${id}.sqlite`, `ci-${id}.sqlite-wal`, `ci-${id}.sqlite-shm`]) {
-          fs.writeFileSync(path.join(dir, name), "orphan");
-        }
+        const orphanDir = "ci-22222222-3333-4444-8555-666666666666.sqlite";
+        const orphanLink = "ci-33333333-4444-4555-8666-777777777777.sqlite";
+        const orphans = [`ci-${id}.sqlite`, `ci-${id}.sqlite-wal`, `ci-${id}.sqlite-shm`];
+        for (const name of orphans) fs.writeFileSync(path.join(dir, name), "orphan");
+        fs.mkdirSync(path.join(dir, orphanDir));
         fs.writeFileSync(path.join(dir, "keep.txt"), "keep");
+        fs.symlinkSync("keep.txt", path.join(dir, orphanLink));
         const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
           WORKER_BOLT_BIN: boltBin });
         assert.equal((await worker.exited).code, 0, worker.stderr);
-        assert.deepEqual(ciDbFiles(ctx), []);
+        for (const name of orphans) assert.equal(fs.existsSync(path.join(dir, name)), false);
+        assert.ok(fs.lstatSync(path.join(dir, orphanDir)).isDirectory());
+        assert.ok(fs.lstatSync(path.join(dir, orphanLink)).isSymbolicLink());
         assert.equal(fs.readFileSync(path.join(dir, "keep.txt"), "utf8"), "keep");
         assert.equal(ctx.model.requests.length, 0);
+      } finally { await ctx.cleanup(); }
+    });
+
+    test("Bolt Durable: CI receipt identity mismatch preserves state and database", async () => {
+      const ctx = await setup({ handler: ciHandler });
+      try {
+        const { file, read, state } = await parkWait(ctx);
+        const before = ctx.mcp.state.calls.length;
+        assert.ok(ciDbFiles(ctx).length > 0);
+        state.job.ci_wait.status = "pass";
+        state.job.bolt_commit.head = "f".repeat(40);
+        fs.writeFileSync(file, JSON.stringify(state));
+        const worker = spawnWorker(ctx.env);
+        assert.equal((await worker.exited).code, 1, worker.stderr);
+        assert.match(worker.stderr, /CI identity mismatch/);
+        assert.equal(ctx.mcp.state.calls.length, before);
+        assert.ok(read().job, "state preserved on receipt mismatch");
+        assert.equal(read().job.bolt_commit.head, "f".repeat(40));
+        assert.ok(ciDbFiles(ctx).length > 0, "database preserved on receipt mismatch");
+      } finally { await ctx.cleanup(); }
+    });
+
+    test("Bolt Durable: crash after terminal cleanup replays without MCP calls", async () => {
+      const ctx = await setup({ handler: ciHandler });
+      try {
+        const { file, read, state } = await parkWait(ctx);
+        const before = ctx.mcp.state.calls.length;
+        const models = ctx.model.requests.length;
+        for (const name of ciDbFiles(ctx)) {
+          fs.rmSync(path.join(agentDir(ctx), name), { force: true });
+        }
+        state.job.ci_wait.status = "pass";
+        fs.writeFileSync(file, JSON.stringify(state));
+        const worker = spawnWorker(ctx.env);
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        assert.equal(ctx.mcp.state.calls.length, before);
+        assert.equal(read().job, null);
+        assert.deepEqual(ciDbFiles(ctx), []);
+        assert.equal(ctx.model.requests.length, models);
       } finally { await ctx.cleanup(); }
     });
 
