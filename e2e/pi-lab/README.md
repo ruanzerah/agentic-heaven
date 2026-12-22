@@ -3,6 +3,12 @@
 > **Note (2026-12-21):** the current target is a single worker with the full
 > Pi-Bolt harness + Pi Durable, a ticket queue and Linux only; the historical
 > two-worker metrics below remain as phase S evidence until the simplification.
+>
+> **Bolt version note:** the historical lab measurements and capability results
+> in this file were recorded on Bolt 1.5.0 (JIT off or JIT as noted in each
+> section). Current CI and `e2e/bolt-runtime.sh` resolve the latest stable
+> official Pi-Bolt release dynamically and verify its signed `SHA256SUMS` and
+> release key; no version or archive hash is pinned.
 
 Linux x86-64 lab test. The Node script starts both executables in disposable
 Bubblewrap sandboxes and measures the start of each session. The production
@@ -98,7 +104,7 @@ cap is neither preallocated memory nor a worker RSS limit. Do not extrapolate
 to remote inference, other CPUs or the Q runner.
 
 To reproduce, repeat the signature, SHA and antivirus verification below
-also for `pi-bolt-linux-x64-jit.tar.xz` (same release, SHA-256
+also for `pi-bolt-linux-x64-jit.tar.xz` (same 1.5.0 release; historical SHA-256
 `1f38578bde17bedac314fe6e3d71f245ede7dcb7bbe397c227e6df0bd533bd1c`).
 With `PI_NODE_MODULES` set, run `node --test e2e/pi-lab/codemode.test.mjs`
 ten times with `BOLT_DIR` pointing to each distribution. Compare the medians
@@ -241,10 +247,13 @@ LAB=$(mktemp -d "$HOME/pi-lab-XXXXXXXX")
 (
   cd "$LAB"
   repo=opensec-git/Pi-Bolt
-  curl -fsSLo release.pub "https://raw.githubusercontent.com/$repo/bolt-v1.5.0/keys/release.pub"
+  tag=$(basename "$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+    "https://github.com/$repo/releases/latest")")
+  echo "Resolved Pi-Bolt release: $tag"
+  curl -fsSLo release.pub "https://raw.githubusercontent.com/$repo/$tag/keys/release.pub"
   echo 'ca62e43535443d2bb7235c954d565ec843dabf58a457e4bfaf27de5df4594a51  release.pub' | sha256sum -c -
   for f in SHA256SUMS SHA256SUMS.sig pi-bolt-linux-x64.tar.xz; do
-    curl -fsSLo "$f" "https://github.com/$repo/releases/download/bolt-v1.5.0/$f"
+    curl -fsSLo "$f" "https://github.com/$repo/releases/download/$tag/$f"
   done
   openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
   grep ' pi-bolt-linux-x64\.tar\.xz$' SHA256SUMS | sha256sum -c -
@@ -263,11 +272,17 @@ npm ci --prefix worker --ignore-scripts --no-audit --no-fund
 node --test --test-concurrency=1 e2e/pi-lab/*.test.mjs
 ```
 
-Release [bolt-v1.5.0](https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v1.5.0),
+The commands above resolve the latest stable release tag from `releases/latest`
+and verify the release key, the signed `SHA256SUMS` and the archive hash for
+that tag; the JIT variant uses the same verification with
+`pi-bolt-linux-x64-jit.tar.xz` (or `BOLT_VARIANT=jit bash
+e2e/bolt-runtime.sh --archive`). This extracts the standard distribution (JIT
+off); the JIT variant is a separate archive used by the S.3 comparison and CI.
+Historical evidence recorded on 2026-12-21 used release
+[bolt-v1.5.0](https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v1.5.0),
 file `pi-bolt-linux-x64.tar.xz`, SHA-256
 `2c5c281395fffd58ce4d611c7211bf06fab9457d6b72988b321fa879b73a6a51`.
-This extracts the standard Bolt 1.5.0 distribution (JIT off); the JIT variant
-is a separate archive used by the S.3 comparison and CI. On the first run the
+On the first run the
 Ed25519 signature, the hash and the extracted files were checked with ClamAV. The `No models available` warning is expected in the
 inventory and in the extension that opens Durable. The other trials register
 a simulated HTTP provider, reachable only on each sandbox's loopback.
