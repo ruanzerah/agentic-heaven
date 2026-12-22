@@ -3,6 +3,9 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { Type } from "@earendil-works/pi-ai";
 
+const contentText = value => typeof value === "string" ? value
+  : Array.isArray(value) ? value.map(part => part?.text ?? "").join("") : "";
+
 // Each bwrap instance has its own loopback and /tmp. No credentials or remote models.
 export default async function fixture(pi) {
   if (existsSync("/mcp.mjs")) {
@@ -19,8 +22,7 @@ export default async function fixture(pi) {
     let body = "";
     for await (const chunk of req) body += chunk;
     const { messages, tools } = JSON.parse(body);
-    const prompt = messages.find(m => m.role === "user")?.content;
-    const label = typeof prompt === "string" ? prompt : prompt?.[0]?.text;
+    const label = contentText(messages.find(m => m.role === "user")?.content);
     if (!["alpha", "beta", "crash", "bridge", "context", "mcp", "repeat"].includes(label)) return res.writeHead(400).end();
     const toolNames = tools.map(t => t.function.name);
     const mcpTools = ["mcp__lab__echo", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
@@ -30,7 +32,7 @@ export default async function fixture(pi) {
       return res.writeHead(400).end(`unexpected MCP exposure for ${label}: ${JSON.stringify(toolNames)}`);
     }
     if (label === "context") {
-      const system = String(messages.find(m => m.role === "system")?.content ?? "");
+      const system = contentText(messages.find(m => m.role === "system")?.content);
       const required = ['path="/trial/AGENTS.md"', "LAB_CONTEXT_MARKER", "<name>demo</name>",
         "Lab project skill marker", "<location>/trial/.pi/skills/demo/SKILL.md</location>"];
       const missing = required.filter(marker => !system.includes(marker));

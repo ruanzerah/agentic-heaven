@@ -108,9 +108,10 @@ export async function runParity(runtime) {
     { id: "configured", type: "get_state" },
     { id: "reset", type: "new_session" },
     { id: "fresh", type: "get_state" },
+    { id: "sync", type: "get_state" },
   ];
-  let fresh;
-  const complete = () => fresh && data.starts >= 2 &&
+  let fresh, synced = false;
+  const complete = () => fresh && synced && data.starts >= 2 &&
     data.notices.some((notice) => notice.message === "command:probe");
   for await (const { event, send } of rpc(runtime, { label: "parity" })) {
     if (event.type === "extension_ui_request" && event.method === "notify") {
@@ -128,6 +129,11 @@ export async function runParity(runtime) {
     if (event.id === "configured") data.configured = event.data;
     if (event.id === "fresh") {
       fresh = event.data;
+      send(steps[0]);
+      continue;
+    }
+    if (event.id === "sync") {
+      synced = true;
       if (complete()) return { ...data, fresh };
       continue;
     }
@@ -137,20 +143,33 @@ export async function runParity(runtime) {
 
 export async function runContext(runtime, dir) {
   const deltas = [];
+  const steps = [
+    { id: "lab", type: "get_state" },
+    { id: "commands", type: "get_commands" },
+    { id: "context", type: "prompt", message: "context" },
+  ];
   let commands;
   for await (const { event, send } of rpc(runtime, { label: "context", dir })) {
-    if (event.id === "lab") send({ id: "commands", type: "get_commands" });
-    if (event.id === "commands" && event.command === "get_commands") {
-      commands = event.data.commands;
-      send({ id: "context", type: "prompt", message: "context" });
-    }
     if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
       deltas.push(event.assistantMessageEvent.delta);
     }
     if (event.type === "message_end" && event.message.stopReason === "error") {
       throw new Error(event.message.errorMessage);
     }
-    if (event.type === "agent_settled") return { commands, deltas };
+    if (event.type === "agent_settled") {
+      if (steps.length) throw new Error(`${runtime}: settled before expected RPC responses`);
+      return { commands, deltas };
+    }
+    if (event.type !== "response") continue;
+    const expected = steps.shift();
+    if (!expected || event.id !== expected.id || event.command !== expected.type || !event.success) {
+      throw new Error(`unexpected response for ${expected?.id ?? event.id}`);
+    }
+    if (event.id === "lab") send(steps[0]);
+    if (event.id === "commands") {
+      commands = event.data.commands;
+      send(steps[0]);
+    }
   }
 }
 

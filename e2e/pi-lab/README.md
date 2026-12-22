@@ -54,17 +54,18 @@ workers in Compose are also below.
 | `read`, `write`, `edit`, `bash` | Yes (`turn.test.mjs`) | Yes (`turn.test.mjs`) | Yes; paths confined to the checkout, `bash` under the agent UID and without the MCP token (E2E) |
 | `ls`, `find`, `grep`, `tool_search` | Yes (`turn.test.mjs`) | Yes (`turn.test.mjs`) | Yes; confined root, `deferred` tool discovered after search (E2E) |
 | `codemode` | Yes (`turn.test.mjs`, `codemode.test.mjs`) | Yes (`turn.test.mjs`, `codemode.test.mjs`) | Yes; nested calls pass through the filter, enforced 60 s deadline; 256 MiB heap versus 64 MiB in Q |
-| MCP tools and resources | Yes (`parity.test.mjs`: stdio tool, resource list/read) | Yes (`parity.test.mjs`, Bolt 1.4.9) | Yes; checkout `.pi/mcp.json`, server under the agent UID without token, tool/resource blocked after `open_pr` (E2E) |
-| Context files and skills | Yes (`parity.test.mjs`: `AGENTS.md` and project skill metadata) | Yes (`parity.test.mjs`, Bolt 1.4.9) | Yes; `AGENTS.md` and `.pi/skills` filtered by the hook; `SYSTEM.md`, `APPEND_SYSTEM.md` and override neutralized (E2E) |
+| MCP tools and resources | Yes (`parity.test.mjs`: stdio tool, resource list/read) | Yes (`parity.test.mjs`, Bolt 1.5.0) | Yes; checkout `.pi/mcp.json`, server under the agent UID without token, tool/resource blocked after `open_pr` (E2E) |
+| Context files and skills | Yes (`parity.test.mjs`: `AGENTS.md` and project skill metadata) | Yes (`parity.test.mjs`, Bolt 1.5.0) | Yes; `AGENTS.md` and `.pi/skills` filtered by the hook; `SYSTEM.md`, `APPEND_SYSTEM.md` and override neutralized (E2E) |
 | Hooks | `session_start` and `agent_end` in the lab | Same in the lab | `before_agent_start` and `tool_call` active in the worker, failing closed (unit/E2E tests) |
-| Sessions | Two concurrent RPC sessions (`turn.test.mjs`) | Two concurrent sessions and JSONL reopen after SIGKILL (`turn.test.mjs`) | New session per attempt, history in `$HOME/sessions` outside the checkout; Durable resumption is left for phase T |
-| Model and reasoning | RPC with simulated local provider; `medium` to `high` (`parity.test.mjs`) | Yes (`parity.test.mjs`, Bolt 1.4.9) | `low`, `medium` and `high` checked in `get_state` before the prompt and in the proxy `reasoning_effort` (E2E) |
+| Sessions | Two concurrent RPC sessions (`turn.test.mjs`) | Two concurrent sessions and JSONL reopen after SIGKILL (`turn.test.mjs`) | New session per attempt, history in `$HOME/sessions` outside the checkout; diagnostic, not resumed and not a receipt |
+| Model and reasoning | RPC with simulated local provider; `medium` to `high` (`parity.test.mjs`) | Yes (`parity.test.mjs`, Bolt 1.5.0) | `low`, `medium` and `high` checked in `get_state` before the prompt and in the proxy `reasoning_effort` (E2E) |
 | `open_pr`, `post_chat`, `list_prs` | Not native Pi tools | Not measured in this lab; mediated by the Rust supervisor in the worker | Yes; lease, attempt, sender and transactional receipts tested (E2E) |
-| Extension commands (`/...`) | Yes (`parity.test.mjs`: `/lab-id probe` notification) | Yes (`parity.test.mjs`, Bolt 1.4.9) | Not exposed in the worker: fixed supervisor prompt, no interactive channel (as in Q, owner decision 2026-12-21) |
+| Extension commands (`/...`) | Yes (`parity.test.mjs`: `/lab-id probe` notification) | Yes (`parity.test.mjs`, Bolt 1.5.0) | Not exposed in the worker: fixed supervisor prompt, no interactive channel (as in Q, owner decision 2026-12-21) |
 
 Phase U.1 covers MCP, context, skills and commands on Pi 1.10.0 and Bolt
-1.4.9 in the lab (`parity.test.mjs`); the S.3 measurements use Bolt 1.5.0.
-Bolt reuses the same Pi packages and `builtin:mcp`. In the worker profile (U.2), every matrix row is enabled with
+1.5.0 in the lab (`parity.test.mjs`); the S.3 measurements use the same
+verified Bolt 1.5.0 artifact. Bolt reuses the same Pi packages and
+`builtin:mcp`. In the worker profile (U.2), every matrix row is enabled with
 the limits in this table except extension commands, kept unexposed as in Q by
 the owner decision of 2026-12-21; the profile omits no feature used by the Q
 runner. The repository must be trusted because `.pi/mcp.json` runs project
@@ -361,10 +362,12 @@ production operations.
 
 ## U.1 — commands, hooks, sessions, context and MCP
 
-`parity.test.mjs` runs three scenarios per runtime (Pi 1.10.0 and Bolt 1.4.9)
-in the sandbox. No prompt reaches a remote model: the simulated provider
-listens only on each sandbox's loopback, and the parity scenario uses a closed
-port on that loopback.
+`parity.test.mjs` runs three scenarios per runtime (Pi 1.10.0 and Bolt 1.5.0)
+in the sandbox. The verified `bolt-v1.5.0` release reported
+`Pi-Bolt 1.5.0, Pi 1.10.0, linux-x64, JIT off` and passed six parity tests in
+Bubblewrap and systrap. No prompt reaches a remote model: the simulated
+provider listens only on each sandbox's loopback, and the parity scenario uses
+a closed port on that loopback.
 
 - **Commands, hooks and sessions.** The extension registers `/lab-id probe`
   and the `session_start` hook. The test discovers the command via
@@ -381,8 +384,9 @@ port on that loopback.
   calls `mcp__lab__echo`, `list_mcp_resources` and `read_mcp_resource`; the
   test verifies the three tool results, the `fixture://sample` resource
   metadata (`name: sample`, `mimeType: text/plain`), the content and the final
-  response. The fixture provider also fails the request if MCP tools appear in
-  any other scenario.
+  response. Other fixture-based scenarios fail if any MCP tool appears in the
+  request; the parity and inventory probes rely on `--no-mcp` and the absence
+  of `builtin:mcp`.
 - **Context files and skills.** A temporary project directory contains
   `AGENTS.md` and `.pi/skills/demo/SKILL.md`. The sandbox starts in `/trial`
   with `--approve` and without `--no-context-files --no-skills`. The test
@@ -394,7 +398,7 @@ port on that loopback.
 
 | Platform and profile | Verified capability | Limit |
 |---|---|---|
-| Linux x86-64, Pi 1.10.0 and Bolt 1.4.9 in the lab | Commands, hooks, sessions, local model, thinking levels `medium`/`high`, context file and project skill metadata, `read`, `write`, `edit`, `bash`, `find`, `ls`, `grep`, `tool_search`, `codemode`, MCP tool and text resource | Fixed extensions; local MCP, context and skills with synthetic data; Bubblewrap and systrap lab, not CI |
+| Linux x86-64, Pi 1.10.0 and Bolt 1.5.0 in the lab | Commands, hooks, sessions, local model, thinking levels `medium`/`high`, context file and project skill metadata, `read`, `write`, `edit`, `bash`, `find`, `ls`, `grep`, `tool_search`, `codemode`, MCP tool and text resource | Fixed extensions; local MCP, context and skills with synthetic data; Bubblewrap and systrap lab, not CI |
 | Linux x86-64, worker Bolt candidate (opt-in) | Phase S profile: tools, Code Mode, MCP, context files and skills, hooks, sessions, reasoning and supervisor-mediated PR/chat actions; extension commands deferred as in Q | See [phase S matrix](../../docs/bolt-worker.md); Q remains the default until the single-worker Pi-Bolt target replaces the temporary fallback |
 | PM and reviewer | Keep the Q flow and existing permissions | No Bolt enablement |
 | Validator | Deterministic checks | No model dependency |
