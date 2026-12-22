@@ -169,3 +169,22 @@ If a new attempt is safe, an administrator can move the ticket to `blocked`
 and, after lease expiry, to `ready` via `update_ticket_status`. This records
 `bolt_reconciled`. Archive the old `state.json` outside the active path before
 restarting. The next attempt uses Q. Do not enable in production.
+
+## Phase T: durable CI wait
+
+Set `WORKER_BOLT_WAIT_CI_SECONDS` to 1–86400 seconds to wait after local
+publication (default 0). The supervisor records the absolute deadline with
+the release intent. It replays the release receipt before parking a Pi Durable
+task in `/data/agent/ci-<uuid>.sqlite`. Rust polls `wait_for_ci` every two
+seconds and validates the project, PR and head before signaling `pass`, `fail`,
+`stale` or `timeout`. The worker remains occupied during this wait. The result
+is informational; the orchestrator retains merge authority. The uid-10001
+helper removes the per-wait SQLite database and sidecars after validating a
+terminal result and before `state.json` is cleared; startup also sweeps orphan
+regular `ci-*.sqlite*` files when no CI wait is active, skipping other entries
+created by the agent UID. Preserve the data volume across restarts and drain
+existing waits before rolling back.
+
+With `PROXY_BIN` pointing to the native model proxy, the bundle recovery test
+uses synthetic prices and verifies unchanged usage across restarts. Provider
+charges during an interrupted inference still require separate verification.

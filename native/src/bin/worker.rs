@@ -12,6 +12,8 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 #[path = "worker/bolt.rs"]
 mod bolt;
+#[path = "worker/ci_wait.rs"]
+mod ci_wait;
 
 const ALLOWED_CHILD_TOOLS: &[&str] = &["open_pr", "list_prs", "post_chat"];
 
@@ -148,6 +150,7 @@ fn configure() -> Result<Worker> {
     let root = var("WORKER_WORKSPACE_ROOT", "/workspace");
     let data = var("WORKER_DATA_DIR", "/data");
     let lease = num("WORKER_LEASE_SECONDS", 300, 30, 3600);
+    num("WORKER_BOLT_WAIT_CI_SECONDS", 0, 0, 86400);
     let ms = num(
         "WORKER_RENEW_INTERVAL_MS",
         (lease * 1000 / 3).min(60000),
@@ -337,6 +340,9 @@ impl Worker {
             "invalid state"
         );
         let mut j = state["job"].clone();
+        if j.get("ci_wait").is_some() {
+            return self.wait_ci(m, &mut j).await;
+        }
         if j["executor"] == "bolt"
             && j.get("bolt_started").is_some()
             && j["delivery"].is_null()
@@ -398,6 +404,13 @@ impl Worker {
         if j["executor"] == "bolt" {
             j["release_intent"] = json!({"request_id":format!("bolt-release:{}",uuid::Uuid::new_v4()),
                 "final_status":status,"note":clip(&note,4000)});
+            let seconds = num("WORKER_BOLT_WAIT_CI_SECONDS", 0, 0, 86400);
+            if status == "completed" && seconds > 0 {
+                j["ci_wait"] = json!({"pr":pr,"id":uuid::Uuid::new_v4().to_string(),
+                    "deadline":chrono::Utc::now().timestamp_millis()+seconds as i64*1000});
+                self.persist(&j)?;
+                return self.wait_ci(m, &mut j).await;
+            }
             self.persist(&j)?;
             release_bolt(m, &j).await?;
         } else {
@@ -414,11 +427,7 @@ impl Worker {
             .iter()
             .find(|v| v["project_id"] == m.project)
             .context("project missing")?;
-        let node = if unsafe { libc::geteuid() } == 0 {
-            "/usr/local/bin/node".to_owned()
-        } else {
-            var("WORKER_NODE", "/usr/local/bin/node")
-        };
+        let node = worker_node();
         if j["executor"] == "bolt" {
             return self.bolt(m, j, project, &node).await;
         }
@@ -558,6 +567,13 @@ fn agent_command(exe: &str) -> tokio::process::Command {
         }
     }
     cmd
+}
+fn worker_node() -> String {
+    if unsafe { libc::geteuid() } == 0 {
+        "/usr/local/bin/node".to_owned()
+    } else {
+        var("WORKER_NODE", "/usr/local/bin/node")
+    }
 }
 fn attempt_limit() -> Duration {
     Duration::from_secs(num("WORKER_TIMEOUT_SECONDS", 7200, 1, 86400))
@@ -813,6 +829,11 @@ async fn run(w: Worker) -> Result<()> {
         );
     } else {
         fs::create_dir_all(data)?;
+    }
+    match load(&w.file, json!({"version":1,"job":null})) {
+        Ok(state) if state["job"].get("ci_wait").is_none() => w.sweep_ci_dbs().await?,
+        Ok(_) => {}
+        Err(e) => log(&format!("state unreadable; skipping CI sweep: {e}")),
     }
     let m = Mcp::new("WORKER", "ORCHESTRATOR_TOKEN").await?;
     let once = flag("WORKER_ONCE");

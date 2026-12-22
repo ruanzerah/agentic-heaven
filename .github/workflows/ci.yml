@@ -43,6 +43,7 @@ jobs:
           BOLT_DIR="$(bash e2e/bolt-runtime.sh)"
           export BOLT_DIR
           test -x "$BOLT_DIR/pi"
+          PROXY_BIN="$PWD/native/target/debug/model-proxy" \
           WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" \
             node --test --test-reporter=tap worker/test/*.test.js | tee "$RUNNER_TEMP/worker.tap"
           for scenario in history MCP 'Code Mode combines' SIGKILL; do

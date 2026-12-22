@@ -94,6 +94,7 @@ if [[ -n ${BOLT_ARCHIVE:-} ]]; then
   check bolt-start
   bolt_worker() {
     dc run --rm -T --no-deps -e WORKER_ONCE=1 -e WORKER_EXECUTOR=bolt \
+      -e WORKER_BOLT_WAIT_CI_SECONDS=1 \
       -v "$bolt_tmp/$bolt_dir:/opt/pi-bolt:ro" "worker-$1"
   }
   bolt_worker 1 &
@@ -105,4 +106,14 @@ if [[ -n ${BOLT_ARCHIVE:-} ]]; then
   wait "$second" || rc=$?
   if ((rc)); then exit "$rc"; fi
   check bolt-check
+  for n in 1 2; do
+    dc run --rm -T --no-deps --user 10001:10001 --entrypoint /bin/sh "worker-$n" -ec '
+      for f in /data/agent/ci-*.sqlite*; do
+        if [ -e "$f" ]; then
+          echo "unexpected CI database: $f" >&2
+          exit 1
+        fi
+      done
+    '
+  done
 fi
