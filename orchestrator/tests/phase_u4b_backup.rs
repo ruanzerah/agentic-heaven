@@ -419,6 +419,61 @@ fn service_lock_path_shares_lock_across_symlink_aliases() {
 }
 
 #[test]
+fn restore_through_file_symlink_alias_updates_canonical_database() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let out_dir = f.tmp.join("backups");
+    let created = create_sqlite_backup(&f.db_path, &out_dir.to_string_lossy()).unwrap();
+    let file = created["file"].as_str().unwrap().to_string();
+    f.register_project("beta");
+    assert_eq!(project_ids(&f.db_path), vec!["alpha", "beta"]);
+
+    let real = Path::new(&f.db_path).to_path_buf();
+    let alias = f.tmp.join("alias.db");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let stale_wal = format!("{}-wal", f.db_path);
+    let stale_shm = format!("{}-shm", f.db_path);
+    fs::write(&stale_wal, b"stale-wal").unwrap();
+    fs::write(&stale_shm, b"stale-shm").unwrap();
+
+    let alias_str = alias.to_string_lossy().to_string();
+    let restored = restore_backup(&file, &alias_str, true, false).unwrap();
+    assert_eq!(restored["restored"], true);
+    assert_eq!(restored["target_db"], alias_str);
+    assert_eq!(
+        project_ids(&f.db_path),
+        vec!["alpha"],
+        "restore through a file-symlink alias must replace the canonical database"
+    );
+    assert!(
+        fs::symlink_metadata(&alias)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the alias symlink must be preserved"
+    );
+    assert_eq!(
+        fs::canonicalize(&alias).unwrap(),
+        fs::canonicalize(&real).unwrap()
+    );
+
+    let pre_path = restored["pre_restore_backup"].as_str().unwrap();
+    assert!(
+        pre_path.starts_with(&format!("{}.pre-restore-", f.db_path)),
+        "pre-restore copy must use the canonical path, got {pre_path}"
+    );
+    assert_eq!(project_ids(pre_path), vec!["alpha", "beta"]);
+    assert!(
+        !Path::new(&stale_wal).exists(),
+        "canonical WAL must be removed"
+    );
+    assert!(
+        !Path::new(&stale_shm).exists(),
+        "canonical SHM must be removed"
+    );
+}
+
+#[test]
 fn service_lock_path_resolves_nonexistent_targets_under_symlinked_parents() {
     let tmp = std::env::temp_dir().join(format!(
         "orch-u4b-lock-{}-{}",

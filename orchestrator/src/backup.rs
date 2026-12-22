@@ -805,7 +805,21 @@ pub fn restore_backup(
     let verified = verify_backup(file)?;
     let sha256 = verified["sha256"].as_str().unwrap_or_default().to_string();
     let backup = Path::new(file);
-    let target = Path::new(target_db);
+    let requested_target = Path::new(target_db);
+    // Resolve an existing file-symlink alias (and symlinked parent directories)
+    // to the real database path so rename and sidecar cleanup act on the
+    // database itself instead of replacing the symlink entry.
+    if fs::symlink_metadata(requested_target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+        && fs::canonicalize(requested_target).is_err()
+    {
+        return Err(validation_err(format!(
+            "target path is a symlink that cannot be resolved: {target_db}"
+        )));
+    }
+    let target_path = canonicalize_target_path(requested_target);
+    let target = target_path.as_path();
 
     if same_path(backup, target) {
         return Err(validation_err(
@@ -825,11 +839,12 @@ pub fn restore_backup(
     }
 
     let ts = now_utc().replace([':', '-'], "");
+    let target_canonical = target.to_string_lossy().to_string();
     let pre_restore_backup = if target_exists {
-        let base = format!("{target_db}.pre-restore-{ts}.bak");
+        let base = format!("{target_canonical}.pre-restore-{ts}.bak");
         if Path::new(&base).exists() {
             Some(format!(
-                "{target_db}.pre-restore-{ts}-{}.bak",
+                "{target_canonical}.pre-restore-{ts}-{}.bak",
                 random_hex(3)
             ))
         } else {
@@ -863,7 +878,7 @@ pub fn restore_backup(
     fs::create_dir_all(&parent)
         .map_err(|e| backup_err(format!("could not create target database directory: {e}")))?;
 
-    let _service_lock = acquire_service_lock(target_db)?;
+    let _service_lock = acquire_service_lock(&target_canonical)?;
     let target_lock_conn = if target_exists {
         Some(open_exclusive_target(target)?)
     } else {
@@ -892,7 +907,7 @@ pub fn restore_backup(
         }
         let mut cleaned = Vec::new();
         for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{target_db}{suffix}"));
+            let sidecar = PathBuf::from(format!("{target_canonical}{suffix}"));
             if sidecar.exists() {
                 fs::remove_file(&sidecar).map_err(|e| {
                     backup_err(format!(
