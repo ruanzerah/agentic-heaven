@@ -1358,13 +1358,28 @@ test('rate limiter queue is bounded and rejects excess with 429 queue_full', asy
 });
 
 test('disconnected client is removed from queue and frees space', async () => {
+  const waitUntil = async (predicate, timeoutMs, message) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) assert.fail(message);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  let releaseFirst;
+  let firstArrived = false;
+  const held = new Promise((resolve) => { releaseFirst = resolve; });
+  let chats = 0;
   const upstream = await startServer(async (req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [] }));
       return;
     }
-    await new Promise((r) => setTimeout(r, 120));
+    chats += 1;
+    if (chats === 1) {
+      firstArrived = true;
+      await held;
+    }
     sendChatOk(res, 'ok');
   });
   const proxy = await startProxy({
@@ -1385,31 +1400,94 @@ test('disconnected client is removed from queue and frees space', async () => {
       aliases: { a: ['p/m'] },
     },
   });
-  try {
-    const body = { model: 'a', messages: [{ role: 'user', content: 'x' }] };
-    const first = jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
-    for (let i = 0; i < 50; i += 1) {
-      if (upstream.calls.some((c) => c.url === '/v1/chat/completions')) break;
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    const controller = new AbortController();
-    const queued = fetch(`${proxy.base}/v1/chat/completions`, {
+  const controllers = [];
+  const requests = [];
+  const request = (content, controller) => {
+    const promise = fetch(`${proxy.base}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       signal: controller.signal,
-      body: JSON.stringify({ ...body, messages: [{ role: 'user', content: 'cancelled' }] }),
-    }).catch(() => null);
-    await new Promise((r) => setTimeout(r, 20));
-    controller.abort();
-    await queued;
-    await new Promise((r) => setTimeout(r, 20));
-    const third = await jsonRequest(`${proxy.base}/v1/chat/completions`, { method: 'POST', body });
-    assert.equal(third.status, 200);
+      body: JSON.stringify({ model: 'a', messages: [{ role: 'user', content }] }),
+    }).then(async (res) => ({ status: res.status, json: await res.json().catch(() => null) }))
+      .catch((error) => ({ error }));
+    controllers.push(controller);
+    requests.push(promise);
+    return promise;
+  };
+  const openPair = (prefix) => {
+    const pairControllers = [new AbortController(), new AbortController()];
+    const results = [null, null];
+    const promises = pairControllers.map((controller, index) =>
+      request(`${prefix}-${index}`, controller).then((result) => {
+        results[index] = result;
+        return result;
+      }));
+    return { controllers: pairControllers, results, promises };
+  };
+  try {
+    const first = request('x', new AbortController());
+    await waitUntil(() => firstArrived, 5000, 'the first request did not reach upstream');
+    const queuedPair = openPair('cancelled');
+    await waitUntil(
+      () => queuedPair.results.some((result) => result?.status === 429) ||
+        queuedPair.results.every((result) => result !== null),
+      5000,
+      'the queued pair did not reach the proxy queue',
+    );
+    assert.equal(
+      queuedPair.results.filter((result) => result?.status === 429).length,
+      1,
+      `expected one queued request to be rejected: ${JSON.stringify(queuedPair.results)}`,
+    );
+    assert.ok(
+      queuedPair.results.some((result) => result === null),
+      'the queued request must remain pending while the first request is held',
+    );
+    for (const controller of queuedPair.controllers) controller.abort();
+    await Promise.all(queuedPair.promises);
+
+    let third;
+    const deadline = Date.now() + 5000;
+    while (!third) {
+      if (Date.now() >= deadline) assert.fail('the queue slot was not released after the disconnect');
+      const pair = openPair('third');
+      await waitUntil(
+        () => pair.results.some((result) => result?.status === 429) ||
+          pair.results.every((result) => result !== null),
+        5000,
+        'the third pair did not complete or reach the queue',
+      );
+      const pendingIndex = pair.results.findIndex((result) => result === null);
+      if (pair.results.filter((result) => result?.status === 429).length === 1 &&
+          pendingIndex >= 0) {
+        // Give a delayed 429 from a still-closing aborted request time to arrive
+        // before treating the pending request as the queue owner.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (pair.results[pendingIndex] === null) {
+          third = pair.promises[pendingIndex];
+          break;
+        }
+      }
+      assert.equal(
+        pair.results.filter((result) => result?.status === 429).length,
+        2,
+        `unexpected third pair result: ${JSON.stringify(pair.results)}`,
+      );
+      for (const controller of pair.controllers) controller.abort();
+      await Promise.all(pair.promises);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    releaseFirst();
     const firstRes = await first;
+    const thirdRes = await third;
     assert.equal(firstRes.status, 200);
-    assert.ok(!upstream.calls.some(c => c.raw.includes('cancelled')));
+    assert.equal(thirdRes.status, 200);
+    assert.ok(!upstream.calls.some(c => c.raw.includes('"cancelled-')));
     assert.equal(upstream.calls.filter((c) => c.url === '/v1/chat/completions').length, 2);
   } finally {
+    releaseFirst?.();
+    for (const controller of controllers) controller.abort();
+    await Promise.allSettled(requests);
     await proxy.close();
     await upstream.close();
   }
