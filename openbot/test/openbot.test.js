@@ -429,3 +429,19 @@ test("isAuthError recognizes RPC -32001 and does not treat tool forbidden as aut
   assert.equal(isAuthError(new McpToolError("profile_forbidden", "profile")), false);
   assert.equal(isAuthError(new McpToolError("unauthorized", "token")), true);
 });
+
+test("profile_forbidden tool denial maps to HTTP 403", async () => {
+  const mcp = await startMockMcp({
+    token: OWNER_TOKEN,
+    toolError: { code: "profile_forbidden", message: "profile denies tool" },
+  });
+  const openbot = await startOpenBot({ mcpUrl: mcp.url, token: OWNER_TOKEN });
+  try {
+    const response = await getJson(openbot.baseUrl, "/api/tickets?status=ready");
+    assert.equal(response.status, 403);
+    assert.equal(response.data.error.code, "profile_forbidden");
+  } finally {
+    await openbot.close();
+    await mcp.close();
+  }
+});

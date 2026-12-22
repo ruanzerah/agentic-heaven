@@ -1189,3 +1189,88 @@ fn documented_effective_profile_example_is_a_valid_profile_body() {
         .unwrap();
     assert_eq!(registered["status"], "pending");
 }
+
+#[test]
+fn profile_schema_enforces_validation_phase_env_limits() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let mut too_many = serde_json::Map::new();
+    for index in 0..33 {
+        too_many.insert(format!("VAR_{index}"), json!("value"));
+    }
+    for (label, env) in [
+        ("maximum 32 properties", Value::Object(too_many)),
+        ("non-string value", json!({"SAFE_VAR": 42})),
+        ("overlong value", json!({"SAFE_VAR": "x".repeat(4097)})),
+    ] {
+        let err = f
+            .service
+            .call_tool(
+                &f.admin,
+                "register_profile",
+                &json!({
+                    "project_id": "proj",
+                    "profile_id": "bad-env",
+                    "version": 1,
+                    "profile": {
+                        "display_name": "Bad env",
+                        "validation": {
+                            "phases": [{
+                                "name": "build",
+                                "kind": "build",
+                                "cmd": "true",
+                                "env": env
+                            }]
+                        }
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "validation_error", "{label}");
+    }
+    let registered = f
+        .service
+        .call_tool(
+            &f.admin,
+            "register_profile",
+            &json!({
+                "project_id": "proj",
+                "profile_id": "good-env",
+                "version": 1,
+                "profile": {
+                    "display_name": "Good env",
+                    "validation": {
+                        "phases": [{
+                            "name": "build",
+                            "kind": "build",
+                            "cmd": "true",
+                            "env": {"SAFE_VAR": "value"}
+                        }]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(registered["status"], "pending");
+}
+
+#[test]
+fn corrupted_project_profile_snapshot_fails_closed() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    for corrupt_json in ["", "not-json", "[]"] {
+        let conn = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
+        conn.execute(
+            "UPDATE projects SET profile_id = 'exodus', profile_version = 1, profile_json = ?1 \
+             WHERE project_id = 'proj'",
+            [corrupt_json],
+        )
+        .unwrap();
+        drop(conn);
+        let err = f
+            .service
+            .call_tool(&f.admin, "list_projects", &json!({}))
+            .unwrap_err();
+        assert_eq!(err.code, "internal_error", "snapshot {corrupt_json:?}");
+    }
+}

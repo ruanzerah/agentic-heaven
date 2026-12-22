@@ -422,14 +422,31 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
     let profile_id: String = row.get("profile_id")?;
     let profile_version: i64 = row.get("profile_version")?;
     let profile_json: String = row.get("profile_json")?;
-    let effective_profile = if profile_id.is_empty() || profile_json.trim().is_empty() {
+    let effective_profile = if profile_id.is_empty() {
         builtin_core_profile()
     } else {
+        let snapshot_error = |reason: &str| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    reason.to_string(),
+                )),
+            )
+        };
+        if profile_json.trim().is_empty() {
+            return Err(snapshot_error(
+                "project selected profile snapshot is missing",
+            ));
+        }
         let loaded = loads(&profile_json, Value::Null);
         if loaded.is_object() {
             loaded
         } else {
-            builtin_core_profile()
+            return Err(snapshot_error(
+                "project selected profile snapshot is not a JSON object",
+            ));
         }
     };
     Ok(json!({

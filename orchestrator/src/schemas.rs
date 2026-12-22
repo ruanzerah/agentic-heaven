@@ -1129,6 +1129,16 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
         }
     }
     if let Some(map) = value.as_object() {
+        if let Some(min) = schema_obj.get("minProperties").and_then(Value::as_i64) {
+            if (map.len() as i64) < min {
+                return Err(ValidationError(format!("{path}: minimum {min} properties")));
+            }
+        }
+        if let Some(max) = schema_obj.get("maxProperties").and_then(Value::as_i64) {
+            if (map.len() as i64) > max {
+                return Err(ValidationError(format!("{path}: maximum {max} properties")));
+            }
+        }
         let props = schema_obj.get("properties").and_then(Value::as_object);
         if let Some(Value::Array(required)) = schema_obj.get("required") {
             for req in required {
@@ -1157,6 +1167,20 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
                 return Err(ValidationError(format!(
                     "{path}: disallowed fields: {names}"
                 )));
+            }
+        }
+        if let Some(extra_schema) = schema_obj
+            .get("additionalProperties")
+            .filter(|value| value.is_object())
+        {
+            let allowed: Vec<&String> = props.map(|p| p.keys().collect()).unwrap_or_default();
+            let mut keys: Vec<&String> = map
+                .keys()
+                .filter(|key| !allowed.iter().any(|a| *a == *key))
+                .collect();
+            keys.sort();
+            for key in keys {
+                validate(extra_schema, &map[key], &format!("{path}.{key}"))?;
             }
         }
         if let Some(props) = props {
