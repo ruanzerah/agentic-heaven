@@ -207,7 +207,7 @@
         <span id="create-project-id-hint" class="hint">Lowercase letters, digits and dashes; max 63 characters.</span>
         <input id="create-project-id" name="project_id" type="text" placeholder="my-project"
           autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
-          required maxlength="63" pattern="[a-z0-9][a-z0-9-]{0,62}"
+          required maxlength="63" pattern="[a-z0-9][a-z0-9\-]{0,62}"
           aria-describedby="create-project-id-hint">
         <label for="create-repo-path">Repo path (required)</label>
         <input id="create-repo-path" name="repo_path" type="text" placeholder="/srv/repos/my-project"
@@ -967,6 +967,13 @@
       if (error.status === 401) { showView("login"); return; }
       showInlineError("projects-error", `Error loading projects: ${error.message}`);
     }
+  }
+
+  function startChatTimer() {
+    if (chatTimer) clearInterval(chatTimer);
+    chatTimer = setInterval(() => {
+      if (currentView === "chat" && !document.hidden) refreshChat({ incremental: true });
+    }, 3000);
   }
 
   function resetChatState() {

@@ -1198,3 +1198,24 @@ test("tool errors echoing the workspace token are redacted before delivery", asy
     await mcp.close();
   }
 });
+
+test("UI defines chat polling and declares browser-valid input patterns", async () => {
+  const mcp = await startMockMcp({ token: WORKSPACE_TOKEN });
+  const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
+  try {
+    const body = await (await fetch(`${openbot.baseUrl}/`)).text();
+    const script = body.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    assert.match(script, /function startChatTimer\s*\(/, "startChatTimer must be defined");
+    assert.match(script, /function boot\s*\([\s\S]*?startChatTimer\(\)/);
+    const patterns = [...body.matchAll(/\bpattern="([^"]*)"/g)].map((match) => match[1]);
+    assert.ok(patterns.length > 0, "expected project id pattern");
+    for (const pattern of patterns) {
+      const compiled = new RegExp(`^(?:${pattern})$`, "v");
+      assert.equal(compiled.test("good-id"), true, pattern);
+      assert.equal(compiled.test("Bad_ID"), false, pattern);
+    }
+  } finally {
+    await openbot.close();
+    await mcp.close();
+  }
+});
