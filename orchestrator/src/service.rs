@@ -273,6 +273,16 @@ fn effective_validation_config(project: &Value) -> Value {
     }
 }
 
+fn usable_profile_command(cmd: &Value) -> bool {
+    cmd.as_str()
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| {
+            cmd.as_array()
+                .map(|items| !items.is_empty() && items.iter().all(|item| item.is_string()))
+                .unwrap_or(false)
+        })
+}
+
 fn effective_ci_config(project: &Value) -> Value {
     let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
     if selected {
@@ -280,15 +290,7 @@ fn effective_ci_config(project: &Value) -> Value {
             .get("commands")
             .and_then(|c| c.get("ci"))
         {
-            let usable = cmd
-                .as_str()
-                .map(|text| !text.trim().is_empty())
-                .unwrap_or_else(|| {
-                    cmd.as_array()
-                        .map(|items| !items.is_empty())
-                        .unwrap_or(false)
-                });
-            if usable {
+            if usable_profile_command(cmd) {
                 return json!({"cmd": cmd});
             }
         }
@@ -297,6 +299,30 @@ fn effective_ci_config(project: &Value) -> Value {
         return json!({});
     }
     project["ci_config"].clone()
+}
+
+/// Effective smoke command for the CLI smoke runner. Once a profile is
+/// selected, only `profile.commands.smoke` counts and the legacy
+/// `smoke_test_cmd` column is ignored.
+pub fn effective_smoke_config(project: &Value) -> Value {
+    let selected = !project["profile_id"].as_str().unwrap_or("").is_empty();
+    if selected {
+        if let Some(cmd) = project["effective_profile"]
+            .get("commands")
+            .and_then(|c| c.get("smoke"))
+        {
+            if usable_profile_command(cmd) {
+                return json!({"cmd": cmd});
+            }
+        }
+        return json!({});
+    }
+    let legacy = project["smoke_test_cmd"].as_str().unwrap_or("");
+    if legacy.trim().is_empty() {
+        json!({})
+    } else {
+        json!({"cmd": legacy})
+    }
 }
 
 /// Tools each non-admin role needs at runtime. When a profile supplies a
@@ -312,6 +338,7 @@ fn profile_role_baseline(role: &str) -> &'static [&'static str] {
             "release_lease",
             "open_pr",
             "list_prs",
+            "wait_for_ci",
             "post_chat",
         ],
         "reviewer" => &["claim_review", "review_pr", "release_review"],
@@ -9217,6 +9244,43 @@ mod profile_helper_tests {
             effective_validation_config(&no_profile)["phases"][0]["name"],
             "legacy"
         );
+    }
+
+    #[test]
+    fn effective_smoke_config_is_authoritative_when_profile_selected() {
+        let selected_with_smoke = json!({
+            "smoke_test_cmd": "legacy-smoke",
+            "profile_id": "custom",
+            "effective_profile": {"commands": {"smoke": ["smoke", "--fast"]}},
+        });
+        assert_eq!(
+            effective_smoke_config(&selected_with_smoke),
+            json!({"cmd": ["smoke", "--fast"]})
+        );
+
+        let selected_without_smoke = json!({
+            "smoke_test_cmd": "legacy-smoke",
+            "profile_id": "custom",
+            "effective_profile": {"commands": {}},
+        });
+        assert_eq!(effective_smoke_config(&selected_without_smoke), json!({}));
+
+        let legacy = json!({
+            "smoke_test_cmd": "legacy-smoke",
+            "profile_id": "",
+            "effective_profile": builtin_core_profile(),
+        });
+        assert_eq!(
+            effective_smoke_config(&legacy),
+            json!({"cmd": "legacy-smoke"})
+        );
+
+        let empty_legacy = json!({
+            "smoke_test_cmd": "",
+            "profile_id": "",
+            "effective_profile": builtin_core_profile(),
+        });
+        assert_eq!(effective_smoke_config(&empty_legacy), json!({}));
     }
 }
 

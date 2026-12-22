@@ -3,7 +3,7 @@ use orchestrator::cleanup::{run_cleanup, CleanupOptions};
 use orchestrator::errors::OrchestratorError;
 use orchestrator::github::{self, GitHubApp};
 use orchestrator::mcp;
-use orchestrator::service::OrchestratorService;
+use orchestrator::service::{effective_smoke_config, OrchestratorService};
 use orchestrator::workspace::{RemoteAuth, WorkspaceManager};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -846,6 +846,13 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
             let token = token_opt(&opts)?;
             let ctx = service.authenticate(Some(&token))?;
+            if !ctx.is_admin() {
+                return Err(OrchestratorError::new(
+                    "forbidden",
+                    "smoke-run requires an admin token",
+                    403,
+                ));
+            }
             let project_id = req(&opts, "project-id")?;
             let projects = service.list_projects(&json!({}), &ctx)?;
             let project = projects
@@ -855,11 +862,10 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 .ok_or_else(|| usage_err(format!("project not found: {project_id}")))?;
             let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
             let repo_path = service.effective_repo_path(&project_id, &raw_repo_path);
-            let smoke_cmd = project["smoke_test_cmd"].as_str().unwrap_or("").to_string();
-            let result =
-                run_ci(&repo_path, &json!({"cmd": smoke_cmd}), None, None).map_err(|e| {
-                    OrchestratorError::new("internal_error", format!("smoke: {e}"), 500)
-                })?;
+            let smoke_config = effective_smoke_config(&project);
+            let result = run_ci(&repo_path, &smoke_config, None, None).map_err(|e| {
+                OrchestratorError::new("internal_error", format!("smoke: {e}"), 500)
+            })?;
             let status = result["status"].as_str().unwrap_or("fail").to_string();
             let logs = result["logs"].as_str().unwrap_or("").to_string();
             let recorded = service.run_smoke_test(&ctx, &project_id, &status, &logs)?;

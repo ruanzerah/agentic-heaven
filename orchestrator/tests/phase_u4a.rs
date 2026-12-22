@@ -163,6 +163,18 @@ fn profile_schema_rejects_unapproved_surfaces_and_invalid_commands() {
             json!({"display_name": "X", "permissions": {"worker": ["claim_ticket"]}}),
         ),
         (
+            "worker permissions missing wait_for_ci",
+            json!({
+                "display_name": "X",
+                "permissions": {
+                    "worker": [
+                        "list_projects", "claim_ticket", "get_tickets", "renew_lease",
+                        "release_lease", "open_pr", "list_prs", "post_chat"
+                    ]
+                }
+            }),
+        ),
+        (
             "empty worker permission list",
             json!({"display_name": "X", "permissions": {"worker": []}}),
         ),
@@ -548,6 +560,7 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
                 "release_lease",
                 "open_pr",
                 "list_prs",
+                "wait_for_ci",
                 "post_chat"
             ],
             "reviewer": ["claim_review", "review_pr", "release_review"],
@@ -638,6 +651,17 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
     f.service
         .push_observed(&f.admin, "proj", pr_id, "sha1", "diff", false)
         .unwrap();
+    // The worker runtime baseline includes wait_for_ci for the durable Bolt
+    // CI wait path and must survive a profile permission list.
+    let ci = f
+        .service
+        .call_tool(
+            &worker,
+            "wait_for_ci",
+            &json!({"project_id": "proj", "pr_id": pr_id}),
+        )
+        .unwrap();
+    assert_eq!(ci["status"], "pending");
     let reviewer = f.token("proj", "rev-1", "agent-rev", "reviewer");
     let review_claim = f
         .service
@@ -969,4 +993,199 @@ fn request_validation_requires_phases_in_selected_profile() {
         .call_tool(&f.admin, "list_validations", &json!({"project_id": "proj"}))
         .unwrap();
     assert!(listed.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn claim_validation_rejects_pending_validation_when_selected_profile_has_no_phases() {
+    let f = Fixture::new();
+    f.register_project(
+        "proj",
+        json!({
+            "ticket_ready_mode": "auto",
+            "human_approval_required": false,
+            "validation_config": {
+                "required": false,
+                "phases": [{"name": "legacy", "kind": "build", "cmd": "true"}]
+            }
+        }),
+    );
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let validator = f.token("proj", "val-1", "agent-val", "validator");
+    let ticket = f.ticket("proj", "pending validation");
+    f.service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": ticket["ticket_id"]}),
+        )
+        .unwrap();
+    let pr = f
+        .service
+        .call_tool(
+            &worker,
+            "open_pr",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": ticket["ticket_id"],
+                "branch": "feat/pending-validation",
+                "title": "PR",
+                "description": "d"
+            }),
+        )
+        .unwrap();
+    let pr_id = pr["pr_id"].as_str().unwrap();
+    f.service
+        .push_observed(&f.admin, "proj", pr_id, "sha1", "diff", false)
+        .unwrap();
+    f.service
+        .call_tool(
+            &f.admin,
+            "request_validation",
+            &json!({"project_id": "proj", "pr_id": pr_id}),
+        )
+        .unwrap();
+
+    // Selecting an approved profile without phases after the validation was
+    // requested must block dispatch instead of claiming the pending record.
+    let profile = json!({
+        "display_name": "No validation",
+        "validation": {"required": false, "phases": []}
+    });
+    f.register_and_approve_profile("proj", "empty", 1, profile, true);
+    f.select_profile("proj", "empty", 1);
+
+    let err = f
+        .service
+        .call_tool(
+            &validator,
+            "claim_validation",
+            &json!({"project_id": "proj"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "validation_error");
+    let listed = f
+        .service
+        .call_tool(&f.admin, "list_validations", &json!({"project_id": "proj"}))
+        .unwrap();
+    let validations = listed.as_array().unwrap();
+    assert_eq!(validations.len(), 1);
+    assert_eq!(validations[0]["status"], "pending");
+    assert_eq!(validations[0]["claimed_by"], "");
+}
+
+#[test]
+fn profile_operations_record_one_audit_event_per_transition() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let profile = json!({"display_name": "Audited"});
+    f.register_and_approve_profile("proj", "aud", 1, profile.clone(), false);
+
+    // Idempotent register does not duplicate the audit event.
+    f.service
+        .call_tool(
+            &f.admin,
+            "register_profile",
+            &json!({
+                "project_id": "proj",
+                "profile_id": "aud",
+                "version": 1,
+                "profile": profile
+            }),
+        )
+        .unwrap();
+    f.service
+        .call_tool(
+            &f.admin,
+            "approve_profile",
+            &json!({"project_id": "proj", "profile_id": "aud", "version": 1}),
+        )
+        .unwrap();
+    f.service
+        .call_tool(
+            &f.admin,
+            "approve_profile",
+            &json!({"project_id": "proj", "profile_id": "aud", "version": 1}),
+        )
+        .unwrap();
+    f.select_profile("proj", "aud", 1);
+    f.register_and_approve_profile("proj", "aud", 2, profile.clone(), true);
+    f.select_profile("proj", "aud", 2);
+    f.service
+        .call_tool(
+            &f.admin,
+            "archive_profile",
+            &json!({"project_id": "proj", "profile_id": "aud", "version": 1}),
+        )
+        .unwrap();
+    // Idempotent archive does not duplicate the audit event either.
+    f.service
+        .call_tool(
+            &f.admin,
+            "archive_profile",
+            &json!({"project_id": "proj", "profile_id": "aud", "version": 1}),
+        )
+        .unwrap();
+
+    let events = f.service.list_audit(&f.admin, Some("proj")).unwrap();
+    let events = events.as_array().unwrap();
+    let count = |action: &str| {
+        events
+            .iter()
+            .filter(|event| event["action"] == json!(action))
+            .count()
+    };
+    assert_eq!(count("register_profile"), 2);
+    assert_eq!(count("approve_profile"), 2);
+    assert_eq!(count("select_project_profile"), 2);
+    assert_eq!(count("archive_profile"), 1);
+    for event in events.iter().filter(|event| {
+        matches!(
+            event["action"].as_str(),
+            Some("register_profile" | "approve_profile" | "archive_profile")
+        )
+    }) {
+        assert_eq!(event["actor"], "admin");
+        assert!(event["resource_id"].as_str().unwrap().starts_with("aud@"));
+    }
+    let select_event = events
+        .iter()
+        .find(|event| event["action"] == json!("select_project_profile"))
+        .unwrap();
+    assert_eq!(select_event["actor"], "admin");
+    assert_eq!(select_event["resource_id"], "proj");
+    assert_eq!(select_event["details"]["profile_id"], "aud");
+}
+
+#[test]
+fn documented_effective_profile_example_is_a_valid_profile_body() {
+    let docs = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("docs")
+            .join("profiles.md"),
+    )
+    .unwrap();
+    let start = docs.find("```json").expect("json example fence") + "```json".len();
+    let end = docs[start..].find("```").expect("closing fence") + start;
+    let mut example: Value = serde_json::from_str(&docs[start..end]).expect("valid JSON example");
+    let body = example.as_object_mut().unwrap();
+    for key in ["profile_id", "version", "status", "source", "content_hash"] {
+        body.remove(key);
+    }
+    let f = Fixture::new();
+    f.register_project("proj", json!({}));
+    let registered = f
+        .service
+        .call_tool(
+            &f.admin,
+            "register_profile",
+            &json!({
+                "project_id": "proj",
+                "profile_id": "doc-example",
+                "version": 1,
+                "profile": example
+            }),
+        )
+        .unwrap();
+    assert_eq!(registered["status"], "pending");
 }

@@ -42,9 +42,11 @@ version can become effective.
   by the project. Archived versions cannot be approved, selected or
   re-registered; archiving an already archived version is idempotent.
 
-Every claim (`claim_ticket`, `claim_review`, `claim_validation`, including
-`claimed: false` results) and `list_projects` returns the project's
-`effective_profile` object:
+Every claim result (including `claimed: false` from `claim_review` and
+`claim_validation`) and `list_projects` returns the project's
+`effective_profile` object. The object below shows the response metadata;
+its profile fields (`prompts`, `commands`, `database`, `validation`,
+`permissions`) form a valid profile body when the metadata keys are omitted.
 
 ```json
 {
@@ -55,13 +57,16 @@ Every claim (`claim_ticket`, `claim_review`, `claim_validation`, including
   "content_hash": "<sha256>",
   "display_name": "Exodus",
   "prompts": {"worker": "...", "reviewer": "...", "pm": "..."},
-  "commands": {"build": "...", "test": ["..."], "ci": "..."},
+  "commands": {"build": "...", "test": ["..."], "ci": "...", "smoke": "..."},
   "database": {"required": true, "engine": "mariadb", "env": ["WORKER_DB_HOST"]},
-  "validation": {"required": true, "phases": []},
+  "validation": {
+    "required": true,
+    "phases": [{"name": "build", "kind": "build", "cmd": "make build"}]
+  },
   "permissions": {
     "worker": [
       "list_projects", "claim_ticket", "get_tickets", "renew_lease",
-      "release_lease", "open_pr", "list_prs", "post_chat"
+      "release_lease", "open_pr", "list_prs", "wait_for_ci", "post_chat"
     ]
   }
 }
@@ -69,11 +74,13 @@ Every claim (`claim_ticket`, `claim_review`, `claim_validation`, including
 
 Without a selected profile, `effective_profile` has `profile_id: "core"`,
 `version: 1`, `source: "builtin"` and generic prompts. Legacy project
-`validation_config` and `ci_config` continue to apply when no profile is
-selected. Once a profile is selected, its approved snapshot is authoritative:
-effective validation phases come from `profile.validation`, and the CI command
-comes only from `profile.commands.ci`. When the selected profile has no CI
-command, no legacy `ci_config` command runs. `request_validation` and
+`validation_config`, `ci_config` and `smoke_test_cmd` continue to apply when no
+profile is selected. Once a profile is selected, its approved snapshot is
+authoritative: effective validation phases come from `profile.validation`, the
+CI command comes only from `profile.commands.ci`, and the CLI `smoke-run`
+command comes only from `profile.commands.smoke`. When the selected profile has
+no CI command, no legacy `ci_config` command runs; when it has no smoke
+command, legacy `smoke_test_cmd` does not run. `request_validation` and
 `claim_validation` reject a selected profile without validation phases with
 `validation_error` instead of dispatching an empty validation to the
 validator.
@@ -101,7 +108,7 @@ validator.
   Registration rejects a permission list that omits any tool the role needs at
   runtime (`validation_error`):
   - `worker`: `list_projects`, `claim_ticket`, `get_tickets`, `renew_lease`,
-    `release_lease`, `open_pr`, `list_prs`, `post_chat`.
+    `release_lease`, `open_pr`, `list_prs`, `wait_for_ci`, `post_chat`.
   - `reviewer`: `claim_review`, `review_pr`, `release_review`.
   - `validator`: `claim_validation`, `register_artifact`, `record_validation`.
   - `pm`: `list_projects`, `get_tickets`, `list_prs`, `list_approvals`,
