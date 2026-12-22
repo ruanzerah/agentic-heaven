@@ -247,11 +247,16 @@ fn update_project_args(id: &str, body: &Value) -> Result<Value> {
     let id = project_id(id)?;
     ensure_keys(body, &PROJECT_FIELDS)?;
     let mut args = json!({"project_id": id});
+    let mut count = 0;
     for key in PROJECT_FIELDS {
         if let Some(v) = body.get(key) {
             validate_project_field(key, v)?;
             args[key] = v.clone();
+            count += 1;
         }
+    }
+    if count == 0 {
+        return Err(invalid());
     }
     Ok(args)
 }
@@ -611,6 +616,7 @@ mod tests {
         assert_eq!(update["project_id"], "proj-a");
         assert_eq!(update["smoke_test_cmd"], "cargo test");
         assert!(update_project_args("proj-a", &json!({"project_id":"proj-a"})).is_err());
+        assert!(update_project_args("proj-a", &json!({})).is_err());
         assert!(update_project_args("proj-a", &json!({"required_approvals":6})).is_err());
         assert!(update_project_args("proj-a", &json!({"ci_config":"nope"})).is_err());
         let archive =
