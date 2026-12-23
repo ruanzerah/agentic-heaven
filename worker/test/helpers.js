@@ -182,6 +182,7 @@ export async function startMcpServer(options = {}) {
     renewHook: null,
     openPrHook: null,
     releaseHook: null,
+    postChatHook: null,
     mutationRequests: new Map(),
     dropNextReleaseResponse: false,
     claimRequests: new Map(),
@@ -570,6 +571,30 @@ export async function startMcpServer(options = {}) {
   }
 
   function postChat(args) {
+    if (args.expected_run_id !== undefined) {
+      if (args.sender !== opts.agentId) {
+        throw new MockToolFailure("forbidden", "invalid run sender");
+      }
+      const now = isoNow();
+      const run = state.runs.find(
+        (item) =>
+          item.project_id === state.projectId &&
+          item.run_id === args.expected_run_id &&
+          item.status === "running",
+      );
+      const lease = run ? state.leases.get(run.ticket_id) : undefined;
+      if (
+        !run ||
+        !lease ||
+        lease.worker_id !== opts.workerId ||
+        lease.agent_id !== opts.agentId ||
+        lease.durable_task_id !== run.durable_task_id ||
+        lease.attempt !== run.attempt ||
+        lease.expires_at <= now
+      ) {
+        throw new MockToolFailure("lease_expired", "chat run inactive");
+      }
+    }
     state.chatSeq += 1;
     const message = {
       project_id: state.projectId,
@@ -579,6 +604,7 @@ export async function startMcpServer(options = {}) {
       created_at: isoNow(),
     };
     state.chats.push(message);
+    state.postChatHook?.(args, clone(message));
     return message;
   }
 

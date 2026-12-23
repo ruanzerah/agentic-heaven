@@ -31,12 +31,11 @@ services:
     healthcheck:
       interval: 1s
   provider:
-    image: node:22-bookworm-slim
-    volumes:
-      - ../e2e:/e2e:ro
-    environment: !override
-      NODE_ENV: test
-    command: ["node", "/e2e/model.mjs"]
+    build:
+      context: ../native
+      target: fixture
+    image: agentic-heaven/e2e-fixture:local
+    command: ["model"]
     healthcheck:
-      test: ["CMD","node","-e","fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1))"]
+      test: ["CMD", "e2e-fixture", "health"]
       interval: 1s

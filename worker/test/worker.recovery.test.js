@@ -117,6 +117,26 @@ function writeStaleState(dataDir, job) {
   );
 }
 
+function killTree(pid) {
+  let children = [];
+  try {
+    children = fs
+      .readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(Number);
+  } catch {
+    // process already gone
+  }
+  for (const child of children) killTree(child);
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // process already gone
+  }
+}
+
 for (const tool of ["bash", "codemode"]) {
 test(`recovery: SIGKILL in the middle of ${tool} resumes conversation without repeating effect`, async () => {
   const ctx = await setup({
@@ -190,6 +210,68 @@ test(`recovery: SIGKILL in the middle of ${tool} resumes conversation without re
 });
 
 }
+
+if (process.env.WORKER_BIN) test("recovery: crash during Q post_chat replays without duplicate chat", async () => {
+  const ctx = await setup({
+    tickets: [makeTicket({ ticket_id: "T-30" })],
+    handler(body) {
+      if (!messagesHaveToolResult(body)) {
+        return {
+          toolCalls: [
+            { id: "call_chat_replay", name: "post_chat", arguments: { message: "hi" } },
+          ],
+        };
+      }
+      return { text: "Resumed after chat replay." };
+    },
+  });
+  try {
+    const env = { ...ctx.env, WORKER_ONCE: "0" };
+    const first = spawnWorker(env);
+    ctx.mcp.state.postChatHook = () => {
+      ctx.mcp.state.postChatHook = null;
+      // Simulate the whole worker container dying: both the Rust supervisor
+      // and its agent child are killed without graceful durable abort.
+      killTree(first.child.pid);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    };
+    const firstExit = await first.exited;
+    assert.equal(firstExit.signal, "SIGKILL", first.stderr);
+    assert.equal(ctx.mcp.state.chats.length, 1);
+    const [lost] = ctx.mcp.calls("post_chat");
+    assert.match(lost.args.request_id, /^q-chat:[0-9a-f]{64}$/);
+    assert.equal(lost.args.sender, "agent-1");
+    assert.equal(lost.args.expected_run_id, ctx.mcp.state.runs[0].run_id);
+
+    const second = spawnWorker({ ...ctx.env, WORKER_ONCE: "1" });
+    const secondExit = await second.exited;
+    assert.equal(secondExit.code, 0, second.stderr);
+    const calls = ctx.mcp.calls("post_chat");
+    assert.equal(
+      calls.length,
+      2,
+      JSON.stringify({
+        calls: ctx.mcp.calls().map((call) => call.name),
+        modelRequests: ctx.model.requests.length,
+        stderr: second.stderr,
+        firstStderr: first.stderr,
+      }),
+    );
+    assert.deepEqual(calls[1].args, calls[0].args);
+    assert.equal(calls[0].error, null);
+    assert.equal(calls[1].error, null);
+    assert.equal(ctx.mcp.state.chats.length, 1);
+    assert.equal(ctx.model.requests.length, 2);
+    assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /MSG-0001/);
+    const ticket = ctx.mcp.state.tickets.get("T-30");
+    assert.equal(ticket.status, "in_review");
+    assert.equal(ctx.mcp.state.leases.size, 0);
+    assert.equal(ctx.mcp.state.runs.length, 1);
+    assert.equal(ctx.mcp.state.runs[0].status, "completed");
+  } finally {
+    await ctx.cleanup();
+  }
+});
 
 test("recovery: lease expired during crash performs explicit re-claim preserving task/branch", () => recoverExpiredLease(false));
 

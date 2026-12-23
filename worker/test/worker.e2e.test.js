@@ -1628,7 +1628,12 @@ test("e2e: explicit open_pr commits, post_chat uses agent sender and finalizer d
     assert.equal(ctx.mcp.state.chats.length, 1);
     assert.equal(ctx.mcp.state.chats[0].sender, "agent-1");
     assert.equal(ctx.mcp.state.chats[0].message, "implementing src.txt");
-    assert.equal(ctx.mcp.calls("post_chat")[0].args.sender, "agent-1");
+    const postChat = ctx.mcp.calls("post_chat")[0].args;
+    assert.equal(postChat.sender, "agent-1");
+    assert.equal(postChat.project_id, "default");
+    assert.equal(postChat.message, "implementing src.txt");
+    assert.match(postChat.request_id, /^q-chat:[0-9a-f]{64}$/);
+    assert.equal(postChat.expected_run_id, ctx.mcp.state.runs[0].run_id);
 
     const checkout = path.join(
       ctx.workspaceRoot,

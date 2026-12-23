@@ -14,8 +14,9 @@ limits in [Pi-Bolt worker](bolt-worker.md).
   (`worker:<durable_task_id>:initial`).
 - **Startup validation:** persisted state is validated before doing work.
   Out-of-scope project/worker/agent/claim, missing claim key, invalid state or
-  unknown fields fail closed; for root containers the data directory layout
-  and ownership are checked.
+  unknown fields fail closed; persisted `chat_receipts` are validated (known
+  fields, matching project/sender, unique request IDs, bounded count); for root
+  containers the data directory layout and ownership are checked.
 - **Recovery:** a still-valid lease is renewed immediately before resuming;
   a pending `claim_ticket` is replayed with the same key. A committed
   `release_lease` receipt is replayed before renewal (after a lost response)
@@ -39,6 +40,16 @@ limits in [Pi-Bolt worker](bolt-worker.md).
   startup wait and second-precision server timestamps, and still rejects
   genuinely insufficient renewals. Lease loss aborts the attempt;
   authentication errors are fatal. `SIGTERM` preserves state and exits.
+- **Chat posting:** the child marks `post_chat` `replay: "safe"` and derives a
+  deterministic sanitized `request_id` from the durable call ID
+  (`q-chat:<sha256(api.callId)>`). The supervisor validates the child-supplied
+  `request_id` (pattern and length), injects `expected_run_id` from the active
+  job run, renews the lease immediately before posting, verifies the
+  orchestrator response (project, sender, message, `message_id`, `created_at`)
+  and persists up to 32 receipts in job state (`chat_receipts`). Replaying the
+  same `request_id` returns the persisted receipt without a second chat;
+  orchestrator `mutation_requests` dedupe covers a lost response or receipt.
+  Lease loss or an inactive run fails closed without posting under a stale run.
 - **Delivery/idempotent finalization:** delivery first looks for an open PR on
   the claimed branch/ticket, verifies author/head/ticket where applicable
   and reuses it; otherwise it calls `open_pr` with the deterministic request

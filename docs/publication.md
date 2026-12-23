@@ -16,7 +16,8 @@ obligations before publishing images or packaging Pi-Bolt.
   Repeat `gitleaks git --log-opts="--all --full-history" --redact=100 .`
   and `gitleaks dir --redact=100 .` before each release. The first scan
   still points to the old versions. Check each alert.
-- `npm audit` on the worker and validator lockfiles: zero alerts. RustSec:
+- `npm audit` on the worker npm lockfile: zero alerts (the validator is
+  Rust-only). RustSec:
   `RUSTSEC-2026-0459` fixed with `libsqlite3-sys` 0.39.1 via `rusqlite`
   0.41.1. `chrono` 0.4.46 in native is unmaintained
   (`RUSTSEC-2026-0543`); no corrective update indicated. Evaluate migration

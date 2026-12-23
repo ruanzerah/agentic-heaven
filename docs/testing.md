@@ -36,8 +36,11 @@ Local verification is split by component and by end-to-end flow:
   delegated cgroup v2) builds the production images with the core Compose
   file plus the database and visual feature overlays, and uses a temporary
   project `agentic-heaven-e2e-$$-$RANDOM`, `--env-file /dev/null` (ignoring
-  `deploy/.env`), a synthetic Git repo and local model responses. It creates
-  a temporary sub-cgroup, removes its volumes and sub-cgroup on exit, and
+  `deploy/.env`), a synthetic Git repo and local model responses from the
+  dependency-free Rust `e2e-fixture` binary (`native/src/bin/e2e-fixture.rs`,
+  built as the `fixture` target in `native/Dockerfile`), which also provides
+  the `token`, `check` and `health` helpers. It creates a temporary sub-cgroup,
+  removes its volumes and sub-cgroup on exit, and
   checks `E2E_CHAT_OK` (PM response via OpenBot), `E2E_ONE_OK` (claim,
   commit, PR, CI with Bubblewrap, five validator phases, PNG reading,
   reviewer, owner approval and local merge) and `E2E_QUEUE_OK` (the single

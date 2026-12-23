@@ -286,6 +286,9 @@ impl Worker {
                     Reconciliation
                 );
             }
+            if let Some(receipts) = j.get("chat_receipts") {
+                validate_chat_receipts(j, receipts)?;
+            }
         }
         if !p.is_null() {
             ensure!(
@@ -690,21 +693,71 @@ impl Worker {
                     }
                     "mcp_call" if running => {
                         let name = text(&msg, "name");
-                        let args = bound_args(j, name, &msg["args"])?;
-                        let response = match m.call(name, args).await {
-                            Ok(v) => {
-                                if name == "open_pr" {
-                                    // Q commits again after an explicit open, even on a clean tree.
-                                    // Keep the server's original head alongside its PR ID.
-                                    j["pr_id"] = v["pr_id"].clone();
-                                    j["q_opened_head"] = v["head_sha"].clone();
-                                    self.persist(j)?
+                        let mut args = bound_args(j, name, &msg["args"])?;
+                        let response = if name == "post_chat" {
+                            let request_id = text(&args, "request_id").to_owned();
+                            let sender = text(&args, "sender").to_owned();
+                            let message = text(&args, "message").to_owned();
+                            if let Some(receipt) = chat_receipt(j, &request_id).cloned() {
+                                ensure!(
+                                    receipt["sender"].as_str() == Some(sender.as_str())
+                                        && receipt["message"].as_str() == Some(message.as_str()),
+                                    Reconciliation
+                                );
+                                json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":chat_response(&receipt)})
+                            } else {
+                                let run_id = text(j, "run_id").to_owned();
+                                ensure!(!run_id.is_empty(), Reconciliation);
+                                let lease = match self.renew(m, j).await {
+                                    Ok(v) => v,
+                                    Err(e) if e.0 == "checkpoint_mismatch" => {
+                                        return Err(Reconciliation.into())
+                                    }
+                                    Err(e) => return Err(e.into()),
+                                };
+                                self.accept_renewal(j, lease)?;
+                                self.persist(j)?;
+                                args["expected_run_id"] = json!(run_id);
+                                match m.call("post_chat", args.clone()).await {
+                                    Ok(posted) => {
+                                        let receipt =
+                                            chat_receipt_entry(j, &request_id, &args, &posted)?;
+                                        let result = chat_response(&receipt);
+                                        remember_chat_receipt(j, receipt)?;
+                                        self.persist(j)?;
+                                        json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":result})
+                                    }
+                                    Err(e) if e.auth() => return Err(e.into()),
+                                    Err(e) if e.0 == "lease_expired" => {
+                                        if e.1 == "lease expired; claim again" {
+                                            return Err(e.into());
+                                        }
+                                        return Err(Reconciliation.into());
+                                    }
+                                    Err(e) if e.0 == "checkpoint_mismatch" => {
+                                        return Err(Reconciliation.into())
+                                    }
+                                    Err(e) => {
+                                        json!({"type":"mcp_response","id":msg["id"],"ok":false,"error":{"name":"McpToolError","code":e.0,"message":e.1}})
+                                    }
                                 }
-                                json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":v})
                             }
-                            Err(e) if e.auth() => return Err(e.into()),
-                            Err(e) => {
-                                json!({"type":"mcp_response","id":msg["id"],"ok":false,"error":{"name":"McpToolError","code":e.0,"message":e.1}})
+                        } else {
+                            match m.call(name, args).await {
+                                Ok(v) => {
+                                    if name == "open_pr" {
+                                        // Q commits again after an explicit open, even on a clean tree.
+                                        // Keep the server's original head alongside its PR ID.
+                                        j["pr_id"] = v["pr_id"].clone();
+                                        j["q_opened_head"] = v["head_sha"].clone();
+                                        self.persist(j)?
+                                    }
+                                    json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":v})
+                                }
+                                Err(e) if e.auth() => return Err(e.into()),
+                                Err(e) => {
+                                    json!({"type":"mcp_response","id":msg["id"],"ok":false,"error":{"name":"McpToolError","code":e.0,"message":e.1}})
+                                }
                             }
                         };
                         send(&mut input, response).await?;
@@ -796,13 +849,125 @@ fn worker_node() -> String {
 fn attempt_limit() -> Duration {
     Duration::from_secs(num("WORKER_TIMEOUT_SECONDS", 7200, 1, 86400))
 }
+const MAX_CHAT_RECEIPTS: usize = 32;
+
+fn valid_request_id(value: &str) -> bool {
+    (8..=200).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn valid_message_id(value: &Value) -> bool {
+    value.as_u64().is_some_and(|id| id > 0)
+        || value
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && id.len() <= 128)
+}
+
+fn valid_chat_text(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|message| !message.is_empty() && message.chars().count() <= 20_000)
+}
+
+fn validate_chat_receipts(j: &Value, receipts: &Value) -> Result<()> {
+    let list = receipts.as_array().context("invalid chat receipts")?;
+    ensure!(list.len() <= MAX_CHAT_RECEIPTS, "invalid chat receipts");
+    let mut seen = std::collections::HashSet::new();
+    for receipt in list {
+        let fields = receipt.as_object().context("invalid chat receipt")?;
+        ensure!(
+            fields.len() == 6
+                && fields.keys().all(|key| matches!(
+                    key.as_str(),
+                    "request_id"
+                        | "project_id"
+                        | "message_id"
+                        | "sender"
+                        | "message"
+                        | "created_at"
+                ))
+                && valid_request_id(text(receipt, "request_id"))
+                && seen.insert(text(receipt, "request_id").to_owned())
+                && receipt["project_id"] == j["project_id"]
+                && receipt["sender"] == j["agent_id"]
+                && valid_message_id(&receipt["message_id"])
+                && valid_chat_text(&receipt["message"])
+                && receipt["created_at"]
+                    .as_str()
+                    .is_some_and(|at| !at.is_empty() && at.len() <= 128),
+            "invalid chat receipt"
+        );
+    }
+    Ok(())
+}
+
+fn chat_receipt<'a>(j: &'a Value, request_id: &str) -> Option<&'a Value> {
+    j.get("chat_receipts")?
+        .as_array()?
+        .iter()
+        .find(|receipt| receipt["request_id"] == request_id)
+}
+
+fn chat_response(receipt: &Value) -> Value {
+    json!({
+        "project_id": receipt["project_id"],
+        "message_id": receipt["message_id"],
+        "sender": receipt["sender"],
+        "message": receipt["message"],
+        "created_at": receipt["created_at"],
+    })
+}
+
+fn chat_receipt_entry(j: &Value, request_id: &str, args: &Value, posted: &Value) -> Result<Value> {
+    ensure!(
+        posted.is_object()
+            && posted["project_id"] == j["project_id"]
+            && posted["sender"] == args["sender"]
+            && posted["message"] == args["message"]
+            && valid_message_id(&posted["message_id"])
+            && posted["created_at"]
+                .as_str()
+                .is_some_and(|at| !at.is_empty() && at.len() <= 128),
+        Reconciliation
+    );
+    Ok(json!({
+        "request_id": request_id,
+        "project_id": posted["project_id"],
+        "message_id": posted["message_id"],
+        "sender": posted["sender"],
+        "message": posted["message"],
+        "created_at": posted["created_at"],
+    }))
+}
+
+fn remember_chat_receipt(j: &mut Value, receipt: Value) -> Result<()> {
+    let list = j
+        .as_object_mut()
+        .context("invalid job")?
+        .entry("chat_receipts")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .context("invalid chat receipts")?;
+    list.push(receipt);
+    if list.len() > MAX_CHAT_RECEIPTS {
+        list.remove(0);
+    }
+    Ok(())
+}
+
 fn bound_args(j: &Value, name: &str, raw: &Value) -> Result<Value> {
     Ok(match name {
         "list_prs" => json!({"status":"open"}),
         "open_pr" => {
             json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(raw,"title"),300),"description":clip(text(raw,"description"),20000)})
         }
-        "post_chat" => json!({"sender":j["agent_id"],"message":clip(text(raw,"message"),20000)}),
+        "post_chat" => {
+            let request_id = text(raw, "request_id");
+            ensure!(valid_request_id(request_id), "invalid chat request_id");
+            json!({"sender":j["agent_id"],"message":clip(text(raw,"message"),20000),"request_id":request_id})
+        }
         _ => anyhow::bail!("tool not allowed"),
     })
 }
@@ -1200,11 +1365,66 @@ fn child_cannot_override_claim() {
     assert_eq!(args["ticket_id"], "T-1");
     assert_eq!(args["branch"], "feat/a");
     assert!(args.get("project_id").is_none());
-    assert_eq!(
-        bound_args(&j, "post_chat", &raw).unwrap()["sender"],
-        "agent"
-    );
+    for bad in [
+        json!({"message":"hi"}),
+        json!({"message":"hi","request_id":"short"}),
+        json!({"message":"hi","request_id":"bad space in id"}),
+        json!({"message":"hi","request_id":"q".repeat(201)}),
+    ] {
+        assert!(bound_args(&j, "post_chat", &bad).is_err(), "{bad}");
+    }
+    let raw = json!({"message":"hi","sender":"owner","request_id":"q-chat:0123456789abcdef"});
+    let args = bound_args(&j, "post_chat", &raw).unwrap();
+    assert_eq!(args["sender"], "agent");
+    assert_eq!(args["request_id"], "q-chat:0123456789abcdef");
+    assert!(args.get("project_id").is_none());
     assert!(bound_args(&j, "review_pr", &raw).is_err());
+}
+
+#[test]
+fn chat_receipts_are_validated_and_bounded() {
+    let job = json!({"project_id":"default","agent_id":"agent","run_id":"run-1"});
+    let args = json!({"sender":"agent","message":"progress","request_id":"q-chat:abcdef0123"});
+    let posted = json!({"project_id":"default","message_id":7,"sender":"agent",
+        "message":"progress","created_at":"2026-01-01T00:00:00Z"});
+    let receipt = chat_receipt_entry(&job, "q-chat:abcdef0123", &args, &posted).unwrap();
+    assert_eq!(chat_response(&receipt), posted);
+    validate_chat_receipts(&job, &json!([receipt])).unwrap();
+    for mutated in [
+        json!({"project_id":"other","message_id":7,"sender":"agent","message":"progress",
+            "created_at":"2026-01-01T00:00:00Z","request_id":"q-chat:abcdef0123"}),
+        json!({"project_id":"default","message_id":0,"sender":"agent","message":"progress",
+            "created_at":"2026-01-01T00:00:00Z","request_id":"q-chat:abcdef0123"}),
+        json!({"project_id":"default","message_id":7,"sender":"other","message":"progress",
+            "created_at":"2026-01-01T00:00:00Z","request_id":"q-chat:abcdef0123"}),
+        json!({"project_id":"default","message_id":7,"sender":"agent","message":"",
+            "created_at":"2026-01-01T00:00:00Z","request_id":"q-chat:abcdef0123"}),
+        json!({"project_id":"default","message_id":7,"sender":"agent","message":"progress",
+            "created_at":"2026-01-01T00:00:00Z","request_id":"q-chat:abcdef0123","extra":1}),
+    ] {
+        assert!(
+            validate_chat_receipts(&job, &json!([mutated])).is_err(),
+            "{mutated}"
+        );
+    }
+    let mut first = chat_receipt_entry(&job, "q-chat:abcdef0123", &args, &posted).unwrap();
+    let duplicate = first.clone();
+    let mut j = job.clone();
+    remember_chat_receipt(&mut j, first.clone()).unwrap();
+    assert!(validate_chat_receipts(&j, &json!([duplicate, duplicate.clone()])).is_err());
+    for index in 0..MAX_CHAT_RECEIPTS + 5 {
+        let id = format!("q-chat:{index:010}");
+        first["request_id"] = json!(id);
+        remember_chat_receipt(&mut j, first.clone()).unwrap();
+    }
+    let list = j["chat_receipts"].as_array().unwrap();
+    assert_eq!(list.len(), MAX_CHAT_RECEIPTS);
+    assert_eq!(list[0]["request_id"], "q-chat:0000000005");
+    validate_chat_receipts(&j, &j["chat_receipts"]).unwrap();
+    let job = json!({"project_id":"default","agent_id":"agent"});
+    let other = json!({"project_id":"default","message_id":7,"sender":"other",
+        "message":"progress","created_at":"2026-01-01T00:00:00Z"});
+    assert!(chat_receipt_entry(&job, "q-chat:abcdef0123", &args, &other).is_err());
 }
 
 #[test]

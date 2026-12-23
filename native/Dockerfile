@@ -38,3 +38,7 @@ RUN install -d -o 1000 -g 1000 -m 0700 /data
 COPY --from=builder /out/model-proxy /usr/local/bin/
 USER 1000:1000
 ENTRYPOINT ["model-proxy"]
+
+FROM base AS fixture
+COPY --from=builder /out/e2e-fixture /usr/local/bin/
+ENTRYPOINT ["e2e-fixture"]

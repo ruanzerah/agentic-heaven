@@ -10,7 +10,7 @@ parent=${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}
 export CI_CGROUP_ROOT="$parent/$project"
 cg() {
   docker run --rm --network none --cgroupns host --read-only --cap-drop ALL --cap-add DAC_OVERRIDE \
-    --mount "type=bind,src=$parent,dst=/ci" node:22-bookworm-slim "$@"
+    --mount "type=bind,src=$parent,dst=/ci" debian:bookworm-slim "$@"
 }
 files=(-f deploy/docker-compose.yml -f deploy/features/database.yml -f deploy/features/visual.yml -f e2e/compose.yml)
 if [[ ${E2E_APPARMOR:-0} == 1 ]]; then files+=(-f e2e/apparmor.yml); fi
@@ -24,14 +24,14 @@ cleanup() {
   if [[ -n ${bolt_tmp:-} ]]; then rm -rf -- "$bolt_tmp"; fi
 }
 bolt_tmp=
-dc build orchestrator worker reviewer validator pm openbot model-proxy
+dc build orchestrator worker reviewer validator pm openbot model-proxy provider
 cg mkdir "/ci/$project"
 trap cleanup EXIT
 cg sh -ec 'echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"' sh "/ci/$project"
 dc up -d --wait orchestrator worker-db
 orch() { dc exec -T orchestrator orchestrator "$@"; }
 token() {
-  orch "$@" | dc run --rm -T --no-deps provider node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).token)'
+  orch "$@" | dc run --rm -T --no-deps provider token
 }
 role() {
   token issue-worker-token --project-id default --role "$1" --worker-id "$2" --agent-id "$2"
@@ -39,7 +39,7 @@ role() {
 admin=$(token issue-admin-token)
 owner=
 check() {
-  printf '%s\n%s\n' "$admin" "$owner" | dc run --rm -T --no-deps provider node /e2e/check.mjs "$1"
+  printf '%s\n%s\n' "$admin" "$owner" | dc run --rm -T --no-deps provider check "$1"
 }
 dc exec -T orchestrator bash -ec '
   git init -b main /data/workspace/repos/default

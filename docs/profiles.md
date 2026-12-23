@@ -142,7 +142,7 @@ validator.
   its body matches `builtin_core_profile()` and is covered by a parity test.
 - [`profiles/sample/1.json`](../profiles/sample/1.json) — sample prompts,
   commands, MariaDB environment requirements and build/Lua/server/visual/smoke
-  validation phases matching `e2e/check.mjs`.
+  validation phases matching the Rust E2E fixture (`e2e-fixture check`).
 
 Register, approve and select a preset as the operator:
 

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -24,12 +25,14 @@ import {
 } from "../src/git.js";
 import { buildSystemPrompt, extractAnswerText, truncateText } from "../src/prompt.js";
 import { buildPrPayload, releaseLease } from "../src/pr.js";
+import { createWorkerToolsExtension } from "../src/tools.js";
 import { McpToolError } from "../src/errors.js";
 import {
   createSourceRepo,
   git,
   makeTempDir,
   makeTicket,
+  startMcpServer,
 } from "./helpers.js";
 
 const BASE_ENV = {
@@ -326,4 +329,132 @@ test("pr: payload, truncation and idempotent release by status", async () => {
       }),
     (error) => error instanceof McpToolError && error.code === "not_found",
   );
+});
+
+test("tools: post_chat derives a stable durable request_id and replays without duplication", async () => {
+  const mcp = await startMcpServer({
+    tickets: [makeTicket({ ticket_id: "T-30" })],
+  });
+  try {
+    const claimed = mcp.state.callTool("claim_ticket", { ticket_id: "T-30" });
+    const calls = [];
+    const adapter = {
+      async callTool(name, args) {
+        calls.push({ name, args });
+        return mcp.state.callTool("post_chat", {
+          ...args,
+          expected_run_id: claimed.run.run_id,
+        });
+      },
+    };
+    const extension = createWorkerToolsExtension({
+      mcp: adapter,
+      job: {
+        project_id: "default",
+        agent_id: "agent-1",
+        ticket_id: "T-30",
+      },
+      checkoutDir: "/tmp",
+      home: "/tmp",
+      projectId: "default",
+      systemPrompt: "test",
+    });
+    const postChat = extension.tools.find((tool) => tool.name === "post_chat");
+    assert.equal(postChat.replay, "safe");
+
+    const expected = `q-chat:${createHash("sha256").update("call-chat-1").digest("hex")}`;
+    const first = await postChat.execute({ message: "  progress  " }, { callId: "call-chat-1" });
+    assert.equal(first.isError, undefined);
+    const payload = JSON.parse(first.output[0].text);
+    assert.deepEqual(payload, { sent: true, message_id: "MSG-0001", sender: "agent-1" });
+    assert.deepEqual(calls[0], {
+      name: "post_chat",
+      args: {
+        project_id: "default",
+        sender: "agent-1",
+        message: "progress",
+        request_id: expected,
+      },
+    });
+    assert.match(expected, /^q-chat:[0-9a-f]{64}$/);
+
+    const replay = await postChat.execute({ message: "  progress  " }, { callId: "call-chat-1" });
+    assert.equal(JSON.parse(replay.output[0].text).message_id, "MSG-0001");
+    assert.equal(calls[1].args.request_id, expected);
+    assert.equal(mcp.state.chats.length, 1);
+
+    const next = await postChat.execute({ message: "next" }, { callId: "call-chat-2" });
+    assert.equal(JSON.parse(next.output[0].text).message_id, "MSG-0002");
+    assert.notEqual(calls[2].args.request_id, expected);
+    assert.equal(mcp.state.chats.length, 2);
+
+    const empty = await postChat.execute({ message: "   " }, { callId: "call-chat-3" });
+    assert.equal(empty.isError, true);
+    const missing = await postChat.execute({ message: "no id" }, {});
+    assert.equal(missing.isError, true);
+    assert.equal(calls.length, 3);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("mcp mock: post_chat validates expected_run_id, sender and request_id dedupe", async () => {
+  const mcp = await startMcpServer({
+    tickets: [makeTicket({ ticket_id: "T-31" })],
+  });
+  try {
+    const claimed = mcp.state.callTool("claim_ticket", { ticket_id: "T-31" });
+    const args = {
+      project_id: "default",
+      sender: "agent-1",
+      message: "hello",
+      request_id: "q-chat:first",
+      expected_run_id: claimed.run.run_id,
+    };
+    const first = mcp.state.callTool("post_chat", args);
+    assert.equal(first.message_id, "MSG-0001");
+    assert.equal(first.sender, "agent-1");
+    assert.equal(first.message, "hello");
+    assert.equal(first.project_id, "default");
+    assert.ok(first.created_at);
+    assert.deepEqual(mcp.state.callTool("post_chat", args), first);
+    assert.equal(mcp.state.chats.length, 1);
+
+    assert.throws(
+      () => mcp.state.callTool("post_chat", {
+        ...args, expected_run_id: "RUN-9999", request_id: "q-chat:bad-run",
+      }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.throws(
+      () => mcp.state.callTool("post_chat", {
+        ...args, sender: "agent-2", request_id: "q-chat:bad-sender",
+      }),
+      (error) => error.code === "forbidden",
+    );
+    assert.throws(
+      () => mcp.state.callTool("post_chat", {
+        ...args, message: "changed", request_id: "q-chat:first",
+      }),
+      (error) => error.code === "conflict",
+    );
+
+    mcp.state.leases.get("T-31").expires_at = new Date(Date.now() - 1000).toISOString();
+    assert.throws(
+      () => mcp.state.callTool("post_chat", { ...args, request_id: "q-chat:expired" }),
+      (error) => error.code === "lease_expired",
+    );
+    // Dedupe is checked before lease validation, matching the orchestrator.
+    assert.deepEqual(mcp.state.callTool("post_chat", args), first);
+
+    mcp.state.leases.get("T-31").expires_at = new Date(Date.now() + 60_000).toISOString();
+    mcp.state.runs.find((run) => run.run_id === claimed.run.run_id).status = "completed";
+    assert.throws(
+      () => mcp.state.callTool("post_chat", { ...args, request_id: "q-chat:inactive" }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.equal(mcp.state.chats.length, 1);
+  } finally {
+    await mcp.close();
+  }
 });

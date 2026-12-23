@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { ensurePullRequest, buildPrPayload } from "./pr.js";
@@ -80,7 +81,8 @@ export function createWorkerToolsExtension({
     parameters: obj({
       message: str({ description: "Message for the project channel" }),
     }),
-    async execute(args) {
+    replay: "safe",
+    async execute(args, api) {
       try {
         const message = truncateText(String(args?.message ?? "").trim(), 20_000);
         if (!message) {
@@ -89,10 +91,14 @@ export function createWorkerToolsExtension({
             isError: true,
           };
         }
+        const callId = typeof api?.callId === "string" ? api.callId : "";
+        if (!callId) throw new Error("missing durable call id");
+        const requestId = `q-chat:${createHash("sha256").update(callId).digest("hex")}`;
         const result = await mcp.callTool("post_chat", {
           project_id: job.project_id,
           sender: job.agent_id,
           message,
+          request_id: requestId,
         });
         const payload = {
           sent: true,

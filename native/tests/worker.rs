@@ -76,7 +76,10 @@ fn rejects_invalid_worker_config() {
         (vec![("PROJECT_ID", "Uppercase")], "invalid configuration"),
         (vec![("AGENT_ID", "a/b")], "invalid configuration"),
         (vec![("WORKER_ID", "")], "invalid configuration"),
-        (vec![("WORKER_EXECUTOR", "invalid")], "invalid configuration"),
+        (
+            vec![("WORKER_EXECUTOR", "invalid")],
+            "invalid configuration",
+        ),
         (
             vec![("MODEL_PROXY_URL", "ftp://proxy:4000")],
             "invalid configuration",
@@ -156,11 +159,71 @@ fn state_round_trips_atomically_with_private_permissions() {
     assert!(load(&file, default.clone()).is_err());
 }
 
+#[derive(Default)]
+struct MockLog {
+    calls: Vec<Value>,
+    chats: Vec<Value>,
+    next_chat: u64,
+}
+
 #[derive(Clone)]
 struct Mock {
     project_id: String,
     repo_path: String,
     stack: Value,
+    log: std::sync::Arc<std::sync::Mutex<MockLog>>,
+}
+
+impl Mock {
+    fn new(project_id: &str, repo_path: String, stack: Value) -> Self {
+        Self {
+            project_id: project_id.into(),
+            repo_path,
+            stack,
+            log: Default::default(),
+        }
+    }
+}
+
+fn post_chat(ctx: &Mock, id: &Value, args: &Value) -> Value {
+    let mut log = ctx.log.lock().unwrap();
+    let sender = args["sender"].as_str().unwrap_or("");
+    if args["expected_run_id"] != "run-1" {
+        return tool_err(id, "lease_expired", "chat run inactive");
+    }
+    if sender != "agent-1" {
+        return tool_err(id, "forbidden", "invalid run sender");
+    }
+    let message = args["message"].as_str().unwrap_or("");
+    if let Some(existing) = log.chats.iter().find(|chat| {
+        chat["request_id"] == args["request_id"]
+            && chat["sender"] == sender
+            && chat["message"] == message
+    }) {
+        return tool_ok(id, existing["response"].clone());
+    }
+    if log
+        .chats
+        .iter()
+        .any(|chat| chat["request_id"] == args["request_id"])
+    {
+        return tool_err(id, "conflict", "request_id reused with different arguments");
+    }
+    log.next_chat += 1;
+    let response = json!({
+        "project_id": ctx.project_id,
+        "message_id": log.next_chat,
+        "sender": sender,
+        "message": message,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    log.chats.push(json!({
+        "request_id": args["request_id"],
+        "sender": sender,
+        "message": message,
+        "response": response.clone()
+    }));
+    tool_ok(id, response)
 }
 
 fn tool_ok(id: &Value, payload: Value) -> Value {
@@ -235,7 +298,10 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if auth != format!("Bearer {TOKEN}") {
-        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
@@ -254,6 +320,12 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
         }),
         Some("tools/call") => {
             let name = payload["params"]["name"].as_str().unwrap_or("");
+            let args = payload["params"]["arguments"].clone();
+            ctx.log
+                .lock()
+                .unwrap()
+                .calls
+                .push(json!({"name": name, "args": args}));
             match name {
                 "claim_ticket" => tool_ok(&id, claim(&ctx)),
                 "list_projects" => tool_ok(
@@ -266,6 +338,10 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
                     }]),
                 ),
                 "renew_lease" => tool_ok(&id, lease(&ctx)),
+                "post_chat" => post_chat(&ctx, &id, &args),
+                "release_lease" => {
+                    tool_ok(&id, json!({"released": true, "ticket_status": "ready"}))
+                }
                 _ => tool_err(&id, "not_found", &format!("unexpected tool: {name}")),
             }
         }
@@ -345,12 +421,14 @@ process.stdin.on("data", (chunk) => {{
 
 async fn capture_child(extra_env: &[(&str, &str)], stack: Value) -> (Value, String) {
     let fixture = Fixture::new();
-    let mock = Mock {
-        project_id: "default".into(),
-        repo_path: fixture.root().to_string_lossy().into_owned(),
+    let mock = Mock::new(
+        "default",
+        fixture.root().to_string_lossy().into_owned(),
         stack,
-    };
-    let app = Router::new().route("/mcp", post(mcp_handler)).with_state(mock);
+    );
+    let app = Router::new()
+        .route("/mcp", post(mcp_handler))
+        .with_state(mock);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -372,7 +450,10 @@ async fn capture_child(extra_env: &[(&str, &str)], stack: Value) -> (Value, Stri
         ("WORKER_DATA_DIR".to_string(), data_dir),
         ("WORKER_WORKSPACE_ROOT".to_string(), workspace),
         ("WORKER_NODE".to_string(), find_node()),
-        ("MODEL_PROXY_URL".to_string(), "http://proxy:4000".to_string()),
+        (
+            "MODEL_PROXY_URL".to_string(),
+            "http://proxy:4000".to_string(),
+        ),
         ("WORKER_TIMEOUT_SECONDS".to_string(), "10".to_string()),
     ];
     for (key, value) in extra_env {
@@ -404,6 +485,180 @@ async fn capture_child(extra_env: &[(&str, &str)], stack: Value) -> (Value, Stri
     });
     let captured: Value = serde_json::from_slice(&raw).unwrap();
     (captured, stderr)
+}
+
+async fn start_mock(mock: Mock) -> (u16, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/mcp", post(mcp_handler))
+        .with_state(mock);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, server)
+}
+
+fn worker_env(root: &Path, port: u16) -> Vec<(String, String)> {
+    vec![
+        ("PROJECT_ID".to_string(), "default".to_string()),
+        ("WORKER_ID".to_string(), "worker-1".to_string()),
+        ("AGENT_ID".to_string(), "agent-1".to_string()),
+        ("ORCHESTRATOR_TOKEN".to_string(), TOKEN.to_string()),
+        (
+            "ORCHESTRATOR_MCP_URL".to_string(),
+            format!("http://127.0.0.1:{port}/mcp"),
+        ),
+        ("WORKER_ONCE".to_string(), "1".to_string()),
+        (
+            "WORKER_DATA_DIR".to_string(),
+            root.join("data").to_string_lossy().into_owned(),
+        ),
+        (
+            "WORKER_WORKSPACE_ROOT".to_string(),
+            root.join("workspace").to_string_lossy().into_owned(),
+        ),
+        ("WORKER_NODE".to_string(), find_node()),
+        (
+            "MODEL_PROXY_URL".to_string(),
+            "http://proxy:4000".to_string(),
+        ),
+        ("WORKER_TIMEOUT_SECONDS".to_string(), "10".to_string()),
+    ]
+}
+
+async fn run_worker_in(root: &Path, env: &[(String, String)]) -> Output {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_worker"));
+    cmd.env_clear();
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.current_dir(root);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .expect("worker test timed out")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn q_post_chat_persists_receipt_and_replays_without_duplicate() {
+    let tmp = TempDir::new("q-chat");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("workspace")).unwrap();
+    let responses = root.join("responses.jsonl");
+    let responses_literal = serde_json::to_string(responses.to_str().unwrap()).unwrap();
+    let script = format!(
+        r#"const fs = require("node:fs");
+let buffer = "";
+let fresh = false;
+const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\n")) !== -1) {{
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    const msg = JSON.parse(line);
+    if (msg.type === "open") {{
+      fresh = msg.fresh === true;
+      fs.appendFileSync({responses_literal}, JSON.stringify({{open: msg}}) + "\n");
+      reply({{type:"opened",checkoutDir:"/tmp/checkout",reused:false}});
+    }} else if (msg.type === "run") {{
+      reply({{type:"mcp_call",id:1,name:"post_chat",args:{{
+        message:"hello",request_id:"q-chat:1111111111111111"
+      }}}});
+    }} else if (msg.type === "mcp_response") {{
+      fs.appendFileSync({responses_literal}, JSON.stringify({{response: msg}}) + "\n");
+      if (fresh) {{
+        process.exit(0);
+      }} else {{
+        reply({{type:"result",result:{{status:"failed",settled:{{reason:"test"}},commitError:null}}}});
+      }}
+    }} else if (msg.type === "close" || msg.type === "abort") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#
+    );
+    fs::write(root.join("src/agent-child.js"), script).unwrap();
+
+    let mock = Mock::new("default", root.to_string_lossy().into_owned(), json!({}));
+    let log = mock.log.clone();
+    let (port, server) = start_mock(mock).await;
+    let env = worker_env(root, port);
+
+    let first = run_worker_in(root, &env).await;
+    assert!(!first.status.success(), "first worker run crashed");
+    let state_file = root.join("data/state.json");
+    let state = load(
+        &state_file,
+        json!({"version":1,"job":null,"pending_claim":null}),
+    )
+    .unwrap();
+    let receipts = state["job"]["chat_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["request_id"], "q-chat:1111111111111111");
+    assert_eq!(receipts[0]["sender"], "agent-1");
+    assert_eq!(receipts[0]["message"], "hello");
+    assert_eq!(receipts[0]["message_id"], 1);
+
+    let second = run_worker_in(root, &env).await;
+    assert!(
+        second.status.success(),
+        "second worker run failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    server.abort();
+    let state = load(
+        &state_file,
+        json!({"version":1,"job":null,"pending_claim":null}),
+    )
+    .unwrap();
+    assert!(state["job"].is_null());
+
+    let log = log.lock().unwrap();
+    let calls: Vec<&Value> = log
+        .calls
+        .iter()
+        .filter(|call| call["name"] == "post_chat")
+        .collect();
+    assert_eq!(calls.len(), 1, "duplicate post_chat call: {:?}", log.calls);
+    let args = &calls[0]["args"];
+    assert_eq!(args["sender"], "agent-1");
+    assert_eq!(args["message"], "hello");
+    assert_eq!(args["expected_run_id"], "run-1");
+    assert_eq!(args["request_id"], "q-chat:1111111111111111");
+    let index = log
+        .calls
+        .iter()
+        .position(|call| call["name"] == "post_chat")
+        .unwrap();
+    assert_eq!(log.calls[index - 1]["name"], "renew_lease");
+    assert_eq!(log.chats.len(), 1);
+
+    let lines = fs::read_to_string(&responses).unwrap();
+    let entries: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let replies: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.get("response").is_some())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert_eq!(reply["response"]["ok"], true);
+        assert_eq!(reply["response"]["result"]["message_id"], 1);
+        assert_eq!(reply["response"]["result"]["sender"], "agent-1");
+    }
 }
 
 #[tokio::test]

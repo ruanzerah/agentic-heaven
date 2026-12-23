@@ -330,7 +330,11 @@ impl Worker {
         } else {
             format!("{profile_prompt}\n\n{task_message}")
         };
-        send(&mut input,json!({"type":"prompt","id":"task","message":message})).await?;
+        send(
+            &mut input,
+            json!({"type":"prompt","id":"task","message":message}),
+        )
+        .await?;
         let mut accepted = false;
         let mut turns = 0;
         let mut answer = None;
@@ -363,7 +367,9 @@ impl Worker {
                         && event["method"] == "input"
                         && matches!(
                             text(&event, "title"),
-                            "agentic-heaven:list_prs" | "agentic-heaven:post_chat" | "agentic-heaven:open_pr"
+                            "agentic-heaven:list_prs"
+                                | "agentic-heaven:post_chat"
+                                | "agentic-heaven:open_pr"
                         )
                         && (event["title"] != "agentic-heaven:open_pr"
                             || (turns > 0 && event["placeholder"].is_string())) =>
@@ -417,12 +423,16 @@ impl Worker {
                     } else {
                         let message = text(&event, "placeholder").trim();
                         ensure!(!message.is_empty(), "empty message");
-                        let mut args = bound_args(j, "post_chat", &json!({"message":message}))?;
                         chat_seq += 1;
                         let run_id = text(j, "run_id");
                         ensure!(!run_id.is_empty(), Reconciliation);
+                        let request_id = format!("bolt-chat:{run_id}:{chat_seq}");
+                        let mut args = bound_args(
+                            j,
+                            "post_chat",
+                            &json!({"message":message,"request_id":request_id}),
+                        )?;
                         args["expected_run_id"] = json!(run_id);
-                        args["request_id"] = json!(format!("bolt-chat:{run_id}:{chat_seq}"));
                         verify_lease(j, &self.renew(m, j).await?)?;
                         let posted = m.call("post_chat", args).await?;
                         json!({"sent":true,"message_id":posted["message_id"],"sender":j["agent_id"]})

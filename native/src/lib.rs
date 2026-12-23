@@ -7,6 +7,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
+pub mod e2e_fixture;
 pub mod model;
 pub use model::review;
 
