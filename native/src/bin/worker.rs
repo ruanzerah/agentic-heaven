@@ -942,3 +942,95 @@ async fn cancellation_kills_the_agent_process_group() {
     assert!(!group.armed);
     assert_eq!(unsafe { libc::kill(-group.pgid, 0) }, -1);
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn attempt_children_reaps_descendants_and_preserves_baseline() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    // Subreaper state and adopted children belong to the whole process.
+    const ISOLATED: &str = "ATTEMPT_CHILDREN_TEST_PID";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(ISOLATED, std::process::id().to_string())
+            .args([
+                "--exact",
+                "attempt_children_reaps_descendants_and_preserves_baseline",
+                "--nocapture",
+            ])
+            .process_group(0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("cleanup verified"));
+        return;
+    }
+    assert_eq!(
+        std::env::var(ISOLATED).unwrap(),
+        unsafe { libc::getppid() }.to_string()
+    );
+    assert_eq!(unsafe { libc::getpgrp() }, std::process::id() as i32);
+
+    // The launcher exits so Linux reparents its child to the main thread,
+    // even when libtest runs this function on another thread. Each sleeper
+    // has its own expiry in case the isolated test itself is interrupted.
+    fn adopted(script: &str) -> i32 {
+        let output = Command::new("/bin/sh")
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let pid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(AttemptChildren::children().unwrap().contains(&pid));
+        pid
+    }
+
+    unsafe { libc::alarm(10) };
+    let mut cleanup = AttemptChildren::begin().unwrap();
+    assert!(cleanup.baseline.is_empty());
+    let control = adopted("/bin/sleep 15 >/dev/null 2>&1 & echo $!");
+    let mut attempt = AttemptChildren::begin().unwrap();
+    assert_eq!(attempt.baseline, [control]);
+    let ordinary = adopted("/bin/sleep 15 >/dev/null 2>&1 & echo $!");
+    let detached = adopted("/usr/bin/setsid /bin/sleep 15 >/dev/null 2>&1 & echo $!");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::getsid(detached) } != detached {
+        assert!(std::time::Instant::now() < deadline, "setsid failed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(unsafe { libc::getpgid(ordinary) }, unsafe {
+        libc::getpgrp()
+    });
+    for pid in [ordinary, detached] {
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            0
+        );
+    }
+
+    attempt.finish().unwrap();
+    for pid in [ordinary, detached] {
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+    assert_eq!(AttemptChildren::children().unwrap(), [control]);
+    assert_eq!(
+        unsafe { libc::waitpid(control, std::ptr::null_mut(), libc::WNOHANG) },
+        0
+    );
+    cleanup.finish().unwrap();
+    assert!(AttemptChildren::children().unwrap().is_empty());
+    println!("cleanup verified");
+}
