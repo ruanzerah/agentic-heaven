@@ -1,0 +1,44 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+
+// Let Compose resolve anchors, profiles and substitutions using fixtures only.
+const agents = {
+  'worker-1': 'WORKER1_MODEL_PROXY_TOKEN',
+  'worker-2': 'WORKER2_MODEL_PROXY_TOKEN',
+  reviewer: 'REVIEWER_MODEL_PROXY_TOKEN',
+  pm: 'PM_MODEL_PROXY_TOKEN',
+};
+const owners = {
+  MODEL_PROXY_ADMIN_TOKEN: ['model-proxy', 'orchestrator'],
+  MODEL_PROXY_PROJECT_TOKENS: ['model-proxy'],
+  MODEL_PROXY_PROJECTS: ['model-proxy'],
+  ...Object.fromEntries(Object.entries(agents).map(([service, key]) => [key, [service]])),
+};
+const fixtures = Object.fromEntries(Object.keys(owners).map(key => [key, `fixture-${key}`]));
+const { services } = JSON.parse(execFileSync('docker', [
+  'compose', '--env-file', '/dev/null', '-f', 'docker-compose.yml', '--profile', '*',
+  'config', '--format', 'json',
+], {
+  cwd: new URL('../deploy/', import.meta.url),
+  env: { PATH: process.env.PATH, HOME: process.env.HOME, ...fixtures,
+    WORKER1_DB_PASSWORD: 'fixture', WORKER2_DB_PASSWORD: 'fixture', OPENBOT_ACCESS_TOKEN: 'fixture' },
+}));
+
+test('only intended services receive each proxy credential', () => {
+  for (const [key, expected] of Object.entries(owners)) {
+    const actual = Object.keys(services).filter(name => JSON.stringify(services[name]).includes(fixtures[key]));
+    assert.deepEqual(actual.sort(), expected, key);
+    for (const name of expected) {
+      const field = agents[name] ? 'MODEL_PROXY_TOKEN' : key;
+      assert.equal(services[name].environment[field], fixtures[key]);
+    }
+  }
+});
+
+test('worker-2 inherits the URL and overrides the project token', () => {
+  const first = services['worker-1'].environment;
+  const second = services['worker-2'].environment;
+  assert.equal(second.MODEL_PROXY_URL, first.MODEL_PROXY_URL);
+  assert.notEqual(second.MODEL_PROXY_TOKEN, first.MODEL_PROXY_TOKEN);
+});

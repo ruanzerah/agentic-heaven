@@ -241,7 +241,9 @@ uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
 - Each project inherits the global budget unless overridden (zero disables it).
   Each project/provider pair has its own queue and RPM/concurrency limits;
   project caps can tighten provider defaults. Aggregate provider traffic can grow
-  with the project count. Keep one proxy writer per data volume. Back up
+  with the project count. Provider deletion and changes to RPM or concurrency
+  return HTTP 409 while work is active, queued or within the RPM interval.
+  Retry after the provider is idle. Keep one proxy writer per data volume. Back up
   `usage-<project_id>.json` alongside legacy `usage.json`; rotating a token
   preserves accounting. Admin status and usage include a `projects` map; the
   project header selects one view (unknown project: 404 with maps configured).

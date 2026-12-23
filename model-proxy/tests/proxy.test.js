@@ -206,6 +206,7 @@ test('project tokens isolate reservations, queue, usage and persisted budgets', 
       }),
     },
     config: {providers: [{id: 'p', base_url: upstream.url, api_key: 'provider-key',
+      headers: {'x-api-key': 'private-header'},
       max_concurrent: 1, pricing: {input_per_million: 1e6, output_per_million: 1e6}}],
       aliases: {worker: ['p/m'], budget: ['p/m']}},
   };
@@ -225,13 +226,24 @@ test('project tokens isolate reservations, queue, usage and persisted budgets', 
     assert.doesNotMatch(pending.text, /alpha-key|beta-key|provider-key|operator/);
     assert.ok(pending.json.projects.alpha.budget.reserved_usd > 0);
     assert.equal(pending.json.projects.beta.budget.reserved_usd, 0);
+    const update = (path, body) => jsonRequest(`${proxy.base}/admin/${path}`, {
+      token: 'operator', method: 'PUT', body,
+    });
+    assert.equal((await update('aliases/extra', {targets: ['p/m']})).status, 200);
     assert.equal((await post('alpha-key')).status, 429);
+    const renamed = await update('providers/p', {name: 'Renamed'});
+    assert.equal(renamed.status, 200);
+    assert.equal((await post('alpha-key')).status, 429);
+    assert.equal((await update('providers/p', {max_concurrent: 2})).status, 409);
     assert.equal((await post('beta-key')).status, 200);
     unblock();
     assert.equal((await first).status, 200);
     assert.equal((await post('alpha-key', 'budget')).status, 429);
     assert.equal((await post()).status, 200);
     assert.ok(upstream.calls.every(c => c.headers.authorization === 'Bearer provider-key'));
+    assert.ok(upstream.calls.every(c => c.headers['x-api-key'] === 'private-header'));
+    const providers = await jsonRequest(`${proxy.base}/admin/providers`, {token: 'operator'});
+    assert.doesNotMatch(renamed.text + providers.text + pending.text, /private-header/);
     await proxy.close();
     proxy = await startProxy(options);
     assert.equal((await post('alpha-key')).status, 402);
@@ -244,6 +256,7 @@ test('project tokens isolate reservations, queue, usage and persisted budgets', 
       authorization: 'Bearer operator', 'x-model-project': 'alpha',
     }});
     const view = await scoped.json();
+    assert.doesNotMatch(JSON.stringify(view), /private-header/);
     assert.equal(view.budget.exhausted, true);
     assert.equal(view.projects, undefined);
     const usage = await jsonRequest(`${proxy.base}/admin/usage`, {token: 'operator'});
