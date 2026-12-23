@@ -1,0 +1,69 @@
+# Tests and validation
+
+Local verification is split by component and by end-to-end flow:
+
+- **Orchestrator:** `cargo test --locked` in `orchestrator/` covers domain,
+  MCP/CLI, workspace/CI sandbox, profiles (`phase_u4a.rs`), workspace/backup/
+  locking (`phase_u4b*.rs`), proxy/project isolation (`phase_u4c.rs`),
+  queue ordering (`phase_u4d.rs`), single lease (`single_lease.rs`),
+  project stacks (`phase_u4f*.rs`), workspace CI/security and artifacts.
+  The sandbox tests require Bubblewrap and a delegated cgroup v2; they fail
+  closed if unavailable.
+- **Native and Node suites:** `cargo test --locked --manifest-path
+  native/Cargo.toml`, model-proxy tests and the reviewer, PM, OpenBot,
+  validator and worker suites; see [Quick start](../README.md#quick-start) for
+  the main commands.
+  Worker tests include `worker.recovery.test.js` (re-claim,
+  `lease_expired`, transferred lease, stale state, replay and renewal),
+  `worker.q-delivery.test.js` (PR receipt validation and re-listing on
+  conflicts/`invalid_state`) and `worker.e2e.test.js` (claim replay, delivery
+  reconciliation, Q recovery and Bolt recovery/fencing tests when `BOLT_DIR`
+  is provided).
+- **Compose composition:** `node --test e2e/proxy-compose.test.mjs` renders
+  Compose with `docker compose --env-file /dev/null ... config --format json`
+  for both profiles and override combinations. It does not exercise Docker
+  Engine log rotation or network routing.
+- **Compose end-to-end:** `bash e2e/run.sh` (Linux, Compose >= 2.24.4,
+  delegated cgroup v2) builds the production images and uses a temporary
+  project `phase-h-$$-$RANDOM`, `--env-file /dev/null` (ignoring
+  `deploy/.env`), a synthetic Git repo and local model responses. It creates
+  a temporary sub-cgroup, removes its volumes and sub-cgroup on exit, and
+  checks `PHASE_Q_CHAT_OK` (PM response via OpenBot), `PHASE_H_ONE_OK`
+  (claim, commit, PR, CI with Bubblewrap, five validator phases, PNG reading,
+  reviewer, owner approval and local merge) and `PHASE_H_TWO_OK` (two authors
+  with distinct tickets/branches/commits and isolated volumes/display/db).
+  It does not access GitHub or compile the Exodus product.
+- **Optional Bolt E2E:** set `BOLT_ARCHIVE` to the path printed by
+  `bash e2e/bolt-runtime.sh --archive` and optionally
+  `BOLT_VARIANT=jit` (default) or `default`. The helper resolves the latest
+  stable official signed Pi-Bolt release dynamically, verifies the release
+  key fingerprint and Ed25519 signature over `SHA256SUMS`, and checks the
+  signed archive SHA-256; no version or hash is pinned. The test mounts the
+  archive read-only in temporary workers and expects `PHASE_S_BOLT_OK` with
+  two overlapping sessions. Production Compose remains Q by default; Bolt
+  requires a local project (no GitHub remote). On Ubuntu AppArmor hosts,
+  `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
+  deployment setting.
+- **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
+  it is not part of `npm test` and does not replace the OpenBot unit/HTTP or
+  Rust tests.
+
+## CI workflow
+
+This repository's `.github/workflows/ci.yml` runs `infra-ci` on ready PRs to
+`main` and pushes to `main`: there are nine functional jobs (`native`,
+`phase-h`, `orchestrator`, `model-proxy`, `worker`, `validator`, `reviewer`,
+`pm`, `openbot`) plus the `security` check. Draft PRs skip the functional
+jobs. Pi-Bolt is resolved dynamically in CI, and a weekly `main` run checks
+the latest signed release and security audit. The Dependabot review workflow is
+separate and runs in the `dependency-review` environment, splitting model
+analysis and App publication across distinct jobs/runners so neither receives
+both sets of secrets. See [CI](ci.md) and
+[publication](publication.md).
+
+Operator checks for a ready PR: run the verifier from a trusted copy with
+`node e2e/verify-pr-ci.mjs NUMBER`, require zero exit status and use its
+printed SHA for the merge condition, check `security` and the independent
+review on the same commit. This guide does not record or assert hosted CI
+results or external approvals for the current branch; those must be checked
+on GitHub for the exact head SHA.

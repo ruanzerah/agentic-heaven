@@ -554,7 +554,7 @@ and existing PR references. Deliver in verifiable steps:
   checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
   sessions. Restrict each GitHub installation to the authorized repo. The proxy
   now separates authenticated project budgets, usage and provider queues;
-  [authenticated mode](../README.md#model-proxy)
+  [authenticated mode](model-proxy.md)
   rejects anonymous traffic while legacy mode retains its separate anonymous
   scope.
   - **Local evidence (not complete):** Rust role/tool gates fail closed before
