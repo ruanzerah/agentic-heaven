@@ -33,6 +33,12 @@ The old ticket, PRs and counters must stay absent while waiting and on error.
 The retry must show the selected project's ticket, PR list and six counts.
 Switching projects discards unsent chat and project edit drafts.
 
+The creation test holds the project list refresh after a successful registration.
+Without user intervention, Harbor becomes active. During Summit's refresh the
+operator selects Ledger. After releasing the response, the test checks that
+Ledger stays active, no stale selection announcement appears, Summit is listed
+on refresh and the ticket view still shows Ledger's `T-0001`.
+
 The local MCP fixture serves both tickets. This exercises native OpenBot and
 the rendered UI; orchestrator authorization and ticket mutations require
 separate tests.

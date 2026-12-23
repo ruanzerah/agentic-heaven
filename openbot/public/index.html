@@ -1129,6 +1129,7 @@
 
   async function createProject() {
     if (!workspaceMode) return;
+    const epoch = requestEpoch;
     const errorBox = "project-create-error";
     const submit = $("project-create-submit");
     if (submit.disabled) return;
@@ -1155,8 +1156,9 @@
         ],
         confirmLabel: "Create project",
       });
-      if (!confirmed) return;
+      if (!confirmed || epoch !== requestEpoch) return;
       const created = await api("/api/projects", { method: "POST", body });
+      if (epoch !== requestEpoch) return;
       $("create-project-id").value = "";
       $("create-repo-path").value = "";
       $("create-smoke-test-cmd").value = "";
@@ -1168,12 +1170,14 @@
       $("create-auto-merge").checked = false;
       $("project-status-filter").value = "active";
       await loadProjects();
+      if (epoch !== requestEpoch) return;
       const id = typeof created?.project_id === "string" ? created.project_id : body.project_id;
       if (id) {
         await selectProject(id, "active");
-        announce(`Project ${id} created and selected.`);
+        if (selectedProjectId === id) announce(`Project ${id} created and selected.`);
       }
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
       showFormError(errorBox, error.message, error.field);
     } finally {
       submit.disabled = false;

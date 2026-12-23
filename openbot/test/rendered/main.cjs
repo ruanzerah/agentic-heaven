@@ -34,21 +34,36 @@ async function exercise(baseUrl, identity) {
   const click = selector => run(`document.querySelector(${JSON.stringify(selector)}).click()`);
   const visible = selector => until(selector, () => run(`document.querySelector(${JSON.stringify(selector)})?.checkVisibility()`));
   const requests = web.session.webRequest;
-  requests.onBeforeRequest(({ url }, done) => done({ cancel: new URL(url).origin !== baseUrl }));
+  let refreshId;
+  let expectRefresh = false;
+  requests.onBeforeRequest(({ id, url, method }, done) => {
+    const target = new URL(url);
+    if (expectRefresh && method === "GET" && target.pathname === "/api/projects") {
+      refreshId = id;
+      expectRefresh = false;
+    }
+    done({ cancel: target.origin !== baseUrl });
+  });
   web.setWindowOpenHandler(() => ({ action: "deny" }));
   const held = [];
   let pendingProject;
   let pendingPath;
   let failStatus = false;
   let statusCode;
-  requests.onHeadersReceived(({ url, statusCode: code }, done) => {
+  requests.onHeadersReceived(({ id, method, url, statusCode: code }, done) => {
     const target = new URL(url);
+    if (method === "POST" && target.pathname === "/api/projects" && code === 200) expectRefresh = true;
+    if (id === refreshId) {
+      held.push(done);
+      return;
+    }
     if (target.pathname === "/api/status") statusCode = code;
     if (pendingProject && target.pathname === pendingPath && target.searchParams.get("project_id") === pendingProject) {
       held.push(done);
     } else done({ cancel: failStatus && target.pathname === "/api/status" });
   });
   function release(cancel = false) {
+    refreshId = undefined;
     pendingProject = undefined;
     for (const done of held.splice(0)) done({ cancel });
   }
@@ -80,6 +95,28 @@ async function exercise(baseUrl, identity) {
     console.log(`PASS ${id} status: ${ticket.title}, scoped PRs and six counts`);
   }
   const statusSnapshot = () => run(`['status-tickets', 'status-prs', 'status-grid'].map(id => document.getElementById(id).innerText)`);
+  async function checkCreation(project, manualSelection) {
+    await run(`document.querySelector('#create-project-id').value = ${JSON.stringify(project)};
+      document.querySelector('#create-repo-path').value = ${JSON.stringify(`/repos/${project}`)}`);
+    await click('#project-create-submit');
+    await visible('#confirm-ok');
+    await click('#confirm-ok');
+    await until('post-create project refresh', () => held.length);
+    assert.equal(await run(`document.querySelector('#project-create-submit').disabled`), true);
+    if (manualSelection) {
+      const select = `[aria-label="Select project ${manualSelection}"]`;
+      await visible(select);
+      await click(select);
+    }
+    release();
+    await until('create handler finished', () => run(`!document.querySelector('#project-create-submit').disabled`));
+    const expected = manualSelection || project;
+    assert.equal(await run(`document.querySelector('#active-project').innerText`), `Active project: ${expected} · active`);
+    assert.equal(await run(`document.querySelector('#project-action-status').textContent`),
+      manualSelection ? '' : `Project ${project} created and selected.`);
+    await visible(`[aria-label="Selected project ${expected}"]`);
+    console.log(`PASS created ${project}: ${manualSelection ? 'manual' : 'automatic'} selection ${expected}`);
+  }
   try {
     await win.loadURL(baseUrl);
     assert.equal(await run("window.rendererSandboxed && typeof require === 'undefined'"), true);
@@ -154,6 +191,14 @@ async function exercise(baseUrl, identity) {
       release();
       await checkTicket(id);
     }
+    await click('[data-view="projects"]');
+    await visible('#project-create-submit');
+    await checkCreation('harbor');
+    await checkCreation('summit', 'ledger');
+    await click('#project-refresh');
+    await visible('[aria-label="Select project summit"]');
+    await click('[data-view="tickets"]');
+    await checkTicket('ledger');
   } finally {
     release();
     win.destroy();
