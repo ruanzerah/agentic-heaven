@@ -195,6 +195,8 @@ fn domain_tables_are_project_scoped() {
         "smoke_runs",
         "audit_log",
         "leases",
+        "queue_clock",
+        "queue_entries",
         "bolt_generations",
         "agent_runs",
         "approval_requests",

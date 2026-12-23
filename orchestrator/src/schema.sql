@@ -230,6 +230,62 @@ CREATE TABLE IF NOT EXISTS bolt_generations (
   FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
 );
 
+-- Automatic dispatch is a per-project clock. Tickets retain their position
+-- while waiting for dependencies; eligibility is checked at claim time.
+CREATE TABLE IF NOT EXISTS queue_clock (
+  project_id TEXT NOT NULL PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+  dispatches INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS queue_entries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  entered_at_dispatch INTEGER NOT NULL,
+  UNIQUE (project_id, ticket_id),
+  FOREIGN KEY (project_id, ticket_id) REFERENCES tickets(project_id, ticket_id) ON DELETE CASCADE
+);
+
+CREATE VIEW IF NOT EXISTS queue_pending AS
+SELECT t.project_id, t.ticket_id, COALESCE(c.dispatches, 0) AS dispatches, t.created_at
+FROM tickets t LEFT JOIN queue_clock c USING (project_id)
+WHERE t.status IN ('ready', 'in_progress')
+  AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.project_id=t.project_id AND l.ticket_id=t.ticket_id);
+
+CREATE TRIGGER IF NOT EXISTS queue_created AFTER INSERT ON tickets
+BEGIN
+  INSERT INTO queue_entries(project_id, ticket_id, entered_at_dispatch)
+    SELECT project_id, ticket_id, dispatches FROM queue_pending
+    WHERE project_id=NEW.project_id AND ticket_id=NEW.ticket_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS queue_transition AFTER UPDATE OF status ON tickets
+WHEN OLD.status <> NEW.status
+BEGIN
+  DELETE FROM queue_entries WHERE project_id=NEW.project_id AND ticket_id=NEW.ticket_id;
+  INSERT INTO queue_entries(project_id, ticket_id, entered_at_dispatch)
+    SELECT project_id, ticket_id, dispatches FROM queue_pending
+    WHERE project_id=NEW.project_id AND ticket_id=NEW.ticket_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS queue_claimed AFTER INSERT ON leases
+BEGIN
+  DELETE FROM queue_entries WHERE project_id=NEW.project_id AND ticket_id=NEW.ticket_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS queue_released AFTER DELETE ON leases
+BEGIN
+  INSERT INTO queue_entries(project_id, ticket_id, entered_at_dispatch)
+    SELECT project_id, ticket_id, dispatches FROM queue_pending
+    WHERE project_id=OLD.project_id AND ticket_id=OLD.ticket_id;
+END;
+
+-- Older snapshots lack readiness history. Never resequence existing entries.
+INSERT INTO queue_entries(project_id, ticket_id, entered_at_dispatch)
+SELECT p.project_id, p.ticket_id, p.dispatches FROM queue_pending p
+WHERE NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.project_id=p.project_id AND q.ticket_id=p.ticket_id)
+ORDER BY p.created_at, length(p.ticket_id), p.ticket_id;
+
 CREATE TABLE IF NOT EXISTS agent_runs (
   project_id TEXT NOT NULL,
   run_id TEXT NOT NULL,

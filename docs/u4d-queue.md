@@ -1,30 +1,44 @@
 # U.4d: automatic ticket claims
 
-At `8a1e71052b2fb2c797ecefbb9647d776f22b5b26`, `claim` in
-`native/src/bin/worker.rs` calls `claim_ticket`. Setting `WORKER_TICKET_ID`
-selects a specific ticket and bypasses automatic ordering.
+`claim_ticket` dispatches within one project. An explicit ticket ID (including
+`WORKER_TICKET_ID`) bypasses ordering. The admin query `next_ready` remains
+a dependency-ready list by ID; it does not predict the next claim.
 
-In `orchestrator/src/service.rs`, `claim_ticket` handles expired leases for
-the requested project before selection. Automatic claims consider that
-project's `ready` and `in_progress` tickets without a lease or Bolt generation.
-The query sorts by priority (urgent, high, medium, low), then by text ID.
-The first candidate whose dependencies are all `done` wins. The separate
-admin query `next_ready` lists dependency-ready `ready` tickets by ID alone.
+## Ordering and progress
 
-`orchestrator/tests/phase_u4d.rs` exercises sequential claims by distinct
-workers against SQLite. It checks priority, pending dependencies, active
-leases and FIFO for equal priorities when creation and readiness coincide
-and IDs have the same width.
+1. Consider `ready` and `in_progress` tickets without a lease or pending Bolt
+   generation. Skip candidates whose dependencies are not all `done`.
+2. First serve tickets that have waited for at least eight successful automatic
+   claims in this project, oldest queue entry first. Otherwise choose urgent,
+   high, medium, then low, breaking ties by queue entry order.
+3. Commit the clock advance, lease, run and queue changes together. A replay,
+   explicit claim, renewal or rolled-back transaction does not advance the clock.
 
-## Limits of the evidence
+Eight is a scheduling policy, independent of heartbeat duration and wall time.
+It permits short priority bursts. A backlog of promoted tickets can delay even
+urgent work. Once promoted, no later entry can overtake the ticket. With N older
+entries at the start of continuous eligibility, the ticket is served within
+8 + N + 1 successful automatic claims if those claims continue. A failed or
+expired attempt rejoins at the tail, so it cannot repeatedly consume an older
+position. This bound excludes explicit selection and cross-project scheduling.
 
-- Reproduced with SQLite: create two high-priority backlog tickets, mark
-  `T-0002` ready before `T-0001`, then claim without a ticket ID. The first
-  claim returns `T-0001`. The blueprint does not specify when FIFO starts.
-  `next_prefixed` pads to at least four digits, so text order also puts
-  `T-10000` before `T-9999` (inferred from code).
-- Selection has no waiting-time term. A continuous supply of eligible
-  higher-priority tickets can defer a lower-priority ticket indefinitely.
-- These tests do not establish cross-project scheduling, one active ticket
-  per worker, process and context cleanup on project changes, or project,
-  attempt and external-effect reconciliation during lease recovery.
+## Persistence
+
+SQLite triggers in `orchestrator/src/schema.sql` record queue entry on creation
+or a status transition into a waiting state, and on lease removal for a ticket
+still in a waiting state. Expiry is processed at claim time, ordered by expiry
+then numeric ticket ID. Changing status resets the position. Edits that keep
+the same status preserve it. A pending dependency does not reset the position:
+the ticket can already be promoted when its last dependency completes.
+
+`queue_entries` stores a sequence and the project's dispatch count at entry.
+`queue_clock` stores the count per project. Only relative order within a project
+matters. The sequence is internal and is not returned by ticket reads. Missing
+entries on startup use creation time and numeric ID as a deterministic fallback;
+older databases lack exact readiness history. Existing entries keep their order.
+
+These schema additions need a reviewed upgrade before use with existing data.
+Use a single orchestrator version: older versions do not advance the dispatch
+clock or honor promotion. Preserve the database and queue state together.
+The ordering tests in `orchestrator/tests/phase_u4d.rs` use disposable SQLite
+fixtures. They do not establish worker process cleanup or effect reconciliation.

@@ -5613,7 +5613,7 @@ impl OrchestratorService {
                 let mut stmt = conn
                     .prepare(
                         "SELECT ticket_id, durable_task_id FROM leases \
-                         WHERE project_id = ?1 AND expires_at <= ?2",
+                         WHERE project_id = ?1 AND expires_at <= ?2 ORDER BY expires_at, length(ticket_id), ticket_id",
                     )
                     .map_err(db_err)?;
                 let rows = stmt
@@ -5819,10 +5819,13 @@ impl OrchestratorService {
                 let candidates = {
                     let mut stmt = conn
                         .prepare(
-                            "SELECT * FROM tickets WHERE project_id = ?1 AND status IN ('ready','in_progress') \
+                            "SELECT tickets.* FROM tickets JOIN queue_entries q USING (project_id, ticket_id) \
+                             LEFT JOIN queue_clock c USING (project_id) \
+                             WHERE tickets.project_id = ?1 AND status IN ('ready','in_progress') \
                              AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.project_id = tickets.project_id AND l.ticket_id = tickets.ticket_id) \
                              AND NOT EXISTS (SELECT 1 FROM bolt_generations b WHERE b.project_id = tickets.project_id AND b.ticket_id = tickets.ticket_id) \
-                             ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, ticket_id",
+                             ORDER BY CASE WHEN COALESCE(c.dispatches, 0) - q.entered_at_dispatch >= 8 THEN -1 \
+                               WHEN priority='urgent' THEN 0 WHEN priority='high' THEN 1 WHEN priority='medium' THEN 2 ELSE 3 END, q.seq",
                         )
                         .map_err(db_err)?;
                     let rows = stmt
@@ -5848,6 +5851,14 @@ impl OrchestratorService {
                 ));
             };
             let ticket_id = ticket["ticket_id"].as_str().unwrap_or("").to_string();
+            if requested_ticket.is_none() {
+                conn.execute(
+                    "INSERT INTO queue_clock(project_id, dispatches) VALUES(?1, 1) \
+                     ON CONFLICT(project_id) DO UPDATE SET dispatches = dispatches + 1",
+                    params![project_id],
+                )
+                .map_err(db_err)?;
+            }
             let attempt = ticket["attempts"].as_i64().unwrap_or(0) + 1;
             let durable_task_id = explicit_durable
                 .map(|v| v.to_string())

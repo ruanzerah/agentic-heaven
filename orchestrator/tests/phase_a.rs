@@ -1480,7 +1480,15 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
             &json!({"project_id": "proj", "claim_key": key}),
         )
         .unwrap();
-    assert_eq!(fresh["ticket"]["ticket_id"], t1["ticket_id"]);
-    assert_eq!(fresh["ticket"]["attempts"], 2);
+    // T1 re-entered behind T2. The discarded key cannot override FIFO.
+    assert_eq!(fresh["ticket"]["ticket_id"], t2["ticket_id"]);
+    assert_eq!(fresh["ticket"]["attempts"], 1);
     assert_ne!(fresh["run"]["run_id"], first["run"]["run_id"]);
+    let retry = f
+        .service
+        .call_tool(&w2, "claim_ticket", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(retry["ticket"]["ticket_id"], t1["ticket_id"]);
+    assert_eq!(retry["ticket"]["attempts"], 2);
+    assert_ne!(retry["run"]["run_id"], first["run"]["run_id"]);
 }
