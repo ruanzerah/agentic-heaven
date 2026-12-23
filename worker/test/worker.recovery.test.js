@@ -429,6 +429,86 @@ if (process.env.WORKER_BIN) {
     }
   });
 
+  test("recovery: accepts whole-second server expiry with 30s lease and 29999ms interval", async () => {
+    const ticket_id = "T-30";
+    const ctx = await setup({ tickets: [makeTicket({ ticket_id })], handler: () => ({ text: "unexpected" }) });
+    try {
+      const state = ctx.mcp.state;
+      const initial = state.callTool("claim_ticket", { ticket_id, lease_seconds: 30 });
+      writeStaleState(ctx.dataDir, staleJob(ticket_id, {
+        executor: "q", pr_id: null, run_id: initial.run.run_id, lease: initial.lease,
+        delivery: { status: "failed", settled: { reason: "turn_limit" } },
+      }));
+      let renewalAt;
+      let renewedExpiry;
+      state.renewResponseHook = (lease) => {
+        renewalAt = Date.now();
+        renewedExpiry = new Date(Math.floor(Date.now() / 1000) * 1000 + 30_000)
+          .toISOString().replace(/\.\d{3}Z$/, "Z");
+        return { ...lease, expires_at: renewedExpiry };
+      };
+      await waitFor(() => {
+        const fraction = Date.now() % 1000;
+        return fraction >= 200 && fraction <= 400;
+      }, { intervalMs: 10, label: "mid-second renewal" });
+      let atRelease;
+      state.releaseHook = () => { atRelease = readState(ctx.dataDir).job; };
+      const worker = spawnWorker({
+        ...ctx.env,
+        WORKER_LEASE_SECONDS: "30",
+        WORKER_RENEW_INTERVAL_MS: "29999",
+        WORKER_ONCE: "1",
+      });
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.ok(renewedExpiry && !renewedExpiry.includes("."));
+      assert.ok(Date.parse(renewedExpiry) - renewalAt < 29999);
+      assert.ok(Date.parse(renewedExpiry) - renewalAt > 25000);
+      assert.equal(atRelease.lease_expires_at, renewedExpiry);
+      assert.equal(atRelease.lease.expires_at, renewedExpiry);
+      assert.equal(ctx.mcp.calls("renew_lease").length, 1);
+      assert.equal(ctx.mcp.calls("release_lease").length, 1);
+      assert.equal(state.leases.size, 0);
+      assert.equal(readState(ctx.dataDir).job, null);
+      assert.equal(ctx.model.requests.length, 0);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  test("recovery: rejects insufficient whole-second renewal with 30s lease and 29999ms interval", async () => {
+    const ticket_id = "T-31";
+    const ctx = await setup({ tickets: [makeTicket({ ticket_id })], handler: () => ({ text: "unexpected" }) });
+    try {
+      const state = ctx.mcp.state;
+      const initial = state.callTool("claim_ticket", { ticket_id, lease_seconds: 30 });
+      const job = staleJob(ticket_id, {
+        executor: "q", pr_id: null, run_id: initial.run.run_id, lease: initial.lease,
+        delivery: { status: "failed", settled: { reason: "turn_limit" } },
+      });
+      writeStaleState(ctx.dataDir, job);
+      state.renewResponseHook = (lease) => ({
+        ...lease,
+        expires_at: new Date(Math.floor(Date.now() / 1000) * 1000 + 20_000)
+          .toISOString().replace(/\.\d{3}Z$/, "Z"),
+      });
+      const worker = spawnWorker({
+        ...ctx.env,
+        WORKER_LEASE_SECONDS: "30",
+        WORKER_RENEW_INTERVAL_MS: "29999",
+        WORKER_ONCE: "1",
+      });
+      assert.equal((await worker.exited).code, 1, worker.stderr);
+      assert.match(worker.stderr, /reconciliation required/);
+      assert.equal(ctx.mcp.calls("renew_lease").length, 1);
+      assert.equal(ctx.mcp.calls("release_lease").length, 0);
+      assert.equal(state.leases.size, 1);
+      assert.deepEqual(readState(ctx.dataDir).job, job);
+      assert.equal(ctx.model.requests.length, 0);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   for (const [attempt, expired] of [[2, false], [1, false], [2, true]]) {
     test(`recovery: stale Q delivery stops before touching another run (attempt ${attempt}, expired ${expired})`, async () => {
       const ticket = makeTicket({ ticket_id: "T-20", status: "in_progress", attempts: attempt, assignee: "agent-1" });

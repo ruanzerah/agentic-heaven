@@ -187,6 +187,18 @@ fn branch(ticket: &str, attempt: u64) -> String {
     format!("feat/{slug}-attempt-{attempt}")
 }
 impl Worker {
+    fn startup_wait(&self) -> Duration {
+        Duration::from_secs(self.lease / 3)
+    }
+    fn heartbeat_interval(&self) -> Duration {
+        self.interval.min(self.startup_wait())
+    }
+    fn renewal_margin(&self) -> Duration {
+        // The next renewal cannot run before checkout's startup wait and one
+        // heartbeat sleep. Server lease timestamps are truncated to whole
+        // seconds, so allow up to one second of rounding loss.
+        self.startup_wait() + self.heartbeat_interval() + Duration::from_secs(1)
+    }
     fn validate_state(&self, state: &Value) -> Result<()> {
         let j = &state["job"];
         let p = &state["pending_claim"];
@@ -329,7 +341,10 @@ impl Worker {
         }
         let expiry = chrono::DateTime::parse_from_rfc3339(text(&lease, "expires_at"))
             .map_err(|_| Reconciliation)?;
-        ensure!(expiry > chrono::Utc::now() + self.interval, Reconciliation);
+        ensure!(
+            expiry > chrono::Utc::now() + self.renewal_margin(),
+            Reconciliation
+        );
         j["lease_expires_at"] = lease["expires_at"].clone();
         j["lease"] = lease;
         Ok(())
@@ -647,9 +662,9 @@ impl Worker {
         let renewals = async {
             // Start the normal heartbeat after checkout; a slow checkout
             // still gets a renewal before the initial lease can expire.
-            let _ = time::timeout(Duration::from_secs(self.lease / 3), opened.notified()).await;
+            let _ = time::timeout(self.startup_wait(), opened.notified()).await;
             loop {
-                time::sleep(self.interval.min(Duration::from_secs(self.lease / 3))).await;
+                time::sleep(self.heartbeat_interval()).await;
                 if let Err(e) = m.call("renew_lease", renewal.clone()).await {
                     log("lease lost");
                     return e;
@@ -1151,4 +1166,63 @@ fn attempt_children_reaps_descendants_and_preserves_baseline() {
     cleanup.finish().unwrap();
     assert!(AttemptChildren::children().unwrap().is_empty());
     println!("cleanup verified");
+}
+
+#[cfg(test)]
+fn renewal_test_worker() -> Worker {
+    Worker {
+        executor: "q".into(),
+        config: json!({}),
+        file: PathBuf::from("/tmp/unused-worker-state.json"),
+        lease: 30,
+        interval: Duration::from_millis(29_999),
+    }
+}
+
+#[cfg(test)]
+fn renewal_test_job(expiry: &str) -> Value {
+    let lease = json!({
+        "project_id":"p","ticket_id":"T-1","agent_id":"a","worker_id":"w",
+        "attempt":1,"durable_task_id":"p/T-1/attempt-1",
+        "acquired_at":expiry,"renewed_at":expiry,"expires_at":expiry
+    });
+    json!({
+        "executor":"q","project_id":"p","ticket_id":"T-1","agent_id":"a","worker_id":"w",
+        "durable_task_id":"p/T-1/attempt-1","run_id":"RUN-1",
+        "lease":lease,"lease_expires_at":"1970-01-01T00:00:00Z"
+    })
+}
+
+#[test]
+fn renewal_accepts_whole_second_expiry_with_capped_heartbeat_interval() {
+    // The real MCP server emits whole-second expirations. Mid-second, a 30s
+    // lease has < 29.999s left even though the heartbeat retries every 10s.
+    while !(200..=600).contains(&chrono::Utc::now().timestamp_subsec_millis()) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let now = chrono::Utc::now();
+    let expiry = chrono::DateTime::from_timestamp(now.timestamp() + 30, 0).unwrap();
+    let expiry_text = expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(!expiry_text.contains('.'));
+    let w = renewal_test_worker();
+    let mut job = renewal_test_job(&expiry_text);
+    let lease = job["lease"].clone();
+    w.accept_renewal(&mut job, lease.clone()).unwrap();
+    assert_eq!(job["lease"], lease);
+    assert_eq!(job["lease_expires_at"], expiry_text);
+}
+
+#[test]
+fn renewal_rejects_insufficient_whole_second_expiry() {
+    let now = chrono::Utc::now();
+    // 20s is below startup wait (10s) + heartbeat (10s) + 1s precision.
+    let expiry = chrono::DateTime::from_timestamp(now.timestamp() + 20, 0).unwrap();
+    let expiry_text = expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let w = renewal_test_worker();
+    let mut job = renewal_test_job(&expiry_text);
+    let before = job.clone();
+    let lease = job["lease"].clone();
+    let err = w.accept_renewal(&mut job, lease).unwrap_err();
+    assert!(err.is::<Reconciliation>());
+    assert_eq!(job, before);
 }
