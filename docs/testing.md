@@ -84,8 +84,10 @@ Local verification is split by component and by end-to-end flow:
   `docker` mocks. `e2e/u4b-backup-restore-real.test.mjs` runs the script offline
   with a fake `docker`/tool sandbox to verify the `U4B_REAL_ORCHESTRATOR_IMAGE`
   override, default image, Compose interpolation/equality check and fail-closed
-  behavior. This exercise is local synthetic evidence and is not run by hosted
-  CI; it does not cover off-host backup copies or real user data.
+  behavior. Hosted CI runs this offline fake-`docker` harness; the real
+  Docker/Compose/SQLite exercise above remains local synthetic evidence and is
+  not run by hosted CI. Neither covers off-host backup copies or real user
+  data.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
   it is separate from the Rust integration suite and does not replace the
   OpenBot HTTP/MCP or Rust tests.
