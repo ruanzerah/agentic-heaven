@@ -47,8 +47,9 @@ worker source setting even if the legacy `WORKER_SOURCE_REPO` is set.
    '
    ```
 
-   Adjust the IDs for each active service; use `VALIDATOR_PROJECT_ID` and
-   `VALIDATOR_SOURCE_ROOT` for the validator. Confirm Docker reports the
+   Adjust the IDs for each active service; for the validator, check
+   `VALIDATOR_PROJECT_ID`, `VALIDATOR_SOURCE_ROOT=/workspace-src`, and the
+   mounted `/workspace-src/repos/<id>` subpath. Confirm Docker reports the
    selected subpath and a read-only mount. Stop if any check fails. Once
    confirmed, use `dc up -d` or `dc --profile second up -d` as applicable.
 

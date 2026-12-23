@@ -43,10 +43,10 @@ In this version, `bwrap` is a native `runsc` subcommand. The local help prints
 The subcommand creates the OCI bundle and assigns the ID `runsc-bwrap-<number>`.
 If the help does not recognize the subcommand, stop the trial.
 
-The ten tests passed on both Bubblewrap and rootless `runsc` release-20261214.0
-(`bwrap`, external network disabled). Two sessions compiled C++,
-queried SQLite and captured a private Xvfb screen each. RPC interrupt
-sends SIGKILL to the guest environment via `runsc kill --all`, preserving
+The ten tests in the 2026-12-20 trial passed on both Bubblewrap and rootless
+`runsc` release-20261214.0 (`bwrap`, external network disabled). Two sessions
+compiled C++, queried SQLite and captured a private Xvfb screen each.
+RPC interrupt sends SIGKILL to the guest environment via `runsc kill --all`, preserving
 the process responsible for cleanup. Killing only the launcher left helpers
 active in the first trial. Each sandbox receives a temporary state directory.
 
@@ -104,10 +104,10 @@ collected.
 
 The `sandbox.test.mjs` test accepts `LAB_DB_ROOT` (root of the extracted MariaDB
 package, mounted at `/opt/db`): with the variable, each session initializes
-MariaDB and queries the version. It passed the ten compatibility tests on both
-backends. `measure.test.mjs` covers the absence of Docker, client signal
-termination and wait limits in inspection and in cleanup of the `runc`
-collector.
+MariaDB and queries the version. It passed the ten compatibility tests of the
+2026-12-20 trial on both backends. `measure.test.mjs` covers the absence of
+Docker, client signal termination and wait limits in inspection and in cleanup
+of the `runc` collector.
 
 ```bash
 docker build -q -t exodus-r2-ref - <<'EOF'

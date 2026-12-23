@@ -96,16 +96,33 @@ a lease and delivers the next step.
 
 ### 4.1 Ticket queue
 
-- Tickets are in `backlog` or `ready` in the orchestrator.
+- Tickets are in `backlog`, `ready`, `in_progress` or `changes_requested` in
+  the orchestrator.
 - In automatic mode the PM promotes `backlog → ready`; in manual mode the operator
   promotes.
-- The **single worker** performs atomic/idempotent `claim_ticket` and takes the next
-  `ready` ticket (FIFO, with optional priority defined by the project).
+- The **single worker** performs atomic/idempotent `claim_ticket` within one
+  project. Automatic selection considers `ready` and unleased `in_progress`
+  tickets without a pending Bolt generation whose dependencies are all `done`.
+  Explicit ticket IDs (including `WORKER_TICKET_ID`) bypass ordering.
+- Ordering first serves tickets that have waited at least eight successful
+  automatic claims since their queue entry, oldest queue entry first; otherwise
+  priority is `urgent`, `high`, `medium`, then other (`low`), with queue-entry
+  FIFO ties. A promoted ticket cannot be overtaken by later entries; failed or
+  expired attempts rejoin at the tail.
 - While it works on one ticket, the others wait in the queue — there
-  is no second worker competing.
+  is no second worker competing. `claim_ticket` enforces one active lease per
+  `(project_id, worker_id)`, returning `lease_active` (409) for automatic and
+  explicit claims before ticket selection; changing the agent or rotating a
+  token keeps the lease.
+- The dispatch clock, lease, run and queue position commit transactionally;
+  replay, explicit claims, renewal and rollback do not advance the clock.
 - On definitive failure (`release_lease` with failure), the ticket returns to
-  `ready`; on crash or expired lease, the old run is abandoned and the lease
-  removed, keeping the ticket `in_progress` claimable by `claim_ticket`.
+  `ready` and rejoins the queue at the tail; on crash or expired lease, the old
+  run is abandoned and the lease removed, keeping the ticket `in_progress`
+  claimable by `claim_ticket`.
+- Cross-project scheduling, guaranteed process/context cleanup when one
+  physical worker switches projects, and reconciliation of external effects
+  after lease loss remain open in U.4d.
 
 ### 4.2 Execution in the worker
 
@@ -201,16 +218,25 @@ exist as a parallel path.
 ## 8. Phases and evolution
 
 - **Current/next**: close phase S and phase T to consolidate the single worker
-  with full Pi-Bolt + Durable (resumption without duplicating effects).
+  with full Pi-Bolt + Durable (resumption without duplicating effects). Local
+  evidence exists for S, T delivery/recovery and U.1–U.2; see the
+  [execution record](blueprint.md#execution-record-rao).
 - **U**: inventory and test full Pi harness parity (tools,
   commands, hooks, context, sessions, models and reasoning) — Linux-only
-  target.
+  target. U.1–U.2 have local evidence on the `feat/phase-u-parity` branch.
 - **U.4**: generalization and multiple projects. Configurable profiles, explicit
   selection, data isolation and a shared queue with one worker. Project-owned
   stacks declare the project's worker services and endpoints without taking over
   the platform validator, agents or control plane; see
   [`stacks.md`](stacks.md).
   [Acceptance criteria](blueprint.md#phase-u4--generalization-and-multiple-projects).
+  U.4a (profiles), U.4b (registration) and U.4f (project stacks) are merged;
+  U.4c (isolation), U.4d (single queue) and U.4e (acceptance) have local evidence
+  on `test/u4e-integrated`, not merged or hosted-CI validated; U.4g is only the
+  [ZeroClaw evaluation](zeroclaw-evaluation.md), with no runtime. Cross-project
+  scheduling, process/context cleanup on project switch and reconciliation after
+  lease loss remain open in U.4d, and the full two-project acceptance remains
+  open in U.4e.
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
   permissions and rollback.

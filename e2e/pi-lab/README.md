@@ -241,7 +241,7 @@ time, CPU, memory and tasks of the three backends with a delegated cgroup v2
 (see R.2).
 
 ```bash
-# At the root of infra-exodus, on a filesystem that allows execution.
+# At the root of agentic-heaven, on a filesystem that allows execution.
 set -euo pipefail
 LAB=$(mktemp -d "$HOME/pi-lab-XXXXXXXX")
 (

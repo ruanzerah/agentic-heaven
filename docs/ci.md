@@ -6,9 +6,11 @@
    in draft until the previous phase is integrated and the base changes to `main`.
 2. After local tests and independent review, mark the PR as
    ready for review. This triggers the full suite. Each new push
-   on this ready PR cancels the previous run and tests the new commit.
-   Returning to draft cancels the run in progress. To test a new
-   base without a new commit, return to draft and mark the PR as ready.
+   on this ready PR cancels the previous `infra-ci` run and tests the new
+   commit. Returning to draft cancels the in-progress `infra-ci` run;
+   `security` has no `converted_to_draft` trigger and no concurrency
+   cancellation. To test a new base without a new commit, return to draft
+   and mark the PR as ready.
 3. Before merging, in a trusted copy with `gh` authenticated for
    reading PRs and Actions, run `node e2e/verify-pr-ci.mjs NUMBER`.
    Require zero exit status and use the printed SHA as the merge condition
@@ -27,18 +29,20 @@ depend on the protection rules configured on the server.
 ## GitHub Actions
 
 The target uses exclusively GitHub-hosted `ubuntu-24.04`. The nine
-jobs of `infra-ci` and the `security` check run on ready PRs to `main` and
-on pushes to `main`. `infra-ci` also runs weekly on `main` (Mondays at
-03:37 UTC) and can be dispatched manually through **Actions → Run
-workflow**. The helper resolves the latest signed stable Pi-Bolt release
-dynamically without a pinned version or hash, so the scheduled run detects
-upstream Pi-Bolt releases that break the worker or E2E tests even without a
-new commit. The security audit also runs weekly.
-Required PR behavior is unchanged: ready PRs to `main` still require the
-nine functional jobs and the `security` check.
-No local runner, API registration or administration token is required.
-The local verifier checks the nine functional jobs; also check `security`
-and the independent approval in the `main` rules.
+jobs of `infra-ci` run on ready PRs to `main`, on pushes to `main` and
+weekly on `main` (Mondays at 03:37 UTC); `infra-ci` can also be dispatched
+manually through **Actions → Run workflow**. The `security` check runs on
+non-draft PRs opened, reopened, synchronized or marked ready for review, on
+pushes to `main`, and weekly on `main` (Mondays at 06:16 UTC), but only when
+the repository is public; it has no manual dispatch. In the public target,
+both checks are required for ready PRs to `main`.
+
+The helper resolves the latest signed stable Pi-Bolt release
+dynamically without a pinned version or hash, so the scheduled `infra-ci`
+run detects upstream Pi-Bolt releases that break the worker or E2E tests even
+without a new commit. No local runner, API registration or administration
+token is required. The local verifier checks the nine functional jobs; also
+check `security` and the independent approval in the `main` rules.
 
 To open a draft from a published branch, use
 `node e2e/open-draft.mjs ruanzerah/agentic-heaven feat/example "Title"`.
@@ -76,8 +80,9 @@ separately. Compatible minor and patch updates are grouped; Pi packages under
 `@earendil-works/*` are updated together because they share exact lockstep
 versions, and major base-image or general dependency updates open separate PRs.
 Every Dependabot PR runs the same required CI and audit checks before review;
-workflow-file updates from the `github-actions` ecosystem still require manual
-review. Pi-Bolt has no package manifest in this repository: `e2e/bolt-runtime.sh`
+workflow-file updates from the `github-actions` ecosystem are outside the
+automatic workflow allowlist and still require manual review. Pi-Bolt has no
+package manifest in this repository: `e2e/bolt-runtime.sh`
 resolves the latest signed release dynamically and the scheduled `infra-ci` run
 validates it on `main`.
 
@@ -114,8 +119,9 @@ then publishes through the App. A tampered review or one pinned to another SHA
 is rejected.
 
 Because both jobs use the same environment, workflow changes can alter secret
-mapping. Therefore any change under `.github/workflows/` requires manual review
-and the App does not receive workflow write permission.
+mapping. Therefore any change under `.github/workflows/` is outside the
+automatic allowlist and requires manual review; the App token receives
+`contents: write` and `pull-requests: write`, not workflow write permission.
 
 Do not save values in Git, PR descriptions or logs. The App key allows creating
 tokens for its installations: carefully review any workflow with access to the
@@ -138,8 +144,9 @@ ignore dismissed reviews. If the latest active review is COMMENT or REQUEST_CHAN
 or manual intervention. No AI result replaces GitHub protections.
 
 Use manual review for large diffs (more than 60 thousand serialized characters),
-incomplete diffs, new files or files outside the allowlist and any change under
-`.github/workflows/`. Dependabot updates to Actions require review and merging
-by the owner; the token used in this workflow does not receive workflow write
-permission. If the provider fails, check the secrets of the `dependency-review`
-environment and support for `finish_reason: stop`, then run again.
+incomplete diffs, new files or files outside the allowlist, including any
+change under `.github/workflows/`. Dependabot updates to Actions require review
+and merging by the owner; the token used in this workflow does not receive
+workflow write permission. If the provider fails, check the secrets of the
+`dependency-review` environment and support for `finish_reason: stop`, then run
+again.

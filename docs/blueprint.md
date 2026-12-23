@@ -77,11 +77,30 @@ or credentials of other containers.
   production, but the design remains project-agnostic.
 - **Leases + durable runs** in the orchestrator: `claim_ticket`, `renew_lease`,
   `release_lease`, `agent_runs`, `attempts`, `durable_task_id`.
-- **Ticket queue**: `ready` tickets are claimed in FIFO/priority
-  by the single worker via atomic/idempotent `claim_ticket`; `release_lease`
-  with failure returns to `ready`, while crash or expired lease abandons the
-  run and removes the lease, keeping the ticket `in_progress` claimable by
-  `claim_ticket`.
+- **Ticket queue**: automatic `claim_ticket` dispatches within one project via an
+  atomic/idempotent transaction. Candidates are `ready` tickets and unleased
+  `in_progress` tickets whose dependencies are `done`. Tickets that have waited
+  at least eight successful automatic dispatches in that project are served
+  first, oldest queue entry first; otherwise priority is urgent, high, medium,
+  then low with queue-entry FIFO ties. An explicit `ticket_id` bypasses ordering.
+  The dispatch clock, lease, run and queue position commit together; replays,
+  explicit claims, renewals and rolled-back transactions do not advance the
+  clock. Queue state is persisted in `queue_entries` and `queue_clock`; the
+  schema additions need a reviewed upgrade before use with existing data, and
+  old rows fall back to `created_at`, then ticket ID length and numeric ID. `release_lease` with
+  failure returns the ticket to `ready`, while a crash or expired lease abandons
+  the run and removes the lease, leaving the ticket claimable. See
+  [docs/u4d-queue.md](u4d-queue.md).
+- **Single lease per project worker**: after `claim_key` replay,
+  `claim_ticket` returns `lease_active` (409) before ticket selection when the
+  authenticated `(project_id, worker_id)` already holds an unexpired lease;
+  both automatic and explicit claims share the check and grant transaction
+  (`BEGIN IMMEDIATE`). Changing the agent or rotating a token does not free the
+  lease. Legacy overlapping leases remain individually releasable, and identical
+  worker IDs in different projects stay independent. This is an orchestrator
+  lease limit, not proof of cross-project scheduling, process cleanup or
+  external-effect reconciliation after lease loss. See
+  [docs/u4d-single-lease.md](u4d-single-lease.md).
 - **Approvals**: linked to `pr_id + head_sha`; new push -> `stale`. Queue
   does not block dispatch of other tickets. `decide_approval` accepts a batch.
   `human_approval_required` (default `true`; can be turned off per project) makes the merge
@@ -143,42 +162,11 @@ or credentials of other containers.
   context without scope is ignored and may contain progress missing from
   `state.json`. Keep a separate data volume per project; the SQLite database
   and agent home still share the volume's filesystem boundary.
-- **Automatic Q delivery (Rust supervisor)**: a successful commit requires a
-  persisted `delivery.commitHead` (40 lowercase hexadecimal digits, nonzero).
-  Missing or invalid heads, including legacy checkpoints, stop delivery before
-  any PR call. A listed or newly opened PR must be open and match the project,
-  ticket, branch, author, commit and any recorded PR ID. If `open_pr` returns
-  `conflict` or `invalid_state` (another process opened the PR and moved the
-  ticket to `in_review`), the supervisor lists the PRs again and validates the
-  full receipt. A partial match, multiple candidates, no unique matching PR or
-  a missing known PR requires operator reconciliation; the supervisor keeps
-  the job, checkpoint and running attempt and does not release the lease on
-  that path. Inspect the saved delivery and server PR before retrying. A
-  mismatched `open_pr` response can arrive after creation; the supervisor
-  cannot undo that effect. The PR fields do not prove which run created it.
-  These checks
-  cover automatic finalization only. For an already opened explicit PR the
-  supervisor saves the server's `q_opened_head` with its PR ID and verifies
-  that pair instead: the child commits again after the tool call, even on a
-  clean tree. This does not verify or publish later edits. Expired-lease
-  recovery follows its existing path.
 - **Idempotent claim**: worker persists `pending_claim`/`claim_key` before
   `claim_ticket` and reuses the same key on retry/restart; orchestrator keeps
   `claim_requests` to return the same ticket/lease/run/decision while the
   lease is active (conflict for another worker/agent; key removed when
   releasing the lease or changing that ticket's key).
-  For a targeted recovery, `claim_ticket` accepts `expected_previous_attempt`
-  (integer ≥ 1) together with `ticket_id` and `claim_key`. Persist a fresh key
-  and all arguments before sending the request. Retry with exactly those
-  arguments, including any explicit lease duration and Durable task ID.
-  The server checks for an active replay first: the successful claim has
-  already advanced the attempt counter. A new claim must match the ticket's
-  previous attempt in the same SQLite transaction that grants the lease.
-  A stale counter or different arguments for an active guarded key return
-  `checkpoint_mismatch` (409) without committing changes. Stop recovery on
-  this conflict. Legacy claims retain key-only replay and cannot replay a
-  guarded claim or vice versa. Upgrade the server first; older schemas reject
-  the new field. Never retry a guarded claim without the precondition.
 - **Compose**: workers without provider/GitHub credentials in the agent process,
   own scoped token only in the supervisor, read-only rootfs,
   `cap_drop: ALL` + `SETUID`/`SETGID`; shared volume
@@ -200,7 +188,7 @@ or credentials of other containers.
 
 ## Model proxy and rule engine (Phase C)
 
-- Single gateway in a separate container; agents receive `MODEL_PROXY_URL` and optionally their project token.
+- Single gateway in a separate container; agents receive `MODEL_PROXY_URL` and optionally their project token. Project bearer tokens isolate budgets, usage, reservations and provider queues; opt-in authenticated mode (`MODEL_PROXY_REQUIRE_PROJECT_TOKEN=1`, applied by `deploy/project-proxy.yml`) rejects anonymous inference and model discovery, while the legacy mode keeps its separate anonymous scope.
 - Implemented in `native/src/bin/model-proxy.rs` and `native/src/bin/proxy/`: routes
   `/v1/chat/completions` and `/v1/responses`, aliases with fallback/effort,
   chat<->responses adapters (SSE streaming + tools), headers/UA per provider,
@@ -216,6 +204,13 @@ or credentials of other containers.
   quantity/bytes (429 `queue_full`, removal of disconnected clients) and
   402 `budget_exhausted` blocking except on the downgrade alias (the
   rule engine's `ignore_budget` is local and does not bypass the proxy).
+- **Opt-in upstream 5xx stop** (`MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX=1`): for
+  chat/responses POSTs, including a streaming response that fails before
+  streaming starts, provider HTTP 500–599 ends retry/fallback, destroys or omits
+  the provider body and `Retry-After`, returns the original status with error
+  type `upstream_ambiguous`, and charges the existing estimate once. The default
+  `0`/unset keeps legacy retries/fallback; any other value fails startup. Local
+  JS and Rust tests use loopback providers; this is not real provider billing.
 - Local deterministic rule engine in the orchestrator (`rule_engine.rs`) chooses
   alias + effort per role, difficulty, attempts/failures, diff size,
   area, visual validation, manual override/project policy, availability
@@ -334,7 +329,13 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   approve/reject PRs in the queue, and promote `backlog -> ready` tickets in manual
   mode. Integration via a thin adapter over MCP with a closed `owner` token
   (approvals, manual gate, chat as owner, reading status/artifacts); if it
-  goes down, tickets/git/control plane continue.
+  goes down, tickets/git/control plane continue. In workspace mode, switching
+  projects clears old status/ticket/approval/chat views, closes stale dialogs,
+  revokes artifact blob URLs and rejects late callbacks through a request epoch;
+  a create-project refresh preserves a newer manual selection and only announces
+  the created selection if it still applies. The rendered Electron UI tests are
+  opt-in and require host Linux namespaces/Bubblewrap, Xvfb and Electron; they
+  do not replace the Node/MCP tests.
 
 ## Operational cleanup
 
@@ -553,17 +554,93 @@ and existing PR references. Deliver in verifiable steps:
   checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
   sessions. Restrict each GitHub installation to the authorized repo. The proxy
   now separates authenticated project budgets, usage and provider queues;
-  [authenticated mode](../README.md#phase-c-model-proxy-and-rule-engine)
-  rejects anonymous traffic. Legacy mode retains its separate anonymous scope.
+  [authenticated mode](../README.md#model-proxy)
+  rejects anonymous traffic while legacy mode retains its separate anonymous
+  scope.
+  - **Local evidence (not complete):** Rust role/tool gates fail closed before
+    schema validation (including worker-only `open_pr`, reviewer-only `review_pr`
+    and workspace-operator project lifecycle tools); `read_artifact` is confined
+    to the canonical project subdirectory and rejects symlinked roots; project
+    Git operations bind to the verified `github_repo` and installation before
+    scoped tokens are issued; proxy tokens, reservations, queues, usage and
+    persisted budgets are project-local; worker/reviewer/PM inference calls and
+    rule-engine status carry the project credential. Optional Compose overrides
+    provide project-named private volumes for **new installations only**
+    ([volumes](upgrades/u4c-volumes.md)), separate internal agent networks for
+    offline use ([networks](upgrades/u4c-networks.md)), read-only per-project Git
+    cache subpaths ([cache](upgrades/u4c-cache.md)) and per-container `json-file`
+    rotation plus project labels (labels are not ACLs;
+    [logs](upgrades/u4c-logs.md)). Compose model tests and SQLite/loopback tests
+    are local evidence; no hosted CI, real multi-project deployment, Docker log
+    delivery or volume-reassignment migration is established here. Volume
+    reassignment automation, complete process/filesystem isolation inside one
+    container and the full permission matrix for every resource remain open.
+    Existing deployment upgrades must preserve the volume/Compose plan and use
+    the [U.4b backup runbook](upgrades/u4b.md).
 - [ ] **U.4d — Single queue.** One worker processes one ticket at a time, with
   priority, FIFO tie-breaking and protection against indefinite waiting. Terminate
   processes and clean context before switching projects. When recovering a
   lease, validate project and attempt and reconcile external effects.
+  - **Implemented locally:** per-project automatic claims use queue-entry order
+    with priority classes and promote tickets waiting at least eight successful
+    dispatches in that project; the clock, lease/run and queue position are
+    transactional, with SQLite fixture tests for equal ticket IDs across
+    projects, explicit bypass, restart ordering, failed/expired tickets rejoining
+    at the tail and equal-ID clock isolation. `claim_ticket` enforces one active
+    lease per `(project_id, worker_id)` with replay-before-limit and
+    `lease_active` (409). Q guards recovery with a persisted
+    `reclaim_intent`, guarded server reclaim and immediate post-replay
+    renewal, and Q delivery reconciles divergent/absent PRs and the
+    `invalid_state`/`in_review` race without releasing the attempt. The worker
+    registers as a Linux child subreaper per
+    attempt: cleanup preserves pre-existing children (for example entrypoint
+    services), reaps ordinary and `setsid` detached descendants, and exits the
+    worker if cleanup fails; a process-group guard covers cancellation, with a
+    two-second descendant deadline and `/proc`/signal-permission requirements.
+  - **Q recovery and delivery (implemented locally):** Q persists a
+    `reclaim_intent` (claim key, expected previous attempt and original
+    arguments) before the network call; an exact replay runs before reading
+    preconditions or mutating state, the server rejects a divergent
+    `expected_previous_attempt` with `checkpoint_mismatch` (409), and a
+    successful replay renews the lease immediately before resuming work or
+    delivery. The renewal threshold shares the effective heartbeat interval,
+    startup wait and whole-second timestamp precision, while genuinely
+    insufficient renewals still stop with reconciliation required. For Q PR
+    delivery the worker records `delivery.commitHead`/`q_opened_head`,
+    validates the complete list/open receipt (project, head, branch, ticket,
+    author, non-empty/known open PR ID), re-lists once after a conflict or
+    `invalid_state` (including the `in_review` race), and returns
+    `checkpoint_mismatch` without releasing the job, checkpoint or attempt
+    when the PR is missing, ambiguous, foreign or divergent. Bolt retains its
+    `release_intent` replay, lease verification and `checkpoint_mismatch`
+    path. Local Rust/Node suites cover the replay, rejection and receipt
+    cases; no hosted CI or real Bolt/provider run has exercised them.
+    Explicit PR edits after `open_pr` are not re-verified before delivery.
+  - **Open gaps:** cross-project scheduling, guaranteed process/context
+    cleanup when one physical worker switches projects, and reconciliation
+    of external effects after lease loss remain open. Local queue/lease/worker
+    tests do not establish these guarantees.
 - [ ] **U.4e — Acceptance.** Run two independent projects, one of them
   without Exodus, with equal ticket IDs. Test denial of cross access
   in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
   and resume the worker, prove absence of duplicate PR and charge,
   restore the backup and record independent review evidence.
+  - **Partial local evidence only:** SQLite/loopback tests cover equal IDs in
+    tickets, leases, runs, PRs, reviews, validations and artifacts; Q and Bolt
+    launch fixtures use separate homes, MCP configs and project tokens; proxy
+    tests cover project budgets/queues and the opt-in 5xx stop; the backup guard
+    restricts legacy volume replacement to verified storage with
+    `--replace-volumes --apply --confirm-restore`, preserves SQLite and the
+    pre-restore copy and is tested with shell fixtures; OpenBot selection and
+    worker descendant cleanup have local tests.
+  - **Still required:** a full two-project acceptance run (including a non-Exodus
+    project), effective A→B ticket alternation by one worker, kill/resume proof
+    without duplicate PRs or charges in both Q and Bolt, a real backup/restore
+    exercise with databases and volumes, hosted CI, independent review and
+    real GitHub/Bolt/provider billing evidence. Authorization between owners,
+    full Durable conversation continuity, idempotent delivery/chat and durable
+    receipts remain open. The U.4b backup guard is described in
+    [docs/upgrades/u4b.md](upgrades/u4b.md).
 - [x] **U.4f — Project stacks.** Let each project repository supply its own
   worker stack (root `Dockerfile`/compose plus optional
   `.agentic-heaven/stack.json`) with a validated manifest of services and
@@ -679,7 +756,7 @@ Document the choice per hardware and how to unload models.
 
 ### Execution record R–AO
 
-| Stage | Local evidence from 2026-12-20 | Status |
+| Stage | Local evidence | Status |
 |---|---|---|
 | R.1 | Lab with two sessions per runtime, Code Mode, signals, SIGKILL and Rust receipt. Candidate: extension in official Bolt. | Reviewed in `ceacbdc`; custom AOT build not validated |
 | R.2 | Five-round measurements with Bubblewrap, gVisor systrap and Docker runc reference. | Reviewed up to `df2b69e`; [comparison limits](sandbox-r2.md) |
@@ -689,6 +766,10 @@ Document the choice per hardware and how to unload models.
 | U.1–U.2 | Local commands, hooks, reasoning, sessions, context files, skills, tools and MCP resources; production profile classified in [docs/bolt-worker.md](bolt-worker.md) (extension commands owner-deferred as in Q). 23 tests in Bubblewrap and 23 in systrap. | Branch `feat/phase-u-parity` (PR #4); [Linux matrix](../e2e/pi-lab/README.md) |
 | U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, Exodus preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
 | U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Merged in `8312c2d` (PR #13) |
+| U.4b backup guard | Volume replacement allowed only for verified legacy storage with default local volumes, canonical `/data` mounts and an operator-provided `--replace-volumes --apply --confirm-restore`; requires rendered Compose inventory, preserves the restored SQLite database and pre-restore copy, and ignores `orchestrator-data` archives. Shell fixture test only; no live Docker restore was run. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
+| U.4c | Role-gated MCP surfaces, project-local artifacts with canonical subdirectory checks, verified project GitHub repository/installation binding, project bearer tokens with isolated proxy budgets/usage/queues, project inference credentials and rule-engine status, optional project volumes/internal networks/cache mounts/log rotation and Compose model tests. U.4e acceptance and live multi-project deployment still pending. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
+| U.4d | Automatic per-project queue ordering with priority, queue-entry FIFO ties and eight-dispatch waiting promotion; transactional queue clock; single active lease per `(project_id, worker_id)` with `lease_active` (409) and replay-before-limit; Linux subreaper descendant cleanup preserving baseline children; OpenBot project-selection epoch/reset and post-create manual-selection preservation; Q `reclaim_intent`/guarded replay with immediate renewal and Q PR receipt/full-reconciliation for conflicts and `invalid_state`/`in_review`. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
+| U.4e | Partial local evidence only: equal IDs across projects, Q/Bolt launch isolation, proxy project separation and opt-in 5xx stop, backup guard fixtures and descendant cleanup. No two-project end-to-end run, real backup restore, hosted CI, real Bolt/billing or independent review yet. | Pending |
 | U.4f | Project-owned worker stacks via root `Dockerfile`/compose and optional `.agentic-heaven/stack.json`; strict manifest validation, safe compose subset, declared endpoint env names delivered to worker and validator claims, fail-closed stored descriptors. See [docs/stacks.md](stacks.md). | Merged in `3d49d52` (PR #23) |
 | U.4g | Initial ZeroClaw evaluation only for optional out-of-the-box exploratory testing, never a deterministic gate, merge authority or required check. See [docs/zeroclaw-evaluation.md](zeroclaw-evaluation.md). | Documented in `1ce89d6`; runtime implementation not started |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |
