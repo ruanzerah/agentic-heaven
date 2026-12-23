@@ -316,7 +316,7 @@ class Store {
     this.allowInsecure = allowInsecure;
     this.providersFile = path.join(dataDir, 'providers.json');
     this.aliasesFile = path.join(dataDir, 'aliases.json');
-    this.version = 0;
+    this.limiters = new Map();
     const stored = readJsonFile(this.providersFile, null);
     const storedAliases = readJsonFile(this.aliasesFile, null);
     const seed = config || (configFile ? readJsonFile(configFile, null) : null);
@@ -376,7 +376,6 @@ class Store {
       name: provider.name,
       base_url: provider.base_url,
       wire: provider.wire,
-      headers: provider.headers,
       api_key_env: provider.api_key_env,
       key_configured: keyConfigured,
       rate_limit_rpm: provider.rate_limit_rpm,
@@ -392,12 +391,24 @@ class Store {
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  resetIdleLimiters(id) {
+    const gates = this.limiters.get(id);
+    if (!gates) return;
+    for (const gate of gates.values()) {
+      if (gate.busy()) throw Object.assign(new Error('provider_busy'), { status: 409 });
+    }
+    this.limiters.delete(id);
+  }
+
   upsertProvider(raw, id) {
     const existing = id ? this.providers.get(id) : null;
     if (id && !existing) throw Object.assign(new Error(`provider ${id} does not exist`), { status: 404 });
     const provider = normalizeProvider(raw, { allowInsecure: this.allowInsecure, existing });
+    const old = this.providers.get(provider.id);
+    if (old && (old.rate_limit_rpm !== provider.rate_limit_rpm || old.max_concurrent !== provider.max_concurrent)) {
+      this.resetIdleLimiters(provider.id);
+    }
     this.providers.set(provider.id, provider);
-    this.version += 1;
     this.persist();
     return provider;
   }
@@ -413,8 +424,8 @@ class Store {
         { status: 409 },
       );
     }
+    this.resetIdleLimiters(id);
     this.providers.delete(id);
-    this.version += 1;
     this.persist();
   }
 
@@ -427,7 +438,6 @@ class Store {
       }
     }
     this.aliases[aliasName] = alias;
-    this.version += 1;
     this.persist();
     return { name: aliasName, ...alias };
   }
@@ -435,7 +445,6 @@ class Store {
   deleteAlias(name) {
     if (!this.aliases[name]) throw Object.assign(new Error(`alias ${name} does not exist`), { status: 404 });
     delete this.aliases[name];
-    this.version += 1;
     this.persist();
   }
 
@@ -1069,6 +1078,7 @@ function createRateLimiter(rpm, maxConcurrent = Infinity, limits = {}) {
       return result.finally(release);
     });
   limiter.acquire = acquire;
+  limiter.busy = () => active > 0 || queue.length > 0 || Date.now() < nextAt;
   return limiter;
 }
 
@@ -1244,25 +1254,17 @@ function createModelProxy(options = {}) {
     scope.usage = new UsageTracker({dataDir, env, catalog, budgetUsd: scope.budget ?? budgetUsd, project: id});
   }
 
-  let limiterCache = { version: -1, map: new Map() };
   const limiterFor = (provider, scope) => {
-    if (limiterCache.version !== store.version) {
-      limiterCache = { version: store.version, map: new Map() };
+    let gates = store.limiters.get(provider.id);
+    if (!gates) store.limiters.set(provider.id, gates = new Map());
+    if (!gates.has(scope.id)) {
+      gates.set(scope.id, createRateLimiter(
+        Math.min(provider.rate_limit_rpm || Infinity, scope.rpm ?? Infinity),
+        Math.min(provider.max_concurrent || Infinity, scope.slots ?? Infinity),
+        queueLimits,
+      ));
     }
-    const key = `${scope.id}:${provider.id}`;
-    let entry = limiterCache.map.get(key);
-    if (!entry) {
-      entry = {
-        rpm: provider.rate_limit_rpm,
-        fn: createRateLimiter(
-          Math.min(provider.rate_limit_rpm || Infinity, scope.rpm ?? Infinity),
-          Math.min(provider.max_concurrent || Infinity, scope.slots ?? Infinity),
-          queueLimits,
-        ),
-      };
-      limiterCache.map.set(key, entry);
-    }
-    return entry.fn;
+    return gates.get(scope.id);
   };
 
   const status = ({usage} = legacy) => {
@@ -1562,6 +1564,7 @@ function createModelProxy(options = {}) {
       let attempted = false;
       while (attempt < maxAttempts) {
         if (clientDisconnected) return;
+        if (store.providers.get(provider.id) !== provider) continue targetLoop;
         attempt += 1;
         let reservationId = null;
         if (enforceBudget) {

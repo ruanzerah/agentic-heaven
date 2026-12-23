@@ -6,6 +6,15 @@ use tokio::time::{sleep, sleep_until, Instant};
 mod translate;
 
 impl Gate {
+    pub(super) fn busy(self: &mut Arc<Self>) -> bool {
+        // The store lock prevents new clones. Pending requests (including
+        // queue waits and retries) hold the gate; a stream keeps only a slot.
+        let Some(gate) = Arc::get_mut(self) else {
+            return true;
+        };
+        Arc::get_mut(&mut gate.slots).is_none() || *gate.next.get_mut() > Instant::now()
+    }
+
     fn new(p: &Value, policy: &Policy) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(
@@ -56,6 +65,76 @@ impl Gate {
         Some(slot)
     }
 }
+#[tokio::test]
+async fn provider_edits_preserve_gates_and_require_idle_projects_to_reset() -> Result<()> {
+    let p = provider(json!({"id":"p","base_url":"https://example.com","max_concurrent":2}))?;
+    let accounts = ["a", "b"]
+        .into_iter()
+        .map(|id| {
+            let gate = Arc::new(Gate::new(&p, &Policy::default()));
+            (
+                id.to_owned(),
+                Account {
+                    file: PathBuf::new(),
+                    usage: json!({}),
+                    reserved: 0.,
+                    failed: false,
+                    gates: HashMap::from([("p".to_owned(), gate)]),
+                },
+            )
+        })
+        .collect();
+    let app = Gateway {
+        dir: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+        admin: String::new(),
+        projects: HashMap::new(),
+        legacy: Policy::default(),
+        downgrade: String::new(),
+        http: reqwest::Client::new(),
+        syncing: AsyncMutex::new(()),
+        state: Mutex::new(Store {
+            providers: HashMap::from([("p".to_owned(), p)]),
+            aliases: json!({}),
+            catalog: json!({"models":[],"providers":{}}),
+            accounts,
+        }),
+    };
+    std::fs::create_dir(&app.dir)?;
+    let gate = |id: &str| app.state.lock().unwrap().accounts[id].gates["p"].clone();
+    let edit = |method, body| update(&app, method, &["providers", "p"], body).map(|r| r.status());
+    let stream = gate("b").acquire(0., 1).await.unwrap();
+    assert_eq!(edit("PUT", json!({"name":"renamed"}))?, StatusCode::OK);
+    assert_eq!(gate("b").slots.available_permits(), 1);
+    let file = app.dir.join("providers.json");
+    let saved = std::fs::read(&file)?;
+    assert_eq!(
+        edit("PUT", json!({"max_concurrent":3}))?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(edit("DELETE", json!({}))?, StatusCode::CONFLICT);
+    drop(stream);
+    let pending = gate("b");
+    assert_eq!(edit("DELETE", json!({}))?, StatusCode::CONFLICT);
+    drop(pending);
+    drop(gate("a").acquire(1., 1).await.unwrap());
+    assert_eq!(
+        edit("PUT", json!({"rate_limit_rpm":5}))?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read(file)?, saved);
+    *gate("a").next.lock().await = Instant::now();
+    assert_eq!(edit("PUT", json!({"max_concurrent":3}))?, StatusCode::OK);
+    assert!(app
+        .state
+        .lock()
+        .unwrap()
+        .accounts
+        .values()
+        .all(|a| a.gates.is_empty()));
+    std::fs::remove_dir_all(app.dir)?;
+    Ok(())
+}
+
 fn count(v: &Value, k: &str) -> u64 {
     v[k].as_u64().unwrap_or(0)
 }

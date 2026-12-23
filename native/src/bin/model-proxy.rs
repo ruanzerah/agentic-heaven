@@ -563,20 +563,31 @@ fn update(app: &Gateway, method: &str, path: &[&str], mut body: Value) -> Result
                 reply = json!({"provider":snapshot(&p),"sync_scheduled":true});
                 providers.insert(name.clone(), p);
             }
+            let change = s.providers.get(&name).zip(providers.get(&name));
+            let reset_gates = deleting
+                || change.is_some_and(|(old, new)| {
+                    old["max_concurrent"] != new["max_concurrent"]
+                        || old["rate_limit_rpm"].as_f64() != new["rate_limit_rpm"].as_f64()
+                });
+            let compatible = change.is_some_and(|(old, new)| {
+                old["base_url"] == new["base_url"] && old["wire"] == new["wire"]
+            });
+            if reset_gates
+                && s.accounts
+                    .values_mut()
+                    .any(|account| account.gates.get_mut(&name).is_some_and(Gate::busy))
+            {
+                return Ok(error(409, "provider_busy"));
+            }
             save(
                 &app.dir.join("providers.json"),
                 &json!({"providers":providers.values().collect::<Vec<_>>()}),
             )?;
-            let compatible = s
-                .providers
-                .get(&name)
-                .zip(providers.get(&name))
-                .is_some_and(|(old, new)| {
-                    old["base_url"] == new["base_url"] && old["wire"] == new["wire"]
-                });
             s.providers = providers;
-            for account in s.accounts.values_mut() {
-                account.gates.remove(&name);
+            if reset_gates {
+                for account in s.accounts.values_mut() {
+                    account.gates.remove(&name);
+                }
             }
             if !compatible {
                 s.catalog["models"]
