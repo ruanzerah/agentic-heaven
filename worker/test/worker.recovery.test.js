@@ -191,7 +191,9 @@ test(`recovery: SIGKILL in the middle of ${tool} resumes conversation without re
 
 }
 
-test("recovery: lease expired during crash performs explicit re-claim preserving task/branch", async () => {
+test("recovery: lease expired during crash performs explicit re-claim preserving task/branch", () => recoverExpiredLease(false));
+
+async function recoverExpiredLease(lost) {
   const ctx = await setup({
     tickets: [makeTicket({ ticket_id: "T-11" })],
     handler(body) {
@@ -232,15 +234,33 @@ test("recovery: lease expired during crash performs explicit re-claim preserving
     assert.ok(lease);
     lease.expires_at = new Date(Date.now() - 5000).toISOString();
 
+    const original = readState(ctx.dataDir).job;
+    if (lost) {
+      let beforeClaim;
+      ctx.mcp.state.claimHook = () => { beforeClaim = readState(ctx.dataDir).job; };
+      ctx.mcp.state.dropNextClaimResponse = true;
+      const interrupted = spawnWorker(ctx.env);
+      assert.equal((await interrupted.exited).code, 1, interrupted.stderr);
+      const claim = ctx.mcp.calls("claim_ticket")[1];
+      assert.equal(claim.error.code, "dropped_response");
+      assert.deepEqual(readState(ctx.dataDir).job, beforeClaim);
+      assert.ok(beforeClaim.reclaim_intent?.claim_key);
+      assert.equal(beforeClaim.reclaim_intent.claim_key, claim.args.claim_key);
+      assert.equal(claim.args.expected_previous_attempt, 1);
+      assert.equal(ctx.mcp.state.runs.length, 2);
+      ctx.env.WORKER_LEASE_SECONDS = "90";
+    }
+
     const second = spawnWorker({ ...ctx.env, WORKER_ONCE: "1" });
     const secondExit = await second.exited;
     assert.equal(secondExit.code, 0, second.stderr);
 
     const claims = ctx.mcp.calls("claim_ticket");
-    assert.equal(claims.length, 2);
+    assert.equal(claims.length, lost ? 3 : 2);
     assert.equal(claims[1].args.ticket_id, "T-11");
     assert.equal(claims[1].args.durable_task_id, "exodus/T-11/attempt-1");
-    assert.equal(claims[1].error, null);
+    if (lost) assert.deepEqual(claims[2].args, claims[1].args);
+    assert.equal(claims.at(-1).error, null);
 
     const renews = ctx.mcp.calls("renew_lease");
     assert.ok(renews.length >= 1);
@@ -262,14 +282,65 @@ test("recovery: lease expired during crash performs explicit re-claim preserving
 
     const logs = second.logs();
     assert.ok(logs.some((entry) => /lease reacquired/.test(entry.msg ?? "")));
-    assert.ok(logs.some((entry) => /durable conversation reopened/.test(entry.msg ?? "")));
+    const reopened = logs.find(entry => /durable conversation reopened/.test(entry.msg));
+    assert.ok(reopened);
+    assert.equal(reopened.conversation_id, original.conversation_id);
     assert.equal(readState(ctx.dataDir).job, null);
   } finally {
     await ctx.cleanup();
   }
-});
+}
 
 if (process.env.WORKER_BIN) {
+  test("recovery: lost reclaim response replays the persisted request on restart", () => recoverExpiredLease(true));
+
+  test("recovery: Q reclaim stops after an intervening claim and failed release", async () => {
+    const ticket_id = "T-21";
+    const ctx = await setup({ tickets: [makeTicket({ ticket_id })], handler: () => ({ text: "unexpected" }) });
+    try {
+      const state = ctx.mcp.state;
+      state.callTool("claim_ticket", { ticket_id });
+      state.callTool("release_lease", { ticket_id, final_status: "failed" });
+      const job = staleJob(ticket_id, { executor: "q", pr_id: null });
+      writeStaleState(ctx.dataDir, job);
+      let afterRelease;
+      state.claimHook = () => {
+        state.claimHook = null;
+        state.callTool("claim_ticket", { ticket_id });
+        state.callTool("release_lease", { ticket_id, final_status: "failed" });
+        afterRelease = structuredClone(state.tickets.get(ticket_id));
+      };
+      const worker = spawnWorker(ctx.env);
+      assert.equal((await worker.exited).code, 1, worker.stderr);
+      assert.equal(state.leases.size, 0);
+      assert.equal(state.runs.length, 2);
+      assert.equal(afterRelease.status, "ready");
+      assert.equal(afterRelease.attempts, 2);
+      assert.deepEqual(state.tickets.get(ticket_id), afterRelease);
+      assert.match(worker.stderr, /reconciliation required/);
+      const [claim] = ctx.mcp.calls("claim_ticket");
+      assert.equal(claim.args.expected_previous_attempt, 1);
+      assert.equal(claim.error.code, "checkpoint_mismatch");
+      const pending = readState(ctx.dataDir).job;
+      assert.equal(pending.reclaim_intent.claim_key, claim.args.claim_key);
+      for (const key of ["project_id", "agent_id", "worker_id", "ticket_id", "durable_task_id", "previous_run_id", "expected_previous_attempt"]) {
+        const changed = structuredClone(pending);
+        changed.reclaim_intent[key] = key === "expected_previous_attempt" ? 2 : "other";
+        writeStaleState(ctx.dataDir, changed);
+        const retry = spawnWorker(ctx.env);
+        assert.equal((await retry.exited).code, 1, key);
+        assert.match(retry.stderr, /reconciliation required/);
+        assert.deepEqual(readState(ctx.dataDir).job, changed);
+      }
+      assert.equal(ctx.mcp.calls("claim_ticket").length, 1);
+      assert.equal(ctx.mcp.calls("renew_lease").length, 1);
+      assert.equal(ctx.mcp.calls("release_lease").length, 0);
+      assert.equal(ctx.model.requests.length, 0);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   for (const [attempt, expired] of [[2, false], [1, false], [2, true]]) {
     test(`recovery: stale Q delivery stops before touching another run (attempt ${attempt}, expired ${expired})`, async () => {
       const ticket = makeTicket({ ticket_id: "T-20", status: "in_progress", attempts: attempt, assignee: "agent-1" });
@@ -358,6 +429,7 @@ if (process.env.WORKER_BIN) test("recovery: release without lease preserves conv
     assert.equal((await second.exited).code, 1, second.stderr);
     assert.equal(ctx.mcp.calls("claim_ticket").at(-1).args.durable_task_id, job.durable_task_id);
     const reclaimed = readState(ctx.dataDir).job;
+    assert.equal(reclaimed.reclaim_intent, undefined);
     assert.equal(reclaimed.attempt, job.attempt);
     assert.equal(reclaimed.lease.attempt, 2);
     assert.notEqual(reclaimed.run_id, job.run_id);

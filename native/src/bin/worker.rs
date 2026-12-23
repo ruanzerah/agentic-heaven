@@ -203,6 +203,17 @@ impl Worker {
                     && !text(j, "durable_task_id").is_empty(),
                 "out-of-scope job"
             );
+            if let Some(intent) = j.get("reclaim_intent") {
+                ensure!(j.get("ci_wait").is_none(), Reconciliation);
+                verify_q_identity(j, intent)?;
+                ensure!(
+                    intent["previous_run_id"] == j["run_id"]
+                        && intent["expected_previous_attempt"] == j["lease"]["attempt"]
+                        && !text(intent, "claim_key").trim().is_empty()
+                        && matches!(intent["lease_seconds"].as_u64(), Some(30..=3600)),
+                    Reconciliation
+                );
+            }
         }
         if !p.is_null() {
             ensure!(
@@ -293,6 +304,10 @@ impl Worker {
         m.call("renew_lease", self.renewal_args(j)).await
     }
     async fn recover(&self, m: &Mcp, j: &mut Value) -> Result<bool> {
+        // A lost claim response may already have replaced the old lease.
+        if j.get("reclaim_intent").is_some() {
+            return self.reclaim_q(m, j).await;
+        }
         // A committed release removes the lease. Replay its receipt before renewal.
         if j["executor"] == "bolt" && j.get("release_intent").is_some() {
             release_bolt(m, j).await?;
@@ -346,35 +361,70 @@ impl Worker {
                     "ready" | "in_progress" => {}
                     _ => return Ok(false),
                 }
-                let c=match m.call("claim_ticket",json!({"ticket_id":j["ticket_id"],"lease_seconds":self.lease,"durable_task_id":j["durable_task_id"]})).await{
-                Err(e) if matches!(e.0.as_str(),"invalid_state"|"not_found")=>return Ok(false),
-                r=>r?
-            };
-                verify_q_identity(j, &c["lease"])?;
-                verify_q_identity(j, &c["run"])?;
-                ensure!(
-                    c["ticket"]["ticket_id"] == j["ticket_id"]
-                        && c["ticket"]["project_id"] == j["project_id"]
-                        && c["run"]["attempt"] == c["lease"]["attempt"]
-                        && c["ticket"]["attempts"] == c["lease"]["attempt"]
-                        && c["lease"]["attempt"]
-                            .as_u64()
-                            .is_some_and(|a| a.checked_sub(1) == ticket["attempts"].as_u64())
-                        && !text(&c["run"], "run_id").is_empty(),
-                    Reconciliation
-                );
-                j["lease"] = c["lease"].clone();
-                j["run_id"] = c["run"]["run_id"].clone();
-                j["ticket"] = c["ticket"].clone();
-                if c["effective_profile"].is_object() {
-                    j["effective_profile"] = c["effective_profile"].clone();
-                }
-                log("lease reacquired");
+                return self.reclaim_q(m, j).await;
             }
             Err(e) => return Err(e.into()),
         }
         j["lease_expires_at"] = j["lease"]["expires_at"].clone();
         self.persist(j)?;
+        Ok(true)
+    }
+    async fn reclaim_q(&self, m: &Mcp, j: &mut Value) -> Result<bool> {
+        verify_q_identity(j, &j["lease"])?;
+        let previous = j["lease"]["attempt"].as_u64().ok_or(Reconciliation)?;
+        ensure!(
+            (j["executor"].is_null() || j["executor"] == "q")
+                && previous > 0
+                && !text(j, "run_id").is_empty(),
+            Reconciliation
+        );
+        if j.get("reclaim_intent").is_none() {
+            j["reclaim_intent"] = json!({
+                "project_id":j["project_id"], "worker_id":j["worker_id"], "agent_id":j["agent_id"],
+                "previous_run_id":j["run_id"], "expected_previous_attempt":previous,
+                "ticket_id":j["ticket_id"], "durable_task_id":j["durable_task_id"],
+                "claim_key":format!("claim-{}", uuid::Uuid::new_v4()), "lease_seconds":self.lease
+            });
+            self.persist(j)?;
+        }
+        let intent = &j["reclaim_intent"];
+        let args = json!({
+            "ticket_id":intent["ticket_id"], "durable_task_id":intent["durable_task_id"],
+            "claim_key":intent["claim_key"], "lease_seconds":intent["lease_seconds"],
+            "expected_previous_attempt":intent["expected_previous_attempt"]
+        });
+        let c = match m.call("claim_ticket", args).await {
+            Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
+            Err(e) if matches!(e.0.as_str(), "invalid_state" | "not_found") => return Ok(false),
+            r => r?,
+        };
+        verify_q_identity(j, &c["lease"])?;
+        verify_q_identity(j, &c["run"])?;
+        ensure!(
+            c["ticket"]["ticket_id"] == j["ticket_id"]
+                && c["ticket"]["project_id"] == j["project_id"]
+                && c["run"]["attempt"] == c["lease"]["attempt"]
+                && c["ticket"]["attempts"] == c["lease"]["attempt"]
+                && c["lease"]["attempt"]
+                    .as_u64()
+                    .and_then(|a| a.checked_sub(1))
+                    == Some(previous)
+                && !text(&c["run"], "run_id").is_empty()
+                && c["run"]["run_id"] != j["run_id"],
+            Reconciliation
+        );
+        j["lease"] = c["lease"].clone();
+        j["lease_expires_at"] = c["lease"]["expires_at"].clone();
+        j["run_id"] = c["run"]["run_id"].clone();
+        j["ticket"] = c["ticket"].clone();
+        if c["effective_profile"].is_object() {
+            j["effective_profile"] = c["effective_profile"].clone();
+        }
+        j.as_object_mut()
+            .ok_or(Reconciliation)?
+            .remove("reclaim_intent");
+        self.persist(j)?;
+        log("lease reacquired");
         Ok(true)
     }
     async fn cycle(&self, m: &Mcp) -> Result<bool> {

@@ -268,22 +268,27 @@ export async function startMcpServer(options = {}) {
   }
 
   function claimTicket(args) {
+    state.claimHook?.(args);
     if (state.claimFailWith) {
       throw new MockToolFailure(state.claimFailWith.code, state.claimFailWith.message);
     }
-    cleanupExpiredLeases();
     const claimKey =
       typeof args.claim_key === "string" && args.claim_key !== "" ? args.claim_key : undefined;
     if (claimKey) {
       const saved = state.claimRequests.get(claimKey);
       if (saved) {
+        if (!isDeepStrictEqual(args, saved.args)) {
+          throw new MockToolFailure("checkpoint_mismatch", "claim arguments changed");
+        }
         const lease = state.leases.get(saved.ticketId);
         const run = state.runs.find((item) => item.run_id === saved.runId);
         if (
           lease &&
+          lease.expires_at > isoNow() &&
           lease.worker_id === opts.workerId &&
           lease.agent_id === opts.agentId &&
           run &&
+          run.attempt === lease.attempt &&
           run.status === "running"
         ) {
           return {
@@ -293,9 +298,14 @@ export async function startMcpServer(options = {}) {
             model_decision: clone(saved.decision),
           };
         }
-        state.claimRequests.delete(claimKey);
       }
     }
+    if (args.expected_previous_attempt !== undefined &&
+        (!Number.isInteger(args.expected_previous_attempt) || !args.ticket_id ||
+         state.tickets.get(args.ticket_id)?.attempts !== args.expected_previous_attempt)) {
+      throw new MockToolFailure("checkpoint_mismatch", "previous attempt changed");
+    }
+    cleanupExpiredLeases();
     const leaseSeconds = Number(args.lease_seconds ?? 300);
     const requested = typeof args.ticket_id === "string" && args.ticket_id !== ""
       ? args.ticket_id
@@ -374,6 +384,7 @@ export async function startMcpServer(options = {}) {
     const decision = opts.modelDecision({ ticket: clone(selected), attempt });
     if (claimKey) {
       state.claimRequests.set(claimKey, {
+        args: clone(args),
         workerId: opts.workerId,
         agentId: opts.agentId,
         ticketId,
