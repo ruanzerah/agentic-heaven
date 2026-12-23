@@ -149,6 +149,65 @@ read -r shutdown || :
     return { ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe };
   }
 
+  test("Bolt: fake Pi gets isolated attempt paths and project MCP config across projects", async () => {
+    const ctx = await setup({ tickets: [] });
+    try {
+      const supervisor = path.join(ctx.tmp, "supervisor");
+      fs.mkdirSync(supervisor);
+      const paths = ["XDG_CACHE_HOME", "NODE_PATH", "NPM_CONFIG_CACHE", "npm_config_cache",
+        "NPM_CONFIG_PREFIX", "BUN_INSTALL", "BUN_INSTALL_CACHE_DIR", "PNPM_HOME"];
+      const env = {
+        ...fakePi(ctx, { startup: `
+"${process.execPath}" - "$@" >> "${ctx.tmp}/observations" <<'NODE'
+const fs = require('node:fs');
+console.log(JSON.stringify({
+  home: process.env.HOME, pi: process.env.PI_CODING_AGENT_DIR,
+  inherited: ${JSON.stringify(paths)}.filter(key => key in process.env),
+  args: process.argv.slice(2), cwd: process.cwd(),
+  mcp: JSON.parse(fs.readFileSync('.pi/mcp.json', 'utf8')),
+}));
+NODE` }),
+        HOME: supervisor,
+        PI_CODING_AGENT_DIR: path.join(supervisor, "pi"),
+        ...Object.fromEntries(paths.map(key => [key, path.join(supervisor, key)])),
+      };
+      const homes = new Set();
+      const { state } = ctx.mcp;
+      const atlas = createSourceRepo(path.join(ctx.tmp, "atlas"));
+      for (const [project, repo] of [["exodus", ctx.sourceRepo], ["atlas", atlas]]) {
+        const config = { mcpServers: { [project]: { command: "true" } } };
+        fs.mkdirSync(path.join(repo, ".pi"));
+        fs.writeFileSync(path.join(repo, ".pi/mcp.json"), JSON.stringify(config));
+        git(["add", ".pi"], { cwd: repo });
+        git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
+          "commit", "-m", "Project MCP config"], { cwd: repo });
+
+        // The mock serves one project at a time. Keep the same worker roots and agent.
+        state.projectId = project;
+        state.repoPath = repo;
+        const ticket = makeTicket({ project_id: project, ticket_id: `T-${homes.size + 1}` });
+        state.tickets.set(ticket.ticket_id, ticket);
+        const worker = spawnWorker({ ...env, PROJECT_ID: project });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        assert.equal(state.runs.at(-1).project_id, project);
+        assert.equal(state.runs.at(-1).status, "completed", worker.stderr);
+        const lines = fs.readFileSync(path.join(ctx.tmp, "observations"), "utf8").trim().split("\n");
+        assert.equal(lines.length, homes.size + 1);
+        const { home, pi, inherited, args, cwd, mcp } = JSON.parse(lines.at(-1));
+        assert.equal(path.dirname(home), path.join(ctx.dataDir, "agent"));
+        const realHome = fs.realpathSync(home);
+        assert.equal(homes.has(realHome), false);
+        homes.add(realHome);
+        assert.equal(pi, path.join(home, "pi"));
+        assert.deepEqual(inherited, []);
+        assert.deepEqual(args.filter(arg => arg.startsWith("--session")), ["--session-dir"]);
+        assert.equal(args[args.indexOf("--session-dir") + 1], path.join(home, "sessions"));
+        assert.equal(cwd, path.join(ctx.workspaceRoot, "worktrees", project, "agent-agent-1"));
+        assert.deepEqual(mcp, config);
+      }
+    } finally { await ctx.cleanup(); }
+  });
+
   test("startup skips the sweep while resuming a parked CI wait", async () => {
     const ctx = await setup();
     try {

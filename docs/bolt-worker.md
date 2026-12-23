@@ -77,6 +77,18 @@ ticket data, code and tool outputs. It remains in the volume until
 cleanup by the operator and is accessible to processes with the agent's UID.
 It is for diagnostics; the supervisor does not use it as a delivery receipt nor
 reopens the conversation automatically after failure.
+
+The native `Bolt: fake Pi` test runs without `BOLT_DIR` as a non-root user.
+It starts two one-shot workers for `exodus` and `atlas` with the same agent,
+workspace and data roots. The fixture checks distinct homes, `PI_CODING_AGENT_DIR`
+at `$HOME/pi`, `--session-dir` at `$HOME/sessions`, and the contents of
+`.pi/mcp.json` read from each project's checkout. It also checks that the
+child receives none of the injected XDG, Node, npm, Bun and pnpm cache or
+package path variables. This covers the supervisor's launch configuration.
+The separate `BOLT_DIR` tests exercise real Pi session files and MCP tools.
+The fixture cannot establish package resolution behavior or prevent a process
+with the same UID from accessing another attempt's files.
+
 The extension offers `list_prs` and `post_chat` through the supervisor. For chat,
 Rust fixes the sender and project, renews the lease and identifies each send
 by run and sequential number. The orchestrator checks `expected_run_id` and
