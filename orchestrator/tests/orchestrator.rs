@@ -822,12 +822,10 @@ fn mcp_http_independent_scope() {
     assert!(!ticket_id.is_empty());
     assert_eq!(b["ticket_id"], ticket_id);
 
-    let get_ticket = |token: &str, project: &str, forbidden_title: &str| {
+    let get_tickets = |token: &str, arguments: Value, forbidden_title: &str| {
         let request = json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "get_tickets", "arguments": {
-                "project_id": project, "filter": {"id": ticket_id}
-            }}
+            "params": {"name": "get_tickets", "arguments": arguments}
         });
         let (status, body) = http_request(port, "POST", "/mcp", Some(token), &request.to_string());
         assert_eq!(status, 200);
@@ -843,15 +841,18 @@ fn mcp_http_independent_scope() {
     for ((token, project, title), (_, other, other_title)) in
         [(alpha, beta), (beta, alpha), (alpha, beta)]
     {
-        let (failed, tickets) = get_ticket(token, project, other_title);
+        let filtered = |id: &str| json!({"project_id": id, "filter": {"id": ticket_id}});
+        let (failed, tickets) = get_tickets(token, filtered(project), other_title);
         assert!(!failed);
         assert_eq!(tickets.as_array().unwrap().len(), 1);
         assert_eq!(tickets[0]["project_id"], project);
         assert_eq!(tickets[0]["ticket_id"], ticket_id);
         assert_eq!(tickets[0]["title"], title);
 
-        let (failed, error) = get_ticket(token, other, other_title);
-        assert!(failed);
-        assert_eq!(error["code"], "cross_project");
+        for arguments in [json!({"project_id": other}), filtered(other)] {
+            let (failed, error) = get_tickets(token, arguments, other_title);
+            assert!(failed);
+            assert_eq!(error["code"], "cross_project");
+        }
     }
 }
