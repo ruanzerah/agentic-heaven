@@ -2139,6 +2139,102 @@ fn cli_add_setup_env_file_force_and_option_errors() {
 }
 
 #[test]
+fn cli_add_is_atomic_when_env_validation_or_commit_fails() {
+    let fx = Fixture::new("ah-cli-add-atomic");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+    let repo2 = root.join("repo2").to_string_lossy().into_owned();
+    fx.run(&["add", "alpha", "--repo", &repo]).ok();
+    let dir = root.join("deploy/projects/alpha");
+    let config_before = fs::read_to_string(dir.join("project.toml")).unwrap();
+    let env_path = dir.join(".env");
+    let leftovers = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                if name.contains(".tmp-") || name.contains(".rollback-") {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    fs::write(&env_path, "not a valid env line\n").unwrap();
+    let r = fx.run(&["add", "alpha", "--repo", &repo2, "--force"]);
+    r.failed();
+    assert!(r.stderr.contains("invalid .env line"), "{}", r.stderr);
+    assert_eq!(
+        fs::read_to_string(dir.join("project.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        fs::read_to_string(&env_path).unwrap(),
+        "not a valid env line\n"
+    );
+    assert_eq!(repo_config(root, "alpha").repo_path, repo);
+    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+
+    fs::remove_file(&env_path).unwrap();
+    let target = root.join("env-target");
+    fs::write(&target, "KEEP=1\n").unwrap();
+    std::os::unix::fs::symlink(&target, &env_path).unwrap();
+    let r = fx.run(&["add", "alpha", "--repo", &repo2, "--force"]);
+    r.failed();
+    assert!(
+        r.stderr.contains(".env must be a regular file"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("project.toml")).unwrap(),
+        config_before
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "KEEP=1\n");
+    assert!(fs::symlink_metadata(&env_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+    fs::remove_file(&env_path).unwrap();
+
+    let long_name = format!("{}.env", "a".repeat(250));
+    let r = fx.run(&[
+        "add",
+        "alpha",
+        "--repo",
+        &repo2,
+        "--force",
+        "--env-file",
+        &long_name,
+    ]);
+    r.failed();
+    assert!(r.stderr.contains("cannot write"), "{}", r.stderr);
+    assert_eq!(
+        fs::read_to_string(dir.join("project.toml")).unwrap(),
+        config_before
+    );
+    assert!(!dir.join(&long_name).exists());
+    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+
+    let r = fx.run(&["add", "fresh", "--repo", &repo, "--env-file", &long_name]);
+    r.failed();
+    assert!(r.stderr.contains("cannot write"), "{}", r.stderr);
+    assert!(!root.join("deploy/projects/fresh").exists());
+
+    fs::remove_file(dir.join("project.toml")).unwrap();
+    fs::create_dir(dir.join("project.toml")).unwrap();
+    let r = fx.run(&["add", "alpha", "--repo", &repo2, "--force"]);
+    r.failed();
+    assert!(r.stderr.contains("cannot write"), "{}", r.stderr);
+    assert!(dir.join("project.toml").is_dir());
+    assert!(!env_path.exists());
+    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+}
+
+#[test]
 fn cli_config_toml_list_status_text_and_down_volumes() {
     let fx = Fixture::new("ah-cli-inspect");
     let root = &fx.root;

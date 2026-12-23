@@ -518,10 +518,23 @@ fn add_command(root_dir: &str, argv: &[String]) -> Result<()> {
             return fail(format!("cannot create {}: {}", dir, e));
         }
     }
+    let created_dir = !exists;
+    let cleanup_created_dir = |dir: &str| {
+        if created_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    };
     let config_path = join_path(&dir, "project.toml");
     let tmp = format!("{}.tmp-{}", config_path, std::process::id());
     let rendered = render_config_toml(&config);
-    let write_res = (|| -> std::io::Result<()> {
+    let mut staged_env = match stage_env_file(&dir, &config, &[], false, &[]) {
+        Ok(staged) => staged,
+        Err(e) => {
+            cleanup_created_dir(&dir);
+            return Err(e);
+        }
+    };
+    let write_config_tmp = (|| -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -529,14 +542,31 @@ fn add_command(root_dir: &str, argv: &[String]) -> Result<()> {
             .mode(0o644)
             .open(&tmp)?;
         f.write_all(rendered.as_bytes())?;
+        f.sync_all().ok();
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
-        fs::rename(&tmp, &config_path)?;
         Ok(())
     })();
-    if let Err(e) = write_res {
+    if let Err(e) = write_config_tmp {
+        let _ = fs::remove_file(&tmp);
+        discard_staged_env(&mut staged_env);
+        cleanup_created_dir(&dir);
         return fail(format!("cannot write {}: {}", config_path, e));
     }
-    ensure_env_file(&dir, &config, &[], false, &[])?;
+    if let Err(e) = commit_staged_env(&mut staged_env) {
+        let _ = fs::remove_file(&tmp);
+        cleanup_created_dir(&dir);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &config_path) {
+        let _ = fs::remove_file(&tmp);
+        let rollback = rollback_staged_env(&mut staged_env);
+        cleanup_created_dir(&dir);
+        let mut message = format!("cannot write {}: {}", config_path, e);
+        if let Err(rb) = rollback {
+            message.push_str(&format!("; rollback failed: {}", rb));
+        }
+        return fail(message);
+    }
     println!(
         "Configured project {} at {}",
         id,

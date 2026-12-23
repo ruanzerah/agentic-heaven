@@ -1096,13 +1096,26 @@ fn js_truthy(v: &serde_json::Value) -> bool {
     }
 }
 
-pub fn ensure_env_file(
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct StagedEnvFile {
+    pub path: String,
+    pub tmp: Option<String>,
+    pub created: bool,
+    pub changed: bool,
+    pub text: String,
+    pub values: HashMap<String, String>,
+    original_bytes: Option<Vec<u8>>,
+    original_mode: Option<u32>,
+}
+
+pub fn stage_env_file(
     project_dir: &str,
     config: &Config,
     updates: &[(String, String)],
     force: bool,
     force_keys: &[String],
-) -> Result<EnvEnsure> {
+) -> Result<StagedEnvFile> {
     let env_path = project_env_path(project_dir, config);
     let stat = match fs::symlink_metadata(&env_path) {
         Ok(s) => Some(s),
@@ -1114,13 +1127,18 @@ pub fn ensure_env_file(
         }
     }
     let created = stat.is_none();
-    let old_text = if created {
+    let original_bytes = if created {
         None
     } else {
-        let bytes = fs::read(&env_path)
-            .map_err(|e| ConfigError::new(format!("cannot read {}: {}", env_path, e)))?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(
+            fs::read(&env_path)
+                .map_err(|e| ConfigError::new(format!("cannot read {}: {}", env_path, e)))?,
+        )
     };
+    let original_mode = stat.as_ref().map(|s| s.mode() & 0o777);
+    let old_text = original_bytes
+        .as_ref()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
     let mut text = if created {
         let generated = generated_env_defaults(config);
         initial_env_text(config, &generated)
@@ -1210,13 +1228,20 @@ pub fn ensure_env_file(
         .map(|s| (s.mode() & 0o777) != 0o600)
         .unwrap_or(false);
     let changed = created || text != old_text.clone().unwrap_or_default() || mode_bad;
+    let content = if text.ends_with('\n') {
+        text.clone()
+    } else {
+        format!("{}\n", text)
+    };
+    let final_text = if changed {
+        content
+    } else {
+        old_text.unwrap_or_default()
+    };
+    let final_values = parse_env_text(&final_text)?;
+    let mut tmp_path = None;
     if changed {
         let tmp = format!("{}.tmp-{}", env_path, std::process::id());
-        let content = if text.ends_with('\n') {
-            text.clone()
-        } else {
-            format!("{}\n", text)
-        };
         let write_result = (|| -> std::io::Result<()> {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -1224,27 +1249,97 @@ pub fn ensure_env_file(
                 .truncate(true)
                 .mode(0o600)
                 .open(&tmp)?;
-            file.write_all(content.as_bytes())?;
+            file.write_all(final_text.as_bytes())?;
             file.sync_all().ok();
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-            fs::rename(&tmp, &env_path)?;
             Ok(())
         })();
         if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
             return fail(format!("cannot write {}: {}", env_path, e));
         }
+        tmp_path = Some(tmp);
     }
-    let final_bytes = fs::read(&env_path)
-        .map_err(|e| ConfigError::new(format!("cannot read {}: {}", env_path, e)))?;
-    let final_text = String::from_utf8_lossy(&final_bytes).into_owned();
-    let final_values = parse_env_text(&final_text)?;
-    Ok(EnvEnsure {
+    Ok(StagedEnvFile {
         path: env_path,
-        text: final_text,
-        values: final_values,
+        tmp: tmp_path,
         created,
         changed,
+        text: final_text,
+        values: final_values,
+        original_bytes,
+        original_mode,
     })
+}
+
+#[allow(dead_code)]
+pub fn discard_staged_env(staged: &mut StagedEnvFile) {
+    if let Some(tmp) = staged.tmp.take() {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+pub fn commit_staged_env(staged: &mut StagedEnvFile) -> Result<EnvEnsure> {
+    if let Some(tmp) = staged.tmp.clone() {
+        if let Err(e) = fs::rename(&tmp, &staged.path) {
+            let _ = fs::remove_file(&tmp);
+            staged.tmp = None;
+            return fail(format!("cannot write {}: {}", staged.path, e));
+        }
+        staged.tmp = None;
+    }
+    Ok(EnvEnsure {
+        path: staged.path.clone(),
+        text: staged.text.clone(),
+        values: staged.values.clone(),
+        created: staged.created,
+        changed: staged.changed,
+    })
+}
+
+#[allow(dead_code)]
+pub fn rollback_staged_env(staged: &mut StagedEnvFile) -> Result<()> {
+    discard_staged_env(staged);
+    if !staged.changed {
+        return Ok(());
+    }
+    if let Some(bytes) = &staged.original_bytes {
+        let mode = staged.original_mode.unwrap_or(0o600);
+        let tmp = format!("{}.rollback-{}", staged.path, std::process::id());
+        let res = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(mode)
+                .open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all().ok();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+            fs::rename(&tmp, &staged.path)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return fail(format!("cannot restore {}: {}", staged.path, e));
+        }
+    } else if let Err(e) = fs::remove_file(&staged.path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return fail(format!("cannot remove {}: {}", staged.path, e));
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_env_file(
+    project_dir: &str,
+    config: &Config,
+    updates: &[(String, String)],
+    force: bool,
+    force_keys: &[String],
+) -> Result<EnvEnsure> {
+    let mut staged = stage_env_file(project_dir, config, updates, force, force_keys)?;
+    commit_staged_env(&mut staged)
 }
 
 pub fn set_env_line(text: &str, key: &str, value: &str) -> String {

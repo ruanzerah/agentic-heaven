@@ -98,7 +98,7 @@ write_compose() {
   cat > "$COMPOSE_FILE" <<'YAML'
 services:
   orchestrator:
-    image: agentic-heaven/orchestrator:local
+    image: ${ORCHESTRATOR_IMAGE}
     user: "0:0"
     environment:
       ORCHESTRATOR_WORKSPACE_ROOT: /data/workspace
@@ -130,6 +130,9 @@ verify_cleanup() {
 echo "project: $PROJECT"
 echo "temp root: $RUN_DIR"
 write_compose
+resolved_image="$(compose config --images | head -n1)"
+[[ "$resolved_image" == "$ORCHESTRATOR_IMAGE" ]] ||
+  die "compose config resolved unexpected orchestrator image: $resolved_image"
 
 echo "1. initialize synthetic orchestrator database and sentinels"
 run_in_orchestrator --db /data/orchestrator.db init >/dev/null
