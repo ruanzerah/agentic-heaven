@@ -634,7 +634,10 @@ impl Worker {
                         let response = match m.call(name, args).await {
                             Ok(v) => {
                                 if name == "open_pr" {
+                                    // Q commits again after an explicit open, even on a clean tree.
+                                    // Keep the server's original head alongside its PR ID.
                                     j["pr_id"] = v["pr_id"].clone();
+                                    j["q_opened_head"] = v["head_sha"].clone();
                                     self.persist(j)?
                                 }
                                 json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":v})
@@ -812,37 +815,89 @@ async fn send(pipe: &mut ChildStdin, v: Value) -> Result<()> {
     time::timeout(Duration::from_secs(10), pipe.write_all(&buf)).await??;
     Ok(())
 }
-fn checked_pr(j: &Value, pr: &Value) -> Result<String, Failure> {
-    if j["executor"] == "bolt"
-        && (text(&j["bolt_commit"], "head").len() != 40
-            || pr["head_sha"] != j["bolt_commit"]["head"]
-            || pr["branch"] != j["branch"]
-            || pr["ticket_id"] != j["ticket_id"]
-            || pr["author_agent_id"] != j["agent_id"]
-            || text(pr, "pr_id").trim().is_empty()
-            || pr["status"] != "open")
+fn pr_mismatch() -> Failure {
+    Failure("checkpoint_mismatch".into(), String::new())
+}
+
+fn q_pr_head(j: &Value) -> Result<&str, Failure> {
+    let head = if j.get("q_opened_head").is_some() {
+        if text(j, "pr_id").trim().is_empty() {
+            return Err(pr_mismatch());
+        }
+        text(j, "q_opened_head")
+    } else {
+        text(&j["delivery"], "commitHead")
+    };
+    if head.len() != 40
+        || !head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || head.bytes().all(|b| b == b'0')
+        || text(j, "branch").trim().is_empty()
     {
-        return Err(Failure("checkpoint_mismatch".into(), String::new()));
+        return Err(pr_mismatch());
+    }
+    Ok(head)
+}
+
+fn checked_pr(j: &Value, pr: &Value) -> Result<String, Failure> {
+    let mismatch = if j["executor"] == "bolt" {
+        text(&j["bolt_commit"], "head").len() != 40 || pr["head_sha"] != j["bolt_commit"]["head"]
+    } else {
+        pr["project_id"] != j["project_id"] || pr["head_sha"] != q_pr_head(j)?
+    };
+    if mismatch
+        || pr["branch"] != j["branch"]
+        || pr["ticket_id"] != j["ticket_id"]
+        || pr["author_agent_id"] != j["agent_id"]
+        || text(pr, "pr_id").trim().is_empty()
+        || (!j["pr_id"].is_null() && j["pr_id"] != pr["pr_id"])
+        || pr["status"] != "open"
+    {
+        return Err(pr_mismatch());
     }
     Ok(text(pr, "pr_id").into())
 }
-async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
-    for pass in 0..2 {
-        let prs = m.call("list_prs", json!({"status":"open"})).await?;
-        if let Some(pr) = prs.as_array().and_then(|list| {
+
+fn existing_pr<'a>(j: &Value, prs: &'a Value) -> Result<Option<&'a Value>, Failure> {
+    if j["executor"] == "bolt" {
+        return Ok(prs.as_array().and_then(|list| {
             list.iter().find(|p| {
                 p["branch"] == j["branch"]
                     && p["status"] == "open"
                     && p["ticket_id"] == j["ticket_id"]
             })
-        }) {
-            if j["executor"] == "bolt" && !j["pr_id"].is_null() && j["pr_id"] != pr["pr_id"] {
-                return Err(Failure("checkpoint_mismatch".into(), String::new()));
+        }));
+    }
+    // A partial match is evidence of a conflict, not permission to open another PR.
+    let mut candidate = None;
+    for pr in prs.as_array().ok_or_else(pr_mismatch)? {
+        if pr["project_id"] != j["project_id"] || pr["status"] != "open" {
+            return Err(pr_mismatch());
+        }
+        if pr["ticket_id"] == j["ticket_id"]
+            || pr["branch"] == j["branch"]
+            || (!j["pr_id"].is_null() && pr["pr_id"] == j["pr_id"])
+        {
+            if candidate.is_some() {
+                return Err(pr_mismatch());
             }
+            candidate = Some(pr);
+        }
+    }
+    Ok(candidate)
+}
+
+async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
+    let bolt = j["executor"] == "bolt";
+    if !bolt {
+        q_pr_head(j)?;
+    }
+    for pass in 0..2 {
+        let prs = m.call("list_prs", json!({"status":"open"})).await?;
+        if let Some(pr) = existing_pr(j, &prs)? {
             return checked_pr(j, pr);
         }
-        if j["executor"] == "bolt" && !j["pr_id"].is_null() {
-            return Err(Failure("checkpoint_mismatch".into(), String::new()));
+        if !j["pr_id"].is_null() || (!bolt && pass == 1) {
+            return Err(pr_mismatch());
         }
         if pass == 1 {
             break;
@@ -1021,6 +1076,41 @@ async fn main() {
         r=run(w)=>if let Err(e)=r{log(&format!("worker failed: {e}"));std::process::exit(1)}
     }
 }
+#[test]
+fn q_checks_list_and_open_pr_receipts() {
+    let head = "a".repeat(40);
+    let job = json!({"executor":"q", "project_id":"project", "ticket_id":"T-1",
+        "branch":"feat/t", "pr_id":"PR-1", "agent_id":"worker", "delivery":{"commitHead":head}});
+    let pr = json!({"project_id":"project", "ticket_id":"T-1", "branch":"feat/t",
+        "pr_id":"PR-1", "author_agent_id":"worker", "head_sha":head, "status":"open"});
+    assert_eq!(checked_pr(&job, &pr).unwrap(), "PR-1");
+    for key in [
+        "project_id",
+        "ticket_id",
+        "branch",
+        "pr_id",
+        "author_agent_id",
+        "head_sha",
+        "status",
+    ] {
+        let mut other = pr.clone();
+        other[key] = json!("other");
+        assert_eq!(
+            checked_pr(&job, &other).unwrap_err().0,
+            "checkpoint_mismatch",
+            "{key}"
+        );
+    }
+    let mut foreign = pr.clone();
+    foreign["project_id"] = json!("other");
+    for invalid in [json!([foreign]), json!({}), Value::Null] {
+        assert_eq!(
+            existing_pr(&job, &invalid).unwrap_err().0,
+            "checkpoint_mismatch"
+        );
+    }
+}
+
 #[test]
 fn child_cannot_override_claim() {
     let j = json!({"agent_id":"agent","ticket_id":"T-1","branch":"feat/a"});
