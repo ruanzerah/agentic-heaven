@@ -37,7 +37,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 # Only the Pi child and the modules it imports. The legacy supervisor
 # remains as a reference for compatibility tests outside the image.
 COPY src/agent-child.js src/checkout.js src/codemode.js src/config.js \
-    src/durable.js src/errors.js src/git.js src/log.js src/models.js \
+    src/durable.js src/errors.js src/git.js src/job-context.js src/log.js src/models.js \
     src/pr.js src/prompt.js src/tools.js ./src/
 COPY bolt ./bolt/
 COPY --from=supervisor /worker /usr/local/bin/worker

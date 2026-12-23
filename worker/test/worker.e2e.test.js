@@ -1185,6 +1185,28 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
   });
 }
 
+test("e2e: a fresh Q job ignores another project's context with the same Durable ID", async () => {
+  const ctx = await setup({ handler: () => ({ text: "No edits needed." }) });
+  try {
+    const file = path.join(ctx.dataDir, "agent", "job-context.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      project_id: "other", ticket_id: "T-1", attempt: 1,
+      durable_task_id: "exodus/T-1/attempt-1", conversation_id: "foreign-conversation",
+      active_request_id: "foreign-request", continues: 2,
+    }));
+    const worker = spawnWorker(ctx.env);
+    assert.equal((await worker.exited).code, 0, worker.stderr);
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(saved.project_id, "exodus");
+    assert.equal(saved.ticket_id, "T-1");
+    assert.equal(saved.attempt, 1);
+    assert.notEqual(saved.conversation_id, "foreign-conversation");
+    assert.equal(saved.active_request_id, "worker:exodus/T-1/attempt-1:initial");
+    assert.equal(saved.continues, 0);
+  } finally { await ctx.cleanup(); }
+});
+
 test("e2e: implements with write, opens PR automatically and releases completed", async () => {
   const ctx = await setup({
     handler(body) {

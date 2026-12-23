@@ -136,7 +136,13 @@ or credentials of other containers.
   with allowlist and job fields enforced by the supervisor. `/data/agent`
   belongs to uid/gid `10001` (`0700`) and holds `durable.sqlite`, `home`
   (global git with `safe.directory=*` and `core.sharedRepository=group`) and the job's local
-  context.
+  context. Fresh Q jobs ignore `job-context.json`. Recovery requires matching
+  project, worker, agent, ticket, attempt and Durable task IDs. If the supervisor
+  already recorded a conversation, the local ID must agree. Reclaiming a lease
+  may change the run ID. Drain active Q jobs before upgrading: legacy local
+  context without scope is ignored and may contain progress missing from
+  `state.json`. Keep a separate data volume per project; the SQLite database
+  and agent home still share the volume's filesystem boundary.
 - **Idempotent claim**: worker persists `pending_claim`/`claim_key` before
   `claim_ticket` and reuses the same key on retry/restart; orchestrator keeps
   `claim_requests` to return the same ticket/lease/run/decision while the
