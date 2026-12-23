@@ -43,11 +43,11 @@ for (const runtime of ["pi", "bolt"]) {
     const dir = mkdtempSync(join(tmpdir(), "pi-lab-context-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     writeFileSync(join(dir, "AGENTS.md"), "LAB_CONTEXT_MARKER\n");
-    mkdirSync(join(dir, ".pi/skills/demo"), { recursive: true });
-    writeFileSync(join(dir, ".pi/skills/demo/SKILL.md"),
-      "---\nname: demo\ndescription: Lab project skill marker\n---\nBODY_MARKER\n");
+    mkdirSync(join(dir, ".pi/skills/sample"), { recursive: true });
+    writeFileSync(join(dir, ".pi/skills/sample/SKILL.md"),
+      "---\nname: sample\ndescription: Lab project skill marker\n---\nBODY_MARKER\n");
     const { commands, deltas } = await runContext(runtime, dir);
-    assert.ok(commands.some(c => c.name === "skill:demo" && c.source === "skill" &&
+    assert.ok(commands.some(c => c.name === "skill:sample" && c.source === "skill" &&
       c.description === "Lab project skill marker"));
     assert.deepEqual(deltas, ["Done: ", "context"]);
   });

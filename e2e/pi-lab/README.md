@@ -408,9 +408,9 @@ loopback, and the parity scenario uses a closed port on that loopback.
   request; the parity and inventory probes rely on `--no-mcp` and the absence
   of `builtin:mcp`.
 - **Context files and skills.** A temporary project directory contains
-  `AGENTS.md` and `.pi/skills/demo/SKILL.md`. The sandbox starts in `/trial`
+  `AGENTS.md` and `.pi/skills/sample/SKILL.md`. The sandbox starts in `/trial`
   with `--approve` and without `--no-context-files --no-skills`. The test
-  verifies that `get_commands` exposes `skill:demo` with its description; the
+  verifies that `get_commands` exposes `skill:sample` with its description; the
   fixture provider verifies that the system prompt contains the
   `/trial/AGENTS.md` path and marker plus the skill name, description and
   location, without the skill body. The other scenarios pass

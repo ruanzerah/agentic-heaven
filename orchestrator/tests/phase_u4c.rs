@@ -148,35 +148,35 @@ impl Fixture {
 fn github_repo_is_validated_before_registration_and_update() {
     let f = Fixture::new();
     let mut args = json!({
-        "project_id": "demo", "repo_path": f.tmp, "ci_config": {"cmd": "true"},
+        "project_id": "sample", "repo_path": f.tmp, "ci_config": {"cmd": "true"},
         "smoke_test_cmd": "true", "required_approvals": 1, "github_repo": "org/repo/issues"
     });
     let err = f.service.register_project(&args, &f.admin).unwrap_err();
     assert_eq!(err.code, "validation_error");
-    args["github_repo"] = json!("org/demo.git");
+    args["github_repo"] = json!("org/sample.git");
     let created = f.service.register_project(&args, &f.admin).unwrap();
-    assert_eq!(created["github_repo"], "org/demo");
+    assert_eq!(created["github_repo"], "org/sample");
 
     let update = |repo: &str| {
         f.service.update_project(
-            &json!({"project_id": "demo", "github_repo": repo}),
+            &json!({"project_id": "sample", "github_repo": repo}),
             &f.admin,
         )
     };
     assert_eq!(
-        update("other/demo.git").unwrap()["github_repo"],
-        "other/demo"
+        update("other/sample.git").unwrap()["github_repo"],
+        "other/sample"
     );
     assert_eq!(update("invalid").unwrap_err().code, "validation_error");
     assert_eq!(
-        update("org/demo.git.git").unwrap_err().code,
+        update("org/sample.git.git").unwrap_err().code,
         "validation_error"
     );
     let saved = f
         .service
-        .get_project(&json!({"project_id": "demo"}), &f.admin)
+        .get_project(&json!({"project_id": "sample"}), &f.admin)
         .unwrap();
-    assert_eq!(saved["github_repo"], "other/demo");
+    assert_eq!(saved["github_repo"], "other/sample");
     assert_eq!(update("").unwrap()["github_repo"], "");
 }
 
@@ -188,7 +188,7 @@ fn linked_pr_keeps_its_project_repository() {
         f.service
             .update_project(&json!({"project_id":"alpha", "github_repo":repo}), &f.admin)
     };
-    update("org/demo").unwrap();
+    update("org/sample").unwrap();
     let ticket = f.ticket("alpha", "backlog");
     f.service.db.with_tx(|conn| {
         conn.execute(
@@ -198,16 +198,16 @@ fn linked_pr_keeps_its_project_repository() {
         ).map_err(orchestrator::db::db_err)?;
         Ok(())
     }).unwrap();
-    update("ORG/demo.git").unwrap();
-    for repo in ["other/demo", ""] {
+    update("ORG/sample.git").unwrap();
+    for repo in ["other/sample", ""] {
         assert_eq!(update(repo).unwrap_err().code, "invalid_state");
     }
     assert_eq!(
         f.service
-            .github_repo_for_sync("alpha", "org/demo")
+            .github_repo_for_sync("alpha", "org/sample")
             .unwrap()
             .to_lowercase(),
-        "org/demo"
+        "org/sample"
     );
 }
 
@@ -223,7 +223,7 @@ fn sync_repo_checks_active_project_binding_before_loading_the_app() {
             .arg(f.tmp.join("workspace"))
             .args([
                 "--project-id",
-                "demo",
+                "sample",
                 "--github-repo",
                 repo,
                 "--direction",
@@ -235,28 +235,28 @@ fn sync_repo_checks_active_project_binding_before_loading_the_app() {
         let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         err["code"].clone()
     };
-    assert_eq!(sync("org/demo", "pull"), "not_found");
-    f.register_project("demo");
-    assert_eq!(sync("org/demo", "pull"), "forbidden");
+    assert_eq!(sync("org/sample", "pull"), "not_found");
+    f.register_project("sample");
+    assert_eq!(sync("org/sample", "pull"), "forbidden");
     f.service
         .update_project(
-            &json!({"project_id": "demo", "github_repo": "org/demo"}),
+            &json!({"project_id": "sample", "github_repo": "org/sample"}),
             &f.admin,
         )
         .unwrap();
     for direction in ["pull", "push"] {
-        assert_eq!(sync("other/demo", direction), "forbidden");
+        assert_eq!(sync("other/sample", direction), "forbidden");
         assert_eq!(sync("org/other", direction), "forbidden");
         assert_eq!(sync("invalid", direction), "validation_error");
-        assert_eq!(sync("Org/Demo.git", direction), "github_config");
+        assert_eq!(sync("Org/Sample.git", direction), "github_config");
     }
     f.service
         .archive_project(
-            &json!({"project_id": "demo", "confirm_project_id": "demo"}),
+            &json!({"project_id": "sample", "confirm_project_id": "sample"}),
             &f.admin,
         )
         .unwrap();
-    assert_eq!(sync("org/demo", "push"), "invalid_state");
+    assert_eq!(sync("org/sample", "push"), "invalid_state");
 }
 
 struct EnvGuard {

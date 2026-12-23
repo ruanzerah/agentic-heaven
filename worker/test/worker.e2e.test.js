@@ -1085,10 +1085,10 @@ wait
 
   if (process.env.BOLT_DIR) test("Bolt: load project skills and reject global skills", async () => {
     const ctx = await setup({ handler() { return { text: "done" }; } });
-    const skillDir = path.join(ctx.sourceRepo, ".pi/skills/demo");
+    const skillDir = path.join(ctx.sourceRepo, ".pi/skills/sample");
     fs.mkdirSync(skillDir, { recursive: true });
     fs.writeFileSync(path.join(skillDir, "SKILL.md"),
-      "---\nname: demo\ndescription: Project skill\n---\nDEMO_SKILL_CONTENT\n");
+      "---\nname: sample\ndescription: Project skill\n---\nSAMPLE_SKILL_CONTENT\n");
     git(["add", "-A"], { cwd: ctx.sourceRepo });
     git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
       "commit", "-m", "skill"], { cwd: ctx.sourceRepo });
