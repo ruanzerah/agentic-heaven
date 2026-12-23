@@ -252,13 +252,13 @@ fn auto_vs_manual_ready_mode() {
                 "project_id": "auto-proj",
                 "ticket_ready_mode": "manual",
                 "human_approval_required": false,
-                "github_repo": "ruanzerah/exodus"
+                "github_repo": "example/project"
             }),
         )
         .unwrap();
     assert_eq!(updated["ticket_ready_mode"], "manual");
     assert_eq!(updated["human_approval_required"], false);
-    assert_eq!(updated["github_repo"], "ruanzerah/exodus");
+    assert_eq!(updated["github_repo"], "example/project");
     let err = f
         .service
         .call_tool(
@@ -276,14 +276,24 @@ fn release_receipt_is_bound_to_the_exact_run() {
     f.register_project("proj", json!({"ticket_ready_mode":"auto"}));
     let (worker, _) = f.token("proj", "w-1", "a-1", "worker");
     let claim =
-        |title| {
+        |owner: &AuthContext, title| {
             let ticket = f.ticket(&f.admin, "proj", title, "ready", json!({}));
-            f.service.call_tool(&worker, "claim_ticket", &json!({
+            f.service.call_tool(owner, "claim_ticket", &json!({
             "project_id":"proj","ticket_id":ticket["ticket_id"],"durable_task_id":"shared"
         })).unwrap()
         };
-    let first = claim("first");
-    let second = claim("second");
+    let first = claim(&worker, "first");
+    let (other, _) = f.token("proj", "w-2", "a-1", "worker");
+    let second = claim(&other, "second");
+    // Recreate a legacy overlap: both live runs have the same worker, agent,
+    // attempt and durable ID. Only the ticket and run IDs distinguish them.
+    let db = f.raw_conn();
+    for sql in [
+        "UPDATE leases SET worker_id='w-1' WHERE worker_id='w-2'",
+        "UPDATE agent_runs SET worker_id='w-1' WHERE worker_id='w-2'",
+    ] {
+        assert_eq!(db.execute(sql, []).unwrap(), 1);
+    }
     let mut args = json!({"project_id":"proj","ticket_id":first["ticket"]["ticket_id"],
         "expected_attempt":1,"expected_run_id":second["run"]["run_id"]});
     for tool in ["renew_lease", "release_lease"] {
@@ -303,15 +313,29 @@ fn release_receipt_is_bound_to_the_exact_run() {
     let receipt = release();
     assert_eq!(receipt["run_id"], first["run"]["run_id"]);
     assert_eq!(receipt["attempt"], 1);
-    let next = f
+    let retry = json!({"project_id":"proj","ticket_id":args["ticket_id"]});
+    assert_eq!(
+        f.service
+            .call_tool(&worker, "claim_ticket", &retry)
+            .unwrap_err()
+            .code,
+        "lease_active"
+    );
+    let second_receipt = f
         .service
         .call_tool(
             &worker,
-            "claim_ticket",
+            "release_lease",
             &json!({
-                "project_id":"proj","ticket_id":args["ticket_id"]
+                "project_id":"proj", "ticket_id":second["ticket"]["ticket_id"],
+                "expected_attempt":1, "expected_run_id":second["run"]["run_id"]
             }),
         )
+        .unwrap();
+    assert_eq!(second_receipt["run_id"], second["run"]["run_id"]);
+    let next = f
+        .service
+        .call_tool(&worker, "claim_ticket", &retry)
         .unwrap();
     assert_eq!(release(), receipt);
     args["request_id"] = json!("release:stale");
@@ -666,6 +690,18 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(err.code, "approval_pending");
 
     // Queue does not block: while AP1 waits, T2/T3/T4 continue to be worked on.
+    let release = |ticket: &Value| {
+        f.service
+            .call_tool(
+                &worker,
+                "release_lease",
+                &json!({
+                    "project_id":"proj", "ticket_id":ticket["ticket_id"]
+                }),
+            )
+            .unwrap();
+    };
+    release(&t1);
     let claim2 = f
         .service
         .call_tool(
@@ -715,6 +751,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         .unwrap();
     let ap2_id = ap2["approval_id"].as_str().unwrap().to_string();
 
+    release(&t2);
     let claim3 = f
         .service
         .call_tool(
@@ -868,6 +905,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(err.code, "approval_rejected");
 
     // T4 remains ready for work even with PRs awaiting a decision.
+    release(&t3);
     let claim4 = f
         .service
         .call_tool(
@@ -1356,6 +1394,143 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
 }
 
 #[test]
+fn claim_ticket_reclaim_checks_checkpoint_and_replays_only_exact_requests() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (worker, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "reclaim", "ready", json!({}));
+    let call = |tool, args: &Value| f.service.call_tool(&worker, tool, args);
+    let args = json!({"project_id":"proj", "ticket_id":ticket["ticket_id"],
+        "claim_key":"reclaim-001", "expected_previous_attempt":1});
+    for field in ["ticket_id", "claim_key"] {
+        let mut invalid = args.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            call("claim_ticket", &invalid).unwrap_err().code,
+            "validation_error"
+        );
+    }
+    for value in [json!(0), json!(1.5), json!("1")] {
+        let mut invalid = args.clone();
+        invalid["expected_previous_attempt"] = value;
+        assert_eq!(
+            call("claim_ticket", &invalid).unwrap_err().code,
+            "validation_error"
+        );
+    }
+    let legacy = json!({"project_id":"proj", "claim_key":"legacy-001"});
+    call("claim_ticket", &legacy).unwrap();
+    f.raw_conn()
+        .execute("UPDATE leases SET expires_at = '2000-01-01T00:00:00Z'", [])
+        .unwrap();
+    let second = call("claim_ticket", &args).unwrap();
+    assert_eq!(second["lease"]["attempt"], 2);
+    for (field, value) in [
+        ("ticket_id", json!("another")),
+        ("expected_previous_attempt", json!(2)),
+        ("durable_task_id", json!("different")),
+        ("lease_seconds", json!(60)),
+    ] {
+        let mut changed = args.clone();
+        changed[field] = value;
+        assert_eq!(
+            call("claim_ticket", &changed).unwrap_err().code,
+            "checkpoint_mismatch"
+        );
+    }
+    let mut unguarded = args.clone();
+    unguarded
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_previous_attempt");
+    assert_eq!(
+        call("claim_ticket", &unguarded).unwrap_err().code,
+        "checkpoint_mismatch"
+    );
+    assert_eq!(call("claim_ticket", &args).unwrap(), second);
+    let db = f.raw_conn();
+    db.execute("UPDATE leases SET expires_at = '2000-01-01T00:00:00Z'", [])
+        .unwrap();
+    let err = call("claim_ticket", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    assert_eq!(err.status, 409);
+    let runs: i64 = db
+        .query_row("SELECT count(*) FROM agent_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(runs, 2);
+}
+
+#[test]
+fn claim_ticket_reclaim_after_intervening_release_has_no_effect() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (worker, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "intervention", "ready", json!({}));
+    let call = |tool, args: &Value| f.service.call_tool(&worker, tool, args);
+    let args = json!({"project_id":"proj", "ticket_id":ticket["ticket_id"],
+        "claim_key":"stale-001", "expected_previous_attempt":1});
+    for attempt in 1..=2 {
+        let claim = call(
+            "claim_ticket",
+            &json!({"project_id":"proj", "claim_key":"legacy-001"}),
+        )
+        .unwrap();
+        assert_eq!(claim["lease"]["attempt"], attempt);
+        call(
+            "release_lease",
+            &json!({"project_id":"proj", "ticket_id":ticket["ticket_id"], "final_status":"failed"}),
+        )
+        .unwrap();
+    }
+    let db = f.raw_conn();
+    let counts = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM agent_runs),
+        (SELECT count(*) FROM leases), (SELECT count(*) FROM claim_requests),
+        (SELECT count(*) FROM decisions), (SELECT count(*) FROM audit_log)",
+            [],
+            |r| {
+                Ok([
+                    r.get::<_, i64>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ])
+            },
+        )
+        .unwrap()
+    };
+    let before = counts();
+    assert_eq!(&before[..3], &[2, 0, 0]);
+    assert_eq!(
+        call("claim_ticket", &args).unwrap_err().code,
+        "checkpoint_mismatch"
+    );
+    assert_eq!(counts(), before);
+    let row = db
+        .query_row("SELECT status, attempts FROM tickets", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("ready".into(), 2));
+
+    // A legacy claim for the next attempt cannot stand in for a guarded claim.
+    call(
+        "claim_ticket",
+        &json!({"project_id":"proj", "claim_key":"legacy-001"}),
+    )
+    .unwrap();
+    let mut collision = args;
+    collision["claim_key"] = json!("legacy-001");
+    collision["expected_previous_attempt"] = json!(2);
+    assert_eq!(
+        call("claim_ticket", &collision).unwrap_err().code,
+        "checkpoint_mismatch"
+    );
+}
+
+#[test]
 fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
@@ -1442,7 +1617,15 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
             &json!({"project_id": "proj", "claim_key": key}),
         )
         .unwrap();
-    assert_eq!(fresh["ticket"]["ticket_id"], t1["ticket_id"]);
-    assert_eq!(fresh["ticket"]["attempts"], 2);
+    // T1 re-entered behind T2. The discarded key cannot override FIFO.
+    assert_eq!(fresh["ticket"]["ticket_id"], t2["ticket_id"]);
+    assert_eq!(fresh["ticket"]["attempts"], 1);
     assert_ne!(fresh["run"]["run_id"], first["run"]["run_id"]);
+    let retry = f
+        .service
+        .call_tool(&w2, "claim_ticket", &json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(retry["ticket"]["ticket_id"], t1["ticket_id"]);
+    assert_eq!(retry["ticket"]["attempts"], 2);
+    assert_ne!(retry["run"]["run_id"], first["run"]["run_id"]);
 }

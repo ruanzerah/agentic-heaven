@@ -149,7 +149,7 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         "proj",
         json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
     );
-    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
     let worker = f.token("proj", "w-1", "agent-w", "worker");
     let reviewer = f.token("proj", "r-1", "agent-rev", "reviewer");
     let owner = f.token("proj", "owner-1", "owner", "owner");
@@ -271,12 +271,12 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
             &pm,
             "log_private_note",
             &json!({
-                "project_id": "proj", "agent_id": "pm-exodus",
+                "project_id": "proj", "agent_id": "pm-agent",
                 "turn_phase": "plan", "note": "draft"
             }),
         )
         .unwrap();
-    assert_eq!(private_note["agent_id"], "pm-exodus");
+    assert_eq!(private_note["agent_id"], "pm-agent");
 
     // PM surface is closed: does not implement, review, or approve.
     for name in [
@@ -498,7 +498,9 @@ fn bolt_chat_replays_receipt_but_rejects_new_messages_after_release() {
         "expected_run_id":claim["run"]["run_id"],"request_id":"bolt-chat:1"});
     let post = |body: &Value| f.service.call_tool(&worker, "post_chat", body);
     let receipt = post(&msg).unwrap();
-    f.service.call_tool(&worker, "release_lease", &args).unwrap();
+    f.service
+        .call_tool(&worker, "release_lease", &args)
+        .unwrap();
     assert_eq!(post(&msg).unwrap(), receipt);
     msg["request_id"] = json!("bolt-chat:2");
     assert_eq!(post(&msg).unwrap_err().code, "lease_expired");
@@ -517,7 +519,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
     let repo = f.tmp.join("proj");
     init_git_project(&repo);
     let worker = f.token("proj", "w-1", "agent-w", "worker");
-    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
     let owner = f.token("proj", "owner-1", "owner", "owner");
     let owner_other = f.token("other", "owner-2", "owner", "owner");
 
@@ -698,7 +700,7 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
     let _lock = ARTIFACTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
     let owner = f.token("proj", "owner-1", "owner", "owner");
     let worker = f.token("proj", "w-1", "agent-w", "worker");
     let ticket = f.ticket(&f.admin, "proj", "visual", json!({}));

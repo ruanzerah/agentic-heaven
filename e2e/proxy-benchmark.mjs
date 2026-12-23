@@ -1,4 +1,4 @@
-// Linux, Node 22. Compare the same local endpoint in a single container.
+// Linux, Node 22. Sample the Rust model proxy endpoint in a single container.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -42,6 +42,5 @@ async function sample(name, exe, args) {
   }
 }
 for(let i=0;i<3;i++){
-  await sample("reference",process.execPath,["/repo/model-proxy/server.js"]);
   await sample("rust","/usr/local/bin/model-proxy",[]);
 }

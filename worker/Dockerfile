@@ -3,15 +3,13 @@ FROM rust:1.100-bookworm AS supervisor
 WORKDIR /build
 COPY --from=native Cargo.toml Cargo.lock ./
 COPY --from=native src ./src
-RUN --mount=type=cache,id=infra-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=infra-cargo-target,sharing=locked,target=/build/target \
-    cargo build --locked --release --bin worker && cp target/release/worker /worker
+RUN cargo build --locked --release --bin worker && cp target/release/worker /worker
 
 FROM node:26-bookworm-slim
 
 # Worker runner (Pi Durable) without credentials: receives only the worker-scoped
 # token and MODEL_PROXY_URL. The image includes the basics to clone/edit and
-# validate the Exodus checkout (git, bash, C/C++ toolchain, cmake, lua5.1).
+# validate a project checkout (git, bash, C/C++ toolchain, cmake, lua5.1).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux ripgrep fd-find \
@@ -34,10 +32,9 @@ RUN apt-get update \
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-# Only the Pi child and the modules it imports. The legacy supervisor
-# remains as a reference for compatibility tests outside the image.
+# Only the Pi child and the modules it imports.
 COPY src/agent-child.js src/checkout.js src/codemode.js src/config.js \
-    src/durable.js src/errors.js src/git.js src/log.js src/models.js \
+    src/durable.js src/errors.js src/git.js src/job-context.js src/log.js src/models.js \
     src/pr.js src/prompt.js src/tools.js ./src/
 COPY bolt ./bolt/
 COPY --from=supervisor /worker /usr/local/bin/worker

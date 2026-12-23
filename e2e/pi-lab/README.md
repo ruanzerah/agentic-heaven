@@ -171,7 +171,8 @@ Bolt JIT workers, a simulated provider and a synthetic repository:
 `BOLT_ARCHIVE=/path/to/pi-bolt-linux-x64-jit.tar.xz BOLT_VARIANT=jit bash e2e/run.sh`.
 It returned 0 in 64.371 s, including image builds and all Q phases.
 The markers `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK` and
-`PHASE_S_BOLT_OK` were confirmed.
+`PHASE_S_BOLT_OK` were confirmed at the time (the single-worker E2E now emits
+`E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`).
 
 Cgroup memory peak (`memory.peak`), CPU (`cpu.stat`) and container lifetime for
 each worker run during the trial:
@@ -241,7 +242,7 @@ time, CPU, memory and tasks of the three backends with a delegated cgroup v2
 (see R.2).
 
 ```bash
-# At the root of infra-exodus, on a filesystem that allows execution.
+# At the root of agentic-heaven, on a filesystem that allows execution.
 set -euo pipefail
 LAB=$(mktemp -d "$HOME/pi-lab-XXXXXXXX")
 (
@@ -407,9 +408,9 @@ loopback, and the parity scenario uses a closed port on that loopback.
   request; the parity and inventory probes rely on `--no-mcp` and the absence
   of `builtin:mcp`.
 - **Context files and skills.** A temporary project directory contains
-  `AGENTS.md` and `.pi/skills/demo/SKILL.md`. The sandbox starts in `/trial`
+  `AGENTS.md` and `.pi/skills/sample/SKILL.md`. The sandbox starts in `/trial`
   with `--approve` and without `--no-context-files --no-skills`. The test
-  verifies that `get_commands` exposes `skill:demo` with its description; the
+  verifies that `get_commands` exposes `skill:sample` with its description; the
   fixture provider verifies that the system prompt contains the
   `/trial/AGENTS.md` path and marker plus the skill name, description and
   location, without the skill body. The other scenarios pass

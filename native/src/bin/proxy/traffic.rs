@@ -6,10 +6,22 @@ use tokio::time::{sleep, sleep_until, Instant};
 mod translate;
 
 impl Gate {
-    fn new(p: &Value) -> Self {
+    pub(super) fn busy(self: &mut Arc<Self>) -> bool {
+        // The store lock prevents new clones. Pending requests (including
+        // queue waits and retries) hold the gate; a stream keeps only a slot.
+        let Some(gate) = Arc::get_mut(self) else {
+            return true;
+        };
+        Arc::get_mut(&mut gate.slots).is_none() || *gate.next.get_mut() > Instant::now()
+    }
+
+    fn new(p: &Value, policy: &Policy) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(
-                p["max_concurrent"].as_u64().unwrap_or(1_000_000) as usize,
+                p["max_concurrent"]
+                    .as_u64()
+                    .unwrap_or(1_000_000)
+                    .min(policy.slots.unwrap_or(1_000_000)) as usize,
             )),
             queue: Arc::new(Semaphore::new(
                 num("MODEL_PROXY_MAX_QUEUE", 32, 0, 1000000) as usize
@@ -53,6 +65,78 @@ impl Gate {
         Some(slot)
     }
 }
+#[tokio::test]
+async fn provider_edits_preserve_gates_and_require_idle_projects_to_reset() -> Result<()> {
+    let p = provider(json!({"id":"p","base_url":"https://example.com","max_concurrent":2}))?;
+    let accounts = ["a", "b"]
+        .into_iter()
+        .map(|id| {
+            let gate = Arc::new(Gate::new(&p, &Policy::default()));
+            (
+                id.to_owned(),
+                Account {
+                    file: PathBuf::new(),
+                    usage: json!({}),
+                    reserved: 0.,
+                    failed: false,
+                    gates: HashMap::from([("p".to_owned(), gate)]),
+                },
+            )
+        })
+        .collect();
+    let app = Gateway {
+        dir: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+        admin: String::new(),
+        projects: HashMap::new(),
+        require_project_token: false,
+        stop_on_ambiguous_5xx: false,
+        legacy: Policy::default(),
+        downgrade: String::new(),
+        http: reqwest::Client::new(),
+        syncing: AsyncMutex::new(()),
+        state: Mutex::new(Store {
+            providers: HashMap::from([("p".to_owned(), p)]),
+            aliases: json!({}),
+            catalog: json!({"models":[],"providers":{}}),
+            accounts,
+        }),
+    };
+    std::fs::create_dir(&app.dir)?;
+    let gate = |id: &str| app.state.lock().unwrap().accounts[id].gates["p"].clone();
+    let edit = |method, body| update(&app, method, &["providers", "p"], body).map(|r| r.status());
+    let stream = gate("b").acquire(0., 1).await.unwrap();
+    assert_eq!(edit("PUT", json!({"name":"renamed"}))?, StatusCode::OK);
+    assert_eq!(gate("b").slots.available_permits(), 1);
+    let file = app.dir.join("providers.json");
+    let saved = std::fs::read(&file)?;
+    assert_eq!(
+        edit("PUT", json!({"max_concurrent":3}))?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(edit("DELETE", json!({}))?, StatusCode::CONFLICT);
+    drop(stream);
+    let pending = gate("b");
+    assert_eq!(edit("DELETE", json!({}))?, StatusCode::CONFLICT);
+    drop(pending);
+    drop(gate("a").acquire(1., 1).await.unwrap());
+    assert_eq!(
+        edit("PUT", json!({"rate_limit_rpm":5}))?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read(file)?, saved);
+    *gate("a").next.lock().await = Instant::now();
+    assert_eq!(edit("PUT", json!({"max_concurrent":3}))?, StatusCode::OK);
+    assert!(app
+        .state
+        .lock()
+        .unwrap()
+        .accounts
+        .values()
+        .all(|a| a.gates.is_empty()));
+    std::fs::remove_dir_all(app.dir)?;
+    Ok(())
+}
+
 fn count(v: &Value, k: &str) -> u64 {
     v[k].as_u64().unwrap_or(0)
 }
@@ -122,6 +206,7 @@ fn add(v: &mut Value, tokens: (u64, u64), amount: f64, unpriced: bool) {
 // request may have reached the provider, so settle its estimate by default.
 struct Charge {
     app: App,
+    project: String,
     alias: String,
     provider: String,
     price: Value,
@@ -160,7 +245,8 @@ impl Charge {
 }
 impl Drop for Charge {
     fn drop(&mut self) {
-        let mut s = self.app.state.lock().unwrap();
+        let mut store = self.app.state.lock().unwrap();
+        let s = store.accounts.get_mut(&self.project).unwrap();
         s.reserved = (s.reserved - self.reserved).max(0.);
         if !self.bill {
             return;
@@ -177,7 +263,7 @@ impl Drop for Charge {
         );
         add(&mut u["by_alias"][&self.alias], self.tokens, amount, free);
         u["updated_at"] = json!(chrono::Utc::now());
-        if save(&self.app.dir.join("usage.json"), u).is_err() {
+        if save(&s.file, u).is_err() {
             s.failed = true;
             log("failed to persist usage")
         }
@@ -285,7 +371,9 @@ fn targets(s: &Store, model: &str) -> Vec<Value> {
     }
     vec![]
 }
-pub async fn forward(app: App, responses: bool, body: Value) -> Response {
+pub async fn forward(app: App, project: &str, responses: bool, body: Value) -> Response {
+    let policy = app.policy(project);
+    let limit = policy.limit;
     let model = text(&body, "model").trim();
     if model.is_empty() {
         return error(400, "missing_model");
@@ -297,7 +385,7 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
     if targets.is_empty() {
         return error(404, "unknown_model");
     }
-    let budget = app.limit > 0. && alias != Some(app.downgrade.as_str());
+    let budget = limit > 0. && alias != Some(app.downgrade.as_str());
     let stream = body["stream"] == true;
     let mut last = (503, "provider_unavailable");
     let attempts = num("MODEL_PROXY_MAX_ATTEMPTS", 2, 1, 10);
@@ -319,9 +407,12 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
                 continue;
             }
             let gate = s
+                .accounts
+                .get_mut(project)
+                .unwrap()
                 .gates
                 .entry(name.to_owned())
-                .or_insert_with(|| Arc::new(Gate::new(&p)))
+                .or_insert_with(|| Arc::new(Gate::new(&p, policy)))
                 .clone();
             (p, price, gate)
         };
@@ -347,16 +438,16 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
             }
             {
                 let mut s = app.state.lock().unwrap();
-                if s.failed {
-                    return error(503, "usage_unavailable");
-                }
                 if s.providers.get(name) != Some(&p) {
                     continue 'target;
                 }
+                let s = s.accounts.get_mut(project).unwrap();
+                if s.failed {
+                    return error(503, "usage_unavailable");
+                }
                 let spent = s.usage["cost_usd"].as_f64().unwrap_or(0.);
                 if budget
-                    && (spent + s.reserved >= app.limit
-                        || spent + s.reserved + reserved > app.limit + 1e-9)
+                    && (spent + s.reserved >= limit || spent + s.reserved + reserved > limit + 1e-9)
                 {
                     return error(402, "budget_exhausted");
                 }
@@ -364,6 +455,7 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
             }
             let mut charge = Charge {
                 app: app.clone(),
+                project: project.to_owned(),
                 alias: alias.unwrap_or("direct").to_owned(),
                 provider: name.to_owned(),
                 price: price.clone(),
@@ -374,24 +466,27 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
                 bill: false,
                 slot: None,
             };
-            let Some(slot) = gate
-                .acquire(p["rate_limit_rpm"].as_f64().unwrap_or(0.), buf.len())
-                .await
-            else {
+            let rpm = p["rate_limit_rpm"]
+                .as_f64()
+                .filter(|n| *n > 0.)
+                .unwrap_or(f64::INFINITY)
+                .min(policy.rpm.unwrap_or(f64::INFINITY));
+            let Some(slot) = gate.acquire(rpm, buf.len()).await else {
                 last = (429, "queue_full");
                 continue 'target;
             };
             charge.slot = Some(slot);
             {
                 let s = app.state.lock().unwrap();
-                if s.failed {
+                if s.accounts[project].failed {
                     return error(503, "usage_unavailable");
                 }
                 if s.providers.get(name) != Some(&p) || pricing(&s, &t, &p) != price {
                     continue 'target;
                 }
+                let s = &s.accounts[project];
                 let spent = s.usage["cost_usd"].as_f64().unwrap_or(0.);
-                if budget && (spent >= app.limit || spent + s.reserved > app.limit + 1e-9) {
+                if budget && (spent >= limit || spent + s.reserved > limit + 1e-9) {
                     return error(402, "budget_exhausted");
                 }
             }
@@ -410,6 +505,17 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
                 }
                 Err(_) => return error(502, "upstream_transport"),
             };
+            if app.stop_on_ambiguous_5xx && r.status().is_server_error() {
+                // Leave billing enabled so Charge::drop settles the estimate once.
+                return (
+                    r.status(),
+                    Json(json!({"error": {
+                        "type": "upstream_ambiguous",
+                        "message": "Possible upstream charge; reconcile before retrying."
+                    }})),
+                )
+                    .into_response();
+            }
             if !r.status().is_success() {
                 charge.bill = false;
                 let status = r.status().as_u16();

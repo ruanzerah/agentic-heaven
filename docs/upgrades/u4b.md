@@ -68,6 +68,10 @@ The script defaults to `backups/u4b/<UTC-timestamp>` (override with
 `BACKUP_ROOT`) and records the compose volume inventory in `volumes.txt`.
 `COMPOSE_FILE` defaults to `deploy/docker-compose.yml`; set
 `COMPOSE_PROJECT_NAME` to select a non-default compose project.
+For [project volumes](u4c-volumes.md), preserve the original project name,
+file list (including overrides) and assignments for every operation.
+SQLite backup, verification, simulation and database-only restore remain
+available. They do not verify or recover worker state or volume archives.
 
 Copy the backup **and its manifest together** off-host (for example with
 `rsync -a` or `scp`). A backup without its manifest cannot be verified or
@@ -75,30 +79,47 @@ restored. Retain the previous backup until the upgrade has been validated.
 
 ### Named volumes
 
-The SQLite backup does not include Docker named volumes. Enumerate the compose
-volumes with:
+The SQLite backup excludes Docker named volumes. Treat `volumes.txt` as a
+best-effort list of logical keys. Record the effective mapping separately
+with the same Compose environment used by the helper:
 
 ```sh
-docker compose -f deploy/docker-compose.yml config --volumes
+export COMPOSE_FILE="${COMPOSE_FILE:-deploy/docker-compose.yml}"
+docker compose config --format json | jq -er '.volumes | to_entries[] | [.key, .value.name] | @tsv'
 ```
 
-For each volume that must be archived, resolve its Docker volume name (the
-compose project label, for example `exodus-infra`) and archive its contents,
-naming the tar after the logical compose volume name:
+Verify each physical name against the actual mounts and project assignment
+before archiving. Stop on any discrepancy. Name each tar after the logical
+Compose key. Example for a worker volume:
 
 ```sh
 mkdir -p backups/u4b/<stamp>/volumes
-docker volume ls --filter label=com.docker.compose.volume=orchestrator-data -q
 docker run --rm --user 0:0 \
   -v "<actual_volume_name>:/from:ro" \
   -v "$PWD/backups/u4b/<stamp>/volumes:/to" \
-  --entrypoint bash exodus-infra/orchestrator:local \
-  -c 'tar -C /from -cf /to/orchestrator-data.tar .'
+  --entrypoint bash agentic-heaven/orchestrator:local \
+  -c 'tar -C /from -cf /to/worker-data.tar .'
 ```
 
 Quiesce writers (stop dependent services) before archiving database/data
 volumes so the archive is consistent. Keep archives off-host with the SQLite
 backup.
+
+Local synthetic exercise:
+
+```sh
+bash e2e/u4b-backup-restore-real.sh
+```
+
+It creates a disposable Compose project using the local
+`agentic-heaven/orchestrator:local` image, writes synthetic SQLite and volume
+sentinels, and exercises the real `backup`, `simulate` and
+`restore --apply --replace-volumes --confirm-restore` paths with real named
+volumes and tar archives (including proving that an `orchestrator-data.tar`
+archive is ignored in favor of SQLite restore). It removes only its own
+containers, volumes, networks and temporary directory on exit and prints
+`U4B_REAL_BACKUP_RESTORE_OK`. This remains local synthetic evidence: it does
+not replace off-host backup copies, backups of real user data or hosted CI.
 
 ## Verify and simulate restore
 
@@ -186,12 +207,37 @@ Restoring named volumes is destructive to the volume contents and is never
 done by default. It is only allowed through the script with **all three**
 flags: `--replace-volumes --apply --confirm-restore`. Without `--apply` the
 command stays a dry-run; without `--confirm-restore` the script refuses to
-touch volumes. Archived tars must be placed under
-`<backup-dir>/volumes/<logical-volume>.tar` (or `<backup-dir>/<logical>.tar`)
-for every volume returned by `docker compose config --volumes`. The script
-enumerates those volumes, verifies every archive exists before restoring, and
-clears then extracts each volume with a one-shot helper container. Keep the
-orchestrator stopped during the volume restore and start services afterwards.
+touch volumes.
+
+**Legacy installations only.** Stop all writers and keep the stack, Docker
+context and configuration unchanged throughout recovery. Before writing SQLite,
+the helper requires `jq`, a rendered Compose JSON model, the default database
+path on `orchestrator-data` at `/data`, and existing, idle volumes named
+`<project>_<logical>` with exactly one matching project/volume label pair each.
+The only optional mount under `/data` is the declared `orchestrator-workspace`
+volume at `/data/workspace`. Include its archive when declared. Keep `/backup`
+and its descendants free for the helper's read-only backup mount.
+Every volume, including `orchestrator-data`, must use the default `local`
+driver without options in both Compose and Docker. Before running any container
+for volume replacement, the helper inspects each existing volume and verifies
+its name, Compose labels, driver, options and non-overlapping mountpoint.
+Inspection failures block replacement. Bind-backed volumes can share storage
+under different names, so removing `driver_opts` from Compose alone is unsafe.
+Custom names (including `project-volumes.yml`), external volumes, ambiguous or
+missing targets and failed inventory checks block replacement. Never remove an
+override to bypass this check. Project-scoped volume recovery requires a
+separately verified recovery plan; this helper cannot migrate assignments.
+
+Provide `<backup-dir>/volumes/<logical>.tar` (or `<backup-dir>/<logical>.tar`)
+for each rendered volume **except `orchestrator-data`**. Its tar is ignored,
+even when present, to preserve the restored SQLite file and pre-restore copy.
+Recover other files on that volume separately. At least one eligible volume
+is required. Check archive provenance, assignments, contents and consistency
+manually: the helper checks file existence only. It cannot detect a wrong
+source stack from logical tar names. After SQLite succeeds, it clears and
+extracts each eligible volume in sequence. There is no lock against concurrent
+Docker changes or atomic rollback. On failure, keep services stopped and
+reconcile the entire backup set before restarting.
 **Never run `docker compose down -v`** — it deletes named volumes and the
 backups stored in them.
 
@@ -213,7 +259,7 @@ deploy/u4b-migration.sh restore \
   target in a one-shot container after removing stale `-wal`/`-shm` sidecars,
   or first take a `backup-db` backup of the current state and restore the
   older verified backup with `restore-backup --replace`.
-- **Volume rollback:** restore the archived volume tars only with the explicit
+- **Legacy volume rollback:** restore eligible tars only with the explicit
   `--replace-volumes --apply --confirm-restore` path while services are
   stopped. Keep the previous archives and pre-restore copy off-host until the
   rollback is confirmed healthy.

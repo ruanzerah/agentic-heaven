@@ -272,15 +272,15 @@ impl Worker {
         let alias = text(j, "model_alias").to_owned();
         // Command::current_dir runs before setpriv. Only the agent can
         // traverse its private checkout with the Compose capability set.
-        let mut process = agent_command("/usr/bin/env")
+        let mut process = agent_command("/usr/bin/env", &project["stack"])
             .arg("-C").arg(cwd).arg("--").arg(&exe)
             .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
-            .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
+            .env("WORKER_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--approve","--mode","rpc","--offline","--session-dir",&format!("{home}/sessions"),
                 "--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e","builtin:mcp","-e"]).arg(extension)
-            .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("exodus/{alias}"),
+            .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("agentic-heaven/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
@@ -297,7 +297,7 @@ impl Worker {
         let model = &state["data"]["model"];
         ensure!(
             response(&state, "init", "get_state")
-                && model["provider"] == "exodus"
+                && model["provider"] == "agentic-heaven"
                 && model["id"] == alias
                 && state["data"]["thinkingLevel"] == j["effort"]
                 && state["data"]["messageCount"] == 0,
@@ -330,7 +330,11 @@ impl Worker {
         } else {
             format!("{profile_prompt}\n\n{task_message}")
         };
-        send(&mut input,json!({"type":"prompt","id":"task","message":message})).await?;
+        send(
+            &mut input,
+            json!({"type":"prompt","id":"task","message":message}),
+        )
+        .await?;
         let mut accepted = false;
         let mut turns = 0;
         let mut answer = None;
@@ -363,9 +367,11 @@ impl Worker {
                         && event["method"] == "input"
                         && matches!(
                             text(&event, "title"),
-                            "exodus:list_prs" | "exodus:post_chat" | "exodus:open_pr"
+                            "agentic-heaven:list_prs"
+                                | "agentic-heaven:post_chat"
+                                | "agentic-heaven:open_pr"
                         )
-                        && (event["title"] != "exodus:open_pr"
+                        && (event["title"] != "agentic-heaven:open_pr"
                             || (turns > 0 && event["placeholder"].is_string())) =>
                 {
                     let id = text(&event, "id");
@@ -376,10 +382,10 @@ impl Worker {
                             && queries.insert(id.to_owned()),
                         "invalid request"
                     );
-                    let reply = if event["title"] == "exodus:list_prs" {
+                    let reply = if event["title"] == "agentic-heaven:list_prs" {
                         m.call("list_prs", bound_args(j, "list_prs", &json!({}))?)
                             .await?
-                    } else if event["title"] == "exodus:open_pr" {
+                    } else if event["title"] == "agentic-heaven:open_pr" {
                         let existing = !j["pr_id"].is_null();
                         if !existing {
                             let raw: Value = serde_json::from_str(text(&event, "placeholder"))?;
@@ -417,12 +423,16 @@ impl Worker {
                     } else {
                         let message = text(&event, "placeholder").trim();
                         ensure!(!message.is_empty(), "empty message");
-                        let mut args = bound_args(j, "post_chat", &json!({"message":message}))?;
                         chat_seq += 1;
                         let run_id = text(j, "run_id");
                         ensure!(!run_id.is_empty(), Reconciliation);
+                        let request_id = format!("bolt-chat:{run_id}:{chat_seq}");
+                        let mut args = bound_args(
+                            j,
+                            "post_chat",
+                            &json!({"message":message,"request_id":request_id}),
+                        )?;
                         args["expected_run_id"] = json!(run_id);
-                        args["request_id"] = json!(format!("bolt-chat:{run_id}:{chat_seq}"));
                         verify_lease(j, &self.renew(m, j).await?)?;
                         let posted = m.call("post_chat", args).await?;
                         json!({"sent":true,"message_id":posted["message_id"],"sender":j["agent_id"]})

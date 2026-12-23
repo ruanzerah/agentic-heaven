@@ -1,0 +1,79 @@
+# Example Agentic Heaven project configuration (non-secret).
+# `deploy/ah add <id> --repo <path-or-github-url>` generates this file at
+# deploy/projects/<id>/project.toml and creates the referenced .env (0600).
+# Secrets belong only in the referenced env_file; never commit it.
+version = 1
+project_id = "sample"
+repo_path = "/path/to/repository"
+profile = "sample"
+env_file = ".env"
+
+# Optional GitHub repository ("owner/repo") used for sync and PRs.
+# github_repo = "owner/repository"
+
+base_branch = "main"
+required_approvals = 1
+ticket_ready_mode = "auto"
+human_approval_required = true
+auto_merge = false
+
+# Optional commands registered with the orchestrator as project metadata.
+# ci_cmd = "make test"
+# smoke_test_cmd = "make smoke"
+
+# Repository-owned worker stack declarations. Leave empty for generic mode;
+# each declared path must be a regular file inside repo_path.
+[setup]
+dockerfile = ""
+compose_file = ""
+manifest = ""
+
+# Optional platform features. "sample" requires both true; "core" defaults
+# both false. database adds worker-db (+256 MiB default); visual exposes
+# DISPLAY to the worker agent process.
+[features]
+database = true
+visual = true
+
+# Optional per-service limits (memory_mib, cpus, pids). Defaults below total
+# 3136 MiB for the sample profile and 2880 MiB for core (budget: 4095 MiB).
+# cpus must be a quoted decimal string such as "1.0".
+[resources.orchestrator]
+memory_mib = 512
+cpus = "1.0"
+pids = 256
+
+[resources.model-proxy]
+memory_mib = 192
+cpus = "0.5"
+pids = 128
+
+[resources.worker-db]
+memory_mib = 256
+cpus = "0.5"
+pids = 128
+
+[resources.worker]
+memory_mib = 1024
+cpus = "2.0"
+pids = 512
+
+[resources.validator]
+memory_mib = 768
+cpus = "1.5"
+pids = 512
+
+[resources.reviewer]
+memory_mib = 128
+cpus = "0.5"
+pids = 64
+
+[resources.pm]
+memory_mib = 128
+cpus = "0.5"
+pids = 64
+
+[resources.openbot]
+memory_mib = 128
+cpus = "0.5"
+pids = 64

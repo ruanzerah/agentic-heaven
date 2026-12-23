@@ -149,10 +149,10 @@ export async function measureDocker(workload = WORKLOAD,
   let child, finished, stderr = "", spawnError, closed = false, closeCode, primaryError;
   try {
     child = spawn("docker", ["run", "--name", name, "--runtime=runc",
-      "--cgroup-parent=exodus-r2.slice", "--user", "10001:10001",
+      "--cgroup-parent=agentic-heaven-r2.slice", "--user", "10001:10001",
       "--read-only", "--cap-drop", "ALL", "--network", "none",
       "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,exec",
-      "--mount", `type=bind,source=${dir},target=/marker`, "exodus-r2-ref",
+      "--mount", `type=bind,source=${dir},target=/marker`, "agentic-heaven-r2-ref",
       "/bin/bash", "-euc", script], { stdio: ["ignore", "ignore", "pipe"] });
     child.on("error", err => { spawnError = err; });
     child.stderr.on("data", chunk => { stderr += chunk; });
@@ -185,7 +185,7 @@ export async function measureDocker(workload = WORKLOAD,
     if (inspect.status !== 0) throw new Error(`docker inspect failed: ${inspect.stderr.slice(-400)}`);
     const [id, runtime] = inspect.stdout.trim().split(" ");
     if (runtime !== "runc") throw new Error(`docker runtime was ${runtime}, expected runc`);
-    const scope = `/sys/fs/cgroup/exodus.slice/exodus-r2.slice/docker-${id}.scope`;
+    const scope = `/sys/fs/cgroup/agentic-heaven.slice/agentic-heaven-r2.slice/docker-${id}.scope`;
     const read = f => {
       try { return readFileSync(`${scope}/${f}`, "utf8"); } catch { return null; }
     };

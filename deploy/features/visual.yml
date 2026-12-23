@@ -1,0 +1,6 @@
+# Optional visual feature: exposes the virtual display to the worker's agent
+# process. The validator still starts Xvfb per visual phase.
+services:
+  worker:
+    environment:
+      DISPLAY: ":91"

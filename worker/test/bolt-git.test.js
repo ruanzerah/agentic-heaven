@@ -40,8 +40,8 @@ test("bolt/git.js prepares a checkout from a repository owned by another UID", a
   const job = {
     action: "prepare",
     job: { branch: "feat/T-1-attempt-1" },
-    project: { project_id: "exodus", repo_path: source },
-    config: { workspaceRoot: workspace, projectId: "exodus", agentId: "agent-1" },
+    project: { project_id: "default", repo_path: source },
+    config: { workspaceRoot: workspace, projectId: "default", agentId: "agent-1" },
   };
   const run = spawnSync(process.execPath, [path.join(WORKER_ROOT, "bolt/git.js")], {
     cwd: WORKER_ROOT,
@@ -50,7 +50,7 @@ test("bolt/git.js prepares a checkout from a repository owned by another UID", a
     env: { PATH: process.env.PATH, HOME: home },
   });
   assert.equal(run.status, 0, run.stderr);
-  const dest = path.join(workspace, "worktrees", "exodus", "agent-agent-1");
+  const dest = path.join(workspace, "worktrees", "default", "agent-agent-1");
   assert.equal(fs.existsSync(path.join(dest, ".git")), true);
   const gitconfig = path.join(home, ".gitconfig");
   const readConfig = args =>
@@ -96,10 +96,10 @@ test("bolt/git.js uses the mounted source path for safe.directory", async t => {
     action: "prepare",
     job: { branch: "feat/T-2-attempt-1" },
     // The source mount differs from the control plane path.
-    project: { project_id: "exodus", repo_path: "/data/workspace/repos/exodus" },
+    project: { project_id: "default", repo_path: "/data/workspace/repos/default" },
     config: {
       workspaceRoot: workspace,
-      projectId: "exodus",
+      projectId: "default",
       agentId: "agent-1",
       sourceRepo: source,
     },
@@ -111,7 +111,7 @@ test("bolt/git.js uses the mounted source path for safe.directory", async t => {
     env: { PATH: process.env.PATH, HOME: home },
   });
   assert.equal(run.status, 0, run.stderr);
-  const dest = path.join(workspace, "worktrees", "exodus", "agent-agent-1");
+  const dest = path.join(workspace, "worktrees", "default", "agent-agent-1");
   assert.equal(fs.existsSync(path.join(dest, ".git")), true);
   const gitconfig = path.join(home, ".gitconfig");
   const dirs = spawnSync(

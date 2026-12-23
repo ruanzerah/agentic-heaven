@@ -594,6 +594,13 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
     // Project policy override also applies on claim.
     f.service
         .call_tool(
+            &worker,
+            "release_lease",
+            &json!({"project_id": "proj", "ticket_id": ticket_id}),
+        )
+        .unwrap();
+    f.service
+        .call_tool(
             &f.admin,
             "update_project",
             &json!({
@@ -649,8 +656,9 @@ impl MockProxy {
                         let read = stream.read(&mut buffer).unwrap_or(0);
                         let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                         let lower = request.to_ascii_lowercase();
-                        let authorized =
-                            lower.contains(&format!("authorization: bearer {}", expected_auth));
+                        let authorized = lower
+                            .contains(&format!("authorization: bearer {}", expected_auth))
+                            && lower.lines().any(|line| line == "x-model-project: prox");
                         let body = if authorized {
                             response_thread.lock().unwrap().clone()
                         } else {

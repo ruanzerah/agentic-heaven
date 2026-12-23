@@ -21,6 +21,7 @@ struct Harness {
     a_token: String,
     a2_ctx: AuthContext,
     b_ctx: AuthContext,
+    b_token: String,
 }
 
 impl Drop for Harness {
@@ -76,7 +77,7 @@ impl Harness {
             .issue_worker_token("project-a", "r-a2", "agent-a2", "reviewer", "")
             .unwrap();
         let a2_ctx = service.authenticate(Some(&a2_token)).unwrap();
-        let (b_ctx, _b_token) =
+        let (b_ctx, b_token) =
             register_and_token(&service, &admin, &tmp, "project-b", "w-b", "agent-b");
         Self {
             service,
@@ -88,6 +89,7 @@ impl Harness {
             a_token,
             a2_ctx,
             b_ctx,
+            b_token,
         }
     }
 }
@@ -193,6 +195,8 @@ fn domain_tables_are_project_scoped() {
         "smoke_runs",
         "audit_log",
         "leases",
+        "queue_clock",
+        "queue_entries",
         "bolt_generations",
         "agent_runs",
         "approval_requests",
@@ -765,7 +769,7 @@ fn mcp_http_independent_scope() {
     let init: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         init["result"]["serverInfo"]["name"],
-        "infra-exodus-orchestrator"
+        "agentic-heaven-orchestrator"
     );
 
     // Missing/invalid token -> JSON-RPC error -32001.
@@ -812,20 +816,45 @@ fn mcp_http_independent_scope() {
         .collect();
     assert_eq!(visible, vec!["project-a", "project-b"]);
 
-    // Cross-project via HTTP returns isError=true without leaking data.
-    let cross_body = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": "get_tickets", "arguments": {"project_id": "project-b"}}
-    })
-    .to_string();
-    let (_, body) = http_request(port, "POST", "/mcp", Some(&h.a_token), &cross_body);
-    let cross: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(cross["result"]["isError"], true);
-    assert!(cross["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("cross_project"));
-    let _ = h.tmp;
+    let alpha = (&h.a_token, "project-a", "Amber sentinel");
+    let beta = (&h.b_token, "project-b", "Blue sentinel");
+    let a = create_ticket(&h, &h.a_ctx, alpha.1, alpha.2);
+    let b = create_ticket(&h, &h.b_ctx, beta.1, beta.2);
+    let ticket_id = a["ticket_id"].as_str().unwrap();
+    assert!(!ticket_id.is_empty());
+    assert_eq!(b["ticket_id"], ticket_id);
+
+    let get_tickets = |token: &str, arguments: Value, forbidden_title: &str| {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "get_tickets", "arguments": arguments}
+        });
+        let (status, body) = http_request(port, "POST", "/mcp", Some(token), &request.to_string());
+        assert_eq!(status, 200);
+        assert!(!body.contains(forbidden_title));
+        let response: Value = serde_json::from_str(&body).unwrap();
+        let result = &response["result"];
+        let data: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        (result["isError"].as_bool().unwrap(), data)
+    };
+
+    // Switch back to A after B to catch scope retained across requests.
+    for ((token, project, title), (_, other, other_title)) in
+        [(alpha, beta), (beta, alpha), (alpha, beta)]
+    {
+        let filtered = |id: &str| json!({"project_id": id, "filter": {"id": ticket_id}});
+        let (failed, tickets) = get_tickets(token, filtered(project), other_title);
+        assert!(!failed);
+        assert_eq!(tickets.as_array().unwrap().len(), 1);
+        assert_eq!(tickets[0]["project_id"], project);
+        assert_eq!(tickets[0]["ticket_id"], ticket_id);
+        assert_eq!(tickets[0]["title"], title);
+
+        for arguments in [json!({"project_id": other}), filtered(other)] {
+            let (failed, error) = get_tickets(token, arguments, other_title);
+            assert!(failed);
+            assert_eq!(error["code"], "cross_project");
+        }
+    }
 }

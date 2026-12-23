@@ -118,7 +118,7 @@ class MockToolFailure extends Error {
 export function makeTicket(overrides = {}) {
   const now = isoNow();
   return {
-    project_id: "exodus",
+    project_id: "default",
     ticket_id: "T-1",
     title: "Implement hello world",
     description: "Create hello.txt with a greeting.",
@@ -145,7 +145,7 @@ export function makeTicket(overrides = {}) {
 export async function startMcpServer(options = {}) {
   const opts = {
     token: "wrk_test",
-    projectId: "exodus",
+    projectId: "default",
     workerId: "worker-1",
     agentId: "agent-1",
     repoPath: "",
@@ -181,7 +181,9 @@ export async function startMcpServer(options = {}) {
     claimFailWith: null,
     renewHook: null,
     openPrHook: null,
+    skipLocalHeadCheck: false,
     releaseHook: null,
+    postChatHook: null,
     mutationRequests: new Map(),
     dropNextReleaseResponse: false,
     claimRequests: new Map(),
@@ -268,22 +270,27 @@ export async function startMcpServer(options = {}) {
   }
 
   function claimTicket(args) {
+    state.claimHook?.(args);
     if (state.claimFailWith) {
       throw new MockToolFailure(state.claimFailWith.code, state.claimFailWith.message);
     }
-    cleanupExpiredLeases();
     const claimKey =
       typeof args.claim_key === "string" && args.claim_key !== "" ? args.claim_key : undefined;
     if (claimKey) {
       const saved = state.claimRequests.get(claimKey);
       if (saved) {
+        if (!isDeepStrictEqual(args, saved.args)) {
+          throw new MockToolFailure("checkpoint_mismatch", "claim arguments changed");
+        }
         const lease = state.leases.get(saved.ticketId);
         const run = state.runs.find((item) => item.run_id === saved.runId);
         if (
           lease &&
+          lease.expires_at > isoNow() &&
           lease.worker_id === opts.workerId &&
           lease.agent_id === opts.agentId &&
           run &&
+          run.attempt === lease.attempt &&
           run.status === "running"
         ) {
           return {
@@ -293,9 +300,14 @@ export async function startMcpServer(options = {}) {
             model_decision: clone(saved.decision),
           };
         }
-        state.claimRequests.delete(claimKey);
       }
     }
+    if (args.expected_previous_attempt !== undefined &&
+        (!Number.isInteger(args.expected_previous_attempt) || !args.ticket_id ||
+         state.tickets.get(args.ticket_id)?.attempts !== args.expected_previous_attempt)) {
+      throw new MockToolFailure("checkpoint_mismatch", "previous attempt changed");
+    }
+    cleanupExpiredLeases();
     const leaseSeconds = Number(args.lease_seconds ?? 300);
     const requested = typeof args.ticket_id === "string" && args.ticket_id !== ""
       ? args.ticket_id
@@ -374,6 +386,7 @@ export async function startMcpServer(options = {}) {
     const decision = opts.modelDecision({ ticket: clone(selected), attempt });
     if (claimKey) {
       state.claimRequests.set(claimKey, {
+        args: clone(args),
         workerId: opts.workerId,
         agentId: opts.agentId,
         ticketId,
@@ -439,7 +452,7 @@ export async function startMcpServer(options = {}) {
         run.updated_at = now;
       }
     }
-    return clone(lease);
+    return state.renewResponseHook?.(clone(lease)) ?? clone(lease);
   }
 
   function releaseLease(args) {
@@ -505,10 +518,6 @@ export async function startMcpServer(options = {}) {
       );
     }
     checkAttempt(args, state.leases.get(args.ticket_id));
-    const head = resolveHead(args.branch);
-    if (args.expected_local_head !== undefined && args.expected_local_head !== head) {
-      throw new MockToolFailure("checkpoint_mismatch", "local checkpoint diverged");
-    }
     const existing = state.prs.find(
       (pr) =>
         pr.project_id === state.projectId &&
@@ -516,6 +525,14 @@ export async function startMcpServer(options = {}) {
         pr.status === "open",
     );
     if (existing) throw new MockToolFailure("conflict", "an open PR already exists for the branch");
+    const head = resolveHead(args.branch);
+    if (
+      !state.skipLocalHeadCheck &&
+      args.expected_local_head !== undefined &&
+      args.expected_local_head !== head
+    ) {
+      throw new MockToolFailure("checkpoint_mismatch", "local checkpoint diverged");
+    }
     const now = isoNow();
     state.prSeq += 1;
     const pr = {
@@ -559,6 +576,30 @@ export async function startMcpServer(options = {}) {
   }
 
   function postChat(args) {
+    if (args.expected_run_id !== undefined) {
+      if (args.sender !== opts.agentId) {
+        throw new MockToolFailure("forbidden", "invalid run sender");
+      }
+      const now = isoNow();
+      const run = state.runs.find(
+        (item) =>
+          item.project_id === state.projectId &&
+          item.run_id === args.expected_run_id &&
+          item.status === "running",
+      );
+      const lease = run ? state.leases.get(run.ticket_id) : undefined;
+      if (
+        !run ||
+        !lease ||
+        lease.worker_id !== opts.workerId ||
+        lease.agent_id !== opts.agentId ||
+        lease.durable_task_id !== run.durable_task_id ||
+        lease.attempt !== run.attempt ||
+        lease.expires_at <= now
+      ) {
+        throw new MockToolFailure("lease_expired", "chat run inactive");
+      }
+    }
     state.chatSeq += 1;
     const message = {
       project_id: state.projectId,
@@ -568,6 +609,7 @@ export async function startMcpServer(options = {}) {
       created_at: isoNow(),
     };
     state.chats.push(message);
+    state.postChatHook?.(args, clone(message));
     return message;
   }
 
@@ -796,7 +838,7 @@ export async function startModelServer({ handler }) {
       }
       seq += 1;
       const requestIndex = seq;
-      requests.push({ index: requestIndex, body, at: Date.now() });
+      requests.push({ index: requestIndex, body, at: Date.now(), auth: req.headers.authorization });
       let spec;
       try {
         spec = await handler(body, requestIndex);
@@ -897,7 +939,10 @@ export async function startModelServer({ handler }) {
 
 export function spawnWorker(env, { cwd = WORKER_ROOT } = {}) {
   const native = process.env.WORKER_BIN;
-  const child = spawn(native || process.execPath, native ? [] : ["src/main.js"], {
+  if (!native) {
+    throw new Error("WORKER_BIN is required to run worker tests (set it to the Rust worker binary)");
+  }
+  const child = spawn(native, [], {
     cwd,
     env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "pipe"],
@@ -949,7 +994,7 @@ export function workerEnv({
     }
   }
   return {
-    PROJECT_ID: "exodus",
+    PROJECT_ID: "default",
     WORKER_ID: "worker-1",
     AGENT_ID: "agent-1",
     ORCHESTRATOR_TOKEN: "wrk_test",

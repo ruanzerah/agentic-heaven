@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+# No persistent Cargo cache mounts: the small-host budget favors a smaller
+# builder footprint over cross-build cache reuse.
 FROM rust:1.100-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./

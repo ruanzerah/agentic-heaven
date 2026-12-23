@@ -6,7 +6,7 @@ import test from "node:test";
 import { runCheckpoint } from "./probe.mjs";
 
 test("a Durable task inside Bolt survives loss of the RPC process", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "exodus-durable-"));
+  const dir = mkdtempSync(join(tmpdir(), "agentic-heaven-durable-"));
   try {
     const pending = await runCheckpoint(dir);
     assert.equal(pending.status, "sleeping");
@@ -19,7 +19,7 @@ test("a Durable task inside Bolt survives loss of the RPC process", async () => 
 });
 
 test("Bolt + Durable: restart reports interrupted bash without repeating the append", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "exodus-bash-"));
+  const dir = mkdtempSync(join(tmpdir(), "agentic-heaven-bash-"));
   try {
     const effect = () => readFileSync(join(dir, "effect"), "utf8");
     assert.deepEqual(await runCheckpoint(dir, "start-bash"), { status: "running" });
@@ -33,7 +33,7 @@ test("Bolt + Durable: restart reports interrupted bash without repeating the app
 });
 
 test("Bolt + Durable: Code Mode replays its journal without repeating nested effects", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "exodus-codemode-"));
+  const dir = mkdtempSync(join(tmpdir(), "agentic-heaven-codemode-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const effect = name => readFileSync(join(dir, name), "utf8");
   assert.deepEqual(await runCheckpoint(dir, "start-code"), { status: "running" });

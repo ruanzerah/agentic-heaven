@@ -16,7 +16,8 @@ obligations before publishing images or packaging Pi-Bolt.
   Repeat `gitleaks git --log-opts="--all --full-history" --redact=100 .`
   and `gitleaks dir --redact=100 .` before each release. The first scan
   still points to the old versions. Check each alert.
-- `npm audit` on the worker and validator lockfiles: zero alerts. RustSec:
+- `npm audit` on the worker npm lockfile: zero alerts (the validator is
+  Rust-only). RustSec:
   `RUSTSEC-2026-0459` fixed with `libsqlite3-sys` 0.39.1 via `rusqlite`
   0.41.1. `chrono` 0.4.46 in native is unmaintained
   (`RUSTSEC-2026-0543`); no corrective update indicated. Evaluate migration
@@ -34,12 +35,18 @@ obligations before publishing images or packaging Pi-Bolt.
    Disconnect own runners and disable the local controller before
    any visibility change of the origin. A runner label does not
    control access. Review integrations, webhooks, variables and secrets.
-2. Isolate projects per deployment. Today the orchestrator registers `project_id`,
-   but the source cache is shared and agents have per-project configuration. To
-   share an installation, require proven isolation of
-   checkouts, volumes, artifacts, Durable sessions, database, budget and MCP;
-   test that project B does not read or change A's data, including after recovery.
-   Extract game validations and prompts into an optional profile.
+2. Isolate projects per deployment. Versioned project profiles are implemented
+   (operator-registered, approved and selected versions with `core` fallback and
+   the sample preset; [profiles](profiles.md)), and project-owned worker stacks
+   are declared and validated fail-closed ([stacks](stacks.md)). The base Compose
+   stack still shares the default network and source cache and keeps the legacy
+   single-worker default layout; optional U.4c overrides provide project volumes
+   (new installations only), internal networks, per-project cache subpaths and
+   log rotation, but local tests are not evidence of a deployed multi-project
+   isolation. To share an installation, require proven isolation of checkouts,
+   volumes, artifacts, Durable sessions, database, budget and MCP; test that
+   project B does not read or change A's data, including after recovery, and
+   complete the U.4e acceptance.
 3. Enable private vulnerability reporting, secret scanning and push
    protection. In Actions, require approval for external contributions and keep
    the default token read-only. GitHub offers free minutes on standard
@@ -52,7 +59,7 @@ obligations before publishing images or packaging Pi-Bolt.
    deletion, force push, stale review and merge with incomplete CI.
    Enable **Allow auto-merge** only after testing the blocks.
 5. For a branch already published at the target, run from a trusted copy
-   `node e2e/open-draft.mjs owner/agentic-heaven feat/example "PR title"`.
+   `node e2e/open-draft.mjs ruanzerah/agentic-heaven feat/example "PR title"`.
    With `gh` authenticated, it returns the open PR or creates a draft with the
    `main` template. Fill in the description. After `gh pr ready`, check
    the checks and follow the [review procedure](ci.md#technical-review). An

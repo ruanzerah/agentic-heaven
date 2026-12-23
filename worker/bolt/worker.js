@@ -12,9 +12,11 @@ const AFTER_SUBMISSION = new Set([
 // MCP credentials and publication stay in the supervisor.
 export default function worker(pi) {
   let submitted = false;
-  const { proxy, alias, contextWindow, maxTokens } = JSON.parse(process.env.EXODUS_MODEL);
-  pi.registerProvider("exodus", {
-    baseUrl: proxy, apiKey: "local", api: "openai-completions",
+  const { proxy, alias, contextWindow, maxTokens } = JSON.parse(process.env.WORKER_MODEL);
+  const apiKey = process.env.MODEL_PROXY_TOKEN || "local";
+  delete process.env.MODEL_PROXY_TOKEN;
+  pi.registerProvider("agentic-heaven", {
+    baseUrl: proxy, apiKey, api: "openai-completions",
     models: [{ id: alias, name: alias, reasoning: true, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow, maxTokens }],
@@ -80,7 +82,7 @@ export default function worker(pi) {
     executionMode: "sequential",
     async execute(_id, { title, description }, _signal, _update, ctx) {
       submitted = true;
-      const text = await ctx.ui.input("exodus:open_pr", JSON.stringify({ title, description }));
+      const text = await ctx.ui.input("agentic-heaven:open_pr", JSON.stringify({ title, description }));
       if (!text) throw new Error("missing delivery confirmation");
       return { content: [{ type: "text", text }], details: {} };
     },
@@ -90,7 +92,7 @@ export default function worker(pi) {
     parameters: Type.Object({ message: Type.String() }),
     async execute(_id, { message }, _signal, _update, ctx) {
       if (!message.trim()) throw new Error("empty message");
-      const text = await ctx.ui.input("exodus:post_chat", message);
+      const text = await ctx.ui.input("agentic-heaven:post_chat", message);
       if (!text) throw new Error("message rejected");
       return { content: [{ type: "text", text }], details: {} };
     },
@@ -99,7 +101,7 @@ export default function worker(pi) {
     name: "list_prs", label: "List PRs", description: "List open project PRs.",
     parameters: Type.Object({}),
     async execute(_id, _args, _signal, _update, ctx) {
-      const text = await ctx.ui.input("exodus:list_prs");
+      const text = await ctx.ui.input("agentic-heaven:list_prs");
       if (!text) throw new Error("query rejected");
       return { content: [{ type: "text", text }], details: {} };
     },

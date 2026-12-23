@@ -2,10 +2,10 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { defineDoc, defineSignal, defineTask } from "@earendil-works/pi-durable";
 
 export const result = defineSignal({
-  name: "exodus.ci", version: 1, schema: obj({ status: str() }),
+  name: "agentic-heaven.ci", version: 1, schema: obj({ status: str() }),
 });
 export const wait = defineTask({
-  name: "exodus.wait-ci", version: 1,
+  name: "agentic-heaven.wait-ci", version: 1,
   initial: () => ({ phase: "park" }),
   phases: {
     park: (_task, runtime, context) => runtime.commit(() => ({
@@ -23,6 +23,6 @@ export const wait = defineTask({
   }), context),
 });
 export const receipt = defineDoc({
-  kind: "exodus.ci-receipt", version: 1, scope: "conversation", history: "latest",
+  kind: "agentic-heaven.ci-receipt", version: 1, scope: "conversation", history: "latest",
   fork: "initial", initial: () => ({ id: null, key: "" }), checkpointWhen: () => false,
 });

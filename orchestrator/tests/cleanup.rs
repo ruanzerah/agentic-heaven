@@ -56,7 +56,7 @@ fn options(base: &Path) -> CleanupOptions {
 }
 
 fn make_repo(base: &Path) -> (PathBuf, PathBuf) {
-    let repo = base.join("exodus");
+    let repo = base.join("default");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::create_dir_all(repo.join("world")).unwrap();
     // Tracked __pycache__ must never be removed.
@@ -66,7 +66,7 @@ fn make_repo(base: &Path) -> (PathBuf, PathBuf) {
     fs::write(repo.join("tracked/__pycache__/keep.pyc"), "tracked\n").unwrap();
     fs::write(
         repo.join(".gitignore"),
-        "build/\nclient-exodus/\ngenerated/\n__pycache__/\n*.pyc\ncompile_commands.json\n",
+        "build/\ngenerated/\n__pycache__/\n*.pyc\ncompile_commands.json\n",
     )
     .unwrap();
     git(&repo, &["init", "-b", "main"]);
@@ -78,12 +78,10 @@ fn make_repo(base: &Path) -> (PathBuf, PathBuf) {
 
     // Ignored caches and artifacts, created after the commit.
     fs::create_dir_all(repo.join("build")).unwrap();
-    fs::create_dir_all(repo.join("client-exodus")).unwrap();
     fs::create_dir_all(repo.join("generated")).unwrap();
     fs::create_dir_all(repo.join("tools/__pycache__")).unwrap();
     fs::create_dir_all(repo.join("server/build")).unwrap();
     fs::write(repo.join("build/server"), "binary\n").unwrap();
-    fs::write(repo.join("client-exodus/otclient_linux"), "binary\n").unwrap();
     fs::write(repo.join("generated/assets.bin"), "cache\n").unwrap();
     fs::write(repo.join("tools/__pycache__/mod.pyc"), "pyc\n").unwrap();
     fs::write(repo.join("tools/mod.pyc"), "pyc\n").unwrap();
@@ -114,7 +112,6 @@ fn cleanup_repo_caches_is_allowlisted_and_preserves_tracked_files() {
     assert!(dry["errors"].as_array().unwrap().is_empty(), "{dry}");
     assert!(dry["matched_bytes"].as_u64().unwrap() > 0);
     assert!(repo.join("build").exists());
-    assert!(repo.join("client-exodus").exists());
 
     let apply = CleanupOptions {
         apply: true,
@@ -127,7 +124,6 @@ fn cleanup_repo_caches_is_allowlisted_and_preserves_tracked_files() {
 
     for gone in [
         "build",
-        "client-exodus",
         "generated",
         "tools/__pycache__",
         "tools/mod.pyc",

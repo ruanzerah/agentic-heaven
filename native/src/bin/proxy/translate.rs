@@ -259,7 +259,10 @@ impl Chat {
                 if part.is_empty() {
                     return Ok(String::new());
                 }
-                ensure!(existing.len() + part.len() <= 4 << 20, "arguments too large");
+                ensure!(
+                    existing.len() + part.len() <= 4 << 20,
+                    "arguments too large"
+                );
                 f["arguments"] = json!(format!("{existing}{part}"));
                 delta["tool_calls"] = json!([{"index":i,"function":{"arguments":part}}])
             }

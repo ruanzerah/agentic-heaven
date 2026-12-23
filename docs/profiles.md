@@ -63,12 +63,12 @@ its profile fields (`prompts`, `commands`, `database`, `validation`,
 
 ```json
 {
-  "profile_id": "exodus",
+  "profile_id": "sample",
   "version": 1,
   "status": "approved",
   "source": "snapshot",
   "content_hash": "<sha256>",
-  "display_name": "Exodus",
+  "display_name": "Sample Project",
   "prompts": {"worker": "...", "reviewer": "...", "pm": "..."},
   "commands": {"build": "...", "test": ["..."], "ci": "...", "smoke": "..."},
   "database": {"required": true, "engine": "mariadb", "env": ["WORKER_DB_HOST"]},
@@ -140,9 +140,9 @@ validator.
 
 - [`profiles/core/1.json`](../profiles/core/1.json) — generic Linux profile;
   its body matches `builtin_core_profile()` and is covered by a parity test.
-- [`profiles/exodus/1.json`](../profiles/exodus/1.json) — Exodus prompts,
+- [`profiles/sample/1.json`](../profiles/sample/1.json) — sample prompts,
   commands, MariaDB environment requirements and build/Lua/server/visual/smoke
-  validation phases matching `e2e/check.mjs`.
+  validation phases matching the Rust E2E fixture (`e2e-fixture check`).
 
 Register, approve and select a preset as the operator:
 
@@ -155,6 +155,12 @@ Register, approve and select a preset as the operator:
 Profiles are immutable per version; publish changes as a new version and
 select it after approval. This keeps a rollback to the previous approved
 version explicit and auditable.
+
+The host CLI `deploy/ah up` automates this flow for the profile named in the
+project TOML (`core` or `sample`): bootstrap registers version 1, approves it
+and selects it for the project without echoing tokens or overwriting secret
+values. Selecting a profile in the CLI does not bypass the orchestrator's
+approval rules; the operator-owned admin token performs each step explicitly.
 
 ## Profiles versus project stacks
 

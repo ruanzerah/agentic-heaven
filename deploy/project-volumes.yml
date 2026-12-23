@@ -1,0 +1,22 @@
+# Fresh installations only. See docs/upgrades/u4c-volumes.md.
+# Compose project names cannot contain dots. Keep the fixed slot and purpose
+# before the project ID so that neither variable field can absorb the other.
+volumes:
+  worker-data:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-data.${WORKER_PROJECT_ID:-default}
+  worker-db:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-db.${WORKER_PROJECT_ID:-default}
+  worker-inbox:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-inbox.${WORKER_PROJECT_ID:-default}
+  worker-workspace:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-workspace.${WORKER_PROJECT_ID:-default}
+  validator-work:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.validator-work.${VALIDATOR_PROJECT_ID:-default}
+  validator-artifacts:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.validator-artifacts.${VALIDATOR_PROJECT_ID:-default}
+  reviewer-work:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.reviewer-work.${REVIEWER_PROJECT_ID:-default}
+  pm-work:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.pm-work.${PM_PROJECT_ID:-default}
+  pm-state:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.pm-state.${PM_PROJECT_ID:-default}

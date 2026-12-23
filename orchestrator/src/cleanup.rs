@@ -5,8 +5,8 @@
 //! - `orchestrator-ci-*` temporaries in the system temp dir;
 //! - `orchestrator-ci-*` cgroups forgotten after an orchestrator crash;
 //! - old logs in `workspace/ci-logs`;
-//! - disposable caches inside registered repositories (e.g. Exodus):
-//!   `build/`, `client-exodus/`, `client-local/`, `generated/`, `engine/`,
+//! - disposable caches inside registered repositories:
+//!   `build/`, `client-local/`, `generated/`, `engine/`,
 //!   `tmp/`, `logs/`, `.cache/`, `node_modules/`, `__pycache__/`, `*.pyc`,
 //!   `compile_commands.json`, `CMakeCache.txt` and nested CMake build
 //!   directories, always skipping git-tracked files and symlinks;
@@ -28,9 +28,8 @@ use crate::cgroup::{self, CGROUP_RUN_PREFIX};
 pub const CI_TEMP_PREFIX: &str = "orchestrator-ci-";
 
 /// Disposable cache directories at the root of a project repository.
-pub const REPO_CACHE_DIRS: [&str; 10] = [
+pub const REPO_CACHE_DIRS: [&str; 9] = [
     "build",
-    "client-exodus",
     "client-local",
     "generated",
     "engine",

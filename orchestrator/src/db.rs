@@ -98,12 +98,7 @@ impl Database {
             "auto_merge",
             "INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge IN (0,1))",
         )?;
-        add_column_if_missing(
-            &conn,
-            "projects",
-            "profile_id",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
+        add_column_if_missing(&conn, "projects", "profile_id", "TEXT NOT NULL DEFAULT ''")?;
         add_column_if_missing(
             &conn,
             "projects",
@@ -116,12 +111,7 @@ impl Database {
             "profile_json",
             "TEXT NOT NULL DEFAULT ''",
         )?;
-        add_column_if_missing(
-            &conn,
-            "projects",
-            "stack_json",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
+        add_column_if_missing(&conn, "projects", "stack_json", "TEXT NOT NULL DEFAULT ''")?;
         add_column_if_missing(
             &conn,
             "validations",

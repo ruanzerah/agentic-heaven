@@ -1,0 +1,23 @@
+# Optional offline agents. Apply after the base file; see docs/upgrades/u4c-networks.md.
+services:
+  orchestrator:
+    networks: [default, worker-api, validator-api, reviewer-api, pm-api]
+  model-proxy:
+    networks: [default, worker-api, reviewer-api, pm-api]
+  worker:
+    networks: !override [worker-api, db1]
+  validator:
+    networks: [validator-api]
+  reviewer:
+    networks: [reviewer-api]
+  pm:
+    networks: [pm-api]
+
+networks:
+  worker-api: { internal: true }
+  validator-api: { internal: true }
+  reviewer-api: { internal: true }
+  pm-api: { internal: true }
+  # Present even when the optional database feature is disabled so this
+  # overlay validates on its own; features/database.yml reuses the network.
+  db1: { internal: true }

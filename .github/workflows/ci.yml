@@ -1,4 +1,4 @@
-name: infra-ci
+name: CI
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: infra-ci-${{ github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -30,14 +30,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - run: node --test e2e/verify-pr-ci.test.mjs e2e/dependency-review.test.mjs e2e/bolt-runtime.test.mjs
+      - run: node --test e2e/verify-pr-ci.test.mjs e2e/dependency-review.test.mjs e2e/bolt-runtime.test.mjs e2e/proxy-compose.test.mjs
       - run: cargo test --locked --manifest-path native/Cargo.toml
       - run: cargo build --locked --manifest-path native/Cargo.toml
-      - run: REVIEWER_BIN="$PWD/native/target/debug/reviewer" npm --prefix reviewer test
-      - run: PM_BIN="$PWD/native/target/debug/pm" npm --prefix pm test
-      - run: OPENBOT_BIN="$PWD/native/target/debug/openbot" npm --prefix openbot test
-      - run: PROXY_BIN="$PWD/native/target/debug/model-proxy" npm --prefix model-proxy test
-      - run: VALIDATOR_BIN="$PWD/native/target/debug/validator" npm --prefix validator test
       - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
       - name: Exercise the non-root worker with verified Bolt
         shell: bash
@@ -53,7 +48,7 @@ jobs:
             grep -E "^ok [0-9]+ - Bolt: $scenario .*" "$RUNNER_TEMP/worker.tap" | grep -Ev '# (SKIP|TODO)'
           done
 
-  phase-h:
+  integration:
     if: *ready
     # Use the same kernel environment as the orchestrator sandbox tests.
     runs-on: *runner
@@ -75,9 +70,9 @@ jobs:
       - name: Diagnose AppArmor denials in the empty test container
         if: failure()
         run: |
-          sudo journalctl -k --no-pager | grep 'apparmor="DENIED"' | grep 'profile="exodus-e2e-bwrap"' \
+          sudo journalctl -k --no-pager | grep 'apparmor="DENIED"' | grep 'profile="agentic-heaven-e2e-bwrap"' \
             | grep -oE '(operation|info|flags|fstype|comm)="[a-zA-Z0-9 ,_-]+"' | tail -20 || true
-      - name: Q through merge, two isolated workers, then latest signed Bolt RPC
+      - name: Q through merge, single-worker queue, then latest signed Bolt RPC
         env:
           E2E_APPARMOR: "1"
         run: |
@@ -87,7 +82,7 @@ jobs:
           bash e2e/run.sh
       - name: Verify worker image built by Compose
         run: |
-          docker run --rm --network none --entrypoint /bin/sh exodus-infra/worker:local -ec '
+          docker run --rm --network none --entrypoint /bin/sh agentic-heaven/worker:local -ec '
             test -x /usr/local/bin/worker
             test -f /app/src/agent-child.js
             test ! -e /app/src/main.js
@@ -127,8 +122,8 @@ jobs:
             '
       - name: Setup delegated cgroup v2 for CI sandbox
         run: |
-          sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/exodus-infra-ci
-          echo "ORCHESTRATOR_CI_CGROUP_ROOT=/sys/fs/cgroup/exodus-infra-ci" >> "$GITHUB_ENV"
+          sudo bash "$GITHUB_WORKSPACE/deploy/setup-ci-cgroup.sh" /sys/fs/cgroup/agentic-heaven-ci
+          echo "ORCHESTRATOR_CI_CGROUP_ROOT=/sys/fs/cgroup/agentic-heaven-ci" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Run tests inside the delegated cgroup
         run: |
@@ -144,96 +139,71 @@ jobs:
   model-proxy:
     if: *ready
     runs-on: *runner
-    defaults:
-      run:
-        working-directory: model-proxy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - run: node --check server.js && node --check translate.js
-      - run: npm test
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo test --locked --manifest-path native/Cargo.toml --test proxy --test proxy_config --test proxy_limits
 
   worker:
     if: *ready
     runs-on: *runner
-    defaults:
-      run:
-        working-directory: worker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: node --check src/main.js
-      - run: npm test
+      - run: cargo test --locked --manifest-path native/Cargo.toml --test worker
+      - run: cargo build --locked --manifest-path native/Cargo.toml --bin worker --bin model-proxy
+      - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
+      - name: Check mandatory Pi modules and run worker JS tests
+        run: |
+          test ! -e worker/src/main.js
+          for file in worker/src/*.js; do node --check "$file"; done
+          PROXY_BIN="$PWD/native/target/debug/model-proxy" \
+          WORKER_NODE="$(command -v node)" WORKER_BIN="$PWD/native/target/debug/worker" \
+            node --test worker/test/*.test.js
 
   validator:
     if: *ready
     runs-on: *runner
-    defaults:
-      run:
-        working-directory: validator
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - run: node --check src/main.js
-      - run: npm test
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo test --locked --manifest-path native/Cargo.toml --test validator
 
   reviewer:
     if: *ready
     runs-on: *runner
-    defaults:
-      run:
-        working-directory: reviewer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - run: node --check src/main.js && node --check src/child.js
-      - run: npm test
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo test --locked --manifest-path native/Cargo.toml --test reviewer
 
   pm:
     if: *ready
     runs-on: *runner
-    defaults:
-      run:
-        working-directory: pm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - run: node --check src/main.js && node --check src/child.js
-      - run: npm test
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo test --locked --manifest-path native/Cargo.toml --test pm
 
   openbot:
     if: *ready
     runs-on: *runner
-    defaults:
-      run:
-        working-directory: openbot
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-      - run: node --check src/main.js
-      - run: npm test
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo test --locked --manifest-path native/Cargo.toml --test openbot

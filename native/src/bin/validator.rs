@@ -28,7 +28,17 @@ const STACK_ENV_SECRET_MARKERS: [&str; 7] = [
     "API_KEY",
     "PRIVATE_KEY",
 ];
-const STACK_ENV_RESERVED: [&str; 10] = [
+const STACK_ENV_RESERVED: &[&str] = &[
+    "NODE_PATH",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "PI_CODING_AGENT_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
     "PATH",
     "HOME",
     "DISPLAY",
@@ -112,6 +122,24 @@ fn validate_every_phase_before_checkout() {
         assert!(phases(&json!([ok, next])).is_err());
     }
 }
+#[test]
+fn package_and_agent_paths_are_not_endpoints() {
+    for key in [
+        "NODE_PATH",
+        "NPM_CONFIG_CACHE",
+        "NPM_CONFIG_PREFIX",
+        "NPM_CONFIG_USERCONFIG",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "PI_CODING_AGENT_DIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        assert!(!stack_env_key_allowed(key), "{key}");
+    }
+}
+
 #[test]
 fn stack_endpoint_env_only_exposes_declared_safe_host_and_port() {
     std::env::set_var("AH_TEST_STACK_HOST", "db");

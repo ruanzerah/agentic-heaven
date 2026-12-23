@@ -4,7 +4,7 @@
 
 Linux with native Docker Engine, `runc` 1.6.1, seccomp and cgroup v2.
 The local daemon has no `runsc` registered. The inspection used `docker info`
-and `docker compose -f deploy/docker-compose.yml --profile second config`
+and `docker compose -f deploy/docker-compose.yml config`
 without starting services or changing the daemon.
 
 - Compose declares read-only root, `no-new-privileges` and `cap_drop: ALL`.
@@ -43,10 +43,10 @@ In this version, `bwrap` is a native `runsc` subcommand. The local help prints
 The subcommand creates the OCI bundle and assigns the ID `runsc-bwrap-<number>`.
 If the help does not recognize the subcommand, stop the trial.
 
-The ten tests passed on both Bubblewrap and rootless `runsc` release-20261214.0
-(`bwrap`, external network disabled). Two sessions compiled C++,
-queried SQLite and captured a private Xvfb screen each. RPC interrupt
-sends SIGKILL to the guest environment via `runsc kill --all`, preserving
+The ten tests in the 2026-12-20 trial passed on both Bubblewrap and rootless
+`runsc` release-20261214.0 (`bwrap`, external network disabled). Two sessions
+compiled C++, queried SQLite and captured a private Xvfb screen each.
+RPC interrupt sends SIGKILL to the guest environment via `runsc kill --all`, preserving
 the process responsible for cleanup. Killing only the launcher left helpers
 active in the first trial. Each sandbox receives a temporary state directory.
 
@@ -67,16 +67,16 @@ for the comparison.
 Three backends: `bwrap`, `systrap` and the `runc` reference via Docker with the
 Compose policy (`--read-only`, `--cap-drop ALL`, `--network none`,
 `no-new-privileges`, `--user 10001:10001`, `--tmpfs /tmp:rw,exec`). The image
-`exodus-r2-ref` is Arch Linux with MariaDB 13.1.2 and the same tools as the
+`agentic-heaven-r2-ref` is Arch Linux with MariaDB 13.1.2 and the same tools as the
 workload; the recipe pins the base image digest and an Arch Linux
 Archive snapshot (2026-12-20), with recorded versions (bash 5.3.20, gcc 16.2.1, sqlite
 3.55.0, glibc 2.44, mariadb 13.1.2). Docker uses the systemd driver, so the
-parent cgroup is `exodus-r2.slice`; the container waits for the scope to be read before
+parent cgroup is `agentic-heaven-r2.slice`; the container waits for the scope to be read before
 exiting, and the script requires `--runtime=runc`, the effective runtime `runc` and all
 cgroup metrics. `runc` time includes the Docker client and container
 creation; CPU, memory and tasks come only from the container scope. Same
 CachyOS x86-64, Node 26.15, five alternating rounds per backend, synthetic
-workload without provider and without Exodus checkout, on an interactive-use machine
+workload without provider and without a project checkout, on an interactive-use machine
 (variable background load). Medians with range in parentheses:
 
 | Workload | Backend | Time (ms) | Group CPU (ms) | Peak memory (MiB) | Peak tasks |
@@ -98,32 +98,32 @@ part because of the machine's variable background load; `runc` also has the
 Docker daemon cost, absent in the other two. The task count includes
 sentry threads in gVisor; in Docker, 17–30 tasks reflect MariaDB
 thread variation between rounds. These are five rounds on one machine; they do not
-replace measurement with the real worker, Exodus checkout, AOT and single worker.
+replace measurement with the real worker, project checkout, AOT and single worker.
 gVisor can expose finer metrics via `runsc metric-server`, not yet
 collected.
 
 The `sandbox.test.mjs` test accepts `LAB_DB_ROOT` (root of the extracted MariaDB
 package, mounted at `/opt/db`): with the variable, each session initializes
-MariaDB and queries the version. It passed the ten compatibility tests on both
-backends. `measure.test.mjs` covers the absence of Docker, client signal
-termination and wait limits in inspection and in cleanup of the `runc`
-collector.
+MariaDB and queries the version. It passed the ten compatibility tests of the
+2026-12-20 trial on both backends. `measure.test.mjs` covers the absence of
+Docker, client signal termination and wait limits in inspection and in cleanup
+of the `runc` collector.
 
 ```bash
-docker build -q -t exodus-r2-ref - <<'EOF'
+docker build -q -t agentic-heaven-r2-ref - <<'EOF'
 FROM archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
 RUN printf 'Server = https://archive.archlinux.org/repos/2026/12/20/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist.pinned \
     && sed -i 's|/etc/pacman.d/mirrorlist|/etc/pacman.d/mirrorlist.pinned|' /etc/pacman.conf \
     && pacman -Syu --noconfirm --needed bash gcc sqlite \
       xorg-server-xvfb xorg-xdpyinfo scrot mariadb && pacman -Scc --noconfirm
 EOF
-sudo bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-r2
-sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/exodus-r2
-LAB_ROUNDS=5 LAB_CGROUP_ROOT=/sys/fs/cgroup/exodus-r2 RUNSC_BIN="$LAB/runsc" \
+sudo bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-r2
+sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/agentic-heaven-r2
+LAB_ROUNDS=5 LAB_CGROUP_ROOT=/sys/fs/cgroup/agentic-heaven-r2 RUNSC_BIN="$LAB/runsc" \
   node e2e/pi-lab/measure.mjs
-LAB_DB=1 LAB_ROUNDS=5 LAB_DB_ROOT="$LAB/db/usr" LAB_CGROUP_ROOT=/sys/fs/cgroup/exodus-r2 \
+LAB_DB=1 LAB_ROUNDS=5 LAB_DB_ROOT="$LAB/db/usr" LAB_CGROUP_ROOT=/sys/fs/cgroup/agentic-heaven-r2 \
   RUNSC_BIN="$LAB/runsc" node e2e/pi-lab/measure.mjs
-sudo rmdir /sys/fs/cgroup/exodus-r2   # after emptying
+sudo rmdir /sys/fs/cgroup/agentic-heaven-r2   # after emptying
 ```
 
 Variables: `LAB_BACKENDS` (default `bwrap,systrap,runc`), `LAB_ROUNDS`

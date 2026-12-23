@@ -4,7 +4,7 @@
 # restrictions; allow the mount operations used by bookworm bubblewrap 0.8.
 abi <abi/3.0>,
 #include <tunables/global>
-profile exodus-e2e-bwrap flags=(attach_disconnected,mediate_deleted) {
+profile agentic-heaven-e2e-bwrap flags=(attach_disconnected,mediate_deleted) {
   network inet,
   network inet6,
   network unix,
@@ -42,6 +42,6 @@ profile exodus-e2e-bwrap flags=(attach_disconnected,mediate_deleted) {
   signal (receive) peer=runc,
   signal (receive) peer=crun,
   signal (receive) peer=dockerd,
-  signal (send,receive) peer=exodus-e2e-bwrap,
-  ptrace (trace,tracedby,read,readby) peer=exodus-e2e-bwrap,
+  signal (send,receive) peer=agentic-heaven-e2e-bwrap,
+  ptrace (trace,tracedby,read,readby) peer=agentic-heaven-e2e-bwrap,
 }

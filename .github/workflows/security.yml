@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify the tree and the four lockfiles
+      - name: Verify the tree and the lockfiles
         run: |
           set -euo pipefail
           tools=$(mktemp -d)
@@ -35,6 +35,4 @@ jobs:
           audit=$(find "$tools" -type f -name cargo-audit)
           "$audit" audit -f native/Cargo.lock
           "$audit" audit --no-fetch -f orchestrator/Cargo.lock
-          for dir in worker validator; do
-            (cd "$dir" && npm audit --ignore-scripts --audit-level=high)
-          done
+          (cd worker && npm audit --ignore-scripts --audit-level=high)

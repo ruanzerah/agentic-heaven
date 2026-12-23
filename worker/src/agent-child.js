@@ -7,14 +7,8 @@ import { createWorkerToolsExtension } from "./tools.js";
 import { prepareCheckoutForJob } from "./checkout.js";
 import { commitForPullRequest } from "./pr.js";
 import { deserializeError, serializeError, McpToolError } from "./errors.js";
+import { contextPayload, DURABLE_FIELDS, matchesContext } from "./job-context.js";
 
-const DURABLE_FIELDS = [
-  "conversation_id",
-  "active_kind",
-  "active_request_id",
-  "continues",
-  "last_submission_id",
-];
 const ALLOWED_CHILD_TOOLS = new Set(["open_pr", "list_prs", "post_chat"]);
 
 process.umask(0o007);
@@ -74,19 +68,11 @@ function atomicWriteJson(filePath, value) {
   }
 }
 
-function contextPayload(job) {
-  const payload = { durable_task_id: job.durable_task_id };
-  for (const field of DURABLE_FIELDS) {
-    if (job[field] !== undefined) payload[field] = job[field];
-  }
-  return payload;
-}
-
-function loadLocalContext(durableTaskId) {
+function loadLocalContext(job) {
   if (!fs.existsSync(contextPath)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(contextPath, "utf8"));
-    if (parsed && parsed.durable_task_id === durableTaskId) return parsed;
+    if (matchesContext(job, parsed)) return parsed;
   } catch {
     // corrupted local context is ignored; the conversation is recreated
   }
@@ -145,6 +131,12 @@ function handleMcpResponse(message) {
 async function handleOpen(message) {
   try {
     config = message.config;
+    const job = { ...message.job };
+    if (!config.projectId || job.project_id !== config.projectId ||
+        message.project?.project_id !== config.projectId ||
+        job.worker_id !== config.workerId || job.agent_id !== config.agentId) {
+      throw new Error("job outside configured worker scope");
+    }
     agentDir = path.join(config.dataDir, "agent");
     contextPath = path.join(agentDir, "job-context.json");
     home = path.join(agentDir, "home");
@@ -175,8 +167,7 @@ async function handleOpen(message) {
       },
     });
 
-    let job = { ...message.job };
-    const local = loadLocalContext(job.durable_task_id);
+    const local = message.fresh === false ? loadLocalContext(job) : null;
     if (local) {
       for (const field of DURABLE_FIELDS) {
         if (local[field] !== undefined) job[field] = local[field];

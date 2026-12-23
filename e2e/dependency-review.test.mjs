@@ -46,7 +46,7 @@ test("requires a Dependabot push and an aggregate decision without blockers", ()
     { state: "CHANGES_REQUESTED", submitted_at: "2026-01-01T00:00:00Z", user: { id: 1, login: "ruanzerah" } }
   ] }), "blocked");
   assert.equal(aggregate({ reviewDecision: "APPROVED", reviews: [
-    { state: "CHANGES_REQUESTED", submitted_at: "2026-01-01T00:00:00Z", user: { id: 2, login: "app-exodus-bot[bot]" } }
+    { state: "CHANGES_REQUESTED", submitted_at: "2026-01-01T00:00:00Z", user: { id: 2, login: "app-agentic-heaven-bot[bot]" } }
   ] }), "ok");
 });
 
@@ -66,8 +66,8 @@ test("accepts Dependabot commits signed by GitHub and rejects unknown committers
 });
 
 test("does not repeat a published review for the same SHA", () => {
-  const approved = { id: 1, commit_id: head, state: "APPROVED", user: { login: "app-exodus-bot[bot]" } };
-  const commented = { id: 2, commit_id: head, state: "COMMENTED", user: { login: "app-exodus-bot[bot]" } };
+  const approved = { id: 1, commit_id: head, state: "APPROVED", user: { login: "app-agentic-heaven-bot[bot]" } };
+  const commented = { id: 2, commit_id: head, state: "COMMENTED", user: { login: "app-agentic-heaven-bot[bot]" } };
   assert.equal(botReview({ reviews: [approved] }, head).id, 1);
   assert.equal(botReview({ reviews: [commented] }, head).id, 2);
   assert.equal(botReview({ reviews: [approved, commented] }, head).id, 2);
@@ -131,7 +131,7 @@ test("HTTPS only, without redirecting credentials or including the GitHub token 
 });
 
 test("skip blocked retries and prioritize unreviewed PRs over previous approvals", async () => {
-  const approval = { id: 11, commit_id: "head", state: "APPROVED", user: { login: "app-exodus-bot[bot]" } };
+  const approval = { id: 11, commit_id: "head", state: "APPROVED", user: { login: "app-agentic-heaven-bot[bot]" } };
   const state = { reviews: [approval], reviewDecision: "APPROVED" };
   assert.equal(reviewAction(state, "head"), "retry");
   assert.equal(reviewAction({ ...state, threads: [{ isResolved: false }] }, "head"), "wait");

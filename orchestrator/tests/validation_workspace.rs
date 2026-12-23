@@ -60,12 +60,12 @@ fn setup() -> Fixture {
     let workspace = base.join("workspace");
     std::env::set_var("ORCHESTRATOR_WORKSPACE_ROOT", &workspace);
     let wm = WorkspaceManager::new(&workspace.to_string_lossy()).unwrap();
-    let cache = wm.repo_cache_path("exodus").unwrap();
+    let cache = wm.repo_cache_path("default").unwrap();
     // Populates the trusted cache with the source repo (without using worktrees).
     fs::create_dir_all(&cache).unwrap();
     git(&cache, &["init", "--bare"]);
     // Uses sync_repo_pull for the base state and then fetches the feat/t1 branch.
-    wm.sync_repo_pull("exodus", &source.to_string_lossy(), "main")
+    wm.sync_repo_pull("default", &source.to_string_lossy(), "main")
         .unwrap();
     git(
         &cache,
@@ -98,7 +98,7 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
             &f.admin,
             "register_project",
             &json!({
-                "project_id": "exodus",
+                "project_id": "default",
                 "repo_path": f.source.to_string_lossy(),
                 "ci_config": {"cmd": "true"},
                 "smoke_test_cmd": "true",
@@ -117,12 +117,12 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
         .unwrap();
     let worker_token = f
         .service
-        .issue_worker_token("exodus", "w-1", "agent-w", "worker", "")
+        .issue_worker_token("default", "w-1", "agent-w", "worker", "")
         .unwrap();
     let worker = f.service.authenticate(Some(&worker_token)).unwrap();
     let validator_token = f
         .service
-        .issue_worker_token("exodus", "val-1", "agent-val", "validator", "")
+        .issue_worker_token("default", "val-1", "agent-val", "validator", "")
         .unwrap();
     let validator = f.service.authenticate(Some(&validator_token)).unwrap();
 
@@ -132,7 +132,7 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
             &f.admin,
             "create_ticket",
             &json!({
-                "project_id": "exodus",
+                "project_id": "default",
                 "payload": {
                     "type": "feature",
                     "title": "validation",
@@ -148,7 +148,7 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
         .call_tool(
             &worker,
             "claim_ticket",
-            &json!({"project_id": "exodus", "ticket_id": ticket["ticket_id"]}),
+            &json!({"project_id": "default", "ticket_id": ticket["ticket_id"]}),
         )
         .unwrap();
     let pr = f
@@ -157,7 +157,7 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
             &worker,
             "open_pr",
             &json!({
-                "project_id": "exodus",
+                "project_id": "default",
                 "ticket_id": ticket["ticket_id"],
                 "branch": "feat/t1",
                 "title": "PR",
@@ -174,7 +174,7 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
         .call_tool(
             &f.admin,
             "request_validation",
-            &json!({"project_id": "exodus", "pr_id": pr_id}),
+            &json!({"project_id": "default", "pr_id": pr_id}),
         )
         .unwrap();
     assert_eq!(validation["head_sha"], pr_sha);
@@ -183,15 +183,15 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
         .call_tool(
             &validator,
             "claim_validation",
-            &json!({"project_id": "exodus"}),
+            &json!({"project_id": "default"}),
         )
         .unwrap();
     assert_eq!(claimed["claimed"], true);
-    assert_eq!(claimed["checkout_source"], "repos/exodus");
+    assert_eq!(claimed["checkout_source"], "repos/default");
     assert_eq!(claimed["checkout_source_relative"], true);
     assert_eq!(claimed["head_sha"], pr_sha);
     assert_eq!(claimed["branch"], "feat/t1");
-    let cache = f.workspace.join("repos").join("exodus");
+    let cache = f.workspace.join("repos").join("default");
     assert_eq!(claimed["repo_path"], cache.to_string_lossy().as_ref());
     assert!(!claimed["repo_path"]
         .as_str()

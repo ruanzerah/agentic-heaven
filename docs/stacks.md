@@ -9,9 +9,13 @@ control plane.
 
 ## Discovery
 
-Discovery runs when a project is registered and only on an explicit
+Discovery runs when a project is registered, when `update_project` changes
+`repo_path` (rejected with conflict if tickets or PRs exist) and on an explicit
 `update_project` call with `refresh_stack: true`; ordinary project updates keep
-the stored descriptor.
+the stored descriptor. The host CLI declares optional repository stack files in
+`[setup]` of `project.toml` (`dockerfile`, `compose_file`, `manifest`) and
+validates they are regular files without symlinks inside `repo_path` before
+bootstrap; the orchestrator still performs its own read-only discovery.
 
 - **Dockerfile:** an optional regular file named `Dockerfile` at the repository
   root (maximum 256 KiB).
@@ -78,6 +82,18 @@ Manifest endpoints must not use sensitive or platform-reserved names:
   `VALIDATOR_`, `OPENBOT_`, `REVIEWER_`.
 - Reserved keys rejected: `PATH`, `HOME`, `DISPLAY`, `PROJECT_ID`, `WORKER_ID`,
   `AGENT_ID`, `NODE_ENV`, `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`.
+- Package and agent paths are also reserved: `NODE_PATH`, `NPM_CONFIG_CACHE`,
+  `NPM_CONFIG_PREFIX`, `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG`,
+  `PI_CODING_AGENT_DIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+  `XDG_STATE_HOME`. A host or port declaration must not import the operator's
+  package search paths, cache or Pi configuration into the child environment.
+
+Before upgrading, check stored descriptors as well as repository manifests.
+Rename any endpoint using these keys to a project-specific name such as
+`PROJECT_DB_HOST` and update the corresponding service environment. Refresh
+the descriptor before upgrading: stored endpoints are validated on read.
+These rules apply to endpoint forwarding. Project code can still set its own
+environment and read mounted paths. Use private volumes and restrict mounts.
 
 Minimal valid manifest:
 
@@ -238,8 +254,12 @@ idempotent replay/resume), and in reviewer `claim_review` and validator
 call with no eligible ticket returns the existing HTTP 404 `no_ready_ticket`
 error. The PM reads the same project-scoped `stack` through project responses.
 `register_project` performs discovery once; `update_project` accepts
-`refresh_stack: true` to rescan the repository explicitly. A failed refresh
-returns `validation_error` and leaves the previously stored descriptor unchanged.
+`repo_path` (re-discovers when it changes, blocked once tickets or PRs exist)
+and `refresh_stack: true` to rescan the repository explicitly. A failed refresh
+returns `validation_error` and leaves the previously stored descriptor
+unchanged. OpenBot workspace mode exposes the same `repo_path` and
+`refresh_stack` project edit fields without requiring host Docker or secret
+access.
 
 ## Runtime consumption
 
@@ -254,12 +274,11 @@ returns `validation_error` and leaves the previously stored descriptor unchanged
   variable names are added only when they pass the same safe-key checks and have
   a non-empty string value in the worker process environment. Secrets,
   platform-reserved names and undeclared variables are excluded.
-- **Validator phase environment:** validator claims carry `stack`; both the Node
-  validator (`validator/src/phases.js`) and the native validator binary
-  (`native/src/bin/validator.rs`) copy only declared, safe endpoint
-  `host_env`/`port_env` values from their own process environment into phase
-  environments. They never forward credentials, platform-reserved variables or
-  undeclared variables.
+- **Validator phase environment:** validator claims carry `stack`; the native
+  validator binary (`native/src/bin/validator.rs`) copies only declared, safe
+  endpoint `host_env`/`port_env` values from its own process environment into
+  phase environments. It never forwards credentials, platform-reserved
+  variables or undeclared variables.
 - **Platform ownership:** the platform still defines and runs the deterministic
   validator phases, agents, profiles and control plane. The manifest contains
   no secrets and never supplies credentials or service values.

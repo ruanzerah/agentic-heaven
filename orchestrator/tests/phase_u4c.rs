@@ -1,7 +1,7 @@
 use orchestrator::schemas::TOOL_NAMES;
 use orchestrator::service::{AuthContext, OrchestratorService};
 use orchestrator::util::random_hex;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -71,6 +71,42 @@ impl Fixture {
         self.service.authenticate(Some(&token)).unwrap()
     }
 
+    fn call(&self, ctx: &AuthContext, tool: &str, args: &Value) -> Value {
+        self.service.call_tool(ctx, tool, args).unwrap()
+    }
+
+    fn queue_review_and_validation(&self, project: &str) -> Value {
+        self.register_project(project);
+        let worker = self.token(project, "worker-1", "agent-1", "worker");
+        let ticket = self.ticket(project, "ready");
+        let mut args = json!({"project_id": project, "ticket_id": ticket});
+        self.call(&worker, "claim_ticket", &args);
+        args["branch"] = json!(format!("feat/{project}"));
+        args["title"] = json!(project);
+        args["description"] = json!("isolation");
+        let pr = self.call(&worker, "open_pr", &args);
+        let id = pr["pr_id"].as_str().unwrap();
+        let push = self
+            .service
+            .push_observed(
+                &self.admin,
+                project,
+                id,
+                "shared-head",
+                &format!("diff for {project}"),
+                false,
+            )
+            .unwrap();
+        let validation = self.call(
+            &self.admin,
+            "request_validation",
+            &json!({"project_id": project, "pr_id": id}),
+        );
+        json!({"ticket_id": ticket, "pr_id": id,
+            "review_task_id": push["review_task"]["review_task_id"].as_str().unwrap(),
+            "validation_id": validation["validation_id"].as_str().unwrap()})
+    }
+
     fn ticket(&self, project_id: &str, status: &str) -> String {
         let ticket = self
             .service
@@ -106,6 +142,181 @@ impl Fixture {
         }
         ticket_id
     }
+}
+
+#[test]
+fn github_repo_is_validated_before_registration_and_update() {
+    let f = Fixture::new();
+    let mut args = json!({
+        "project_id": "sample", "repo_path": f.tmp, "ci_config": {"cmd": "true"},
+        "smoke_test_cmd": "true", "required_approvals": 1, "github_repo": "org/repo/issues"
+    });
+    let err = f.service.register_project(&args, &f.admin).unwrap_err();
+    assert_eq!(err.code, "validation_error");
+    args["github_repo"] = json!("org/sample.git");
+    let created = f.service.register_project(&args, &f.admin).unwrap();
+    assert_eq!(created["github_repo"], "org/sample");
+
+    let update = |repo: &str| {
+        f.service.update_project(
+            &json!({"project_id": "sample", "github_repo": repo}),
+            &f.admin,
+        )
+    };
+    assert_eq!(
+        update("other/sample.git").unwrap()["github_repo"],
+        "other/sample"
+    );
+    assert_eq!(update("invalid").unwrap_err().code, "validation_error");
+    assert_eq!(
+        update("org/sample.git.git").unwrap_err().code,
+        "validation_error"
+    );
+    let saved = f
+        .service
+        .get_project(&json!({"project_id": "sample"}), &f.admin)
+        .unwrap();
+    assert_eq!(saved["github_repo"], "other/sample");
+    assert_eq!(update("").unwrap()["github_repo"], "");
+}
+
+#[test]
+fn repo_path_can_be_updated_before_work_starts() {
+    let f = Fixture::new();
+    let repo_a = f.tmp.join("repo-a");
+    let repo_b = f.tmp.join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    f.service
+        .register_project(
+            &json!({
+                "project_id": "sample",
+                "repo_path": repo_a.to_string_lossy(),
+                "ci_config": {"cmd": "true"},
+                "smoke_test_cmd": "true",
+                "required_approvals": 1
+            }),
+            &f.admin,
+        )
+        .unwrap();
+    let updated = f
+        .service
+        .update_project(
+            &json!({"project_id": "sample", "repo_path": repo_b.to_string_lossy()}),
+            &f.admin,
+        )
+        .unwrap();
+    assert_eq!(updated["repo_path"], repo_b.to_string_lossy().as_ref());
+    assert_eq!(
+        f.service
+            .update_project(
+                &json!({"project_id": "sample", "repo_path": "   "}),
+                &f.admin
+            )
+            .unwrap_err()
+            .code,
+        "validation_error"
+    );
+    f.ticket("sample", "ready");
+    assert_eq!(
+        f.service
+            .update_project(
+                &json!({"project_id": "sample", "repo_path": repo_a.to_string_lossy()}),
+                &f.admin
+            )
+            .unwrap_err()
+            .code,
+        "invalid_state"
+    );
+    // Repeating the current path is a no-op metadata update, not a move.
+    let same = f
+        .service
+        .update_project(
+            &json!({"project_id": "sample", "repo_path": repo_b.to_string_lossy(), "smoke_test_cmd": "false"}),
+            &f.admin,
+        )
+        .unwrap();
+    assert_eq!(same["repo_path"], repo_b.to_string_lossy().as_ref());
+    assert_eq!(same["smoke_test_cmd"], "false");
+}
+
+#[test]
+fn linked_pr_keeps_its_project_repository() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let update = |repo: &str| {
+        f.service
+            .update_project(&json!({"project_id":"alpha", "github_repo":repo}), &f.admin)
+    };
+    update("org/sample").unwrap();
+    let ticket = f.ticket("alpha", "backlog");
+    f.service.db.with_tx(|conn| {
+        conn.execute(
+            "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, title, description, head_sha, diff_text, status, ci_status, merge_conflict, github_pr_number, created_at, updated_at) \
+             VALUES('alpha','PR-1',?1,'worker','feat/test','main','title','desc','sha','diff','closed','pending',0,42,'now','now')",
+            [ticket],
+        ).map_err(orchestrator::db::db_err)?;
+        Ok(())
+    }).unwrap();
+    update("ORG/sample.git").unwrap();
+    for repo in ["other/sample", ""] {
+        assert_eq!(update(repo).unwrap_err().code, "invalid_state");
+    }
+    assert_eq!(
+        f.service
+            .github_repo_for_sync("alpha", "org/sample")
+            .unwrap()
+            .to_lowercase(),
+        "org/sample"
+    );
+}
+
+#[test]
+fn sync_repo_checks_active_project_binding_before_loading_the_app() {
+    let f = Fixture::new();
+    let sync = |repo: &str, direction: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_orchestrator"))
+            .env_clear()
+            .arg("--db")
+            .arg(f.tmp.join("orchestrator.db"))
+            .args(["sync-repo", "--workspace-root"])
+            .arg(f.tmp.join("workspace"))
+            .args([
+                "--project-id",
+                "sample",
+                "--github-repo",
+                repo,
+                "--direction",
+                direction,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        err["code"].clone()
+    };
+    assert_eq!(sync("org/sample", "pull"), "not_found");
+    f.register_project("sample");
+    assert_eq!(sync("org/sample", "pull"), "forbidden");
+    f.service
+        .update_project(
+            &json!({"project_id": "sample", "github_repo": "org/sample"}),
+            &f.admin,
+        )
+        .unwrap();
+    for direction in ["pull", "push"] {
+        assert_eq!(sync("other/sample", direction), "forbidden");
+        assert_eq!(sync("org/other", direction), "forbidden");
+        assert_eq!(sync("invalid", direction), "validation_error");
+        assert_eq!(sync("Org/Sample.git", direction), "github_config");
+    }
+    f.service
+        .archive_project(
+            &json!({"project_id": "sample", "confirm_project_id": "sample"}),
+            &f.admin,
+        )
+        .unwrap();
+    assert_eq!(sync("org/sample", "push"), "invalid_state");
 }
 
 struct EnvGuard {
@@ -294,6 +505,179 @@ fn role_tool_matrix_is_closed_before_schema_validation() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn equal_ticket_and_run_ids_keep_leases_and_receipts_project_local() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    f.register_project("beta");
+    let alpha = f.token("alpha", "worker-1", "agent-1", "worker");
+    let beta = f.token("beta", "worker-1", "agent-1", "worker");
+    let ticket = f.ticket("alpha", "ready");
+    assert_eq!(f.ticket("beta", "ready"), ticket);
+
+    // Only the project distinguishes these claims, including on retry.
+    let claim = |project: &str| {
+        json!({
+            "project_id": project, "ticket_id": ticket, "claim_key": "shared-claim",
+            "durable_task_id": "shared-task", "lease_seconds": 300
+        })
+    };
+    let a = f.call(&alpha, "claim_ticket", &claim("alpha"));
+    let b = f.call(&beta, "claim_ticket", &claim("beta"));
+    for (project, result) in [("alpha", &a), ("beta", &b)] {
+        for field in ["ticket", "lease", "run"] {
+            assert_eq!(result[field]["project_id"], project);
+            assert_eq!(result[field]["ticket_id"], ticket);
+        }
+        assert_eq!(result["lease"]["durable_task_id"], "shared-task");
+        assert_eq!(result["run"]["attempt"], 1);
+    }
+    let run = a["run"]["run_id"].as_str().unwrap();
+    assert_eq!(b["run"]["run_id"], run);
+    let renew = |project: &str| {
+        json!({
+            "project_id": project, "ticket_id": ticket, "expected_run_id": run,
+            "expected_attempt": 1, "lease_seconds": 3600
+        })
+    };
+    let release = |project: &str| {
+        json!({
+            "project_id": project, "ticket_id": ticket, "expected_run_id": run,
+            "expected_attempt": 1, "request_id": "shared-release", "final_status": "failed"
+        })
+    };
+    for (tool, args) in [
+        ("claim_ticket", claim("beta")),
+        ("renew_lease", renew("beta")),
+        ("release_lease", release("beta")),
+    ] {
+        let err = f.service.call_tool(&alpha, tool, &args).unwrap_err();
+        assert_eq!(err.code, "cross_project", "{tool}");
+    }
+
+    let renewed = f.call(&alpha, "renew_lease", &renew("alpha"));
+    assert_eq!(renewed["project_id"], "alpha");
+    assert_ne!(renewed["expires_at"], a["lease"]["expires_at"]);
+    assert_eq!(f.call(&beta, "claim_ticket", &claim("beta")), b);
+    let receipt = f.call(&alpha, "release_lease", &release("alpha"));
+    assert_eq!(receipt["project_id"], "alpha");
+    assert_eq!(receipt["runs_updated"], 1);
+    assert_eq!(receipt["ticket_status"], "ready");
+    assert_eq!(f.call(&beta, "claim_ticket", &claim("beta")), b);
+    let renewed = f.call(&beta, "renew_lease", &renew("beta"));
+    assert_eq!(renewed["project_id"], "beta");
+    let other = f.call(&beta, "release_lease", &release("beta"));
+    assert_eq!(other["project_id"], "beta");
+    assert_eq!(other["runs_updated"], 1);
+    assert_eq!(f.call(&alpha, "release_lease", &release("alpha")), receipt);
+    assert_eq!(f.call(&beta, "release_lease", &release("beta")), other);
+}
+
+#[test]
+fn equal_pr_ids_return_only_the_requested_projects_diff_for_each_role() {
+    let f = Fixture::new();
+    let ids = f.queue_review_and_validation("alpha");
+    assert_eq!(ids, f.queue_review_and_validation("beta"));
+    let args = |project: &str| json!({"project_id": project, "pr_id": ids["pr_id"]});
+    for (local, foreign) in [("alpha", "beta"), ("beta", "alpha")] {
+        for role in ["owner", "pm", "worker", "reviewer", "validator"] {
+            let ctx = f.token(local, role, role, role);
+            let diff = f.call(&ctx, "get_pr_diff", &args(local));
+            assert_eq!(diff["project_id"], local, "{role}");
+            assert_eq!(diff["diff"], format!("diff for {local}"), "{role}");
+            let err = f
+                .service
+                .call_tool(&ctx, "get_pr_diff", &args(foreign))
+                .unwrap_err();
+            assert_eq!(err.code, "cross_project", "{role}");
+        }
+    }
+}
+
+#[test]
+fn equal_review_and_validation_ids_keep_claims_and_results_project_local() {
+    let f = Fixture::new();
+    let ids = f.queue_review_and_validation("alpha");
+    assert_eq!(ids, f.queue_review_and_validation("beta"));
+    let reviewer = |project| f.token(project, "rev", "agent-rev", "reviewer");
+    let validator = |project| f.token(project, "val", "agent-val", "validator");
+    let review =
+        |project: &str| json!({"project_id": project, "review_task_id": ids["review_task_id"]});
+    let validation =
+        |project: &str| json!({"project_id": project, "validation_id": ids["validation_id"]});
+    let rev_a = reviewer("alpha");
+    let val_a = validator("alpha");
+    let rev_b = reviewer("beta");
+    let val_b = validator("beta");
+    let mut review_runs = Vec::new();
+    for (project, rev, val) in [("alpha", &rev_a, &val_a), ("beta", &rev_b, &val_b)] {
+        let check = f.call(val, "claim_validation", &validation(project));
+        assert_eq!(check["resumed"], false);
+        assert_eq!(check["validation"]["project_id"], project);
+        assert_eq!(check["branch"], format!("feat/{project}"));
+        assert_eq!(check["repo_path"].as_str(), f.tmp.join(project).to_str());
+        let task = f.call(rev, "claim_review", &review(project));
+        assert_eq!(task["resumed"], false);
+        for field in ["ticket", "task", "pr"] {
+            assert_eq!(task[field]["project_id"], project);
+        }
+        assert_eq!(task["diff"], format!("diff for {project}"));
+        assert_eq!(task["validations"], json!([check["validation"]]));
+        review_runs.push(task["task"]["run_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(review_runs[0], review_runs[1]);
+    let record = |project: &str| {
+        json!({"project_id": project, "validation_id": ids["validation_id"],
+        "status": "pass", "phases": [{"name": "build", "status": "pass"}]})
+    };
+    let approve = |project: &str| {
+        json!({"project_id": project, "pr_id": ids["pr_id"],
+        "review_task_id": ids["review_task_id"], "reviewer_id": "agent-rev", "decision": "approve", "comments": []})
+    };
+    for (ctx, tool, args) in [
+        (&rev_a, "claim_review", review("beta")),
+        (&val_a, "claim_validation", validation("beta")),
+        (&rev_a, "review_pr", approve("beta")),
+        (&val_a, "record_validation", record("beta")),
+    ] {
+        let err = f.service.call_tool(ctx, tool, &args).unwrap_err();
+        assert_eq!(err.code, "cross_project", "{tool}");
+    }
+    assert_eq!(
+        f.call(&val_a, "record_validation", &record("alpha"))["status"],
+        "pass"
+    );
+    assert_eq!(
+        f.call(&rev_a, "review_pr", &approve("alpha"))["decision"],
+        "approve"
+    );
+    let check = f.call(&val_b, "claim_validation", &validation("beta"));
+    assert_eq!(check["resumed"], true);
+    assert_eq!(check["validation"]["status"], "running");
+    let task = f.call(&rev_b, "claim_review", &review("beta"));
+    assert_eq!(task["resumed"], true);
+    assert_eq!(task["task"]["run_id"], review_runs[1]);
+    assert_eq!(task["validations"], json!([check["validation"]]));
+
+    // A resumable task alone does not establish that its run is still active.
+    for (project, expected) in [("alpha", "completed"), ("beta", "running")] {
+        let runs = f.call(
+            &f.admin,
+            "list_agent_runs",
+            &json!({"project_id": project, "ticket_id": ids["ticket_id"]}),
+        );
+        let run = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|run| run["run_id"] == review_runs[0])
+            .unwrap();
+        assert_eq!(run["project_id"], project);
+        assert_eq!(run["role"], "reviewer");
+        assert_eq!(run["status"], expected, "{project}");
     }
 }
 

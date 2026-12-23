@@ -1,0 +1,25 @@
+# Apply after docker-compose.yml. See docs/upgrades/u4c-cache.md before use.
+# Replace the complete list: a merge by target would retain /workspace-src.
+x-cache: &cache
+  type: volume
+  source: orchestrator-workspace
+  read_only: true
+
+services:
+  worker:
+    environment:
+      WORKER_SOURCE_REPO: /workspace-src/repos/${WORKER_PROJECT_ID:-default}
+    volumes: !override
+      - <<: *cache
+        target: /workspace-src/repos/${WORKER_PROJECT_ID:-default}
+        volume: { nocopy: true, subpath: 'repos/${WORKER_PROJECT_ID:-default}' }
+      - worker-inbox:/workspace-shared
+      - worker-workspace:/workspace
+      - worker-data:/data
+  validator:
+    volumes: !override
+      - <<: *cache
+        target: /workspace-src/repos/${VALIDATOR_PROJECT_ID:-default}
+        volume: { nocopy: true, subpath: 'repos/${VALIDATOR_PROJECT_ID:-default}' }
+      - validator-work:/work
+      - validator-artifacts:/artifacts

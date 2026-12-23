@@ -1,11 +1,21 @@
-name: exodus-infra
+# Lean single-worker core baseline for a trusted Linux operator (7 services,
+# 2880 MiB declared by default): orchestrator 512, model-proxy 192, worker 1024,
+# validator 768, reviewer/pm/openbot 128 each. Optional features add
+# deploy/features/database.yml (worker-db, +256 MiB) and visual.yml. Resource
+# limits can be overridden per project via deploy/ah (AH_* variables); keep
+# the total below 4 GiB and remember tmpfs counts against the memory limit.
+name: agentic-heaven
 
 services:
   orchestrator:
     build:
       context: ../orchestrator
-    image: exodus-infra/orchestrator:local
+    image: agentic-heaven/orchestrator:local
     restart: unless-stopped
+    mem_limit: ${AH_ORCHESTRATOR_MEM:-512m}
+    memswap_limit: ${AH_ORCHESTRATOR_MEM:-512m}
+    cpus: ${AH_ORCHESTRATOR_CPUS:-1.0}
+    pids_limit: ${AH_ORCHESTRATOR_PIDS:-256}
     # The host's delegated cgroup v2 is controlled by root inside the container;
     # the CI process (bubblewrap) is always dropped to uid 10001. Read-only rootfs
     # and cap_drop ALL leave only SETUID/SETGID for that drop.
@@ -44,7 +54,7 @@ services:
       GITHUB_WEB_URL: ${GITHUB_WEB_URL:-https://github.com}
       # Model-proxy (Phase C). The orchestrator only needs the admin endpoint
       # to query availability/budget in the rule engine; agents receive
-      # only MODEL_PROXY_URL (no admin token or provider keys).
+      # MODEL_PROXY_URL and their optional project token.
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_ADMIN_URL: http://model-proxy:4000/admin/status
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
@@ -59,16 +69,15 @@ services:
       - "127.0.0.1:8765:8765"
     volumes:
       - orchestrator-data:/data
-      # Read-only cache in the workers. Each author delivers to its own volume.
+      # Read-only cache in the worker. The worker delivers to its own volume.
       - orchestrator-workspace:/data/workspace
-      - worker-1-inbox:/inboxes/${WORKER1_AGENT_ID:-worker-1}
-      - worker-2-inbox:/inboxes/${WORKER2_AGENT_ID:-worker-2}
+      - worker-inbox:/inboxes/${WORKER_AGENT_ID:-worker}
       # Created by deploy/setup-ci-cgroup.sh on the host (root, cgroup v2 with
       # cpu/memory/pids enabled in subtree_control).
-      - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}:/ci-cgroup:rw
+      - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}:/ci-cgroup:rw
       - validator-artifacts:/artifacts:ro
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=32m,mode=1777
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/health"]
       interval: 10s
@@ -80,8 +89,12 @@ services:
     build:
       context: ../native
       target: proxy
-    image: exodus-infra/model-proxy:local
+    image: agentic-heaven/model-proxy:local
     read_only: true
+    mem_limit: ${AH_MODEL_PROXY_MEM:-192m}
+    memswap_limit: ${AH_MODEL_PROXY_MEM:-192m}
+    cpus: ${AH_MODEL_PROXY_CPUS:-0.5}
+    pids_limit: ${AH_MODEL_PROXY_PIDS:-128}
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     restart: unless-stopped
@@ -93,6 +106,8 @@ services:
       MODEL_PROXY_PORT: "4000"
       MODEL_PROXY_BIND: 0.0.0.0
       MODEL_PROXY_DATA_DIR: /data
+      MODEL_PROXY_PROJECT_TOKENS: ${MODEL_PROXY_PROJECT_TOKENS:-}
+      MODEL_PROXY_PROJECTS: ${MODEL_PROXY_PROJECTS:-}
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
       MODEL_PROXY_CONFIG_FILE: /config/config.json
       MODEL_PROXY_BUDGET_USD: ${MODEL_PROXY_BUDGET_USD:-0}
@@ -100,6 +115,7 @@ services:
       MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS: ${MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS:-1024}
       MODEL_PROXY_MAX_QUEUE: ${MODEL_PROXY_MAX_QUEUE:-32}
       MODEL_PROXY_MAX_QUEUE_BYTES: ${MODEL_PROXY_MAX_QUEUE_BYTES:-67108864}
+      MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX: "${MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX-0}"
       # Example: providers from config.example.json read these keys from env.
       # Providers added via /admin/providers can use api_key_env
       # (declare here/in a compose override) or api_key (stored 0600).
@@ -122,54 +138,31 @@ services:
       retries: 5
       start_period: 5s
 
-  worker-1-db: &db
-    image: mariadb:10.11
-    restart: unless-stopped
-    networks: [db1]
-    environment: &db-env
-      MARIADB_RANDOM_ROOT_PASSWORD: "1"
-      MARIADB_DATABASE: exodus
-      MARIADB_USER: exodus
-      MARIADB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
-    volumes: [worker-1-db:/var/lib/mysql]
-    healthcheck:
-      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
-      interval: 3s
-      timeout: 5s
-      retries: 30
-
-  worker-2-db:
-    <<: *db
-    profiles: [second]
-    networks: [db2]
-    environment:
-      <<: *db-env
-      MARIADB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
-    volumes: [worker-2-db:/var/lib/mysql]
-
-  # Project-scoped own token (WORKER1_TOKEN,
-  # issued by `orchestrator issue-worker-token`); no provider keys,
-  # admin token, GitHub App token or socket. The worker supervisor runs
-  # as read-only root with only SETUID/SETGID (and KILL to cancel an agent
-  # running under another UID): it holds the token and speaks MCP, but
-  # does not execute model commands; the agent process (Pi Durable/tools)
-  # runs as uid/gid 10001 (infra) via setpriv --clear-groups, without the token
-  # in the environment, and can only request open_pr/list_prs/post_chat through the
-  # supervisor pipe. The checkout lives in the worker's private volume;
-  # durable state lives in worker-1-data (/data 0750 root:infra with
-  # state.json root 0600; /data/agent belongs to uid/gid 10001, 0700, with
-  # durable.sqlite/agent home).
-  worker-1: &worker
-    networks: [default, db1]
+  # Project-scoped own token (WORKER_TOKEN, issued by `orchestrator
+  # issue-worker-token`); no provider keys, admin token, GitHub App token or
+  # socket. The worker supervisor runs as read-only root with only
+  # SETUID/SETGID (and KILL to cancel an agent running under another UID): it
+  # holds the token and speaks MCP, but does not execute model commands; the
+  # agent process (Pi Durable/tools) runs as uid/gid 10001 (infra) via
+  # setpriv --clear-groups, without the token in the environment, and can only
+  # request open_pr/list_prs/post_chat through the supervisor pipe. The
+  # checkout lives in the worker's private volume; durable state lives in
+  # worker-data (/data 0750 root:infra with state.json root 0600; /data/agent
+  # belongs to uid/gid 10001, 0700, with durable.sqlite/agent home).
+  worker:
     build:
       context: ../worker
       additional_contexts:
         native: ../native
-    image: exodus-infra/worker:local
+    image: agentic-heaven/worker:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: ${AH_WORKER_MEM:-1024m}
+    memswap_limit: ${AH_WORKER_MEM:-1024m}
+    cpus: ${AH_WORKER_CPUS:-2.0}
+    pids_limit: ${AH_WORKER_PIDS:-512}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -178,68 +171,34 @@ services:
       - SETUID
       - SETGID
       - KILL
-    environment: &worker-env
-      PROJECT_ID: ${WORKER1_PROJECT_ID:-exodus}
-      WORKER_ID: ${WORKER1_ID:-worker-1}
-      AGENT_ID: ${WORKER1_AGENT_ID:-worker-1}
+    environment:
+      PROJECT_ID: ${WORKER_PROJECT_ID:-default}
+      WORKER_ID: ${WORKER_ID:-worker}
+      AGENT_ID: ${WORKER_AGENT_ID:-worker}
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
-      ORCHESTRATOR_TOKEN: ${WORKER1_TOKEN:-}
+      ORCHESTRATOR_TOKEN: ${WORKER_TOKEN:-}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_TOKEN: ${WORKER_MODEL_PROXY_TOKEN:-}
       WORKER_WORKSPACE_ROOT: /workspace
       WORKER_SHARED_ROOT: /workspace-shared
-      DISPLAY: ":91"
-      WORKER_DB_HOST: worker-1-db
-      WORKER_DB_PORT: "3306"
-      WORKER_DB_NAME: exodus
-      WORKER_DB_USER: exodus
-      WORKER_DB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
       WORKER_DATA_DIR: /data
       # Optional: source repo path when the workspace cache does not exist.
-      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}}
+      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER_PROJECT_ID:-default}}
       WORKER_LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
       WORKER_CHILD_UID: "10001"
       WORKER_CHILD_GID: "10001"
     depends_on:
-      worker-1-db:
-        condition: service_healthy
       orchestrator:
         condition: service_healthy
       model-proxy:
         condition: service_healthy
     volumes:
       - orchestrator-workspace:/workspace-src:ro
-      - worker-1-inbox:/workspace-shared
-      - worker-1-workspace:/workspace
-      - worker-1-data:/data
+      - worker-inbox:/workspace-shared
+      - worker-workspace:/workspace
+      - worker-data:/data
     tmpfs:
-      - /tmp:size=256m,mode=1777
-
-  worker-2:
-    <<: *worker
-    profiles: [second]
-    networks: [default, db2]
-    environment:
-      <<: *worker-env
-      PROJECT_ID: ${WORKER2_PROJECT_ID:-exodus}
-      WORKER_ID: ${WORKER2_ID:-worker-2}
-      AGENT_ID: ${WORKER2_AGENT_ID:-worker-2}
-      ORCHESTRATOR_TOKEN: ${WORKER2_TOKEN:-}
-      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}}
-      DISPLAY: ":92"
-      WORKER_DB_HOST: worker-2-db
-      WORKER_DB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
-    depends_on:
-      orchestrator:
-        condition: service_healthy
-      model-proxy:
-        condition: service_healthy
-      worker-2-db:
-        condition: service_healthy
-    volumes:
-      - orchestrator-workspace:/workspace-src:ro
-      - worker-2-inbox:/workspace-shared
-      - worker-2-workspace:/workspace
-      - worker-2-data:/data
+      - /tmp:size=128m,mode=1777
 
   # Deterministic validator (Phase E). Project-scoped own token
   # (VALIDATOR_TOKEN, validator role); no provider keys, admin token
@@ -254,11 +213,15 @@ services:
       context: ../validator
       additional_contexts:
         native: ../native
-    image: exodus-infra/validator:local
+    image: agentic-heaven/validator:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: ${AH_VALIDATOR_MEM:-768m}
+    memswap_limit: ${AH_VALIDATOR_MEM:-768m}
+    cpus: ${AH_VALIDATOR_CPUS:-1.5}
+    pids_limit: ${AH_VALIDATOR_PIDS:-512}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -269,7 +232,7 @@ services:
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       ORCHESTRATOR_TOKEN: ${VALIDATOR_TOKEN:-}
-      VALIDATOR_PROJECT_ID: ${VALIDATOR_PROJECT_ID:-exodus}
+      VALIDATOR_PROJECT_ID: ${VALIDATOR_PROJECT_ID:-default}
       VALIDATOR_AGENT_ID: ${VALIDATOR_AGENT_ID:-validator-1}
       VALIDATOR_SOURCE_ROOT: /workspace-src
       VALIDATOR_WORK_DIR: /work
@@ -288,7 +251,7 @@ services:
       - validator-work:/work
       - validator-artifacts:/artifacts
     tmpfs:
-      - /tmp:size=512m,mode=1777
+      - /tmp:size=256m,mode=1777
 
   # Independent reviewer (Phase F). Project-scoped own token
   # (REVIEWER_TOKEN, reviewer role); no provider keys, admin token or
@@ -303,11 +266,15 @@ services:
     build:
       context: ../native
       target: reviewer
-    image: exodus-infra/reviewer:local
+    image: agentic-heaven/reviewer:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: ${AH_REVIEWER_MEM:-128m}
+    memswap_limit: ${AH_REVIEWER_MEM:-128m}
+    cpus: ${AH_REVIEWER_CPUS:-0.5}
+    pids_limit: ${AH_REVIEWER_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -318,9 +285,10 @@ services:
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       REVIEWER_TOKEN: ${REVIEWER_TOKEN:-}
-      REVIEWER_PROJECT_ID: ${REVIEWER_PROJECT_ID:-exodus}
+      REVIEWER_PROJECT_ID: ${REVIEWER_PROJECT_ID:-default}
       REVIEWER_AGENT_ID: ${REVIEWER_AGENT_ID:-reviewer-1}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_TOKEN: ${REVIEWER_MODEL_PROXY_TOKEN:-}
       REVIEWER_WORK_DIR: /work
       REVIEWER_LOG_LEVEL: ${REVIEWER_LOG_LEVEL:-info}
       REVIEWER_CHILD_UID: "10001"
@@ -333,7 +301,7 @@ services:
     volumes:
       - reviewer-work:/work
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=32m,mode=1777
 
   # PM/Brainstormer (Phase G). Project-scoped own token (PM_TOKEN,
   # pm role); no provider keys, admin token or GitHub App token.
@@ -347,11 +315,15 @@ services:
     build:
       context: ../native
       target: pm
-    image: exodus-infra/pm:local
+    image: agentic-heaven/pm:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: ${AH_PM_MEM:-128m}
+    memswap_limit: ${AH_PM_MEM:-128m}
+    cpus: ${AH_PM_CPUS:-0.5}
+    pids_limit: ${AH_PM_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -362,9 +334,10 @@ services:
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       PM_TOKEN: ${PM_TOKEN:-}
-      PM_PROJECT_ID: ${PM_PROJECT_ID:-exodus}
-      PM_AGENT_ID: ${PM_AGENT_ID:-pm-exodus}
+      PM_PROJECT_ID: ${PM_PROJECT_ID:-default}
+      PM_AGENT_ID: ${PM_AGENT_ID:-pm-agent}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_TOKEN: ${PM_MODEL_PROXY_TOKEN:-}
       PM_WORK_DIR: /work
       PM_STATE_DIR: /state
       PM_POLL_MS: ${PM_POLL_MS:-2000}
@@ -380,7 +353,7 @@ services:
       - pm-work:/work
       - pm-state:/state
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=32m,mode=1777
 
   # OpenBot (Phase G): own container, operator UI/mobile. Scoped owner
   # token (OWNER_TOKEN, owner role): chat as owner, approvals, manual
@@ -392,11 +365,15 @@ services:
       target: openbot
       additional_contexts:
         ui: ../openbot/public
-    image: exodus-infra/openbot:local
+    image: agentic-heaven/openbot:local
     restart: unless-stopped
     init: true
     user: "10001:10001"
     read_only: true
+    mem_limit: ${AH_OPENBOT_MEM:-128m}
+    memswap_limit: ${AH_OPENBOT_MEM:-128m}
+    cpus: ${AH_OPENBOT_CPUS:-0.5}
+    pids_limit: ${AH_OPENBOT_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -409,7 +386,7 @@ services:
       # docs/upgrades/u4b.md.
       OPENBOT_WORKSPACE_TOKEN: ${OPENBOT_WORKSPACE_TOKEN:-}
       OWNER_TOKEN: ${OWNER_TOKEN:-}
-      OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-exodus}
+      OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-default}
       OPENBOT_BIND: 0.0.0.0
       OPENBOT_PORT: "8080"
       # Optional: UI/API access token (the browser sends Bearer or
@@ -422,7 +399,7 @@ services:
     ports:
       - "127.0.0.1:${OPENBOT_HOST_PORT:-8089}:8080"
     tmpfs:
-      - /tmp:size=32m,mode=1777
+      - /tmp:size=16m,mode=1777
     healthcheck:
       test: ["CMD", "openbot", "health"]
       interval: 10s
@@ -430,24 +407,13 @@ services:
       retries: 5
       start_period: 5s
 
-networks:
-  db1:
-    internal: true
-  db2:
-    internal: true
-
 volumes:
   orchestrator-data:
   orchestrator-workspace:
   model-proxy-data:
-  worker-1-data:
-  worker-1-db:
-  worker-1-inbox:
-  worker-1-workspace:
-  worker-2-data:
-  worker-2-db:
-  worker-2-inbox:
-  worker-2-workspace:
+  worker-data:
+  worker-inbox:
+  worker-workspace:
   validator-work:
   validator-artifacts:
   reviewer-work:

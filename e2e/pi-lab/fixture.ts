@@ -33,8 +33,8 @@ export default async function fixture(pi) {
     }
     if (label === "context") {
       const system = contentText(messages.find(m => m.role === "system")?.content);
-      const required = ['path="/trial/AGENTS.md"', "LAB_CONTEXT_MARKER", "<name>demo</name>",
-        "Lab project skill marker", "<location>/trial/.pi/skills/demo/SKILL.md</location>"];
+      const required = ['path="/trial/AGENTS.md"', "LAB_CONTEXT_MARKER", "<name>sample</name>",
+        "Lab project skill marker", "<location>/trial/.pi/skills/sample/SKILL.md</location>"];
       const missing = required.filter(marker => !system.includes(marker));
       if (missing.length || system.includes("BODY_MARKER")) {
         return res.writeHead(400).end(`unexpected context prompt: missing=${JSON.stringify(missing)} body=${system.includes("BODY_MARKER")}`);

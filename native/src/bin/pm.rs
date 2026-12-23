@@ -204,7 +204,7 @@ async fn begin(m: &Mcp, state: &mut Value) -> Result<()> {
     };
     let end = list.iter().position(|v| v == owner).unwrap() + 1;
     let start = end.saturating_sub(num("PM_CHAT_HISTORY_LIMIT", 50, 1, 500) as usize);
-    let mut context = json!({"project_id":m.project,"agent_id":id(var("PM_AGENT_ID","pm-exodus"))?,"chat":&list[start..end],"owner_message":owner});
+    let mut context = json!({"project_id":m.project,"agent_id":id(var("PM_AGENT_ID","pm-agent"))?,"chat":&list[start..end],"owner_message":owner});
     for (key, tool) in [
         ("tickets", "get_tickets"),
         ("prs", "list_prs"),
@@ -232,7 +232,9 @@ async fn begin(m: &Mcp, state: &mut Value) -> Result<()> {
                 list.iter()
                     .find(|project| project["project_id"] == m.project)
                     .and_then(|project| {
-                        project["effective_profile"]["prompts"]["pm"].as_str().map(String::from)
+                        project["effective_profile"]["prompts"]["pm"]
+                            .as_str()
+                            .map(String::from)
                     })
             })
         })

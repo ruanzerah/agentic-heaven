@@ -806,6 +806,59 @@ fn run_on_lease(
     .map_err(db_err)
 }
 
+fn validate_open_pr_fence(
+    conn: &Connection,
+    project_id: &str,
+    ticket_id: &str,
+    project: &Value,
+    ctx: &AuthContext,
+    attempt: Option<i64>,
+    expected_run: Option<&str>,
+    checkpoint: bool,
+) -> Result<(), OrchestratorError> {
+    let Some(attempt) = attempt else {
+        return Ok(());
+    };
+    let mismatch =
+        || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
+    let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
+    let owned: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
+             AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
+            params![
+                project_id,
+                ticket_id,
+                worker,
+                ctx.agent_id,
+                attempt,
+                now_utc()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+    if ctx.role != "worker" || !owned || (checkpoint && !s(project, "github_repo").is_empty()) {
+        return Err(mismatch());
+    }
+    let lease = conn
+        .query_row(
+            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+            params![project_id, ticket_id],
+            row_to_lease,
+        )
+        .map_err(db_err)?;
+    if let Some(run_id) = expected_run {
+        if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+            return Err(OrchestratorError::new(
+                "lease_expired",
+                "lease run inactive",
+                409,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn row_to_lease(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
@@ -1260,6 +1313,31 @@ fn github_config_err(err: GitHubAppError) -> OrchestratorError {
     OrchestratorError::new("github_config", err.to_string(), 500)
 }
 
+fn normalized_project_repo(raw: &str) -> Result<String, OrchestratorError> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    github::validate_repo(raw).map_err(|_| {
+        OrchestratorError::new(
+            "validation_error",
+            "invalid github_repo (use owner/repo)",
+            400,
+        )
+    })
+}
+
+// Recheck inside the transaction that stores a link after GitHub I/O.
+fn ensure_link_repo(project: &Value, expected: &str) -> Result<(), OrchestratorError> {
+    if !normalized_project_repo(s(project, "github_repo"))?.eq_ignore_ascii_case(expected) {
+        return Err(OrchestratorError::new(
+            "invalid_state",
+            "project repository changed during GitHub synchronization",
+            409,
+        ));
+    }
+    Ok(())
+}
+
 fn workspace_err(err: crate::workspace::WorkspaceError) -> OrchestratorError {
     OrchestratorError::new("workspace_error", format!("workspace git: {err}"), 500)
 }
@@ -1274,7 +1352,7 @@ fn truncate_chars(value: &str, max: usize) -> String {
 
 fn github_pr_body(description: &str, ticket_id: &str, head_sha: &str) -> String {
     format!(
-        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR managed by the orchestrator (app-exodus-bot); approval and merge are controlled by the control plane."
+        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR managed by the orchestrator (app-agentic-heaven-bot); approval and merge are controlled by the control plane."
     )
 }
 
@@ -1300,6 +1378,31 @@ impl OrchestratorService {
         GitHubApp::from_env_optional().map_err(github_config_err)
     }
 
+    /// The CLI may confirm the project's repository, but cannot override it.
+    pub fn github_repo_for_sync(
+        &self,
+        project_id: &str,
+        requested: &str,
+    ) -> Result<String, OrchestratorError> {
+        let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
+        if s(&project, "status") != "active" {
+            return Err(OrchestratorError::new(
+                "invalid_state",
+                "project is not active",
+                409,
+            ));
+        }
+        let repo = normalized_project_repo(s(&project, "github_repo"))?;
+        if repo.is_empty() || !repo.eq_ignore_ascii_case(&normalized_project_repo(requested)?) {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "--github-repo must match the project's configured github_repo",
+                403,
+            ));
+        }
+        Ok(repo)
+    }
+
     /// Resolves the project's GitHub context. A project without `github_repo` is
     /// local-only (`Ok(None)`); with `github_repo`, requires valid App
     /// credentials (fails closed instead of silently publishing local only).
@@ -1308,16 +1411,10 @@ impl OrchestratorService {
         project_id: &str,
     ) -> Result<Option<(String, GitHubApp)>, OrchestratorError> {
         let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
-        let raw = project["github_repo"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if raw.is_empty() {
+        let repo = normalized_project_repo(s(&project, "github_repo"))?;
+        if repo.is_empty() {
             return Ok(None);
         }
-        let repo = github::validate_repo(&raw)
-            .map_err(|e| OrchestratorError::new("validation_error", e.to_string(), 400))?;
         let app = self.github_app_optional()?.ok_or_else(|| {
             OrchestratorError::new(
                 "github_not_configured",
@@ -1356,7 +1453,7 @@ impl OrchestratorService {
     /// with deterministic rules only. When the snapshot is obtained, the
     /// engine respects budget and alias availability (fails closed if
     /// no alias is available).
-    fn model_proxy_availability(&self) -> (Option<Availability>, Value) {
+    fn model_proxy_availability(&self, project_id: &str) -> (Option<Availability>, Value) {
         let Some(url) = Self::model_proxy_status_url() else {
             return (None, json!({"configured": false, "checked": false}));
         };
@@ -1381,7 +1478,10 @@ impl OrchestratorService {
                 );
             }
         };
-        let mut request = client.get(&url).header("accept", "application/json");
+        let mut request = client
+            .get(&url)
+            .header("accept", "application/json")
+            .header("x-model-project", project_id);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -2834,7 +2934,7 @@ impl OrchestratorService {
             .get("human_approval_required")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let github_repo = s(args, "github_repo").to_string();
+        let github_repo = normalized_project_repo(s(args, "github_repo"))?;
         let model_policy = args
             .get("model_policy")
             .cloned()
@@ -2919,6 +3019,7 @@ impl OrchestratorService {
             .unwrap_or(false);
         let mut changed: Vec<&str> = Vec::new();
         for key in [
+            "repo_path",
             "ci_config",
             "smoke_test_cmd",
             "required_approvals",
@@ -2952,6 +3053,49 @@ impl OrchestratorService {
                     409,
                 ));
             }
+            let current_repo_path = current["repo_path"].as_str().unwrap_or("").to_string();
+            let repo_path = match args.get("repo_path") {
+                Some(value) => value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        OrchestratorError::new(
+                            "validation_error",
+                            "repo_path must be a non-empty string",
+                            400,
+                        )
+                    })?,
+                None => current_repo_path.clone(),
+            };
+            let repo_path_changed = repo_path != current_repo_path;
+            if repo_path_changed {
+                let has_work: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tickets WHERE project_id = ?1) \
+                         OR EXISTS(SELECT 1 FROM prs WHERE project_id = ?1)",
+                        [project_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                if has_work {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        "cannot change repo_path while tickets or PRs exist",
+                        409,
+                    ));
+                }
+                if let Some(root) = self.workspace_root() {
+                    if root.join("repos").join(project_id).join(".git").is_dir() {
+                        return Err(OrchestratorError::new(
+                            "invalid_state",
+                            "cannot change repo_path while a repository cache exists; register a new project_id",
+                            409,
+                        ));
+                    }
+                }
+            }
             let ci_config = args
                 .get("ci_config")
                 .cloned()
@@ -2974,11 +3118,24 @@ impl OrchestratorService {
                 .get("human_approval_required")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| current["human_approval_required"].as_bool().unwrap_or(false));
-            let github_repo = args
-                .get("github_repo")
-                .and_then(Value::as_str)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| current["github_repo"].as_str().unwrap_or("").to_string());
+            let mut github_repo = normalized_project_repo(
+                args.get("github_repo")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| s(&current, "github_repo")),
+            )?;
+            let previous = normalized_project_repo(s(&current, "github_repo")).ok();
+            if let Some(same) = previous.filter(|repo| repo.eq_ignore_ascii_case(&github_repo)) {
+                // Keep the exact URL used by the existing Git cache.
+                github_repo = same;
+            } else {
+                let linked: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prs WHERE project_id = ?1 AND github_pr_number IS NOT NULL)",
+                    [project_id], |row| row.get(0),
+                ).map_err(db_err)?;
+                if linked {
+                    return Err(OrchestratorError::new("invalid_state", "cannot change github_repo while GitHub PRs are linked", 409));
+                }
+            }
             let model_policy = args
                 .get("model_policy")
                 .cloned()
@@ -2991,19 +3148,19 @@ impl OrchestratorService {
                 .get("auto_merge")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| current["auto_merge"].as_bool().unwrap_or(false));
-            let stack_json = if refresh_stack {
-                let raw_repo = current["repo_path"].as_str().unwrap_or("");
-                let effective_repo = self.effective_repo_path(project_id, raw_repo);
+            let stack_json = if refresh_stack || repo_path_changed {
+                let effective_repo = self.effective_repo_path(project_id, &repo_path);
                 dumps(&stack::discover(Path::new(&effective_repo))?)
             } else {
                 dumps(&current["stack"])
             };
             conn.execute(
-                "UPDATE projects SET ci_config_json = ?1, smoke_test_cmd = ?2, required_approvals = ?3, \
-                 ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, \
-                 model_policy_json = ?7, validation_config_json = ?8, auto_merge = ?9, stack_json = ?10, \
-                 updated_at = ?11 WHERE project_id = ?12",
+                "UPDATE projects SET repo_path = ?1, ci_config_json = ?2, smoke_test_cmd = ?3, required_approvals = ?4, \
+                 ticket_ready_mode = ?5, human_approval_required = ?6, github_repo = ?7, \
+                 model_policy_json = ?8, validation_config_json = ?9, auto_merge = ?10, stack_json = ?11, \
+                 updated_at = ?12 WHERE project_id = ?13",
                 params![
+                    repo_path,
                     dumps(&ci_config),
                     smoke_test_cmd,
                     required_approvals,
@@ -4063,9 +4220,9 @@ impl OrchestratorService {
         let mismatch =
             || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
         let bolt = args["bolt_checkpoint"] == true;
-        if checkpoint.is_some() != attempt.is_some()
-            || (bolt && expected_run.is_none())
+        if (checkpoint.is_some() && attempt.is_none())
             || (expected_run.is_some() && attempt.is_none())
+            || (bolt && (checkpoint.is_none() || expected_run.is_none()))
         {
             return Err(mismatch());
         }
@@ -4083,11 +4240,21 @@ impl OrchestratorService {
         // must not hold the SQLite lock.
         let project = self.db.with_conn(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
             self.ticket(conn, project_id, &ticket_id)?;
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
             }
+            validate_open_pr_fence(
+                conn,
+                project_id,
+                &ticket_id,
+                &project,
+                ctx,
+                attempt,
+                expected_run,
+                checkpoint.is_some(),
+            )?;
             let status: String = conn
                 .query_row(
                     "SELECT status FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
@@ -4117,7 +4284,7 @@ impl OrchestratorService {
                     409,
                 ));
             }
-            self.project(conn, project_id)
+            Ok(project)
         })?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
@@ -4206,48 +4373,23 @@ impl OrchestratorService {
         let (result, ci_id) = self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
+            if let Some((repo, _)) = github_context.as_ref() {
+                ensure_link_repo(&project, repo)?;
+            }
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
             }
-            if let Some(attempt) = attempt {
-                let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
-                let owned: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
-                         AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
-                        params![
-                            project_id,
-                            ticket_id,
-                            worker,
-                            ctx.agent_id,
-                            attempt,
-                            now_utc()
-                        ],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_err)?;
-                if ctx.role != "worker"
-                    || !owned
-                    || !s(&project, "github_repo").is_empty()
-                {
-                    return Err(mismatch());
-                }
-                let lease = conn
-                    .query_row(
-                        "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
-                        params![project_id, ticket_id],
-                        row_to_lease,
-                    )
-                    .map_err(db_err)?;
-                if let Some(run_id) = expected_run {
-                    if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
-                        return Err(OrchestratorError::new(
-                            "lease_expired",
-                            "lease run inactive",
-                            409,
-                        ));
-                    }
-                }
+            if attempt.is_some() {
+                validate_open_pr_fence(
+                    conn,
+                    project_id,
+                    &ticket_id,
+                    &project,
+                    ctx,
+                    attempt,
+                    expected_run,
+                    checkpoint.is_some(),
+                )?;
                 if bolt {
                     conn.execute(
                         "DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",
@@ -4973,7 +5115,7 @@ impl OrchestratorService {
             Ok(pending.is_some())
         })?;
         let (availability, availability_meta) = if needs_decision {
-            let (availability, meta) = self.model_proxy_availability();
+            let (availability, meta) = self.model_proxy_availability(project_id);
             (availability, Some(meta))
         } else {
             (None, None)
@@ -5532,55 +5674,22 @@ impl OrchestratorService {
             .get("claim_key")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
+        let previous = args.get("expected_previous_attempt");
+        let fingerprint = previous.map(|_| Self::mutation_args_hash("claim_ticket", args));
+        let mismatch =
+            || OrchestratorError::new("checkpoint_mismatch", "claim checkpoint diverged", 409);
         // Ensures the only worker-writable directories for the project
         // (worktrees/<project> and incoming/<project>, root:infra 2770) before
         // granting the lease that will lead the agent to prepare checkout/export.
         if let Some(wm) = self.agent_workspace(&ctx.agent_id)? {
             wm.ensure_worker_dirs(project_id).map_err(workspace_err)?;
         }
-        let (model_availability, model_meta) = self.model_proxy_availability();
+        let (model_availability, model_meta) = self.model_proxy_availability(project_id);
 
         self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let now = now_utc();
-
-            // Expired leases are abandoned and released before choosing the next ticket.
-            let expired = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT ticket_id, durable_task_id FROM leases \
-                         WHERE project_id = ?1 AND expires_at <= ?2",
-                    )
-                    .map_err(db_err)?;
-                let rows = stmt
-                    .query_map(params![project_id, now], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(db_err)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
-            };
-            for (ticket_id, durable_task_id) in expired {
-                conn.execute(
-                    "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
-                     WHERE project_id = ?2 AND ticket_id = ?3 AND durable_task_id = ?4 AND status = 'running'",
-                    params![now, project_id, ticket_id, durable_task_id],
-                )
-                .map_err(db_err)?;
-                conn.execute(
-                    "DELETE FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
-                    params![project_id, ticket_id],
-                )
-                .map_err(db_err)?;
-                self.audit(
-                    conn,
-                    project_id,
-                    &ctx.agent_id,
-                    "lease_expired",
-                    Some(&ticket_id),
-                    &json!({"durable_task_id": durable_task_id}),
-                )?;
-            }
 
             // Idempotent claim replay: if the original response was lost,
             // retrying with the same claim_key returns the same ticket/lease/run
@@ -5617,8 +5726,8 @@ impl OrchestratorService {
                     }
                     let lease = conn
                         .query_row(
-                            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
-                            params![project_id, ticket_id],
+                            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2 AND expires_at > ?3",
+                            params![project_id, ticket_id, now],
                             row_to_lease,
                         )
                         .optional()
@@ -5642,17 +5751,23 @@ impl OrchestratorService {
                     if let (Some(lease), Some(run), Some(ticket)) = (lease, run, ticket) {
                         let lease_matches = lease["worker_id"].as_str() == Some(worker_id.as_str())
                             && lease["agent_id"].as_str() == Some(ctx.agent_id.as_str())
+                            && lease["attempt"] == run["attempt"]
+                            && lease["attempt"] == ticket["attempts"]
                             && lease["ticket_id"].as_str() == run["ticket_id"].as_str()
                             && lease["durable_task_id"].as_str()
                                 == run["durable_task_id"].as_str();
                         if lease_matches && run["status"].as_str() == Some("running") {
-                            let model_decision = loads(&decision_json, Value::Null);
-                            if !model_decision.is_object() {
-                                return Err(OrchestratorError::new(
+                            let mut model_decision = loads(&decision_json, Value::Null);
+                            let fields = model_decision.as_object_mut().ok_or_else(|| {
+                                OrchestratorError::new(
                                     "internal_error",
                                     "invalid model_decision_json in claim_requests",
                                     500,
-                                ));
+                                )
+                            })?;
+                            // Legacy claims have no fingerprint and retain their key-only replay.
+                            if fields.remove("_reclaim_hash") != fingerprint.clone().map(Value::String) {
+                                return Err(mismatch());
                             }
                             return Ok(json!({
                                 "ticket": ticket,
@@ -5664,12 +5779,72 @@ impl OrchestratorService {
                             }));
                         }
                     }
-                    conn.execute(
-                        "DELETE FROM claim_requests WHERE project_id = ?1 AND claim_key = ?2",
-                        params![project_id, key],
+                    // The upsert below replaces an inactive receipt on success.
+                }
+            }
+
+            // A successful replay already advanced the counter. Check new claims
+            // under BEGIN IMMEDIATE before even sweeping expired leases.
+            let requested = requested_ticket.map(|id| self.ticket(conn, project_id, id)).transpose()?;
+            if let Some(expected) = previous {
+                if requested.as_ref().and_then(|ticket| ticket.get("attempts")) != Some(expected) {
+                    return Err(mismatch());
+                }
+            }
+
+            // Expired leases are abandoned and released before choosing the next ticket.
+            let expired = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT ticket_id, durable_task_id FROM leases \
+                         WHERE project_id = ?1 AND expires_at <= ?2 ORDER BY expires_at, length(ticket_id), ticket_id",
                     )
                     .map_err(db_err)?;
-                }
+                let rows = stmt
+                    .query_map(params![project_id, now], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            for (ticket_id, durable_task_id) in expired {
+                conn.execute(
+                    "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
+                     WHERE project_id = ?2 AND ticket_id = ?3 AND durable_task_id = ?4 AND status = 'running'",
+                    params![now, project_id, ticket_id, durable_task_id],
+                )
+                .map_err(db_err)?;
+                conn.execute(
+                    "DELETE FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+                    params![project_id, ticket_id],
+                )
+                .map_err(db_err)?;
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "lease_expired",
+                    Some(&ticket_id),
+                    &json!({"durable_task_id": durable_task_id}),
+                )?;
+            }
+
+            // BEGIN IMMEDIATE serializes this check with the grant. A replay above
+            // returns an existing lease and never consumes another worker slot.
+            let busy: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases \
+                     WHERE project_id = ?1 AND worker_id = ?2 AND expires_at > ?3)",
+                    params![project_id, worker_id, now],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if busy {
+                return Err(OrchestratorError::new(
+                    "lease_active",
+                    "worker already has an active lease in this project",
+                    409,
+                ));
             }
 
             let deps_done = |ticket: &Value| -> Result<bool, OrchestratorError> {
@@ -5698,11 +5873,10 @@ impl OrchestratorService {
                 Ok(true)
             };
 
-            let selected = if let Some(ticket_id) = requested_ticket {
+            let selected = if let Some((ticket_id, ticket)) = requested_ticket.zip(requested) {
                 if bolt_generation(conn, project_id, ticket_id)?.is_some() {
                     return Err(reconcile_bolt());
                 }
-                let ticket = self.ticket(conn, project_id, ticket_id)?;
                 let status = ticket["status"].as_str().unwrap_or("");
                 if !matches!(status, "ready" | "in_progress" | "changes_requested") {
                     return Err(OrchestratorError::new(
@@ -5738,10 +5912,13 @@ impl OrchestratorService {
                 let candidates = {
                     let mut stmt = conn
                         .prepare(
-                            "SELECT * FROM tickets WHERE project_id = ?1 AND status IN ('ready','in_progress') \
+                            "SELECT tickets.* FROM tickets JOIN queue_entries q USING (project_id, ticket_id) \
+                             LEFT JOIN queue_clock c USING (project_id) \
+                             WHERE tickets.project_id = ?1 AND status IN ('ready','in_progress') \
                              AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.project_id = tickets.project_id AND l.ticket_id = tickets.ticket_id) \
                              AND NOT EXISTS (SELECT 1 FROM bolt_generations b WHERE b.project_id = tickets.project_id AND b.ticket_id = tickets.ticket_id) \
-                             ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, ticket_id",
+                             ORDER BY CASE WHEN COALESCE(c.dispatches, 0) - q.entered_at_dispatch >= 8 THEN -1 \
+                               WHEN priority='urgent' THEN 0 WHEN priority='high' THEN 1 WHEN priority='medium' THEN 2 ELSE 3 END, q.seq",
                         )
                         .map_err(db_err)?;
                     let rows = stmt
@@ -5767,6 +5944,14 @@ impl OrchestratorService {
                 ));
             };
             let ticket_id = ticket["ticket_id"].as_str().unwrap_or("").to_string();
+            if requested_ticket.is_none() {
+                conn.execute(
+                    "INSERT INTO queue_clock(project_id, dispatches) VALUES(?1, 1) \
+                     ON CONFLICT(project_id) DO UPDATE SET dispatches = dispatches + 1",
+                    params![project_id],
+                )
+                .map_err(db_err)?;
+            }
             let attempt = ticket["attempts"].as_i64().unwrap_or(0) + 1;
             let durable_task_id = explicit_durable
                 .map(|v| v.to_string())
@@ -5883,6 +6068,12 @@ impl OrchestratorService {
                 }),
             )?;
             if let Some(key) = claim_key {
+                // Keep private replay metadata in the cached copy only. The
+                // decision table and the public response retain their shape.
+                let mut cached = model_decision.clone();
+                if let Some(hash) = fingerprint {
+                    cached["_reclaim_hash"] = Value::String(hash);
+                }
                 conn.execute(
                     "DELETE FROM claim_requests WHERE project_id = ?1 AND ticket_id = ?2 AND claim_key <> ?3",
                     params![project_id, ticket_id, key],
@@ -5902,7 +6093,7 @@ impl OrchestratorService {
                         ctx.agent_id,
                         ticket_id,
                         run_id,
-                        dumps(&model_decision),
+                        dumps(&cached),
                         now
                     ],
                 )
@@ -7437,7 +7628,7 @@ impl OrchestratorService {
             };
             Ok((input, ticket_id, pr_id))
         })?;
-        let (availability, availability_meta) = self.model_proxy_availability();
+        let (availability, availability_meta) = self.model_proxy_availability(project_id);
         input.availability = availability;
         let decision = rule_engine::select(&input).map_err(rule_error)?;
         let stage = decision.details["inputs"]["stage"]
@@ -9683,6 +9874,7 @@ impl OrchestratorService {
         let now = now_utc();
         self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
+            ensure_link_repo(&self.project(conn, project_id)?, repo)?;
             conn.execute(
                 "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                  WHERE project_id = ?4 AND pr_id = ?5",
@@ -9791,6 +9983,7 @@ impl OrchestratorService {
         if remote_head == local_head {
             self.db.with_tx(|conn| {
                 Self::ensure_project_active_conn(conn, project_id)?;
+                ensure_link_repo(&self.project(conn, project_id)?, repo)?;
                 conn.execute(
                     "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                      WHERE project_id = ?4 AND pr_id = ?5",
@@ -9813,6 +10006,7 @@ impl OrchestratorService {
         let observed = self.push_observed(ctx, project_id, pr_id, &remote_head, &diff, conflict)?;
         self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
+            ensure_link_repo(&self.project(conn, project_id)?, repo)?;
             conn.execute(
                 "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                  WHERE project_id = ?4 AND pr_id = ?5",

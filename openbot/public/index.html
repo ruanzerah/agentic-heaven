@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f172a">
-<title>Exodus OpenBot</title>
+<title>Agentic Heaven OpenBot</title>
 <style>
   :root {
     --bg: #0f172a; --panel: #1e293b; --panel-2: #273449; --text: #e2e8f0;
@@ -122,7 +122,7 @@
 <a href="#main" class="skip-link">Skip to main content</a>
 <div class="topbar">
   <header>
-    <h1>Exodus OpenBot</h1>
+    <h1>Agentic Heaven OpenBot</h1>
     <button id="logout" type="button" class="hidden">logout</button>
   </header>
   <nav id="tabs" aria-label="Main views">
@@ -254,6 +254,9 @@
       <form id="project-edit-form" aria-labelledby="edit-project-title">
         <h2 id="edit-project-title">Edit project <span id="edit-project-id" class="mono"></span></h2>
         <div id="project-edit-error" class="inline-error" role="alert"></div>
+        <label for="edit-repo-path">Repo path (required)</label>
+        <input id="edit-repo-path" name="repo_path" type="text"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
         <div class="field-row">
           <div>
             <label for="edit-smoke-test-cmd">Smoke test command (optional)</label>
@@ -296,6 +299,8 @@
           <label for="edit-human-approval" class="checkbox-label">Human approval required</label>
           <input id="edit-auto-merge" name="auto_merge" type="checkbox">
           <label for="edit-auto-merge" class="checkbox-label">Auto merge</label>
+          <input id="edit-refresh-stack" name="refresh_stack" type="checkbox">
+          <label for="edit-refresh-stack" class="checkbox-label">Refresh stack from repo</label>
         </div>
         <div class="row" style="margin-top:12px">
           <button id="project-edit-submit" type="submit" class="primary">Save changes</button>
@@ -414,7 +419,7 @@
     const title = name === "login"
       ? "Sign in"
       : name.charAt(0).toUpperCase() + name.slice(1);
-    document.title = `${title} | Exodus OpenBot`;
+    document.title = `${title} | Agentic Heaven OpenBot`;
   }
 
   async function api(path, options = {}) {
@@ -719,14 +724,15 @@
           confirmLabel: decision === "approve" ? "Approve" : "Reject",
           danger: decision === "reject",
         });
-        if (!ok) return;
+        if (!ok || epoch !== requestEpoch) return;
         try {
           await api(withProject("/api/approvals/decide"), {
             method: "POST",
             body: withProjectBody({ approval_ids: ids, decision, note: note || "" }),
           });
-          await loadApprovals();
+          if (epoch === requestEpoch) await loadApprovals();
         } catch (error) {
+          if (error.aborted || epoch !== requestEpoch) return;
           if (error.status === 401) showView("login");
           else box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
         }
@@ -803,14 +809,15 @@
               message: `Promote ${t.ticket_id} (${t.title || "ticket"}) to ready?`,
               confirmLabel: "Promote to ready",
             });
-            if (!ok) return;
+            if (!ok || epoch !== requestEpoch) return;
             try {
               await api(withProject(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`), {
                 method: "POST",
                 body: withProjectBody({ reason: "promoted by the operator via OpenBot" }),
               });
-              await loadTickets();
+              if (epoch === requestEpoch) await loadTickets();
             } catch (error) {
+              if (error.aborted || epoch !== requestEpoch) return;
               box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
             }
           } }));
@@ -844,7 +851,7 @@
       const query = kind ? `?kind=${encodeURIComponent(kind)}` : "";
       const artifacts = await api(withProject(`/api/artifacts${query}`));
       if (epoch !== requestEpoch) return;
-      box.textContent = "";
+      clearArtifacts();
       if (!artifacts.length) {
         box.append(el("div", { class: "empty", text: "No artifacts recorded." }));
         return;
@@ -870,7 +877,7 @@
             signal: epochController.signal,
           })
             .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`HTTP ${response.status}`))))
-            .then((blob) => { if (fetchEpoch === requestEpoch) img.src = URL.createObjectURL(blob); })
+            .then((blob) => { if (fetchEpoch === requestEpoch && img.isConnected) img.src = URL.createObjectURL(blob); })
             .catch(() => { img.alt = "failed to load screenshot"; });
         } else {
           children.push(el("div", { class: "row", style: "margin-top:8px" }, [
@@ -884,12 +891,16 @@
                   return;
                 }
                 const detail = await api(withProject(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`));
+                if (epoch !== requestEpoch) return;
                 const pre = el("pre", { class: "art", style: "margin-top:8px;max-height:260px;overflow:auto", text: String(detail.content ?? "").slice(0, 20000) });
                 target.closest(".card").append(pre);
                 target._pre = pre;
                 target.dataset.open = "1";
                 target.textContent = "Hide content";
-              } catch (error) { box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message })); }
+              } catch (error) {
+                if (error.aborted || epoch !== requestEpoch) return;
+                box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
+              }
             } }),
           ]));
         }
@@ -898,9 +909,15 @@
     } catch (error) {
       if (error.aborted || epoch !== requestEpoch) return;
       if (error.status === 401) { showView("login"); return; }
-      box.textContent = "";
+      clearArtifacts();
       box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
     }
+  }
+
+  function clearArtifacts() {
+    const box = $("artifacts-list");
+    for (const img of box.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    box.replaceChildren();
   }
 
   function renderProjectsList() {
@@ -934,6 +951,7 @@
           el("span", { class: "muted art", text: p.repo_path || "" }),
         ]),
         el("div", { class: "muted", style: "margin-top:6px", text: `approvals: ${p.required_approvals ?? 1} · smoke: ${p.smoke_test_cmd || "(none)"} · github: ${p.github_repo || "(none)"}` }),
+        el("div", { class: "muted", text: `stack: ${p.stack?.mode || "generic"} · services: ${Array.isArray(p.stack?.services) ? p.stack.services.length : 0}` }),
         el("div", { class: "project-actions" }, actions),
       ]));
     }
@@ -976,8 +994,19 @@
     }, 3000);
   }
 
-  function resetChatState() {
-    if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
+  function resetProjectViews() {
+    for (const id of ["status-grid", "status-tickets", "status-prs", "tickets-list", "approvals-list",
+      "chat-error", "project-action-status", "edit-project-id", "confirm-title", "confirm-message", "confirm-error"]) {
+      $(id).replaceChildren();
+    }
+    clearArtifacts();
+    if ($("confirm-dialog").open) $("confirm-dialog").close("cancel");
+    $("confirm-typed-input").value = "";
+    $("confirm-typed-input").placeholder = "";
+    editingProjectId = null;
+    $("project-edit-form").reset();
+    clearFieldError("project-edit-error", "project-edit-form");
+    $("chat-input").value = "";
     chatMessages = [];
     chatSince = 0;
     lastRequestId = null;
@@ -992,7 +1021,7 @@
     selectedProjectStatus = statusHint || project?.status || "active";
     persistProjectId(projectId);
     const epoch = beginEpoch();
-    resetChatState();
+    resetProjectViews();
     applyProjectStateUi();
     renderProjectsList();
     if (!workspaceMode) { await loadStatus(); return; }
@@ -1028,6 +1057,8 @@
     if (!workspaceMode || (project.status || "active") !== "active") return;
     editingProjectId = project.project_id;
     $("edit-project-id").textContent = project.project_id;
+    $("edit-repo-path").value = project.repo_path || "";
+    $("edit-refresh-stack").checked = false;
     $("edit-smoke-test-cmd").value = project.smoke_test_cmd || "";
     $("edit-required-approvals").value = String(project.required_approvals ?? 1);
     $("edit-ci-config").value = JSON.stringify(project.ci_config ?? {}, null, 2);
@@ -1106,6 +1137,7 @@
 
   async function createProject() {
     if (!workspaceMode) return;
+    const epoch = requestEpoch;
     const errorBox = "project-create-error";
     const submit = $("project-create-submit");
     if (submit.disabled) return;
@@ -1132,8 +1164,9 @@
         ],
         confirmLabel: "Create project",
       });
-      if (!confirmed) return;
+      if (!confirmed || epoch !== requestEpoch) return;
       const created = await api("/api/projects", { method: "POST", body });
+      if (epoch !== requestEpoch) return;
       $("create-project-id").value = "";
       $("create-repo-path").value = "";
       $("create-smoke-test-cmd").value = "";
@@ -1145,12 +1178,14 @@
       $("create-auto-merge").checked = false;
       $("project-status-filter").value = "active";
       await loadProjects();
+      if (epoch !== requestEpoch) return;
       const id = typeof created?.project_id === "string" ? created.project_id : body.project_id;
       if (id) {
         await selectProject(id, "active");
-        announce(`Project ${id} created and selected.`);
+        if (selectedProjectId === id) announce(`Project ${id} created and selected.`);
       }
     } catch (error) {
+      if (error.aborted || epoch !== requestEpoch) return;
       showFormError(errorBox, error.message, error.field);
     } finally {
       submit.disabled = false;
@@ -1159,6 +1194,7 @@
 
   async function saveEditProject() {
     if (!editingProjectId || !workspaceMode) return;
+    const epoch = requestEpoch;
     const errorBox = "project-edit-error";
     const submit = $("project-edit-submit");
     if (submit.disabled) return;
@@ -1166,6 +1202,7 @@
     submit.disabled = true;
     try {
       const body = {
+        repo_path: $("edit-repo-path").value.trim(),
         smoke_test_cmd: $("edit-smoke-test-cmd").value,
         required_approvals: Number($("edit-required-approvals").value),
         ci_config: parseJsonObject($("edit-ci-config").value, "CI config", "edit-ci-config", errorBox),
@@ -1176,6 +1213,7 @@
         human_approval_required: $("edit-human-approval").checked,
         auto_merge: $("edit-auto-merge").checked,
       };
+      if ($("edit-refresh-stack").checked) body.refresh_stack = true;
       const editingId = editingProjectId;
       const confirmed = await confirmAction({
         title: `Save changes to ${editingId}`,
@@ -1185,13 +1223,15 @@
         ],
         confirmLabel: "Save changes",
       });
-      if (!confirmed) return;
+      if (!confirmed || epoch !== requestEpoch) return;
       const updated = await api(`/api/projects/${encodeURIComponent(editingId)}`, {
         method: "PATCH",
         body,
       });
+      if (epoch !== requestEpoch) return;
       editingProjectId = null;
       await loadProjects();
+      if (epoch !== requestEpoch) return;
       announce(`Project ${editingId} updated.`);
       if (updated?.project_id && updated.project_id === selectedProjectId) {
         selectedProjectStatus = updated.status || selectedProjectStatus;
@@ -1199,7 +1239,7 @@
         if (currentView === "status") loadStatus();
       }
     } catch (error) {
-      showFormError(errorBox, error.message, error.field);
+      if (epoch === requestEpoch && !error.aborted) showFormError(errorBox, error.message, error.field);
     } finally {
       submit.disabled = false;
     }
@@ -1223,11 +1263,10 @@
         method: "POST",
         body: { confirm_project_id: project.project_id },
       });
-      const wasSelected = selectedProjectId === project.project_id;
       showInlineError("projects-error", "");
       announce(`Project ${project.project_id} archived.`);
       await loadProjects();
-      if (wasSelected) {
+      if (selectedProjectId === project.project_id) {
         selectedProjectStatus = archived?.status || "archived";
         persistProjectId(project.project_id);
         applyProjectStateUi();
@@ -1377,6 +1416,10 @@
     // otherwise fall back to the first active project.
     if (!chosen || (chosen.status || "active") === "archived") {
       chosen = all.find((p) => (p.status || "active") === "active") || null;
+    }
+    if (selectedProjectId && selectedProjectId !== chosen?.project_id) {
+      beginEpoch();
+      resetProjectViews();
     }
     if (chosen) {
       selectedProjectId = chosen.project_id;

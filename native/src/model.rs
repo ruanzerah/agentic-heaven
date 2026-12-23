@@ -57,16 +57,18 @@ pub async fn infer() -> Result<()> {
         "invalid environment"
     );
     let req: Value = serde_json::from_slice(&read_cap(tokio::io::stdin(), 32 << 20).await?)?;
-    let mut response = reqwest::Client::builder()
+    let mut request = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(
             req["timeout"].as_u64().context("timeout")?,
         ))
         .build()?
         .post(format!("{}/chat/completions", proxy()?))
-        .json(&req["body"])
-        .send()
-        .await?;
+        .json(&req["body"]);
+    if let Ok(token) = env::var("MODEL_PROXY_TOKEN") {
+        request = request.bearer_auth(token);
+    }
+    let mut response = request.send().await?;
     if !response.status().is_success() {
         println!("{}", json!({"status":response.status().as_u16()}));
         return Ok(());
@@ -116,6 +118,9 @@ pub async fn ask(role: &str, decision: &Value, messages: Value) -> Result<Value>
             c
         }
     };
+    if let Some(token) = env::var("MODEL_PROXY_TOKEN").ok().filter(|v| !v.is_empty()) {
+        cmd.env("MODEL_PROXY_TOKEN", token);
+    }
     cmd.env("HOME", &dir)
         .env("MODEL_PROXY_URL", proxy()?)
         .env("NODE_ENV", "production")

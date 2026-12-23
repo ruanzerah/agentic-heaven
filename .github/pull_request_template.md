@@ -1,6 +1,9 @@
 ## Goal
 <!-- What problem does it solve? Link the issue or ticket and describe the previous behavior. -->
 
+## Behavior
+<!-- What changes for users and operators? Include the expected behavior and observable evidence. -->
+
 ## Changes
 <!-- Components, decisions, discarded alternatives and what is out of scope. -->
 
@@ -9,7 +12,11 @@
 Include the denied-access case. Never paste tokens, .env files or unreviewed logs. -->
 
 ## Tests
-<!-- Reproducible commands, expected and observed results, regressions and pending verifications. -->
+<!-- Reproducible commands, expected and observed results, regressions and pending verifications.
+Include the SHAs and run links when available. -->
+
+## Risks and limitations
+<!-- Remaining risks, known limitations, coverage gaps and items that need review or follow-up. -->
 
 ## Deployment and rollback
 <!-- Variables, migrations, compatibility, backups, failure signals and steps to roll back. -->
