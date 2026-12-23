@@ -80,7 +80,10 @@ Local verification is split by component and by end-to-end flow:
   synthetic sentinel data, then removes its own containers, volumes, networks
   and temp directory and prints `U4B_REAL_BACKUP_RESTORE_OK`. The existing
   `e2e/u4b-backup-guard.test.mjs` still covers guard/rejection paths with fake
-  `docker` mocks. This exercise is local synthetic evidence; it does not cover
+  `docker` mocks. `e2e/u4b-backup-restore-real.test.mjs` runs the script offline
+  with a fake `docker`/tool sandbox to verify the `U4B_REAL_ORCHESTRATOR_IMAGE`
+  override, default image, Compose interpolation/equality check and fail-closed
+  behavior. This exercise is local synthetic evidence; it does not cover
   off-host backup copies, real user data or hosted CI.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
   it is separate from the Rust integration suite and does not replace the
