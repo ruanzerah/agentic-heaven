@@ -35,7 +35,8 @@ manually through **Actions → Run workflow**. The `security` check runs on
 non-draft PRs opened, reopened, synchronized or marked ready for review, on
 pushes to `main`, and weekly on `main` (Mondays at 06:16 UTC), but only when
 the repository is public; it has no manual dispatch. In the public target,
-both checks are required for ready PRs to `main`.
+the live `main` ruleset requires ten status contexts: the nine functional jobs
+(including `integration`) plus `security`.
 
 The helper resolves the latest signed stable Pi-Bolt release
 dynamically without a pinned version or hash, so the scheduled `CI`

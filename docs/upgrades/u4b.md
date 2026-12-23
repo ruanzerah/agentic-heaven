@@ -118,8 +118,9 @@ sentinels, and exercises the real `backup`, `simulate` and
 volumes and tar archives (including proving that an `orchestrator-data.tar`
 archive is ignored in favor of SQLite restore). It removes only its own
 containers, volumes, networks and temporary directory on exit and prints
-`U4B_REAL_BACKUP_RESTORE_OK`. This remains local synthetic evidence: it does
-not replace off-host backup copies, backups of real user data or hosted CI.
+`U4B_REAL_BACKUP_RESTORE_OK`. This remains local synthetic evidence and is not
+run by hosted CI: it does not replace off-host backup copies or backups of real
+user data.
 
 ## Verify and simulate restore
 

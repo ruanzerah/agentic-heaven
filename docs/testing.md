@@ -65,10 +65,11 @@ Local verification is split by component and by end-to-end flow:
   key fingerprint and Ed25519 signature over `SHA256SUMS`, and checks the
   signed archive SHA-256; no version or hash is pinned. The test mounts the
   archive read-only in temporary workers and expects `E2E_BOLT_OK` after two
-  sequential Bolt RPC sessions. This is local synthetic evidence with the Rust
-  fixture provider/orchestrator/OpenBot; it does not cover hosted CI, real
-  provider billing/TLS, real GitHub, real backup/restore or a two-project
-  acceptance run. Production Compose remains Q by default;
+  sequential Bolt RPC sessions. This is synthetic evidence with the Rust
+  fixture provider/orchestrator/OpenBot; it runs locally and in hosted CI
+  integration, but does not establish real provider billing/TLS, real GitHub,
+  real backup/restore or a two-project acceptance run. Production Compose
+  remains Q by default;
   Bolt requires a local project (no GitHub remote). On Ubuntu AppArmor
   hosts, `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
   deployment setting.
@@ -83,8 +84,8 @@ Local verification is split by component and by end-to-end flow:
   `docker` mocks. `e2e/u4b-backup-restore-real.test.mjs` runs the script offline
   with a fake `docker`/tool sandbox to verify the `U4B_REAL_ORCHESTRATOR_IMAGE`
   override, default image, Compose interpolation/equality check and fail-closed
-  behavior. This exercise is local synthetic evidence; it does not cover
-  off-host backup copies, real user data or hosted CI.
+  behavior. This exercise is local synthetic evidence and is not run by hosted
+  CI; it does not cover off-host backup copies or real user data.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
   it is separate from the Rust integration suite and does not replace the
   OpenBot HTTP/MCP or Rust tests.
