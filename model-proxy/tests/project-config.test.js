@@ -12,7 +12,7 @@ const admin = 'fixture-admin';
 
 // Run the same rejection matrix against both CLIs. A regression that starts
 // serving must fail promptly instead of hanging the suite.
-function reject(tokens = {}, policies = {}, extra = {}) {
+function reject(tokens = {}, policies = {}, extra = {}, expectedError) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-config-'));
   try {
     const seed = path.join(dir, 'seed.json');
@@ -31,12 +31,19 @@ function reject(tokens = {}, policies = {}, extra = {}) {
     assert.ifError(result.error);
     assert.equal(result.status, bin ? 1 : 2);
     assert.equal(result.stdout, '');
-    assert.match(result.stderr, bin ? /^Error: invalid project (map|policy|token( source)?|limits?)\n$/
-      : /^model-proxy: failed to start: invalid model proxy project configuration\n$/);
+    assert.match(result.stderr, expectedError ?? (bin ? /^Error: invalid project (map|policy|token( source)?|limits?)\n$/
+      : /^model-proxy: failed to start: invalid model proxy project configuration\n$/));
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
+
+test('invalid ambiguous 5xx modes fail startup without echoing the value', () => {
+  for (const mode of ['', 'true', 'fixture-secret']) {
+    reject({}, {}, { MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX: mode },
+      /^(Error: |model-proxy: failed to start: )invalid MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX\n$/);
+  }
+});
 
 test('required project authentication rejects missing projects and invalid modes', () => {
   reject({}, {}, {MODEL_PROXY_REQUIRE_PROJECT_TOKEN: '1'});

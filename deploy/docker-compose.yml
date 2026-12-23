@@ -102,6 +102,7 @@ services:
       MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS: ${MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS:-1024}
       MODEL_PROXY_MAX_QUEUE: ${MODEL_PROXY_MAX_QUEUE:-32}
       MODEL_PROXY_MAX_QUEUE_BYTES: ${MODEL_PROXY_MAX_QUEUE_BYTES:-67108864}
+      MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX: "${MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX-0}"
       # Example: providers from config.example.json read these keys from env.
       # Providers added via /admin/providers can use api_key_env
       # (declare here/in a compose override) or api_key (stored 0600).

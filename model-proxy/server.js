@@ -1223,6 +1223,10 @@ function createModelProxy(options = {}) {
   const budgetAlias = String(options.budgetAlias ?? env.MODEL_PROXY_BUDGET_ALIAS ?? 'budget');
   const retryBaseMs = Number(options.retryBaseMs ?? env.MODEL_PROXY_RETRY_BASE_MS ?? 500);
   const maxAttempts = Math.max(1, Number(options.maxAttempts ?? env.MODEL_PROXY_MAX_ATTEMPTS ?? 2));
+  const ambiguousMode = env.MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX ?? '0';
+  if (ambiguousMode !== '0' && ambiguousMode !== '1') {
+    throw new Error('invalid MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX');
+  }
   const timeoutMs = Number(options.timeoutMs ?? env.MODEL_PROXY_UPSTREAM_TIMEOUT_MS ?? 120000);
   const syncSecs = Number(options.syncSecs ?? env.MODEL_PROXY_CATALOG_SYNC_SECS ?? 3600);
   const maxQueue = Number(options.maxQueue ?? env.MODEL_PROXY_MAX_QUEUE ?? 32);
@@ -1667,6 +1671,15 @@ function createModelProxy(options = {}) {
           }
           const upstreamRes = upstream.res;
           const statusCode = upstreamRes.statusCode || 502;
+          if (ambiguousMode === '1' && statusCode >= 500 && statusCode <= 599) {
+            // The provider may have accepted the POST before returning an error.
+            upstreamRes.destroy();
+            recordEstimate(provider, target, statusCode, pricing, budgetEstimate);
+            if (!clientDisconnected) {
+              apiError(res, statusCode, 'Possible upstream charge; reconcile before retrying.', 'upstream_ambiguous');
+            }
+            return;
+          }
           if (statusCode >= 200 && statusCode < 300) {
             const usageParser = createSseUsageParser();
             const recordAndFinish = (input, output) => {

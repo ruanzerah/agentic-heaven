@@ -23,6 +23,7 @@ struct Gateway {
     admin: String,
     projects: HashMap<String, Policy>,
     require_project_token: bool,
+    stop_on_ambiguous_5xx: bool,
     legacy: Policy,
     downgrade: String,
     http: reqwest::Client,
@@ -739,6 +740,12 @@ async fn route(
     }
 }
 fn load_gateway() -> Result<App> {
+    let stop_on_ambiguous_5xx = match std::env::var("MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX").as_deref()
+    {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => anyhow::bail!("invalid MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX"),
+    };
     let dir = PathBuf::from(var("MODEL_PROXY_DATA_DIR", "/data"));
     std::fs::create_dir_all(&dir)?;
     let seed = var("MODEL_PROXY_CONFIG_FILE", "");
@@ -820,6 +827,7 @@ fn load_gateway() -> Result<App> {
         admin,
         projects,
         require_project_token,
+        stop_on_ambiguous_5xx,
         legacy: Policy {
             limit,
             ..Policy::default()

@@ -281,8 +281,19 @@ uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
   (`MODEL_PROXY_MAX_QUEUE_BYTES`, default 64 MiB): `max_concurrent` (integer
   >= 1) applies even without RPM and the slot is retained until the end of response/streaming consumption;
   excess receives HTTP 429 `queue_full` and requests from disconnected clients
-  leave the queue; retry on the same target for 429/502/503/504 and fallback to the
+  leave the queue; by default retry on the same target for 429/502/503/504 and fallback to the
   next target on eligible errors.
+- Set `MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX=1` on the proxy to stop both retry and
+  fallback when a provider returns HTTP 500–599 for a chat or responses POST,
+  including streaming requests before a successful stream starts. The proxy
+  records the estimated usage once, releases the reservation and returns the
+  original status with `error.type=upstream_ambiguous`, omitting the provider
+  body and `Retry-After`. A provider may already have accepted the request.
+  Disable automatic client retries for this error and reconcile provider usage
+  before resubmitting. The estimate cannot establish actual billing or prevent
+  replay by a caller after restart. HTTP 429, pre-connection failures and catalog
+  sync retain their existing behavior. Unset or `0` preserves the default;
+  other values besides `0` and `1` fail startup.
 - Admin API at `/admin/*` protected by `MODEL_PROXY_ADMIN_TOKEN`
   (`/admin/status`, provider/alias CRUD, `/admin/sync-catalog`,
   `/admin/catalog`, `/admin/usage`); providers/aliases persist in the volume as

@@ -371,7 +371,7 @@ test('provider/alias validation and secrets never exposed', async () => {
       token: 'admin-secret',
       body: {
         id: 'extra',
-        base_url: 'https://api.example.com/v1',
+        base_url: `${upstream.url}/v1`,
         api_key: 'sk-extra-secret',
         wire: 'chat',
         rate_limit_rpm: 20,
@@ -434,11 +434,13 @@ test('provider/alias validation and secrets never exposed', async () => {
   }
 });
 
-test('provider/alias state persists across restarts', async () => {
+test('provider/alias state persists across restarts', async (t) => {
+  const upstream = await startServer((req, res) => res.end('{"data":[]}'));
+  t.after(() => upstream.close());
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-proxy-persist-'));
   const config = {
     providers: [
-      { id: 'p1', base_url: 'https://api.example.com/v1', api_key_env: 'P1_KEY', wire: 'chat' },
+      { id: 'p1', base_url: `${upstream.url}/v1`, api_key_env: 'P1_KEY', wire: 'chat' },
     ],
     aliases: { a1: [{ provider: 'p1', model: 'model-1', effort: 'medium' }] },
   };
@@ -1847,6 +1849,82 @@ test('upstream stream failure before client headers accounts reservation', async
     await upstream.close();
   }
 });
+
+for (const [status, wire, stream] of [
+  [500, 'chat', false], [502, 'responses', false], [503, 'chat', true],
+  [504, 'responses', true], [599, 'chat', false],
+]) {
+  test(`stop on ambiguous ${status}: ${wire} stream=${stream} charges once without replay`, async (t) => {
+    const accepted = [];
+    const upstream = await startServer((req, res, call) => {
+      if (req.url === '/v1/models') return res.end('{"data":[]}');
+      accepted.push([call.method, call.url, call.json.model, !!call.json.stream]);
+      if (call.json.model === 'backup') return sendChatOk(res);
+      res.writeHead(status, { 'content-type': 'application/json', 'retry-after': '1' });
+      res.end('{"error":{"message":"private upstream detail"}}');
+    });
+    t.after(() => upstream.close());
+    const proxy = await startProxy({
+      env: { KEY: 'synthetic', MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX: '1' },
+      adminToken: 'adm', budgetUsd: 1, maxAttempts: 2,
+      config: {
+        providers: ['p', 'q'].map(id => ({
+          id, wire, base_url: `${upstream.url}/v1`, api_key_env: 'KEY',
+          pricing: { input_per_million: 1, output_per_million: 10 },
+        })),
+        aliases: { a: ['p/primary', 'q/backup'] },
+      },
+    });
+    t.after(() => proxy.close());
+    const chat = wire === 'chat';
+    const endpoint = chat ? '/v1/chat/completions' : '/v1/responses';
+    const prompt = chat ? { messages: [{ role: 'user', content: 'hello' }] } : { input: 'hello' };
+    const result = await jsonRequest(proxy.base + endpoint, {
+      method: 'POST', body: { model: 'a', stream, ...prompt, [chat ? 'max_tokens' : 'max_output_tokens']: 32 },
+    });
+    assert.deepEqual(accepted, [['POST', endpoint, 'primary', stream]]);
+    assert.equal(result.status, status);
+    assert.equal(result.json.error.type, 'upstream_ambiguous');
+    assert.match(result.json.error.message, /reconcile/i);
+    assert.doesNotMatch(result.text, /private upstream detail/);
+    assert.equal(result.headers.get('retry-after'), null);
+    const { json: usage } = await jsonRequest(`${proxy.base}/admin/usage`, { token: 'adm' });
+    assert.equal(usage.requests, 1);
+    assert.equal(usage.by_provider.p.requests, 1);
+    assert.equal(usage.by_alias.a.requests, 1);
+    const input = Math.ceil(JSON.stringify(prompt).length / 4);
+    assert.equal(usage.input_tokens, input);
+    assert.equal(usage.output_tokens, 32);
+    assert.ok(Math.abs(usage.cost_usd - (input + 320) / 1e6) < 1e-12);
+    assert.equal(usage.budget_reserved_usd, 0);
+  });
+}
+
+for (const [mode, status] of [['0', 503], ['1', 429]]) {
+  test(`ambiguous 5xx mode ${mode} preserves retry and fallback for ${status}`, async (t) => {
+    const accepted = [];
+    const upstream = await startServer((req, res, call) => {
+      if (req.url === '/v1/models') return res.end('{"data":[]}');
+      accepted.push(call.json.model);
+      if (call.json.model === 'backup') return sendChatOk(res);
+      res.writeHead(status).end();
+    });
+    t.after(() => upstream.close());
+    const proxy = await startProxy({
+      env: { KEY: 'synthetic', MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX: mode }, maxAttempts: 2,
+      config: {
+        providers: [{ id: 'p', base_url: `${upstream.url}/v1`, api_key_env: 'KEY' }],
+        aliases: { a: ['p/primary', 'p/backup'] },
+      },
+    });
+    t.after(() => proxy.close());
+    const result = await jsonRequest(`${proxy.base}/v1/chat/completions`, {
+      method: 'POST', body: { model: 'a', messages: [{ role: 'user', content: 'hello' }] },
+    });
+    assert.deepEqual(accepted, ['primary', 'primary', 'backup']);
+    assert.equal(result.status, 200);
+  });
+}
 
 test('ambiguous transport failure charges estimate and neither retries nor falls back', async () => {
   const upstream = await startServer((req, res) => {

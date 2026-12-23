@@ -88,6 +88,8 @@ async fn provider_edits_preserve_gates_and_require_idle_projects_to_reset() -> R
         dir: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
         admin: String::new(),
         projects: HashMap::new(),
+        require_project_token: false,
+        stop_on_ambiguous_5xx: false,
         legacy: Policy::default(),
         downgrade: String::new(),
         http: reqwest::Client::new(),
@@ -503,6 +505,17 @@ pub async fn forward(app: App, project: &str, responses: bool, body: Value) -> R
                 }
                 Err(_) => return error(502, "upstream_transport"),
             };
+            if app.stop_on_ambiguous_5xx && r.status().is_server_error() {
+                // Leave billing enabled so Charge::drop settles the estimate once.
+                return (
+                    r.status(),
+                    Json(json!({"error": {
+                        "type": "upstream_ambiguous",
+                        "message": "Possible upstream charge; reconcile before retrying."
+                    }})),
+                )
+                    .into_response();
+            }
             if !r.status().is_success() {
                 charge.bill = false;
                 let status = r.status().as_u16();
