@@ -1,8 +1,8 @@
 {
-  "name": "exodus-model-proxy",
+  "name": "agentic-heaven-model-proxy",
   "version": "1.0.0",
   "private": true,
-  "description": "Single gateway for models/providers for the Exodus infrastructure agents",
+  "description": "Single gateway for models/providers for Agentic Heaven agents",
   "main": "server.js",
   "engines": {
     "node": ">=20"

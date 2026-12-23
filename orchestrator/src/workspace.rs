@@ -1182,11 +1182,11 @@ mod tests {
     #[test]
     fn git_auth_env_scopes_header_and_never_puts_token_in_args() {
         let auth = RemoteAuth::for_url(
-            "https://github.com/ruanzerah/exodus.git",
+            "https://github.com/example/project.git",
             "Authorization: Basic c2VjcmV0",
         )
         .expect("https auth");
-        assert_eq!(auth.scope, "https://github.com/ruanzerah/exodus.git");
+        assert_eq!(auth.scope, "https://github.com/example/project.git");
         let cmd = base_git_auth(Path::new("/tmp"), Some(&auth));
         let env = env_map(&cmd);
         assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "3");
@@ -1194,7 +1194,7 @@ mod tests {
         assert_eq!(env.get("GIT_CONFIG_VALUE_2").unwrap(), "false");
         assert_eq!(
             env.get("GIT_CONFIG_KEY_1").unwrap(),
-            "http.https://github.com/ruanzerah/exodus.git.extraheader"
+            "http.https://github.com/example/project.git.extraheader"
         );
         assert_eq!(
             env.get("GIT_CONFIG_VALUE_1").unwrap(),

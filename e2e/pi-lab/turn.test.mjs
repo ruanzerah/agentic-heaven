@@ -39,7 +39,7 @@ for (const runtime of ["pi", "bolt"]) {
 }
 
 test("Bolt: inspect persisted RPC messages after SIGKILL during bash", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "exodus-rpc-"));
+  const dir = mkdtempSync(join(tmpdir(), "agentic-heaven-rpc-"));
   try {
     const effect = () => readFileSync(join(dir, "effect"), "utf8");
     const interrupted = await runTurn("bolt", { dir, label: "crash" });

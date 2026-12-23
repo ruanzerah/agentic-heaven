@@ -3,7 +3,7 @@
 ## Objective
 
 Agent infrastructure with 1 worker and a ticket queue, 1 reviewer and 1 PM/Brainstormer,
-Pi-Bolt harness, MCP orchestrator and initial `exodus` profile,
+Pi-Bolt harness, MCP orchestrator and initial `sample` profile,
 deterministic validation, model-proxy and durable continuity for long tickets.
 The own web client (internal name `openbot`) evolves into Agentic Heaven Workspace,
 without dependency on third-party Android apps. Phases R–AO describe the planned
@@ -50,7 +50,7 @@ evolution; phase Q documents the delivered runtime.
 
 ## Repositories
 
-- `ruanzerah/exodus` — product: code, `AGENTS.md`, `docs/tickets/`, Exodus tests
+- `example/project` — product: code, `AGENTS.md`, `docs/tickets/`, project tests
   (including visual validation scenarios/assertions).
 - `ruanzerah/agentic-heaven` (this project) — orchestrator, workers,
   reviewer, validator, model-proxy, prompts, compose/Dockerfiles, infra tests
@@ -61,7 +61,7 @@ evolution; phase Q documents the delivered runtime.
 | Role | Where it lives | Can |
 |---|---|---|
 | PM / Brainstormer | OpenBot (chat) | create/edit tickets, read repo (read-only), track status; does not implement or review |
-| Worker (single) | own container | pull the next `ready` ticket from the queue; sees Exodus checkout, database and dev server; implements, commits, opens PR |
+| Worker (single) | own container | pull the next `ready` ticket from the queue; sees the project checkout, database and dev server; implements, commits, opens PR |
 | Reviewer | own clean context | review another agent's PR; never its own work |
 | Validator | deterministic runner | build, Lua tests, server-side, visual (Xvfb+XFCE+scrot), smoke; generates artifacts |
 | Operator | OpenBot/CLI | approve/reject PRs; manual-mode human ready gate |
@@ -73,8 +73,8 @@ or credentials of other containers.
 
 - Rust (`orchestrator/`) + SQLite WAL + MCP HTTP/JSON-RPC.
 - No Docker socket in the orchestrator; containers connect via MCP.
-- Domain tables scoped by `project_id`; only `exodus` registered in
-  production, but the design remains project-agnostic.
+- Domain tables scoped by `project_id`; projects are registered explicitly
+  at runtime, keeping the design project-agnostic.
 - **Leases + durable runs** in the orchestrator: `claim_ticket`, `renew_lease`,
   `release_lease`, `agent_runs`, `attempts`, `durable_task_id`.
 - **Ticket queue**: automatic `claim_ticket` dispatches within one project via an
@@ -219,7 +219,7 @@ or credentials of other containers.
 
 ## GitHub App (Phase B)
 
-Existing App `app-exodus-bot` with permissions already adjusted by the owner:
+Existing App `app-agentic-heaven-bot` with permissions already adjusted by the owner:
 
 - Metadata: read
 - Actions: read/write
@@ -250,9 +250,9 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 
 ## Validation (Phase E — complete)
 
-- Deterministic, separated from the agents and outside the Exodus repo.
+- Deterministic, separated from the agents and outside the project repository.
 - Steps: build, pure Lua tests, server-side tests, visual (Xvfb + lightweight XFCE +
-  scrot; scenarios/assertions in Exodus, harness/runner in the infra) and smoke.
+  scrot; scenarios/assertions in the project, harness/runner in the infra) and smoke.
 - `validation_config` per project (strict JSON): `required` and ordered list
   of phases `{name, kind: build|lua|server|visual|smoke, cmd, cwd?,
   timeout_secs?, env?, screenshots?}`. Atomic `claim_validation` resumes its
@@ -342,7 +342,7 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - `orchestrator cleanup` subcommand (dry-run by default; `--apply` executes) with
   allowlist: `orchestrator-ci-*` temporaries/cgroups, old CI logs,
   incremental cargo caches and disposable caches of registered repositories
-  (e.g. Exodus `build/`, `client-exodus/`, `generated/`, `engine/`,
+  (for example `build/`, `generated/`, `engine/`,
   `tmp/`, `logs/`, `__pycache__/`, `*.pyc`), always preserving versioned
   files, symlinks and user data. It can run via cron/timer on the host or
   in the container.
@@ -430,7 +430,7 @@ in six suites, with binaries selected by environment variables. Part
 of the unit tests and environment fixtures still exercise the JS reference.
 Production images dispense with that reference; keep the tests until porting
 the remaining assertions. The E2E uses synthetic Git, MariaDB and private displays.
-It does not validate product Exodus compilation, real providers or remote GitHub.
+It does not validate product compilation, real providers or remote GitHub.
 
 Verification of the six images: installed binaries, without the JS supervisors.
 Only the worker contains Node (22.24.0) and the Pi child. The E2E passed again
@@ -541,7 +541,7 @@ and existing PR references. Deliver in verifiable steps:
 - [x] **U.4a — Profiles.** Extract names, prompts, build commands, tests,
   database requirements, server, Lua and visual validation into versioned profiles.
   The core works with an empty Linux repository without game configurations;
-  the Exodus profile still passes the current tests. Commands and permissions
+  the sample profile still passes the current tests. Commands and permissions
   require operator approval, without trusting a PR's configuration.
   See [docs/profiles.md](profiles.md).
 - [x] **U.4b — Registration.** Implement creation, editing, selection and archiving
@@ -621,7 +621,7 @@ and existing PR references. Deliver in verifiable steps:
     of external effects after lease loss remain open. Local queue/lease/worker
     tests do not establish these guarantees.
 - [ ] **U.4e — Acceptance.** Run two independent projects, one of them
-  without Exodus, with equal ticket IDs. Test denial of cross access
+  without the sample preset, with equal ticket IDs. Test denial of cross access
   in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
   and resume the worker, prove absence of duplicate PR and charge,
   restore the backup and record independent review evidence.
@@ -633,9 +633,10 @@ and existing PR references. Deliver in verifiable steps:
     `--replace-volumes --apply --confirm-restore`, preserves SQLite and the
     pre-restore copy and is tested with shell fixtures; OpenBot selection and
     worker descendant cleanup have local tests.
-  - **Still required:** a full two-project acceptance run (including a non-Exodus
-    project), effective A→B ticket alternation by one worker, kill/resume proof
-    without duplicate PRs or charges in both Q and Bolt, a real backup/restore
+  - **Still required:** a full two-project acceptance run (including a project
+    without the sample preset), effective A→B ticket alternation by one worker,
+    kill/resume proof without duplicate PRs or charges in both Q and Bolt, a
+    real backup/restore
     exercise with databases and volumes, hosted CI, independent review and
     real GitHub/Bolt/provider billing evidence. Authorization between owners,
     full Durable conversation continuity, idempotent delivery/chat and durable
@@ -740,7 +741,7 @@ Document the choice per hardware and how to unload models.
   total unavailability and recovery, concurrency and restart. Do not repeat
   ambiguous effects automatically nor concatenate streams from different models;
   require reconciliation after partial output or possible charge.
-- [ ] **AH — Evaluations.** Compare quality, cost and time on the same Exodus
+- [ ] **AH — Evaluations.** Compare quality, cost and time on the same evaluation
   tasks; routing changes depend on operator decision.
 - [ ] **AI — Visual.** Compare screenshots, results and Validator artifacts.
 - [ ] **AJ — Observability.** Correlate ticket, attempt, model,
@@ -749,7 +750,7 @@ Document the choice per hardware and how to unload models.
 - [ ] **AL — Updates.** Verify signature, test candidate image and
   rollback, preserve active tasks and request approval before the switch.
 - [ ] **AM — Performance.** Compare CPU, RSS, storage, tokens and concurrency.
-- [ ] **AN — Real E2E.** Exodus, GitHub, authorized providers, mobile
+- [ ] **AN — Real E2E.** Real project repositories, GitHub, authorized providers, mobile
   devices and voice, including disconnect and recovery.
 - [ ] **AO — Optional VPS.** Validate migration, HTTPS, backups, restoration and
   remote access while keeping local deployment independent.
@@ -764,7 +765,7 @@ Document the choice per hardware and how to unload models.
 | T.1–T.5 | Local delivery by SHA, cross-worker repeat blocking, CI wait with Pi Durable, local charge and checkout of another UID's repo. 41 worker tests. | `a9654b8`, `785e2fa`, `12d2b2a`, `8b8345e`; interruptions before recording the commit require reconciliation |
 | T — recovery/CI wait | PR #3: Durable CI wait and terminal cleanup as uid 10001, startup sweep skipping non-file entries. 77 worker tests with `WORKER_BIN`; 30 in JS reference mode. | Merged in `2d889c4` |
 | U.1–U.2 | Local commands, hooks, reasoning, sessions, context files, skills, tools and MCP resources; production profile classified in [docs/bolt-worker.md](bolt-worker.md) (extension commands owner-deferred as in Q). 23 tests in Bubblewrap and 23 in systrap. | Branch `feat/phase-u-parity` (PR #4); [Linux matrix](../e2e/pi-lab/README.md) |
-| U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, Exodus preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
+| U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, sample preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
 | U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Merged in `8312c2d` (PR #13) |
 | U.4b backup guard | Volume replacement allowed only for verified legacy storage with default local volumes, canonical `/data` mounts and an operator-provided `--replace-volumes --apply --confirm-restore`; requires rendered Compose inventory, preserves the restored SQLite database and pre-restore copy, and ignores `orchestrator-data` archives. Shell fixture test only; no live Docker restore was run. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
 | U.4c | Role-gated MCP surfaces, project-local artifacts with canonical subdirectory checks, verified project GitHub repository/installation binding, project bearer tokens with isolated proxy budgets/usage/queues, project inference credentials and rule-engine status, optional project volumes/internal networks/cache mounts/log rotation and Compose model tests. U.4e acceptance and live multi-project deployment still pending. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |

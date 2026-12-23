@@ -17,7 +17,7 @@ let input = "";
 for await (const chunk of process.stdin) input += chunk;
 const { key, status } = JSON.parse(input);
 const registry = createRegistry();
-registry.install(defineExtension({ name: "exodus-ci", tasks: [wait] }));
+registry.install(defineExtension({ name: "agentic-heaven-ci", tasks: [wait] }));
 const storage = await openNodeSqliteStorage(db);
 const harness = await Harness.open(storage, { models: createModels(), registry }, ctx);
 let terminal = false;

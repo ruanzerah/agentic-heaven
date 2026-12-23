@@ -79,7 +79,7 @@ It is for diagnostics; the supervisor does not use it as a delivery receipt nor
 reopens the conversation automatically after failure.
 
 The native `Bolt: fake Pi` test runs without `BOLT_DIR` as a non-root user.
-It starts two one-shot workers for `exodus` and `atlas` with the same agent,
+It starts two one-shot workers for `default` and `atlas` with the same agent,
 workspace and data roots. The fixture checks distinct homes, `PI_CODING_AGENT_DIR`
 at `$HOME/pi`, `--session-dir` at `$HOME/sessions`, and the contents of
 `.pi/mcp.json` read from each project's checkout. It also checks that the
@@ -109,7 +109,7 @@ call. `.pi/mcp.json` is project code and its commands are executed automatically
 attempt startup, so the repository must be trusted. `.pi/SYSTEM.md` and
 `.pi/APPEND_SYSTEM.md` of the project are neutralized in the hook, and `.pi/settings.json`
 applies in the container. Before the first prompt Rust requires that `get_state`
-confirms the `exodus` provider, the alias, the claim reasoning level and
+confirms the `agentic-heaven` provider, the alias, the claim reasoning level and
 zero messages. A divergence ends the attempt as an initialization failure.
 Tests with Bolt verify `reasoning_effort` in the proxy for `low`, `medium`
 and `high`. Code Mode receives `// @options: {"timeout_ms":
@@ -154,7 +154,7 @@ fallback for the next attempt.
 | Hooks | `before_agent_start` and `tool_call` active | They filter context, skills and paths with fail-closed behavior; `SYSTEM.md`, `APPEND_SYSTEM.md` and `forceSystemPrompt` are neutralized. |
 | Context files and skills | `AGENTS.md` and `.pi/skills` from the checkout | Tests cover removed external or global instruction/skill and neutralization of prompt override. |
 | Sessions | One new session per attempt; JSONL history outside the checkout | `--session-dir` pins `$HOME/sessions` even with `.pi/settings.json`; history is diagnostic and is not used as a receipt nor resumed (phase T). |
-| Reasoning | `low`, `medium`, `high` | Rust requires `get_state` with `exodus` provider, alias, level and zero messages before the prompt; tests check `reasoning_effort` in the proxy. |
+| Reasoning | `low`, `medium`, `high` | Rust requires `get_state` with `agentic-heaven` provider, alias, level and zero messages before the prompt; tests check `reasoning_effort` in the proxy. |
 | `open_pr`, `post_chat`, `list_prs` | Mediated by the Rust supervisor | Lease/attempt, sender and project fixed by Rust; transactional receipts and recovery after crash tested. |
 | Extension commands (`/...`) | Not exposed in the worker | The supervisor sends a fixed prompt; there is no interactive command channel and Q also does not expose commands. The owner decided on 2026-12-21 to keep the omission equal to Q; the phase U lab validates runtime commands. |
 

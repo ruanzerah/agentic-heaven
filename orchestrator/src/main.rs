@@ -119,7 +119,7 @@ fn cleanup_value(
 }
 
 fn detect_infra_root() -> Option<PathBuf> {
-    if let Ok(value) = std::env::var("INFRA_EXODUS_ROOT") {
+    if let Ok(value) = std::env::var("AGENTIC_HEAVEN_ROOT") {
         let path = PathBuf::from(value);
         if path.is_dir() {
             return Some(path);
@@ -225,7 +225,7 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
                 include_infra_target = true;
                 idx += 1;
             }
-            "repo-root" | "exodus-root" => {
+            "repo-root" => {
                 let value = cleanup_value(args, &mut idx, inline, &name)?;
                 repo_roots.push(PathBuf::from(value));
             }

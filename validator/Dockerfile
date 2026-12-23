@@ -7,7 +7,7 @@ RUN cargo build --locked --release --bin validator && cp target/release/validato
 
 FROM debian:bookworm-slim
 
-# Deterministic validation runner (outside the Exodus repo). The supervisor
+# Deterministic validation runner (outside the project repository). The supervisor
 # runs as root (only SETUID/SETGID in compose) holding the MCP token; git,
 # phases and the visual harness run dropped to uid/gid 10001 (infra) via
 # setpriv, with an explicit environment without token/credentials. The image includes the
@@ -32,7 +32,7 @@ COPY bin ./bin
 RUN chmod 0755 /app/bin/visual-harness.sh /app/bin/validator-screenshot
 RUN git config --file /etc/validator.gitconfig safe.directory '*'
 
-ENV VALIDATOR_PROJECT_ID=exodus \
+ENV VALIDATOR_PROJECT_ID=default \
     VALIDATOR_AGENT_ID=validator-1 \
     VALIDATOR_SOURCE_ROOT=/workspace-src \
     VALIDATOR_WORK_DIR=/work \

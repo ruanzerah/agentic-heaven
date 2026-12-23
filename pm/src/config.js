@@ -75,11 +75,11 @@ export function loadConfig(env = process.env) {
   if (!token) throw new Error("PM_TOKEN is required");
   if (/\s/.test(token)) throw new Error("PM_TOKEN invalid");
 
-  const projectId = optional(env, "PM_PROJECT_ID") ?? "exodus";
+  const projectId = optional(env, "PM_PROJECT_ID") ?? "default";
   if (!SAFE_PROJECT_ID.test(projectId)) {
     throw new Error(`PM_PROJECT_ID invalid: ${projectId}`);
   }
-  const agentId = optional(env, "PM_AGENT_ID") ?? "pm-exodus";
+  const agentId = optional(env, "PM_AGENT_ID") ?? "pm-agent";
   if (!SAFE_AGENT_ID.test(agentId)) {
     throw new Error(`PM_AGENT_ID invalid: ${agentId}`);
   }

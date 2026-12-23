@@ -1,5 +1,5 @@
 {
-  "name": "@infra-exodus/validator",
+  "name": "@agentic-heaven/validator",
   "version": "0.1.0",
   "private": true,
   "description": "Deterministic validation runner (build, Lua, server-side, visual, smoke) with artifacts",

@@ -4,7 +4,7 @@ import { writeFileSync, readFileSync, appendFileSync } from "node:fs";
 import { verify } from "./verify-pr-ci.mjs";
 
 const repo = "ruanzerah/agentic-heaven";
-const bot = "app-exodus-bot[bot]";
+const bot = "app-agentic-heaven-bot[bot]";
 const dependabot = { id: 49699333, login: "dependabot[bot]" };
 const webFlowId = 19864447;
 const repositoryId = 1506064801;

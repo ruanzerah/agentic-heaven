@@ -34,7 +34,7 @@ Local verification is split by component and by end-to-end flow:
   reviewer, owner approval and local merge) and `E2E_QUEUE_OK` (the single
   worker drains queued tickets sequentially with distinct
   tickets/branches/commits, isolated volume/display/db checks). It does not
-  access GitHub or compile the Exodus product.
+  access GitHub or compile a real product repository.
 - **Optional Bolt E2E:** set `BOLT_ARCHIVE` to the path printed by
   `bash e2e/bolt-runtime.sh --archive` and optionally
   `BOLT_VARIANT=jit` (default) or `default`. The helper resolves the latest

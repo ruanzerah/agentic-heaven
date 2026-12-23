@@ -311,7 +311,7 @@ fn open_pr_with_github_repo_fails_closed_without_credentials() {
     std::env::set_var("GITHUB_APP_PRIVATE_KEY", "");
     std::env::set_var("GITHUB_APP_PRIVATE_KEY_B64", "");
     let f = Fixture::new();
-    f.register_project("ghproj", "ruanzerah/exodus");
+    f.register_project("ghproj", "example/project");
     let worker = f.token("ghproj", "agent-w", "worker");
     let ticket_id = f.ready_ticket(&worker, "ghproj");
     let err = f

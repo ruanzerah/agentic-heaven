@@ -224,7 +224,7 @@ impl Mcp {
         } else {
             format!("{role}_PROJECT_ID")
         };
-        let project = id(var(&key, "exodus"))?;
+        let project = id(var(&key, "default"))?;
         ensure!(project == project.to_ascii_lowercase(), "invalid project");
         Self::build(role, token_key, project, false)
     }

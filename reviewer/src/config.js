@@ -75,7 +75,7 @@ export function loadConfig(env = process.env) {
   if (!token) throw new Error("REVIEWER_TOKEN is required");
   if (/\s/.test(token)) throw new Error("REVIEWER_TOKEN invalid");
 
-  const projectId = optional(env, "REVIEWER_PROJECT_ID") ?? "exodus";
+  const projectId = optional(env, "REVIEWER_PROJECT_ID") ?? "default";
   if (!SAFE_PROJECT_ID.test(projectId)) {
     throw new Error(`REVIEWER_PROJECT_ID invalid: ${projectId}`);
   }

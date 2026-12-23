@@ -8,7 +8,7 @@ async function call(name, args = {}, token = admin) {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name, arguments: { project_id: "exodus", ...args } } }),
+      params: { name, arguments: { project_id: "default", ...args } } }),
     signal: AbortSignal.timeout(30000),
   });
   const { result, error } = await res.json();
@@ -33,7 +33,7 @@ if (step === "start") {
     ["smoke", "./check && grep -qx :91 T-*-attempt-*.txt"],
   ].map(([kind, cmd]) => ({ name: kind, kind, cmd }));
   await call("register_project", {
-    repo_path: "/data/workspace/repos/exodus", ticket_ready_mode: "auto",
+    repo_path: "/data/workspace/repos/default", ticket_ready_mode: "auto",
     human_approval_required: true, required_approvals: 1, smoke_test_cmd: "",
     ci_config: { cmd: "grep -qx :91 T-*-attempt-*.txt" },
     validation_config: { required: true, phases },

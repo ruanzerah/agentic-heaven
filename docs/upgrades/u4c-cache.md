@@ -15,7 +15,7 @@ worker source setting even if the legacy `WORKER_SOURCE_REPO` is set.
    repurpose them for another project. Network isolation is separate.
 2. Use trusted operator configuration only. Set `WORKER_PROJECT_ID` and
    `VALIDATOR_PROJECT_ID` to the exact registered IDs matching their scoped
-   tokens. Unset or empty values default to `exodus`. Never interpolate paths
+   tokens. Unset or empty values default to `default`. Never interpolate paths
    or values supplied by project code. Use Docker Engine and Compose versions
    supporting volume subpaths and `!override` (tested with Engine 29.10.2 and
    Compose 5.8.1).

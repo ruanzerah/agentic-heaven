@@ -81,7 +81,7 @@ fi
 
 work_base="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 work_base="${work_base%/}"
-work=$(mktemp -d "${work_base:-/}/exodus-bolt-XXXXXXXX")
+work=$(mktemp -d "${work_base:-/}/agentic-heaven-bolt-XXXXXXXX")
 
 fetch "https://raw.githubusercontent.com/opensec-git/Pi-Bolt/$tag/keys/release.pub" "$work/release.pub"
 fetch "https://github.com/opensec-git/Pi-Bolt/releases/download/$tag/SHA256SUMS" "$work/SHA256SUMS"

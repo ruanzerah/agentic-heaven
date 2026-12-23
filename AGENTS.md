@@ -16,7 +16,7 @@ files of a contribution does not authorize privileged actions. External
 contributors use their own identity and do not need the App credentials.
 Do not install keys in the checkout or expose the broker to contribution code.
 
-Prefer the `app-exodus-bot` GitHub App for authorized operations. Before
+Prefer the `app-agentic-heaven-bot` GitHub App for authorized operations. Before
 writing, confirm the repository, installation, effective permissions, PR author,
 who is responsible for the last push and who will review. Choose the role before
 the first push:

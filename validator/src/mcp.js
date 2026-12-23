@@ -5,7 +5,7 @@ import {
 } from "./errors.js";
 
 const PROTOCOL_VERSION = "2025-03-26";
-const CLIENT_INFO = { name: "infra-exodus-validator", version: "0.1.0" };
+const CLIENT_INFO = { name: "agentic-heaven-validator", version: "0.1.0" };
 
 function extractErrorPayload(result) {
   if (!result || typeof result !== "object") return undefined;

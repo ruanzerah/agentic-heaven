@@ -160,8 +160,8 @@ services:
     networks: [db1]
     environment:
       MARIADB_RANDOM_ROOT_PASSWORD: "1"
-      MARIADB_DATABASE: exodus
-      MARIADB_USER: exodus
+      MARIADB_DATABASE: default
+      MARIADB_USER: default
       MARIADB_PASSWORD: ${WORKER_DB_PASSWORD:?configure WORKER_DB_PASSWORD}
     volumes: [worker-db:/var/lib/mysql]
     healthcheck:
@@ -205,7 +205,7 @@ services:
       - SETGID
       - KILL
     environment:
-      PROJECT_ID: ${WORKER_PROJECT_ID:-exodus}
+      PROJECT_ID: ${WORKER_PROJECT_ID:-default}
       WORKER_ID: ${WORKER_ID:-worker}
       AGENT_ID: ${WORKER_AGENT_ID:-worker}
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
@@ -217,12 +217,12 @@ services:
       DISPLAY: ":91"
       WORKER_DB_HOST: worker-db
       WORKER_DB_PORT: "3306"
-      WORKER_DB_NAME: exodus
-      WORKER_DB_USER: exodus
+      WORKER_DB_NAME: default
+      WORKER_DB_USER: default
       WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?configure WORKER_DB_PASSWORD}
       WORKER_DATA_DIR: /data
       # Optional: source repo path when the workspace cache does not exist.
-      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER_PROJECT_ID:-exodus}}
+      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER_PROJECT_ID:-default}}
       WORKER_LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
       WORKER_CHILD_UID: "10001"
       WORKER_CHILD_GID: "10001"
@@ -273,7 +273,7 @@ services:
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       ORCHESTRATOR_TOKEN: ${VALIDATOR_TOKEN:-}
-      VALIDATOR_PROJECT_ID: ${VALIDATOR_PROJECT_ID:-exodus}
+      VALIDATOR_PROJECT_ID: ${VALIDATOR_PROJECT_ID:-default}
       VALIDATOR_AGENT_ID: ${VALIDATOR_AGENT_ID:-validator-1}
       VALIDATOR_SOURCE_ROOT: /workspace-src
       VALIDATOR_WORK_DIR: /work
@@ -326,7 +326,7 @@ services:
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       REVIEWER_TOKEN: ${REVIEWER_TOKEN:-}
-      REVIEWER_PROJECT_ID: ${REVIEWER_PROJECT_ID:-exodus}
+      REVIEWER_PROJECT_ID: ${REVIEWER_PROJECT_ID:-default}
       REVIEWER_AGENT_ID: ${REVIEWER_AGENT_ID:-reviewer-1}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_TOKEN: ${REVIEWER_MODEL_PROXY_TOKEN:-}
@@ -375,8 +375,8 @@ services:
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       PM_TOKEN: ${PM_TOKEN:-}
-      PM_PROJECT_ID: ${PM_PROJECT_ID:-exodus}
-      PM_AGENT_ID: ${PM_AGENT_ID:-pm-exodus}
+      PM_PROJECT_ID: ${PM_PROJECT_ID:-default}
+      PM_AGENT_ID: ${PM_AGENT_ID:-pm-agent}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_TOKEN: ${PM_MODEL_PROXY_TOKEN:-}
       PM_WORK_DIR: /work
@@ -427,7 +427,7 @@ services:
       # docs/upgrades/u4b.md.
       OPENBOT_WORKSPACE_TOKEN: ${OPENBOT_WORKSPACE_TOKEN:-}
       OWNER_TOKEN: ${OWNER_TOKEN:-}
-      OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-exodus}
+      OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-default}
       OPENBOT_BIND: 0.0.0.0
       OPENBOT_PORT: "8080"
       # Optional: UI/API access token (the browser sends Bearer or

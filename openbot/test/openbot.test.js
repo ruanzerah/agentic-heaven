@@ -57,7 +57,7 @@ test("config requires OWNER_TOKEN and validates parameters", () => {
   });
   assert.equal(config.ownerToken, "tok");
   assert.equal(config.accessToken, "acesso");
-  assert.equal(config.projectId, "exodus");
+  assert.equal(config.projectId, "default");
   assert.equal(config.port, 9090);
 });
 
@@ -127,9 +127,9 @@ test("HTTP requires the OpenBot access token when configured", async () => {
 
     const ok = await getJson(openbot.baseUrl, "/api/status", { token: ACCESS_TOKEN });
     assert.equal(ok.status, 200);
-    assert.equal(ok.data.project_id, "exodus");
+    assert.equal(ok.data.project_id, "default");
     assert.equal(ok.data.workspace_mode, false);
-    assert.deepEqual(ok.data.project, { project_id: "exodus", status: "active" });
+    assert.deepEqual(ok.data.project, { project_id: "default", status: "active" });
     assert.equal(ok.data.counts.tickets, 2);
     assert.equal(ok.data.counts.open_prs, 1);
     assert.equal(ok.data.counts.pending_approvals, 1);
@@ -152,7 +152,7 @@ test("HTTP requires the OpenBot access token when configured", async () => {
     const html = await fetch(`${openbot.baseUrl}/`);
     assert.equal(html.status, 200);
     const body = await html.text();
-    assert.match(body, /Exodus OpenBot/);
+    assert.match(body, /Agentic Heaven OpenBot/);
     assert.match(body, /OPENBOT_ACCESS_TOKEN/);
     assertNoTokenStorage(body);
     assert.match(body, /data-view="projects"/);
@@ -187,7 +187,7 @@ test("operator chat posts as owner and reads incremental messages", async () => 
     assert.equal(sent.data.message, "Create a test ticket");
     const postCall = mcp.calls("post_chat")[0];
     assert.equal(postCall.args.sender, "owner");
-    assert.equal(postCall.args.project_id, "exodus");
+    assert.equal(postCall.args.project_id, "default");
     assert.equal(postCall.args.request_id, "openbot:req:1");
 
     const list = await getJson(openbot.baseUrl, "/api/chat?since_id=0");
@@ -219,7 +219,7 @@ test("approvals: lists, approves/rejects in batch, and propagates invalid state"
     approvals: [
       {
         approval_id: "AP-1",
-        project_id: "exodus",
+        project_id: "default",
         pr_id: 12,
         head_sha: "abcdef1234567890",
         kind: "pr_merge",
@@ -229,7 +229,7 @@ test("approvals: lists, approves/rejects in batch, and propagates invalid state"
       },
       {
         approval_id: "AP-2",
-        project_id: "exodus",
+        project_id: "default",
         pr_id: 13,
         head_sha: "1234567890abcdef",
         kind: "pr_merge",
@@ -297,7 +297,7 @@ test("manual gate: operator promotes backlog to ready and rejects another status
     const call = mcp.calls("update_ticket_status")[0];
     assert.equal(call.args.status, "ready");
     assert.equal(call.args.ticket_id, "T-0001");
-    assert.equal(call.args.project_id, "exodus");
+    assert.equal(call.args.project_id, "default");
 
     const missing = await getJson(openbot.baseUrl, "/api/tickets/T-9999/ready", {
       method: "POST",
@@ -319,7 +319,7 @@ test("artifacts serve screenshots (base64) and logs (utf8) with correct mime", a
     assert.equal(list.status, 200);
     assert.equal(list.data.length, 2);
     assert.deepEqual(mcp.calls("list_artifacts")[0].args, {
-      project_id: "exodus",
+      project_id: "default",
       kind: "screenshot",
     });
 
@@ -485,7 +485,7 @@ test("config supports workspace mode and rejects malformed workspace token", () 
   const legacy = loadConfig({ ORCHESTRATOR_MCP_URL: "http://mcp", OWNER_TOKEN: "tok" });
   assert.equal(legacy.workspaceMode, false);
   assert.equal(legacy.workspaceToken, undefined);
-  assert.equal(legacy.projectId, "exodus");
+  assert.equal(legacy.projectId, "default");
 
   const workspace = loadConfig({
     ORCHESTRATOR_MCP_URL: "http://mcp",
@@ -594,7 +594,7 @@ test("workspace mode requires explicit project_id on domain GET and POST routes"
     assert.equal(postReady.status, 400);
     assert.equal(postReady.data.error.code, "validation_error");
 
-    for (const invalidId of ["bad_id", "exodus.app", "Bad", "-leading"]) {
+    for (const invalidId of ["bad_id", "default.app", "Bad", "-leading"]) {
       const invalid = await getJson(
         openbot.baseUrl,
         `/api/status?project_id=${encodeURIComponent(invalidId)}`,
@@ -615,11 +615,11 @@ test("workspace status includes project metadata and injects explicit project_id
   const mcp = await startMockMcp({ token: WORKSPACE_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
   try {
-    const status = await getJson(openbot.baseUrl, "/api/status?project_id=exodus");
+    const status = await getJson(openbot.baseUrl, "/api/status?project_id=default");
     assert.equal(status.status, 200);
-    assert.equal(status.data.project_id, "exodus");
+    assert.equal(status.data.project_id, "default");
     assert.equal(status.data.workspace_mode, true);
-    assert.deepEqual(status.data.project, { project_id: "exodus", status: "active" });
+    assert.deepEqual(status.data.project, { project_id: "default", status: "active" });
     assert.equal(status.data.counts.tickets, 2);
     for (const tool of [
       "get_tickets",
@@ -631,71 +631,71 @@ test("workspace status includes project metadata and injects explicit project_id
       "get_project",
     ]) {
       const call = mcp.calls(tool).at(-1);
-      assert.equal(call.args.project_id, "exodus", `${tool} must receive project_id`);
+      assert.equal(call.args.project_id, "default", `${tool} must receive project_id`);
     }
 
-    const project = await getJson(openbot.baseUrl, "/api/project?project_id=exodus");
+    const project = await getJson(openbot.baseUrl, "/api/project?project_id=default");
     assert.equal(project.status, 200);
-    assert.equal(project.data.project_id, "exodus");
+    assert.equal(project.data.project_id, "default");
 
-    const tickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=exodus&status=backlog");
+    const tickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=default&status=backlog");
     assert.equal(tickets.status, 200);
     assert.equal(tickets.data.length, 1);
-    assert.equal(mcp.calls("get_tickets").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("get_tickets").at(-1).args.project_id, "default");
 
-    const chatGet = await getJson(openbot.baseUrl, "/api/chat?project_id=exodus&since_id=0");
+    const chatGet = await getJson(openbot.baseUrl, "/api/chat?project_id=default&since_id=0");
     assert.equal(chatGet.status, 200);
-    assert.equal(mcp.calls("read_chat").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("read_chat").at(-1).args.project_id, "default");
 
-    const chatPost = await getJson(openbot.baseUrl, "/api/chat?project_id=exodus", {
+    const chatPost = await getJson(openbot.baseUrl, "/api/chat?project_id=default", {
       method: "POST",
       body: { message: "workspace hello" },
     });
     assert.equal(chatPost.status, 200);
-    assert.equal(chatPost.headers.get("x-openbot-project"), "exodus");
-    assert.equal(mcp.calls("post_chat").at(-1).args.project_id, "exodus");
+    assert.equal(chatPost.headers.get("x-openbot-project"), "default");
+    assert.equal(mcp.calls("post_chat").at(-1).args.project_id, "default");
 
     const decided = await getJson(openbot.baseUrl, "/api/approvals/decide", {
       method: "POST",
-      body: { project_id: "exodus", approval_ids: ["AP-1"], decision: "approve" },
+      body: { project_id: "default", approval_ids: ["AP-1"], decision: "approve" },
     });
     assert.equal(decided.status, 200);
-    assert.equal(decided.headers.get("x-openbot-project"), "exodus");
-    assert.equal(mcp.calls("decide_approval").at(-1).args.project_id, "exodus");
+    assert.equal(decided.headers.get("x-openbot-project"), "default");
+    assert.equal(mcp.calls("decide_approval").at(-1).args.project_id, "default");
 
     const promoted = await getJson(openbot.baseUrl, "/api/tickets/T-0001/ready", {
       method: "POST",
-      body: { project_id: "exodus", reason: "ready" },
+      body: { project_id: "default", reason: "ready" },
     });
     assert.equal(promoted.status, 200);
-    assert.equal(promoted.headers.get("x-openbot-project"), "exodus");
-    assert.equal(mcp.calls("update_ticket_status").at(-1).args.project_id, "exodus");
+    assert.equal(promoted.headers.get("x-openbot-project"), "default");
+    assert.equal(mcp.calls("update_ticket_status").at(-1).args.project_id, "default");
 
-    const approvals = await getJson(openbot.baseUrl, "/api/approvals?project_id=exodus&status=pending");
+    const approvals = await getJson(openbot.baseUrl, "/api/approvals?project_id=default&status=pending");
     assert.equal(approvals.status, 200);
-    assert.equal(mcp.calls("list_approvals").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("list_approvals").at(-1).args.project_id, "default");
 
-    const prs = await getJson(openbot.baseUrl, "/api/prs?project_id=exodus");
+    const prs = await getJson(openbot.baseUrl, "/api/prs?project_id=default");
     assert.equal(prs.status, 200);
-    assert.equal(mcp.calls("list_prs").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("list_prs").at(-1).args.project_id, "default");
 
-    const diff = await getJson(openbot.baseUrl, "/api/prs/12/diff?project_id=exodus");
+    const diff = await getJson(openbot.baseUrl, "/api/prs/12/diff?project_id=default");
     assert.equal(diff.status, 200);
-    assert.equal(mcp.calls("get_pr_diff").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("get_pr_diff").at(-1).args.project_id, "default");
 
-    const artifacts = await getJson(openbot.baseUrl, "/api/artifacts?project_id=exodus&kind=log");
+    const artifacts = await getJson(openbot.baseUrl, "/api/artifacts?project_id=default&kind=log");
     assert.equal(artifacts.status, 200);
-    assert.equal(mcp.calls("list_artifacts").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("list_artifacts").at(-1).args.project_id, "default");
 
-    const artifact = await getJson(openbot.baseUrl, "/api/artifacts/ART-2?project_id=exodus");
+    const artifact = await getJson(openbot.baseUrl, "/api/artifacts/ART-2?project_id=default");
     assert.equal(artifact.status, 200);
-    assert.equal(mcp.calls("read_artifact").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("read_artifact").at(-1).args.project_id, "default");
 
-    const content = await fetch(`${openbot.baseUrl}/api/artifacts/ART-1/content?project_id=exodus`);
+    const content = await fetch(`${openbot.baseUrl}/api/artifacts/ART-1/content?project_id=default`);
     assert.equal(content.status, 200);
     assert.equal(content.headers.get("content-type"), "image/png");
     assert.equal(content.headers.get("x-content-type-options"), "nosniff");
-    assert.equal(mcp.calls("read_artifact").at(-1).args.project_id, "exodus");
+    assert.equal(mcp.calls("read_artifact").at(-1).args.project_id, "default");
     await content.arrayBuffer();
   } finally {
     await openbot.close();
@@ -712,13 +712,13 @@ test("legacy mutation routes also advertise the fixed project header", async () 
       body: { message: "legacy hello" },
     });
     assert.equal(sent.status, 200);
-    assert.equal(sent.headers.get("x-openbot-project"), "exodus");
-    assert.equal(mcp.calls("post_chat").at(-1).args.project_id, "exodus");
+    assert.equal(sent.headers.get("x-openbot-project"), "default");
+    assert.equal(mcp.calls("post_chat").at(-1).args.project_id, "default");
 
     const status = await getJson(openbot.baseUrl, "/api/status");
     assert.equal(status.status, 200);
     assert.equal(status.data.workspace_mode, false);
-    assert.deepEqual(status.data.project, { project_id: "exodus", status: "active" });
+    assert.deepEqual(status.data.project, { project_id: "default", status: "active" });
   } finally {
     await openbot.close();
     await mcp.close();
@@ -730,8 +730,8 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
     token: WORKSPACE_TOKEN,
     projects: [
       {
-        project_id: "exodus",
-        repo_path: "/repos/exodus",
+        project_id: "default",
+        repo_path: "/repos/default",
         ci_config: { checks: ["test"] },
         smoke_test_cmd: "npm test",
         required_approvals: 1,
@@ -765,7 +765,7 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
     assert.equal(all.status, 200);
     assert.equal(all.data.length, 2);
     const active = await getJson(openbot.baseUrl, "/api/projects?status=active");
-    assert.deepEqual(active.data.map((p) => p.project_id), ["exodus"]);
+    assert.deepEqual(active.data.map((p) => p.project_id), ["default"]);
     const archived = await getJson(openbot.baseUrl, "/api/projects?status=archived");
     assert.deepEqual(archived.data.map((p) => p.project_id), ["legacy-app"]);
     const blankFilter = await getJson(openbot.baseUrl, "/api/projects?status=%20");
@@ -840,12 +840,12 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
 
     const duplicate = await getJson(openbot.baseUrl, "/api/projects", {
       method: "POST",
-      body: { project_id: "exodus", repo_path: "/repos/dupe" },
+      body: { project_id: "default", repo_path: "/repos/dupe" },
     });
     assert.equal(duplicate.status, 409);
     assert.equal(duplicate.data.error.code, "conflict");
 
-    const patched = await getJson(openbot.baseUrl, "/api/projects/exodus", {
+    const patched = await getJson(openbot.baseUrl, "/api/projects/default", {
       method: "PATCH",
       body: {
         smoke_test_cmd: "npm run smoke",
@@ -856,21 +856,21 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
       },
     });
     assert.equal(patched.status, 200);
-    assert.equal(patched.headers.get("x-openbot-project"), "exodus");
+    assert.equal(patched.headers.get("x-openbot-project"), "default");
     assert.equal(patched.data.smoke_test_cmd, "npm run smoke");
     assert.equal(patched.data.required_approvals, 3);
     const updateArgs = mcp.calls("update_project").at(-1).args;
-    assert.equal(updateArgs.project_id, "exodus");
+    assert.equal(updateArgs.project_id, "default");
     assert.equal(updateArgs.required_approvals, 3);
     assert.equal(updateArgs.auto_merge, true);
     assert.equal(updateArgs.refresh_stack, true);
 
     for (const [path, body] of [
-      ["/api/projects/exodus", {}],
-      ["/api/projects/exodus", { bogus: 1 }],
-      ["/api/projects/exodus", { required_approvals: 9 }],
-      ["/api/projects/exodus", { ci_config: "nope" }],
-      ["/api/projects/exodus", { refresh_stack: "yes" }],
+      ["/api/projects/default", {}],
+      ["/api/projects/default", { bogus: 1 }],
+      ["/api/projects/default", { required_approvals: 9 }],
+      ["/api/projects/default", { ci_config: "nope" }],
+      ["/api/projects/default", { refresh_stack: "yes" }],
       ["/api/projects/Bad_ID", { auto_merge: true }],
     ]) {
       const response = await getJson(openbot.baseUrl, path, { method: "PATCH", body });
@@ -885,34 +885,34 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
     assert.equal(updateArchived.status, 409);
     assert.equal(updateArchived.data.error.code, "invalid_state");
 
-    const mismatch = await getJson(openbot.baseUrl, "/api/projects/exodus/archive", {
+    const mismatch = await getJson(openbot.baseUrl, "/api/projects/default/archive", {
       method: "POST",
       body: { confirm_project_id: "other" },
     });
     assert.equal(mismatch.status, 400);
     assert.equal(mismatch.data.error.code, "validation_error");
 
-    const missingConfirm = await getJson(openbot.baseUrl, "/api/projects/exodus/archive", {
+    const missingConfirm = await getJson(openbot.baseUrl, "/api/projects/default/archive", {
       method: "POST",
       body: {},
     });
     assert.equal(missingConfirm.status, 400);
     assert.equal(missingConfirm.data.error.code, "validation_error");
 
-    const archivedResponse = await getJson(openbot.baseUrl, "/api/projects/exodus/archive", {
+    const archivedResponse = await getJson(openbot.baseUrl, "/api/projects/default/archive", {
       method: "POST",
-      body: { confirm_project_id: "exodus" },
+      body: { confirm_project_id: "default" },
     });
     assert.equal(archivedResponse.status, 200);
-    assert.equal(archivedResponse.headers.get("x-openbot-project"), "exodus");
+    assert.equal(archivedResponse.headers.get("x-openbot-project"), "default");
     assert.equal(archivedResponse.data.status, "archived");
     const archiveArgs = mcp.calls("archive_project").at(-1).args;
-    assert.equal(archiveArgs.project_id, "exodus");
-    assert.equal(archiveArgs.confirm_project_id, "exodus");
+    assert.equal(archiveArgs.project_id, "default");
+    assert.equal(archiveArgs.confirm_project_id, "default");
 
-    const idempotent = await getJson(openbot.baseUrl, "/api/projects/exodus/archive", {
+    const idempotent = await getJson(openbot.baseUrl, "/api/projects/default/archive", {
       method: "POST",
-      body: { confirm_project_id: "exodus" },
+      body: { confirm_project_id: "default" },
     });
     assert.equal(idempotent.status, 200);
     assert.equal(idempotent.data.status, "archived");
@@ -935,16 +935,16 @@ test("legacy mode forbids project lifecycle routes while allowing list/get", asy
   try {
     const list = await getJson(openbot.baseUrl, "/api/projects");
     assert.equal(list.status, 200);
-    assert.equal(list.data[0].project_id, "exodus");
+    assert.equal(list.data[0].project_id, "default");
 
     const project = await getJson(openbot.baseUrl, "/api/project");
     assert.equal(project.status, 200);
-    assert.equal(project.data.project_id, "exodus");
+    assert.equal(project.data.project_id, "default");
 
     for (const [method, path, body] of [
       ["POST", "/api/projects", { project_id: "new-project", repo_path: "/repos/new" }],
-      ["PATCH", "/api/projects/exodus", { auto_merge: true }],
-      ["POST", "/api/projects/exodus/archive", { confirm_project_id: "exodus" }],
+      ["PATCH", "/api/projects/default", { auto_merge: true }],
+      ["POST", "/api/projects/default/archive", { confirm_project_id: "default" }],
     ]) {
       const response = await getJson(openbot.baseUrl, path, { method, body });
       assert.equal(response.status, 403, path);
@@ -961,8 +961,8 @@ test("archived projects are readable but mutations are rejected", async () => {
     token: WORKSPACE_TOKEN,
     projects: [
       {
-        project_id: "exodus",
-        repo_path: "/repos/exodus",
+        project_id: "default",
+        repo_path: "/repos/default",
         ci_config: {},
         smoke_test_cmd: "",
         required_approvals: 1,
@@ -972,25 +972,25 @@ test("archived projects are readable but mutations are rejected", async () => {
   });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
   try {
-    const status = await getJson(openbot.baseUrl, "/api/status?project_id=exodus");
+    const status = await getJson(openbot.baseUrl, "/api/status?project_id=default");
     assert.equal(status.status, 200);
     assert.equal(status.data.workspace_mode, true);
-    assert.deepEqual(status.data.project, { project_id: "exodus", status: "archived" });
+    assert.deepEqual(status.data.project, { project_id: "default", status: "archived" });
 
-    const tickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=exodus");
+    const tickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=default");
     assert.equal(tickets.status, 200);
     assert.ok(Array.isArray(tickets.data));
 
-    const update = await getJson(openbot.baseUrl, "/api/projects/exodus", {
+    const update = await getJson(openbot.baseUrl, "/api/projects/default", {
       method: "PATCH",
       body: { smoke_test_cmd: "npm test" },
     });
     assert.equal(update.status, 409);
     assert.equal(update.data.error.code, "invalid_state");
 
-    const archive = await getJson(openbot.baseUrl, "/api/projects/exodus/archive", {
+    const archive = await getJson(openbot.baseUrl, "/api/projects/default/archive", {
       method: "POST",
-      body: { confirm_project_id: "exodus" },
+      body: { confirm_project_id: "default" },
     });
     assert.equal(archive.status, 200);
     assert.equal(archive.data.status, "archived");
@@ -1005,8 +1005,8 @@ test("project switch scopes data by explicit project_id without cross-project le
     token: WORKSPACE_TOKEN,
     projects: [
       {
-        project_id: "exodus",
-        repo_path: "/repos/exodus",
+        project_id: "default",
+        repo_path: "/repos/default",
         ci_config: {},
         smoke_test_cmd: "",
         required_approvals: 1,
@@ -1023,10 +1023,10 @@ test("project switch scopes data by explicit project_id without cross-project le
     ],
     tickets: [
       {
-        project_id: "exodus",
+        project_id: "default",
         ticket_id: "EX-1",
-        title: "Exodus ticket",
-        description: "exodus",
+        title: "Sample ticket",
+        description: "default",
         status: "backlog",
         priority: "medium",
         depends_on: [],
@@ -1046,11 +1046,11 @@ test("project switch scopes data by explicit project_id without cross-project le
     approvals: [
       {
         approval_id: "AP-EX",
-        project_id: "exodus",
+        project_id: "default",
         pr_id: 1,
         head_sha: "aaaa",
         kind: "pr_merge",
-        summary: "exodus",
+        summary: "default",
         status: "pending",
         created_at: "2026-12-19T00:00:00Z",
       },
@@ -1068,12 +1068,12 @@ test("project switch scopes data by explicit project_id without cross-project le
   });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
   try {
-    const exTickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=exodus");
+    const exTickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=default");
     assert.deepEqual(exTickets.data.map((t) => t.ticket_id), ["EX-1"]);
     const otTickets = await getJson(openbot.baseUrl, "/api/tickets?project_id=other");
     assert.deepEqual(otTickets.data.map((t) => t.ticket_id), ["OT-1"]);
 
-    const exApprovals = await getJson(openbot.baseUrl, "/api/approvals?project_id=exodus&status=pending");
+    const exApprovals = await getJson(openbot.baseUrl, "/api/approvals?project_id=default&status=pending");
     assert.deepEqual(exApprovals.data.map((a) => a.approval_id), ["AP-EX"]);
     const otApprovals = await getJson(openbot.baseUrl, "/api/approvals?project_id=other&status=pending");
     assert.deepEqual(otApprovals.data.map((a) => a.approval_id), ["AP-OT"]);
@@ -1087,14 +1087,14 @@ test("project switch scopes data by explicit project_id without cross-project le
 
     const exChat = await getJson(openbot.baseUrl, "/api/chat", {
       method: "POST",
-      body: { project_id: "exodus", message: "only exodus" },
+      body: { project_id: "default", message: "only default" },
     });
     assert.equal(exChat.status, 200);
     const otherChat = await getJson(openbot.baseUrl, "/api/chat?project_id=other&since_id=0");
     assert.deepEqual(otherChat.data, []);
-    const exChatList = await getJson(openbot.baseUrl, "/api/chat?project_id=exodus&since_id=0");
+    const exChatList = await getJson(openbot.baseUrl, "/api/chat?project_id=default&since_id=0");
     assert.equal(exChatList.data.length, 1);
-    assert.equal(exChatList.data[0].message, "only exodus");
+    assert.equal(exChatList.data[0].message, "only default");
   } finally {
     await openbot.close();
     await mcp.close();
@@ -1135,7 +1135,7 @@ test("workspace token is used for MCP auth and never leaked in responses", async
   const mcp = await startMockMcp({ token: WORKSPACE_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
   try {
-    const status = await getJson(openbot.baseUrl, "/api/status?project_id=exodus");
+    const status = await getJson(openbot.baseUrl, "/api/status?project_id=default");
     assert.equal(status.status, 200);
     assert.ok(!JSON.stringify(status.data).includes(WORKSPACE_TOKEN));
     const html = await fetch(`${openbot.baseUrl}/`);
@@ -1157,7 +1157,7 @@ test("workspace token is used for MCP auth and never leaked in responses", async
     workspaceToken: WORKSPACE_TOKEN,
   });
   try {
-    const failed = await getJson(badOpenbot.baseUrl, "/api/status?project_id=exodus");
+    const failed = await getJson(badOpenbot.baseUrl, "/api/status?project_id=default");
     assert.equal(failed.status, 401);
     assert.equal(failed.data.error.code, "unauthorized");
     assert.ok(!JSON.stringify(failed.data).includes(WORKSPACE_TOKEN));
@@ -1199,7 +1199,7 @@ test("malformed percent-encoding in path segments returns validation_error inste
     const bad = "%E0%A4%A";
     for (const [method, path, body] of [
       ["PATCH", `/api/projects/${bad}`, { smoke_test_cmd: "true" }],
-      ["POST", `/api/projects/${bad}/archive`, { confirm_project_id: "exodus" }],
+      ["POST", `/api/projects/${bad}/archive`, { confirm_project_id: "default" }],
     ]) {
       const res = await getJson(wsOpenbot.baseUrl, path, { method, body });
       assert.equal(res.status, 400, `${method} ${path}`);
@@ -1221,7 +1221,7 @@ test("tool errors echoing the workspace token are redacted before delivery", asy
       code: "internal_error",
       message: `control plane echoed ${WORKSPACE_TOKEN}`,
     };
-    const res = await getJson(openbot.baseUrl, "/api/status?project_id=exodus");
+    const res = await getJson(openbot.baseUrl, "/api/status?project_id=default");
     assert.ok(res.status >= 400);
     const text = JSON.stringify(res.data);
     assert.ok(!text.includes(WORKSPACE_TOKEN));

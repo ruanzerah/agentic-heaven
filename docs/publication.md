@@ -36,10 +36,10 @@ obligations before publishing images or packaging Pi-Bolt.
    control access. Review integrations, webhooks, variables and secrets.
 2. Isolate projects per deployment. Versioned project profiles are implemented
    (operator-registered, approved and selected versions with `core` fallback and
-   the Exodus preset; [profiles](profiles.md)), and project-owned worker stacks
+   the sample preset; [profiles](profiles.md)), and project-owned worker stacks
    are declared and validated fail-closed ([stacks](stacks.md)). The base Compose
    stack still shares the default network and source cache and keeps the legacy
-   single-worker `exodus` layout; optional U.4c overrides provide project volumes
+   single-worker default layout; optional U.4c overrides provide project volumes
    (new installations only), internal networks, per-project cache subpaths and
    log rotation, but local tests are not evidence of a deployed multi-project
    isolation. To share an installation, require proven isolation of checkouts,

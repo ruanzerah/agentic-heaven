@@ -25,23 +25,23 @@ fn separate_inboxes_cannot_replace_another_agents_bundle() {
         assert!(!incoming.exists());
         let wm = make(agent).unwrap();
         assert!(incoming.is_dir());
-        wm.ensure_worker_dirs("exodus").unwrap();
+        wm.ensure_worker_dirs("default").unwrap();
     }
     let first = make("one").unwrap();
-    let project = inboxes.join("one/incoming/exodus");
-    let other = inboxes.join("two/incoming/exodus");
+    let project = inboxes.join("one/incoming/default");
+    let other = inboxes.join("two/incoming/default");
     fs::remove_dir(&project).unwrap();
     std::os::unix::fs::symlink(&other, &project).unwrap();
-    assert!(first.ensure_worker_dirs("exodus").is_err());
-    assert!(first.import_worker_bundle("exodus", "feat/test").is_err());
+    assert!(first.ensure_worker_dirs("default").is_err());
+    assert!(first.import_worker_bundle("default", "feat/test").is_err());
     fs::remove_file(&project).unwrap();
-    first.ensure_worker_dirs("exodus").unwrap();
-    let bundle = first.incoming_bundle_path("exodus", "feat/test").unwrap();
+    first.ensure_worker_dirs("default").unwrap();
+    let bundle = first.incoming_bundle_path("default", "feat/test").unwrap();
     fs::write(bundle, "invalid").unwrap();
-    assert!(first.import_worker_bundle("exodus", "feat/test").is_err());
+    assert!(first.import_worker_bundle("default", "feat/test").is_err());
     assert!(!make("two")
         .unwrap()
-        .import_worker_bundle("exodus", "feat/test")
+        .import_worker_bundle("default", "feat/test")
         .unwrap());
 }
 

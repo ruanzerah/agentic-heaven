@@ -60,14 +60,14 @@ fn cli_end_to_end_admin_flow() {
         "auto",
         "--human-approval-required",
         "--github-repo",
-        "ruanzerah/exodus",
+        "example/project",
     ]);
     assert!(ok, "register-project failed: {err}");
     let project: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(project["project_id"], "project-a");
     assert_eq!(project["ticket_ready_mode"], "auto");
     assert_eq!(project["human_approval_required"], true);
-    assert_eq!(project["github_repo"], "ruanzerah/exodus");
+    assert_eq!(project["github_repo"], "example/project");
 
     let (ok, out, err) = run(&[
         "--db",

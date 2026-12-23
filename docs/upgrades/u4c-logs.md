@@ -8,7 +8,7 @@ stack keeps its existing logging settings. Check first whether switching to
 Set `WORKER_PROJECT_ID`, `VALIDATOR_PROJECT_ID`, `REVIEWER_PROJECT_ID` and
 `PM_PROJECT_ID` from trusted deployment configuration. Verify each assignment
 against the registered project and scoped credentials; empty or unset values
-select `exodus`. The worker database follows that worker.
+select `default`. The worker database follows that worker.
 
 From the repository root, verify the rendered model with synthetic fixtures:
 

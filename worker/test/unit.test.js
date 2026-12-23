@@ -37,7 +37,7 @@ import {
 } from "./helpers.js";
 
 const BASE_ENV = {
-  PROJECT_ID: "exodus",
+  PROJECT_ID: "default",
   WORKER_ID: "worker-1",
   AGENT_ID: "agent-1",
   ORCHESTRATOR_TOKEN: "wrk_test",
@@ -47,7 +47,7 @@ test("prompt: uses approved profile prompt/commands and generic defaults without
   const job = { ticket_id: "T-1", branch: "feat/t1", ticket: { title: "x" } };
   const fallback = buildSystemPrompt(job);
   assert.match(fallback, /implementation worker for a software project/);
-  assert.doesNotMatch(fallback, /Exodus/);
+  assert.doesNotMatch(fallback, /Sample Project/);
 
   const profile = {
     prompts: { worker: "Custom worker prompt for the project." },
@@ -64,7 +64,7 @@ test("prompt: uses approved profile prompt/commands and generic defaults without
   assert.match(text, /- test: npm test/);
   assert.match(text, /- lint: npm run lint/);
   assert.match(text, /- ci: make ci/);
-  assert.doesNotMatch(text, /Exodus/);
+  assert.doesNotMatch(text, /Sample Project/);
 
   const stack = {
     mode: "compose",
@@ -164,7 +164,7 @@ test("agent process: child env forwards only safe declared stack endpoints", () 
 
 test("config: loads defaults and normalizes proxy URL", () => {
   const cfg = loadConfig({ ...BASE_ENV });
-  assert.equal(cfg.projectId, "exodus");
+  assert.equal(cfg.projectId, "default");
   assert.equal(cfg.agentId, "agent-1");
   assert.equal(cfg.mcpUrl, "http://orchestrator:8765/mcp");
   assert.equal(cfg.modelProxyUrl, "http://model-proxy:4000/v1");
@@ -188,7 +188,7 @@ test("config: loads defaults and normalizes proxy URL", () => {
 
 test("config: rejects invalid inputs", () => {
   assert.throws(() => loadConfig({}), /PROJECT_ID/);
-  assert.throws(() => loadConfig({ ...BASE_ENV, PROJECT_ID: "Exodus" }), /PROJECT_ID/);
+  assert.throws(() => loadConfig({ ...BASE_ENV, PROJECT_ID: "Uppercase" }), /PROJECT_ID/);
   assert.throws(() => loadConfig({ ...BASE_ENV, AGENT_ID: "a/b" }), /AGENT_ID/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ID: "" }), /WORKER_ID/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_ONCE: "talvez" }), /boolean/);
@@ -196,7 +196,7 @@ test("config: rejects invalid inputs", () => {
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_MAX_TURNS: "0" }), /range/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_CHILD_UID: "0" }), /range/);
   assert.throws(() => loadConfig({ ...BASE_ENV, WORKER_TICKET_ID: "x".repeat(65) }), /exceeds/);
-  assert.equal(validateProjectId("exodus-2").length, 8);
+  assert.equal(validateProjectId("default-2"), "default-2");
   assert.equal(validateAgentId("agent_1").length, 7);
   assert.equal(normalizeThinkingLevel("HIGH"), "high");
   assert.equal(normalizeThinkingLevel("desconhecido"), "off");
@@ -234,8 +234,8 @@ test("git: validates branches, prepares checkout and commits", async () => {
   assert.throws(() => validateBranch("feat/a..b"));
   assert.throws(() => validateBranch("feat/a/"));
   assert.equal(validateBranch("feat/x-attempt-1"), "feat/x-attempt-1");
-  assert.throws(() => worktreePath("/ws", "Exodus", "agent-1"), /project_id/);
-  assert.throws(() => worktreePath("/ws", "exodus", "../agent"), /agent_id/);
+  assert.throws(() => worktreePath("/ws", "Uppercase", "agent-1"), /project_id/);
+  assert.throws(() => worktreePath("/ws", "default", "../agent"), /agent_id/);
 
   const tmp = makeTempDir("git-unit-");
   try {
@@ -247,12 +247,12 @@ test("git: validates branches, prepares checkout and commits", async () => {
     const dest = await prepareCheckout({
       workspaceRoot: workspace,
       home,
-      projectId: "exodus",
+      projectId: "default",
       agentId: "agent-1",
       sourceRepo: source,
       branch: "feat/T-1-attempt-1",
     });
-    assert.equal(dest, worktreePath(workspace, "exodus", "agent-1"));
+    assert.equal(dest, worktreePath(workspace, "default", "agent-1"));
     assert.equal(await checkoutIsUsable(dest, home), true);
     assert.equal(await currentBranch({ cwd: dest, home }), "feat/T-1-attempt-1");
 
@@ -276,12 +276,12 @@ test("git: validates branches, prepares checkout and commits", async () => {
     assert.equal(encodeBranchComponent("feat/T-1-attempt-1"), "feat%2FT-1-attempt-1");
     const bundle = await exportBranchBundle({
       workspaceRoot: workspace,
-      projectId: "exodus",
+      projectId: "default",
       branch: "feat/T-1-attempt-1",
       cwd: dest,
       home,
     });
-    assert.equal(bundle, branchBundlePath(workspace, "exodus", "feat/T-1-attempt-1"));
+    assert.equal(bundle, branchBundlePath(workspace, "default", "feat/T-1-attempt-1"));
     assert.equal(path.basename(bundle), "feat%2FT-1-attempt-1.bundle");
     assert.equal(fs.lstatSync(bundle).isFile(), true);
     assert.equal(fs.lstatSync(bundle).mode & 0o777, 0o660);
@@ -295,7 +295,7 @@ test("git: validates branches, prepares checkout and commits", async () => {
     const head2 = await commitAll({ cwd: dest, home, message: "second" });
     const bundle2 = await exportBranchBundle({
       workspaceRoot: workspace,
-      projectId: "exodus",
+      projectId: "default",
       branch: "feat/T-1-attempt-1",
       cwd: dest,
       home,
@@ -320,7 +320,7 @@ test("state: persists atomically and reloads job", () => {
   try {
     const state = new WorkerState(dir);
     assert.equal(state.load(), null);
-    const job = { project_id: "exodus", ticket_id: "T-1", branch: "feat/T-1-attempt-1" };
+    const job = { project_id: "default", ticket_id: "T-1", branch: "feat/T-1-attempt-1" };
     state.setJob(job);
     const file = path.join(dir, "state.json");
     const mode = fs.statSync(file).mode & 0o777;
@@ -331,7 +331,7 @@ test("state: persists atomically and reloads job", () => {
     assert.equal(updated.conversation_id, 2);
     const pending = {
       key: "claim-worker-1-abcdef0123456789",
-      project_id: "exodus",
+      project_id: "default",
       ticket_id: null,
       created_at: new Date().toISOString(),
     };
@@ -406,7 +406,7 @@ test("pr: payload, truncation and idempotent release by status", async () => {
   });
   try {
     const job = {
-      project_id: "exodus",
+      project_id: "default",
       ticket_id: "T-9",
       branch: "feat/T-9-attempt-1",
       pr_id: "PR-0001",
@@ -445,10 +445,10 @@ test("mcp: initialize, tool call, tool error and auth", async () => {
     const client = new McpClient({ url: mcp.url, token: "wrk_test" });
     await client.initialize();
     const projects = await client.callTool("list_projects", {});
-    assert.equal(projects[0].project_id, "exodus");
+    assert.equal(projects[0].project_id, "default");
 
     const claim = await client.callTool("claim_ticket", {
-      project_id: "exodus",
+      project_id: "default",
       lease_seconds: 30,
     });
     assert.equal(claim.ticket.ticket_id, "T-1");
@@ -456,7 +456,7 @@ test("mcp: initialize, tool call, tool error and auth", async () => {
     assert.equal(claim.model_decision.model_alias, "worker-fast");
 
     await assert.rejects(
-      () => client.callTool("claim_ticket", { project_id: "exodus" }),
+      () => client.callTool("claim_ticket", { project_id: "default" }),
       (error) =>
         error instanceof McpToolError &&
         error.code === "no_ready_ticket" &&

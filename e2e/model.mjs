@@ -4,7 +4,7 @@ import http from "node:http";
 const command = `set -eu
 test "$(id -u)" = 10001
 test -z "\${ORCHESTRATOR_TOKEN:-}"
-test ! -w /workspace-src/repos/exodus/.git
+test ! -w /workspace-src/repos/default/.git
 test ! -r /data/state.json
 test "$DISPLAY" = ":91"
 test "$WORKER_DB_HOST" = "worker-db"
@@ -12,7 +12,7 @@ getent hosts worker-db >/dev/null
 xdpyinfo >/dev/null
 scrot /tmp/check.png
 test -s /tmp/check.png
-for dir in /workspace /data/agent /workspace-shared/incoming/exodus; do
+for dir in /workspace /data/agent /workspace-shared/incoming/default; do
   test ! -e "$dir/marker" || test "$(cat "$dir/marker")" = "$DISPLAY"
   echo "$DISPLAY" > "$dir/marker"
 done

@@ -118,7 +118,7 @@ class MockToolFailure extends Error {
 export function makeTicket(overrides = {}) {
   const now = isoNow();
   return {
-    project_id: "exodus",
+    project_id: "default",
     ticket_id: "T-1",
     title: "Implement hello world",
     description: "Create hello.txt with a greeting.",
@@ -145,7 +145,7 @@ export function makeTicket(overrides = {}) {
 export async function startMcpServer(options = {}) {
   const opts = {
     token: "wrk_test",
-    projectId: "exodus",
+    projectId: "default",
     workerId: "worker-1",
     agentId: "agent-1",
     repoPath: "",
@@ -960,7 +960,7 @@ export function workerEnv({
     }
   }
   return {
-    PROJECT_ID: "exodus",
+    PROJECT_ID: "default",
     WORKER_ID: "worker-1",
     AGENT_ID: "agent-1",
     ORCHESTRATOR_TOKEN: "wrk_test",

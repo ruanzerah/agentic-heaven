@@ -6,7 +6,7 @@ import {
 } from "./errors.js";
 
 const PROTOCOL_VERSION = "2025-03-26";
-const CLIENT_INFO = { name: "infra-exodus-pm", version: "0.1.0" };
+const CLIENT_INFO = { name: "agentic-heaven-pm", version: "0.1.0" };
 
 /// Closed surface for the PM supervisor: exactly the tools that the `pm` role
 /// can call in the orchestrator. Any other call is rejected before leaving

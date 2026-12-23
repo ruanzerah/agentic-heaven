@@ -27,8 +27,8 @@ function baseEnv(ctx, extra = {}) {
   return {
     ORCHESTRATOR_MCP_URL: ctx.mcpUrl,
     PM_TOKEN: TOKEN,
-    PM_PROJECT_ID: "exodus",
-    PM_AGENT_ID: "pm-exodus",
+    PM_PROJECT_ID: "default",
+    PM_AGENT_ID: "pm-agent",
     MODEL_PROXY_URL: ctx.proxyUrl,
     PM_WORK_DIR: ctx.workDir,
     PM_STATE_DIR: ctx.stateDir,
@@ -97,8 +97,8 @@ test("config requires PM_TOKEN (no fallback to ORCHESTRATOR_TOKEN) and normalize
   });
   assert.equal(config.pmToken, "tok");
   assert.equal(config.modelProxyUrl, "http://proxy:4000/v1");
-  assert.equal(config.projectId, "exodus");
-  assert.equal(config.agentId, "pm-exodus");
+  assert.equal(config.projectId, "default");
+  assert.equal(config.agentId, "pm-agent");
   assert.equal(config.childUid, 10001);
   assert.equal(config.stateDir, "/state");
 });
@@ -166,7 +166,7 @@ test("PM uses approved profile prompt and falls back without profile", async () 
     const system = ctx.proxy.state.requests[0].messages.find((m) => m.role === "system");
     assert.match(system.content, /^Approved PM role prompt\./);
     assert.match(system.content, /untrusted data/i);
-    assert.doesNotMatch(system.content, /Exodus/);
+    assert.doesNotMatch(system.content, /Sample Project/);
   } finally {
     await ctx.cleanup();
   }
@@ -229,14 +229,14 @@ test("owner message triggers turn with context, read_file, and final reply", asy
     assert.ok(secondPrompt.includes("int answer = 42"), "read_file result missing");
 
     const readCall = ctx.mcp.calls("read_file")[0];
-    assert.deepEqual(readCall.args, { path: "server/src/app.cpp", project_id: "exodus" });
+    assert.deepEqual(readCall.args, { path: "server/src/app.cpp", project_id: "default" });
     assert.equal(ctx.mcp.calls("open_pr").length, 0);
 
     assert.equal(ctx.mcp.state.postArgs.length, 1);
     const post = ctx.mcp.state.postArgs[0];
     assert.equal(post.sender, "pm");
     assert.equal(post.message, "Ticket planned based on app.cpp.");
-    assert.equal(post.project_id, "exodus");
+    assert.equal(post.project_id, "default");
     assert.equal(post.request_id, "pm:1:reply");
     assert.ok(!run.stderr.includes(TOKEN));
     assert.ok(run.stderr.includes("PM turn processed"));
@@ -284,7 +284,7 @@ test("creating a ticket uses deterministic request_id and injects project_id", a
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.mutationArgs.length, 1);
     const args = ctx.mcp.state.mutationArgs[0];
-    assert.equal(args.project_id, "exodus");
+    assert.equal(args.project_id, "default");
     assert.equal(args.request_id, "pm:1:act-0");
     assert.equal(args.payload.title, "Explain 42");
     const secondPrompt = ctx.proxy.state.requests[1].messages.map((m) => m.content).join("\n");

@@ -276,11 +276,11 @@ impl Worker {
             .arg("-C").arg(cwd).arg("--").arg(&exe)
             .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
-            .env("EXODUS_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
+            .env("WORKER_MODEL",json!({"proxy":self.config["modelProxyUrl"],"alias":alias,
                 "contextWindow":self.config["modelContextWindow"],"maxTokens":self.config["modelMaxTokens"]}).to_string())
             .args(["--approve","--mode","rpc","--offline","--session-dir",&format!("{home}/sessions"),
                 "--no-extensions","-e","builtin:codemode","-e","builtin:tool-search","-e","builtin:mcp","-e"]).arg(extension)
-            .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("exodus/{alias}"),
+            .args(["--tools","+ls,+find,+grep,+list_prs,+post_chat,+open_pr,+codemode,+tool_search","--model",&format!("agentic-heaven/{alias}"),
                 "--thinking",text(j,"effort")]).spawn()?;
         let mut group = ProcessGroupGuard::new(&process)?;
         let mut input = process.stdin.take().unwrap();
@@ -297,7 +297,7 @@ impl Worker {
         let model = &state["data"]["model"];
         ensure!(
             response(&state, "init", "get_state")
-                && model["provider"] == "exodus"
+                && model["provider"] == "agentic-heaven"
                 && model["id"] == alias
                 && state["data"]["thinkingLevel"] == j["effort"]
                 && state["data"]["messageCount"] == 0,
@@ -363,9 +363,9 @@ impl Worker {
                         && event["method"] == "input"
                         && matches!(
                             text(&event, "title"),
-                            "exodus:list_prs" | "exodus:post_chat" | "exodus:open_pr"
+                            "agentic-heaven:list_prs" | "agentic-heaven:post_chat" | "agentic-heaven:open_pr"
                         )
-                        && (event["title"] != "exodus:open_pr"
+                        && (event["title"] != "agentic-heaven:open_pr"
                             || (turns > 0 && event["placeholder"].is_string())) =>
                 {
                     let id = text(&event, "id");
@@ -376,10 +376,10 @@ impl Worker {
                             && queries.insert(id.to_owned()),
                         "invalid request"
                     );
-                    let reply = if event["title"] == "exodus:list_prs" {
+                    let reply = if event["title"] == "agentic-heaven:list_prs" {
                         m.call("list_prs", bound_args(j, "list_prs", &json!({}))?)
                             .await?
-                    } else if event["title"] == "exodus:open_pr" {
+                    } else if event["title"] == "agentic-heaven:open_pr" {
                         let existing = !j["pr_id"].is_null();
                         if !existing {
                             let raw: Value = serde_json::from_str(text(&event, "placeholder"))?;

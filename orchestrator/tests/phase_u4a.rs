@@ -322,7 +322,7 @@ fn core_default_works_with_empty_linux_repo_without_game_profile() {
     assert!(profile["database"]["required"] == false);
     let worker_prompt = profile["prompts"]["worker"].as_str().unwrap();
     assert!(worker_prompt.contains("software project"));
-    assert!(!worker_prompt.contains("Exodus"));
+    assert!(!worker_prompt.contains("Sample Project"));
 
     let worker = f.token("coreproj", "w-1", "agent-w", "worker");
     let ticket = f.ticket("coreproj", "core ticket");
@@ -338,7 +338,7 @@ fn core_default_works_with_empty_linux_repo_without_game_profile() {
     assert!(!claim["effective_profile"]["prompts"]["worker"]
         .as_str()
         .unwrap()
-        .contains("Exodus"));
+        .contains("Sample Project"));
 
     // Empty project validation_config remains effective when no profile is selected.
     let listed = f
@@ -393,7 +393,7 @@ fn profile_versions_require_operator_approval_and_are_immutable() {
     let f = Fixture::new();
     f.register_project("proj", json!({}));
     let worker = f.token("proj", "w-1", "agent-w", "worker");
-    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
     let profile = json!({
         "display_name": "Custom",
         "prompts": {"worker": "Custom worker prompt"},
@@ -545,7 +545,7 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
         }),
     );
     let worker = f.token("proj", "w-1", "agent-w", "worker");
-    let pm = f.token("proj", "pm-1", "pm-exodus", "pm");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
     let validator = f.token("proj", "val-1", "agent-val", "validator");
 
     let profile = json!({
@@ -801,21 +801,21 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
 }
 
 #[test]
-fn exodus_profile_preset_matches_current_prompts_commands_and_validation() {
+fn sample_profile_preset_matches_current_prompts_commands_and_validation() {
     let raw = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("profiles")
-            .join("exodus")
+            .join("sample")
             .join("1.json"),
     )
-    .expect("exodus preset");
+    .expect("sample preset");
     let profile: Value = serde_json::from_str(&raw).expect("valid json");
-    assert_eq!(profile["display_name"], "Exodus");
+    assert_eq!(profile["display_name"], "Sample Project");
     assert!(profile["prompts"]["worker"]
         .as_str()
         .unwrap()
-        .contains("Exodus infrastructure"));
+        .contains("sample software project"));
     assert_eq!(profile["database"]["required"], true);
     assert_eq!(profile["database"]["engine"], "mariadb");
     let phases = profile["validation"]["phases"].as_array().unwrap();
@@ -827,33 +827,33 @@ fn exodus_profile_preset_matches_current_prompts_commands_and_validation() {
 
     let f = Fixture::new();
     f.register_project(
-        "exodus",
+        "sample",
         json!({"ticket_ready_mode": "auto", "human_approval_required": false}),
     );
-    f.register_and_approve_profile("exodus", "exodus", 1, profile.clone(), true);
-    let selected = f.select_profile("exodus", "exodus", 1);
+    f.register_and_approve_profile("sample", "sample", 1, profile.clone(), true);
+    let selected = f.select_profile("sample", "sample", 1);
     let effective = &selected["effective_profile"];
-    assert_eq!(effective["profile_id"], "exodus");
+    assert_eq!(effective["profile_id"], "sample");
     assert_eq!(effective["version"], 1);
     assert_eq!(effective["prompts"]["worker"], profile["prompts"]["worker"]);
     assert_eq!(effective["commands"], profile["commands"]);
     assert_eq!(effective["database"], profile["database"]);
     assert_eq!(effective["validation"], profile["validation"]);
 
-    let worker = f.token("exodus", "w-1", "worker-1", "worker");
-    let ticket = f.ticket("exodus", "Exodus ticket");
+    let worker = f.token("sample", "w-1", "worker-1", "worker");
+    let ticket = f.ticket("sample", "Sample ticket");
     let claim = f
         .service
         .call_tool(
             &worker,
             "claim_ticket",
-            &json!({"project_id": "exodus", "ticket_id": ticket["ticket_id"]}),
+            &json!({"project_id": "sample", "ticket_id": ticket["ticket_id"]}),
         )
         .unwrap();
-    assert_eq!(claim["effective_profile"]["profile_id"], "exodus");
+    assert_eq!(claim["effective_profile"]["profile_id"], "sample");
     assert_eq!(
         claim["effective_profile"]["prompts"]["worker"],
-        "You are an implementation worker for the Exodus infrastructure."
+        "You are an implementation worker for a sample software project."
     );
 }
 
@@ -1317,7 +1317,7 @@ fn corrupted_project_profile_snapshot_fails_closed() {
     for corrupt_json in ["", "not-json", "[]"] {
         let conn = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
         conn.execute(
-            "UPDATE projects SET profile_id = 'exodus', profile_version = 1, profile_json = ?1 \
+            "UPDATE projects SET profile_id = 'default', profile_version = 1, profile_json = ?1 \
              WHERE project_id = 'proj'",
             [corrupt_json],
         )

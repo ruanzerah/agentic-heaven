@@ -252,13 +252,13 @@ fn auto_vs_manual_ready_mode() {
                 "project_id": "auto-proj",
                 "ticket_ready_mode": "manual",
                 "human_approval_required": false,
-                "github_repo": "ruanzerah/exodus"
+                "github_repo": "example/project"
             }),
         )
         .unwrap();
     assert_eq!(updated["ticket_ready_mode"], "manual");
     assert_eq!(updated["human_approval_required"], false);
-    assert_eq!(updated["github_repo"], "ruanzerah/exodus");
+    assert_eq!(updated["github_repo"], "example/project");
     let err = f
         .service
         .call_tool(

@@ -47,7 +47,7 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
 
 export async function startMockMcp(options = {}) {
   const state = {
-    projectId: options.projectId ?? "exodus",
+    projectId: options.projectId ?? "default",
     expectedToken: options.token ?? null,
     claims: (options.claims ?? []).map(clone),
     reviewError: options.reviewError ?? null,
@@ -209,11 +209,11 @@ export function makeClaim(overrides = {}) {
     overrides.diff ??
     "diff --git a/server/src/app.cpp b/server/src/app.cpp\n--- a/server/src/app.cpp\n+++ b/server/src/app.cpp\n@@ -1,2 +1,3 @@\n+int answer = 42;\n";
   const claim = {
-    project_id: overrides.projectId ?? "exodus",
+    project_id: overrides.projectId ?? "default",
     claimed: true,
     resumed: overrides.resumed ?? false,
     task: {
-      project_id: overrides.projectId ?? "exodus",
+      project_id: overrides.projectId ?? "default",
       review_task_id: taskId,
       pr_id: prId,
       ticket_id: "T-1",
@@ -224,7 +224,7 @@ export function makeClaim(overrides = {}) {
       run_id: "RUN-0001",
     },
     pr: {
-      project_id: overrides.projectId ?? "exodus",
+      project_id: overrides.projectId ?? "default",
       pr_id: prId,
       ticket_id: "T-1",
       title: "Implements response",

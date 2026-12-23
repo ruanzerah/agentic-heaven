@@ -1,8 +1,8 @@
 [package]
-name = "exodus-orchestrator"
+name = "agentic-heaven-orchestrator"
 version = "0.1.0"
 edition = "2021"
-description = "Project-agnostic MCP control plane for the Exodus infrastructure (SQLite, git, CI, leases and approvals)"
+description = "Project-agnostic MCP control plane for the Agentic Heaven infrastructure (SQLite, git, CI, leases and approvals)"
 
 [lib]
 name = "orchestrator"

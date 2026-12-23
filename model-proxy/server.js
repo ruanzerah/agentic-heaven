@@ -566,7 +566,7 @@ class Catalog {
     }
     const headers = {
       accept: 'application/json',
-      'user-agent': 'exodus-model-proxy/1',
+      'user-agent': 'agentic-heaven-model-proxy/1',
       ...provider.headers,
       authorization: `Bearer ${key}`,
     };
@@ -1090,7 +1090,7 @@ function upstreamRequest({ provider, key, endpoint, bodyBuffer, wantStream, time
     'accept-encoding': 'identity',
     'content-type': 'application/json',
     'content-length': bodyBuffer.length,
-    'user-agent': 'exodus-model-proxy/1',
+    'user-agent': 'agentic-heaven-model-proxy/1',
     ...provider.headers,
     authorization: `Bearer ${key}`,
   };

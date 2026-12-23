@@ -60,7 +60,7 @@ impl Fixture {
         let workspace = tmp.join("workspace");
         std::env::set_var("ORCHESTRATOR_WORKSPACE_ROOT", &workspace);
         let wm = WorkspaceManager::new(&workspace.to_string_lossy()).unwrap();
-        wm.sync_repo_pull("exodus", &source.to_string_lossy(), "main")
+        wm.sync_repo_pull("default", &source.to_string_lossy(), "main")
             .unwrap();
 
         let db_path = tmp.join("orchestrator.db").to_string_lossy().to_string();
@@ -72,7 +72,7 @@ impl Fixture {
                 &admin,
                 "register_project",
                 &json!({
-                    "project_id": "exodus",
+                    "project_id": "default",
                     "repo_path": source.to_string_lossy(),
                     "ci_config": {"cmd": "test \"$(cat app.txt)\" = v2"},
                     "smoke_test_cmd": "true",
@@ -98,7 +98,7 @@ impl Fixture {
     fn worker(&self) -> AuthContext {
         let token = self
             .service
-            .issue_worker_token("exodus", "w-1", "agent-1", "worker", "")
+            .issue_worker_token("default", "w-1", "agent-1", "worker", "")
             .unwrap();
         self.service.authenticate(Some(&token)).unwrap()
     }
@@ -106,7 +106,7 @@ impl Fixture {
     fn reviewer(&self, reviewer_id: &str) -> AuthContext {
         let token = self
             .service
-            .issue_worker_token("exodus", "r-1", reviewer_id, "reviewer", "")
+            .issue_worker_token("default", "r-1", reviewer_id, "reviewer", "")
             .unwrap();
         self.service.authenticate(Some(&token)).unwrap()
     }
@@ -117,7 +117,7 @@ impl Fixture {
                 reviewer,
                 "review_pr",
                 &json!({
-                    "project_id": "exodus",
+                    "project_id": "default",
                     "pr_id": pr_id,
                     "reviewer_id": reviewer_id,
                     "decision": "approve",
@@ -135,7 +135,7 @@ impl Fixture {
                 &self.admin,
                 "create_ticket",
                 &json!({
-                    "project_id": "exodus",
+                    "project_id": "default",
                     "payload": {
                         "type": "feature",
                         "title": "ticket feature",
@@ -152,7 +152,7 @@ impl Fixture {
             .call_tool(
                 &worker,
                 "claim_ticket",
-                &json!({"project_id": "exodus", "ticket_id": ticket_id}),
+                &json!({"project_id": "default", "ticket_id": ticket_id}),
             )
             .unwrap();
         (ticket_id, worker)
@@ -162,7 +162,7 @@ impl Fixture {
         let wt = self
             .workspace
             .join("worktrees")
-            .join("exodus")
+            .join("default")
             .join(format!("agent-{agent_id}"));
         fs::create_dir_all(wt.parent().unwrap()).unwrap();
         let out = Command::new("git")
@@ -265,7 +265,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     let (_wt_a, _sha_a) = f.make_malicious_worktree("agent-1", "feat/sec-worktree");
     assert!(
         f.service
-            .resolve_branch(&f.source.to_string_lossy(), "exodus", "feat/sec-worktree")
+            .resolve_branch(&f.source.to_string_lossy(), "default", "feat/sec-worktree")
             .unwrap()
             .is_none(),
         "resolve_branch must not read the agent worktree"
@@ -277,7 +277,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
             &worker,
             "open_pr",
             &json!({
-                "project_id": "exodus",
+                "project_id": "default",
                 "ticket_id": ticket_a,
                 "branch": "feat/sec-worktree",
                 "title": "PR A",
@@ -288,7 +288,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert_eq!(pr["head_sha"], "pending");
     f.assert_no_markers("open_pr worktree-only");
 
-    let tick = f.service.tick(&f.admin, "exodus", None).unwrap();
+    let tick = f.service.tick(&f.admin, "default", None).unwrap();
     assert!(tick["actions"].is_array());
     assert!(
         tick["actions"]
@@ -303,12 +303,12 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     let pr_a_id = pr["pr_id"].as_str().unwrap();
     let push_a = f
         .service
-        .push_observed(&f.admin, "exodus", pr_a_id, "pending", "", false)
+        .push_observed(&f.admin, "default", pr_a_id, "pending", "", false)
         .unwrap();
     f.service
         .complete_ci(
             &f.admin,
-            "exodus",
+            "default",
             push_a["ci_id"].as_str().unwrap(),
             "pass",
             "ok",
@@ -318,7 +318,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     f.approve(&reviewer, "agent-rev-a", pr_a_id);
     let merge_err = f
         .service
-        .merge_pr_git(&f.admin, "exodus", pr_a_id)
+        .merge_pr_git(&f.admin, "default", pr_a_id)
         .unwrap_err();
     assert_eq!(merge_err.code, "branch_not_found");
     f.assert_no_markers("merge_pr_git worktree-only");
@@ -326,7 +326,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .call_tool(
             &worker,
             "release_lease",
-            &json!({"project_id":"exodus", "ticket_id":ticket_a}),
+            &json!({"project_id":"default", "ticket_id":ticket_a}),
         )
         .unwrap();
 
@@ -337,7 +337,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     let bundle = f
         .workspace
         .join("incoming")
-        .join("exodus")
+        .join("default")
         .join("feat%2Fsec-bundle.bundle");
     fs::create_dir_all(bundle.parent().unwrap()).unwrap();
     git(
@@ -353,10 +353,10 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
 
     let resolved = f
         .service
-        .resolve_branch(&f.source.to_string_lossy(), "exodus", "feat/sec-bundle")
+        .resolve_branch(&f.source.to_string_lossy(), "default", "feat/sec-bundle")
         .unwrap()
         .expect("imported bundle resolves the branch");
-    let expected_cache = f.workspace.join("repos").join("exodus");
+    let expected_cache = f.workspace.join("repos").join("default");
     assert_eq!(PathBuf::from(&resolved.0), expected_cache);
     assert_eq!(resolved.1, sha_b);
     assert!(!resolved.0.contains("worktrees"));
@@ -368,7 +368,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
             &worker2,
             "open_pr",
             &json!({
-                "project_id": "exodus",
+                "project_id": "default",
                 "ticket_id": ticket_b,
                 "branch": "feat/sec-bundle",
                 "title": "PR B",
@@ -380,7 +380,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert!(pr_b["diff"].as_str().unwrap_or("").contains("+v2"));
     f.assert_no_markers("open_pr bundle");
 
-    let tick_b = f.service.tick(&f.admin, "exodus", None).unwrap();
+    let tick_b = f.service.tick(&f.admin, "default", None).unwrap();
     assert!(tick_b["actions"].is_array());
     assert!(
         tick_b["actions"]
@@ -397,12 +397,12 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     let pr_b_id = pr_b["pr_id"].as_str().unwrap();
     let push_b = f
         .service
-        .push_observed(&f.admin, "exodus", pr_b_id, &sha_b, "diff", false)
+        .push_observed(&f.admin, "default", pr_b_id, &sha_b, "diff", false)
         .unwrap();
     f.service
         .complete_ci(
             &f.admin,
-            "exodus",
+            "default",
             push_b["ci_id"].as_str().unwrap(),
             "pass",
             "ok",
@@ -414,7 +414,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .call_tool(
             &worker2,
             "release_lease",
-            &json!({"project_id":"exodus", "ticket_id":ticket_b}),
+            &json!({"project_id":"default", "ticket_id":ticket_b}),
         )
         .unwrap();
     // Migration: the old author no longer has an inbox, but the approved head exists.
@@ -422,14 +422,14 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     let inboxes = f.tmp.join("inboxes");
     fs::create_dir(&inboxes).unwrap();
     std::env::set_var("ORCHESTRATOR_INBOXES", &inboxes);
-    let merged = f.service.merge_pr_git(&f.admin, "exodus", pr_b_id).unwrap();
+    let merged = f.service.merge_pr_git(&f.admin, "default", pr_b_id).unwrap();
     assert_eq!(merged["status"], "merged");
     assert_eq!(merged["git_merged"], true);
     f.assert_no_markers("merge_pr_git bundle");
 
     // The repo cache remains trusted: merge-tree/diff/merge use safe
     // config and the worktree's malicious .git/config is never consulted.
-    let cache = f.workspace.join("repos").join("exodus");
+    let cache = f.workspace.join("repos").join("default");
     assert_eq!(
         git(&cache, &["rev-parse", "refs/heads/feat/sec-bundle"]),
         sha_b
@@ -442,7 +442,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
             &f.admin,
             "open_pr",
             &json!({
-                "project_id": "exodus", "ticket_id": ticket_c,
+                "project_id": "default", "ticket_id": ticket_c,
                 "branch": "feat/admin", "title": "PR C", "description": "cache"
             }),
         )
@@ -457,15 +457,15 @@ fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
     let (ticket, worker) = f.ready_ticket();
     let runs = f
         .service
-        .call_tool(&f.admin, "list_agent_runs", &json!({"project_id":"exodus"}))
+        .call_tool(&f.admin, "list_agent_runs", &json!({"project_id":"default"}))
         .unwrap();
     let run = &runs[0]["run_id"];
     let branch = "feat/checkpoint";
-    let cache = f.workspace.join("repos/exodus");
+    let cache = f.workspace.join("repos/default");
     git(&cache, &["branch", branch]);
     let original = git(&cache, &["rev-parse", branch]);
     let (wt, head) = f.make_malicious_worktree("checkpoint", branch);
-    let bundle = f.workspace.join("incoming/exodus/feat%2Fcheckpoint.bundle");
+    let bundle = f.workspace.join("incoming/default/feat%2Fcheckpoint.bundle");
     fs::create_dir_all(bundle.parent().unwrap()).unwrap();
     git(
         &wt,
@@ -480,11 +480,11 @@ fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
         .call_tool(
             &worker,
             "renew_lease",
-            &json!({"project_id":"exodus","ticket_id":ticket,
+            &json!({"project_id":"default","ticket_id":ticket,
         "begin_bolt":true,"expected_run_id":run,"expected_attempt":1}),
         )
         .unwrap();
-    let args = json!({"project_id":"exodus","ticket_id":ticket,"branch":branch,"title":"checkpoint",
+    let args = json!({"project_id":"default","ticket_id":ticket,"branch":branch,"title":"checkpoint",
         "description":"test","expected_local_head":head,"expected_attempt":1,"expected_run_id":run,"bolt_checkpoint":true});
     let db = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
     for field in ["expected_run_id", "expected_local_head", "expired"] {

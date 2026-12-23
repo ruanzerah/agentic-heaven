@@ -101,7 +101,7 @@ the `main` branch with a deployment branch policy and register as
 | `REVIEW_BASE_URL` | HTTPS URL reachable by the runner, including the API prefix, for example `https://api.example.org/v1`. The client appends `/chat/completions`. |
 | `REVIEW_API_KEY` | Dedicated model key, with a spending limit. |
 | `REVIEW_MODEL` | Model ID at the OpenAI Chat Completions-compatible provider. |
-| `REVIEW_APP_CLIENT_ID` | Client ID of `app-exodus-bot`. |
+| `REVIEW_APP_CLIENT_ID` | Client ID of `app-agentic-heaven-bot`. |
 | `REVIEW_APP_PRIVATE_KEY` | App PEM key. Revoke and replace if exposed. |
 
 Do not register these values as repository secrets: repository secrets are

@@ -52,7 +52,7 @@ export function loadConfig(env = process.env) {
   if (!token) throw new Error("ORCHESTRATOR_TOKEN is required");
   if (/\s/.test(token)) throw new Error("invalid ORCHESTRATOR_TOKEN");
 
-  const projectId = optional(env, "VALIDATOR_PROJECT_ID") ?? "exodus";
+  const projectId = optional(env, "VALIDATOR_PROJECT_ID") ?? "default";
   if (!SAFE_PROJECT_ID.test(projectId)) {
     throw new Error(`invalid VALIDATOR_PROJECT_ID: ${projectId}`);
   }

@@ -157,7 +157,7 @@ const COMPOSE_MANIFEST: &str = r#"{
     {"name": "web", "role": "server"}
   ],
   "endpoints": [
-    {"service": "db", "host_env": "EXODUS_DB_HOST", "port_env": "EXODUS_DB_PORT", "port": 5432}
+    {"service": "db", "host_env": "PROJECT_DB_HOST", "port_env": "PROJECT_DB_PORT", "port": 5432}
   ]
 }"#;
 
@@ -227,8 +227,8 @@ fn stack_discovery_handles_generic_dockerfile_and_compose() {
         compose["endpoints"],
         json!([{
             "service": "db",
-            "host_env": "EXODUS_DB_HOST",
-            "port_env": "EXODUS_DB_PORT",
+            "host_env": "PROJECT_DB_HOST",
+            "port_env": "PROJECT_DB_PORT",
             "port": 5432
         }])
     );
@@ -641,7 +641,7 @@ fn project_registration_persists_and_refreshes_stack() {
     );
     assert_eq!(
         refreshed["stack"]["endpoints"][0]["host_env"],
-        "EXODUS_DB_HOST"
+        "PROJECT_DB_HOST"
     );
 
     // An invalid refresh fails closed and leaves the stored descriptor intact.

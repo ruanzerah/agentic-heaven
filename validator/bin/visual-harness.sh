@@ -1,5 +1,5 @@
 #!/bin/bash
-# Visual infrastructure harness (outside the Exodus repo): starts Xvfb + lightweight XFCE WM
+# Visual infrastructure harness (outside the project repository): starts Xvfb + lightweight XFCE WM
 # (xfwm4), exports DISPLAY, captures initial/final screenshots via scrot and runs
 # the project's scenario/assertion command. Scenarios can call
 # $VALIDATOR_SCREENSHOT_HELPER <name> for additional screenshots.

@@ -951,8 +951,8 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
         ],
         "endpoints": [{
             "service": "db",
-            "host_env": "EXODUS_DB_HOST",
-            "port_env": "EXODUS_DB_PORT",
+            "host_env": "PROJECT_DB_HOST",
+            "port_env": "PROJECT_DB_PORT",
             "port": 5432
         }]
     });
@@ -1110,8 +1110,8 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     let mut endpoint_unknown_service = valid_compose.clone();
     endpoint_unknown_service["endpoints"] = json!([{
         "service": "cache",
-        "host_env": "EXODUS_CACHE_HOST",
-        "port_env": "EXODUS_CACHE_PORT",
+        "host_env": "PROJECT_CACHE_HOST",
+        "port_env": "PROJECT_CACHE_PORT",
         "port": 6379
     }]);
     bad.push((
@@ -1122,8 +1122,8 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     let mut endpoint_secret = valid_compose.clone();
     endpoint_secret["endpoints"] = json!([{
         "service": "db",
-        "host_env": "EXODUS_DB_PASSWORD",
-        "port_env": "EXODUS_DB_PORT",
+        "host_env": "PROJECT_DB_PASSWORD",
+        "port_env": "PROJECT_DB_PORT",
         "port": 5432
     }]);
     bad.push(("endpoint secret marker".into(), endpoint_secret));
@@ -1132,7 +1132,7 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     endpoint_reserved_prefix["endpoints"] = json!([{
         "service": "db",
         "host_env": "GITHUB_DB_HOST",
-        "port_env": "EXODUS_DB_PORT",
+        "port_env": "PROJECT_DB_PORT",
         "port": 5432
     }]);
     bad.push((
@@ -1143,7 +1143,7 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     let mut endpoint_reserved_key = valid_compose.clone();
     endpoint_reserved_key["endpoints"] = json!([{
         "service": "db",
-        "host_env": "EXODUS_DB_HOST",
+        "host_env": "PROJECT_DB_HOST",
         "port_env": "NODE_OPTIONS",
         "port": 5432
     }]);
@@ -1152,8 +1152,8 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     let mut endpoint_extra_field = valid_compose.clone();
     endpoint_extra_field["endpoints"] = json!([{
         "service": "db",
-        "host_env": "EXODUS_DB_HOST",
-        "port_env": "EXODUS_DB_PORT",
+        "host_env": "PROJECT_DB_HOST",
+        "port_env": "PROJECT_DB_PORT",
         "port": 5432,
         "value": "host.docker.internal"
     }]);
@@ -1162,8 +1162,8 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     let mut endpoint_equal_env = valid_compose.clone();
     endpoint_equal_env["endpoints"] = json!([{
         "service": "db",
-        "host_env": "EXODUS_DB_HOST",
-        "port_env": "EXODUS_DB_HOST",
+        "host_env": "PROJECT_DB_HOST",
+        "port_env": "PROJECT_DB_HOST",
         "port": 5432
     }]);
     bad.push(("endpoint equal env".into(), endpoint_equal_env));
@@ -1172,14 +1172,14 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
     endpoint_duplicate_env["endpoints"] = json!([
         {
             "service": "db",
-            "host_env": "EXODUS_DB_HOST",
-            "port_env": "EXODUS_DB_PORT",
+            "host_env": "PROJECT_DB_HOST",
+            "port_env": "PROJECT_DB_PORT",
             "port": 5432
         },
         {
             "service": "web",
-            "host_env": "EXODUS_DB_HOST",
-            "port_env": "EXODUS_WEB_PORT",
+            "host_env": "PROJECT_DB_HOST",
+            "port_env": "PROJECT_WEB_PORT",
             "port": 8080
         }
     ]);
@@ -1193,8 +1193,8 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
         let mut descriptor = valid_compose.clone();
         descriptor["endpoints"] = json!([{
             "service": "db",
-            "host_env": "EXODUS_DB_HOST",
-            "port_env": "EXODUS_DB_PORT",
+            "host_env": "PROJECT_DB_HOST",
+            "port_env": "PROJECT_DB_PORT",
             "port": port
         }]);
         bad.push((label.into(), descriptor));

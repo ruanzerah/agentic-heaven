@@ -14,13 +14,13 @@ $BIN --db "$DB" init
 ADMIN=$($BIN --db "$DB" issue-admin-token | jq -r .token)
 
 # Role tokens (project-scoped)
-$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id pm-1 --agent-id pm-exodus --role pm
-$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id worker --agent-id worker --role worker
-$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id r-1 --agent-id reviewer-1 --role reviewer
-$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id val-1 --agent-id validator-1 --role validator
+$BIN --db "$DB" issue-worker-token --project-id default --worker-id pm-1 --agent-id pm-agent --role pm
+$BIN --db "$DB" issue-worker-token --project-id default --worker-id worker --agent-id worker --role worker
+$BIN --db "$DB" issue-worker-token --project-id default --worker-id r-1 --agent-id reviewer-1 --role reviewer
+$BIN --db "$DB" issue-worker-token --project-id default --worker-id val-1 --agent-id validator-1 --role validator
 
 # Legacy fixed-project OpenBot token (role owner)
-$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id owner --agent-id owner --role owner
+$BIN --db "$DB" issue-worker-token --project-id default --worker-id owner --agent-id owner --role owner
 
 # Workspace operator token for multi-project Workspace/OpenBot (`wop_` prefix)
 $BIN --db "$DB" issue-workspace-operator-token --operator-id owner
@@ -30,8 +30,8 @@ Workspace operator tokens are stored only as hashes and recorded in
 `workspace_audit_log`. Rotate with the same `--operator-id` command or revoke
 with `revoke-workspace-operator-token --operator-id owner`. Project CLI
 operations accept `--token`: `list-projects --status active`,
-`get-project --project-id exodus` and
-`archive-project --project-id exodus --confirm-project-id exodus`. Archived
+`get-project --project-id default` and
+`archive-project --project-id default --confirm-project-id default`. Archived
 projects are read-only; their IDs cannot be reused. See
 [U.4b upgrade and backup runbook](upgrades/u4b.md).
 
@@ -45,13 +45,13 @@ App configuration and fails closed if absent.
 ```bash
 $BIN --db "$DB" register-project \
   --token "$ADMIN" \
-  --project-id exodus \
-  --repo-path /path/to/exodus \
+  --project-id default \
+  --repo-path /path/to/project \
   --ci-cmd "true" \
   --smoke-test-cmd "true" \
   --ticket-ready-mode auto \
   --human-approval-required \
-  --github-repo ruanzerah/exodus
+  --github-repo example/project
 
 $BIN --db "$DB" serve --host 127.0.0.1 --port 8765
 curl -s http://127.0.0.1:8765/health
@@ -84,7 +84,7 @@ any MCP tool with a token:
 
 ```bash
 $BIN --db "$DB" call-tool --token "$ADMIN" --name decide_approval \
-  --args-json '{"project_id":"exodus","approval_ids":["AP-0001"],"decision":"approve"}'
+  --args-json '{"project_id":"default","approval_ids":["AP-0001"],"decision":"approve"}'
 ```
 
 `cleanup` scans by allowlist and is dry-run unless `--apply` is given. It
@@ -97,9 +97,9 @@ checkouts). Example:
 
 ```bash
 $BIN --db "$DB" cleanup --workspace-root /data/workspace \
-  --exodus-root /data/workspace/repos/exodus
+  --repo-root /data/workspace/repos/default
 $BIN --db "$DB" cleanup --apply --workspace-root /data/workspace \
-  --exodus-root /data/workspace/repos/exodus
+  --repo-root /data/workspace/repos/default
 ```
 
 ## Docker Compose

@@ -9,7 +9,7 @@ FROM node:26-bookworm-slim
 
 # Worker runner (Pi Durable) without credentials: receives only the worker-scoped
 # token and MODEL_PROXY_URL. The image includes the basics to clone/edit and
-# validate the Exodus checkout (git, bash, C/C++ toolchain, cmake, lua5.1).
+# validate a project checkout (git, bash, C/C++ toolchain, cmake, lua5.1).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       bash build-essential ca-certificates cmake git lua5.1 pkg-config util-linux ripgrep fd-find \

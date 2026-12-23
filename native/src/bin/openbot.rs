@@ -593,18 +593,18 @@ mod tests {
     fn workspace_project_selection_requires_explicit_id() {
         let mut q = HashMap::new();
         assert_eq!(
-            select_project(false, "exodus", &q, &json!({}), false).unwrap(),
-            "exodus"
+            select_project(false, "default", &q, &json!({}), false).unwrap(),
+            "default"
         );
-        assert!(select_project(true, "exodus", &q, &json!({}), false).is_err());
+        assert!(select_project(true, "default", &q, &json!({}), false).is_err());
         q.insert("project_id".into(), "proj-a".into());
         assert_eq!(
-            select_project(true, "exodus", &q, &json!({}), false).unwrap(),
+            select_project(true, "default", &q, &json!({}), false).unwrap(),
             "proj-a"
         );
         assert!(select_project(
             true,
-            "exodus",
+            "default",
             &HashMap::new(),
             &json!({"project_id":"Bad"}),
             true
@@ -612,7 +612,7 @@ mod tests {
         .is_err());
         assert!(select_project(
             true,
-            "exodus",
+            "default",
             &HashMap::new(),
             &json!({"project_id":"other"}),
             false

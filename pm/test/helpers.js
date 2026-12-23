@@ -47,7 +47,7 @@ function readJsonBody(req, limit = 8 * 1024 * 1024) {
 
 export async function startMockMcp(options = {}) {
   const state = {
-    projectId: options.projectId ?? "exodus",
+    projectId: options.projectId ?? "default",
     effectiveProfile: options.effectiveProfile ?? null,
     expectedToken: options.token ?? null,
     chat: (options.chat ?? []).map(clone),
@@ -315,7 +315,7 @@ export async function startMockModelProxy(options = {}) {
 
 export function ownerMessage(overrides = {}) {
   return {
-    project_id: overrides.projectId ?? "exodus",
+    project_id: overrides.projectId ?? "default",
     message_id: overrides.messageId ?? 1,
     sender: overrides.sender ?? "owner",
     message: overrides.message ?? "Create a ticket to respond 42",

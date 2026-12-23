@@ -54,7 +54,7 @@ export function loadConfig(env = process.env) {
     ownerToken = optional(env, "OWNER_TOKEN");
     if (!ownerToken) throw new Error("OWNER_TOKEN is required");
     if (/\s/.test(ownerToken)) throw new Error("OWNER_TOKEN invalid");
-    projectId = optional(env, "OPENBOT_PROJECT_ID") ?? "exodus";
+    projectId = optional(env, "OPENBOT_PROJECT_ID") ?? "default";
     if (!SAFE_PROJECT_ID.test(projectId)) {
       throw new Error(`OPENBOT_PROJECT_ID invalid: ${projectId}`);
     }

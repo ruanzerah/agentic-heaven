@@ -217,7 +217,7 @@ async fn main() {
 #[test]
 fn context_keeps_requirements_before_bulky_artifacts() {
     let claim = json!({
-        "project_id":"exodus","head_sha":"abc",
+        "project_id":"default","head_sha":"abc",
         "task":{"review_task_id":"RT-1","attempt":1,"head_sha":"abc"},
         "pr":{"pr_id":"PR-1","ticket_id":"T-1","title":"PR","description":"desc",
             "author_agent_id":"worker-1","status":"open","ci_status":"pass","head_sha":"abc"},

@@ -62,7 +62,7 @@ orchestrator's control.
   installs, activates and records the audit is the Rust side (orchestrator/supervisor).
 - **Lifecycle**: update tested in a candidate image, approval before
   the switch, preservation of active tasks and rollback to the previous version.
-- **Visual marketplace**: evolution in Exodus Workspace (phase AE) with search,
+- **Visual marketplace**: evolution in Agentic Heaven Workspace (phase AE) with search,
   filters, profiles, installation, updates, compatibility diagnosis and
   rollback.
 
@@ -241,7 +241,7 @@ exist as a parallel path.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
   permissions and rollback.
 - **Y**: specialized tools (web, PDF, browser, LSP).
-- **Z–AE**: Exodus Workspace Web/PWA, conversations with streaming/attachments, local
+- **Z–AE**: Agentic Heaven Workspace Web/PWA, conversations with streaming/attachments, local
   STT/TTS voice, tracking, management, quarantine import and marketplace.
 - **AF–AN**: provider administration, pricing, global fallback, circuit
   breaker, evaluations, observability, versions, updates, performance and real E2E.

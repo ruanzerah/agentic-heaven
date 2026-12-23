@@ -769,7 +769,7 @@ fn mcp_http_independent_scope() {
     let init: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         init["result"]["serverInfo"]["name"],
-        "infra-exodus-orchestrator"
+        "agentic-heaven-orchestrator"
     );
 
     // Missing/invalid token -> JSON-RPC error -32001.

@@ -2,7 +2,7 @@
 services:
   worker: &worker
     labels:
-      io.agentic-heaven.project: "${WORKER_PROJECT_ID:-exodus}"
+      io.agentic-heaven.project: "${WORKER_PROJECT_ID:-default}"
     logging: &rotation
       driver: json-file
       options:
@@ -12,13 +12,13 @@ services:
   worker-db: *worker
   validator:
     labels:
-      io.agentic-heaven.project: "${VALIDATOR_PROJECT_ID:-exodus}"
+      io.agentic-heaven.project: "${VALIDATOR_PROJECT_ID:-default}"
     logging: *rotation
   reviewer:
     labels:
-      io.agentic-heaven.project: "${REVIEWER_PROJECT_ID:-exodus}"
+      io.agentic-heaven.project: "${REVIEWER_PROJECT_ID:-default}"
     logging: *rotation
   pm:
     labels:
-      io.agentic-heaven.project: "${PM_PROJECT_ID:-exodus}"
+      io.agentic-heaven.project: "${PM_PROJECT_ID:-default}"
     logging: *rotation

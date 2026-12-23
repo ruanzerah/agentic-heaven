@@ -63,12 +63,12 @@ its profile fields (`prompts`, `commands`, `database`, `validation`,
 
 ```json
 {
-  "profile_id": "exodus",
+  "profile_id": "sample",
   "version": 1,
   "status": "approved",
   "source": "snapshot",
   "content_hash": "<sha256>",
-  "display_name": "Exodus",
+  "display_name": "Sample Project",
   "prompts": {"worker": "...", "reviewer": "...", "pm": "..."},
   "commands": {"build": "...", "test": ["..."], "ci": "...", "smoke": "..."},
   "database": {"required": true, "engine": "mariadb", "env": ["WORKER_DB_HOST"]},
@@ -140,7 +140,7 @@ validator.
 
 - [`profiles/core/1.json`](../profiles/core/1.json) — generic Linux profile;
   its body matches `builtin_core_profile()` and is covered by a parity test.
-- [`profiles/exodus/1.json`](../profiles/exodus/1.json) — Exodus prompts,
+- [`profiles/sample/1.json`](../profiles/sample/1.json) — sample prompts,
   commands, MariaDB environment requirements and build/Lua/server/visual/smoke
   validation phases matching `e2e/check.mjs`.
 

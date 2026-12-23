@@ -1299,7 +1299,7 @@ fn truncate_chars(value: &str, max: usize) -> String {
 
 fn github_pr_body(description: &str, ticket_id: &str, head_sha: &str) -> String {
     format!(
-        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR managed by the orchestrator (app-exodus-bot); approval and merge are controlled by the control plane."
+        "{description}\n\n---\nTicket: `{ticket_id}`\nHead: `{head_sha}`\nPR managed by the orchestrator (app-agentic-heaven-bot); approval and merge are controlled by the control plane."
     )
 }
 

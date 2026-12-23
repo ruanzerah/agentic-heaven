@@ -6,7 +6,7 @@ import {
 } from "./errors.js";
 
 const PROTOCOL_VERSION = "2025-03-26";
-const CLIENT_INFO = { name: "infra-exodus-openbot", version: "0.1.0" };
+const CLIENT_INFO = { name: "agentic-heaven-openbot", version: "0.1.0" };
 
 /// Closed surface for the owner/OpenBot token: approvals, manual ready gate,
 /// chat as owner, status/artifacts. Never implements/reviews/administers.

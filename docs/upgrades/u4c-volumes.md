@@ -8,7 +8,7 @@ with active leases while workers start with empty recovery state.
 1. Choose a unique, stable Compose project name (`-p`) on the Docker host.
    Set `WORKER_PROJECT_ID`, `VALIDATOR_PROJECT_ID`, `REVIEWER_PROJECT_ID` and
    `PM_PROJECT_ID` from trusted operator configuration. Use registered IDs and
-   matching scoped credentials. Empty or unset IDs resolve to `exodus`.
+   matching scoped credentials. Empty or unset IDs resolve to `default`.
 2. Example from the repository root (replace `my-stack` throughout):
 
    ```sh

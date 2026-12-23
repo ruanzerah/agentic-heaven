@@ -79,16 +79,16 @@ test("Code Mode combines tools inside the durable conversation", async () => {
 
 if (process.env.WORKER_BIN && process.getuid() !== 0) {
   const savedJob = {
-    project_id: "exodus", worker_id: "worker-1", agent_id: "agent-1",
-    ticket_id: "T-1", durable_task_id: "exodus/T-1/attempt-1",
+    project_id: "default", worker_id: "worker-1", agent_id: "agent-1",
+    ticket_id: "T-1", durable_task_id: "default/T-1/attempt-1",
   };
-  const pending = { project_id: "exodus", key: "claim-startup" };
+  const pending = { project_id: "default", key: "claim-startup" };
   for (const [label, state, reason] of [
     ["foreign project", { job: { ...savedJob, project_id: "other" } }, /out-of-scope job/],
     ["foreign worker", { job: { ...savedJob, worker_id: "other" } }, /out-of-scope job/],
     ["foreign agent", { job: { ...savedJob, agent_id: "other" } }, /out-of-scope job/],
     ["foreign claim", { job: null, pending_claim: { ...pending, project_id: "other" } }, /invalid claim/],
-    ["missing claim key", { job: null, pending_claim: { project_id: "exodus" } }, /invalid claim/],
+    ["missing claim key", { job: null, pending_claim: { project_id: "default" } }, /invalid claim/],
     ["ambiguous state", { job: savedJob, pending_claim: pending }, /invalid state/],
     ["unknown version", { job: null, version: 2 }, /invalid state/],
   ]) {
@@ -135,7 +135,7 @@ set -eu
 read -r init
 echo init >> "${ctx.tmp}/starts"
 ${startup}
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"agentic-heaven","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 touch "${ctx.tmp}/prompt"
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
@@ -175,7 +175,7 @@ NODE` }),
       const homes = new Set();
       const { state } = ctx.mcp;
       const atlas = createSourceRepo(path.join(ctx.tmp, "atlas"));
-      for (const [project, repo] of [["exodus", ctx.sourceRepo], ["atlas", atlas]]) {
+      for (const [project, repo] of [["default", ctx.sourceRepo], ["atlas", atlas]]) {
         const config = { mcpServers: { [project]: { command: "true" } } };
         fs.mkdirSync(path.join(repo, ".pi"));
         fs.writeFileSync(path.join(repo, ".pi/mcp.json"), JSON.stringify(config));
@@ -238,7 +238,7 @@ NODE` }),
   });
 
   const openExplicitly = `
-echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
+echo '{"type":"extension_ui_request","id":"p","method":"input","title":"agentic-heaven:open_pr","placeholder":"{}"}'
 read -r receipt`;
 
   for (const failure of ["missing checkout", "unavailable inbox"]) {
@@ -377,7 +377,7 @@ read -r receipt`;
   test("Bolt regression: a commit hook cannot leave a writer alive at publication", async () => {
     const ctx = await setup();
     try {
-      const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+      const cwd = path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1");
       const pidFile = path.join(cwd, ".git/writer.pid");
       const writerAlive = () => {
         if (!fs.existsSync(pidFile)) return false;
@@ -416,7 +416,7 @@ ${openExplicitly}` }));
         GITHUB_TOKEN: "sentinel", NODE_OPTIONS: "--no-warnings", DISPLAY: ":42" });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       const names = fs.readFileSync(file, "utf8").trim().split("\n");
-      const required = ["EXODUS_MODEL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME",
+      const required = ["WORKER_MODEL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "HOME",
         "DISPLAY", "WORKER_DB_PASSWORD", "WORKER_DB_HOST", "WORKER_DB_PORT", "WORKER_DB_NAME",
         "WORKER_DB_USER", "WORKER_LOG_LEVEL", "LANG", "LC_ALL", "PATH", "PI_CODING_AGENT_DIR", "TERM", "TMPDIR"];
       const allowed = new Set([...required, "PWD", "SHLVL", "_"]);
@@ -432,13 +432,13 @@ ${openExplicitly}` }));
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"low","messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"agentic-heaven","id":"worker-fast"},"thinkingLevel":"low","messageCount":0}}'
 if read -r task; then touch prompt-received; fi
 `, { mode: 0o700 });
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe });
       assert.equal((await worker.exited).code, 0, worker.stderr);
       assert.equal(ctx.mcp.state.runs[0].status, "failed");
-      assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/prompt-received")), false);
+      assert.equal(fs.existsSync(path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1/prompt-received")), false);
       assert.equal(ctx.model.requests.length, 0);
     } finally { await ctx.cleanup(); }
   });
@@ -463,10 +463,10 @@ if read -r task; then touch prompt-received; fi
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"agentic-heaven","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
-echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:open_pr"}'
+echo '{"type":"extension_ui_request","id":"1","method":"input","title":"agentic-heaven:open_pr"}'
 `, { mode: 0o700 });
       const first = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe });
       assert.equal((await first.exited).code, 1);
@@ -489,7 +489,7 @@ echo '{"type":"extension_ui_request","id":"1","method":"input","title":"exodus:o
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/bash
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"agentic-heaven","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 echo '{"type":"turn_start"}'
@@ -506,7 +506,7 @@ pid=$(cat .git/writer.pid)
 [ ! -e /proc/$pid ] || grep -q '^State:.*Z' /proc/$pid/status
 HOOK
 chmod +x .git/hooks/pre-commit
-echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'
+echo '{"type":"extension_ui_request","id":"p","method":"input","title":"agentic-heaven:open_pr","placeholder":"{}"}'
 read -r receipt
 pid=$(cat .git/group.pid)
 if [ ! -e /proc/$pid ] || grep -q '^State:.*Z' /proc/$pid/status; then
@@ -550,7 +550,7 @@ exit 1
       const exe = path.join(ctx.tmp, "fake-pi");
       fs.writeFileSync(exe, `#!/bin/sh
 read -r init
-echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"exodus","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
+echo '{"type":"response","command":"get_state","id":"init","success":true,"data":{"model":{"provider":"agentic-heaven","id":"worker-fast"},"thinkingLevel":"high","messageCount":0}}'
 read -r task
 echo '{"type":"response","command":"prompt","id":"task","success":true}'
 sleep 1
@@ -908,7 +908,7 @@ wait
     }));
     const proxy = spawn(process.env.PROXY_BIN, [], {
       env: { MODEL_PROXY_CONFIG_FILE: seed, MODEL_PROXY_DATA_DIR: dir,
-        MODEL_PROXY_PROJECT_TOKENS: JSON.stringify({ exodus: token }),
+        MODEL_PROXY_PROJECT_TOKENS: JSON.stringify({ default: token }),
         ...(required && { MODEL_PROXY_REQUIRE_PROJECT_TOKEN: "1" }),
         MODEL_PROXY_BIND: "127.0.0.1", MODEL_PROXY_PORT: "0",
         MODEL_PROXY_ALLOW_INSECURE_HTTP: "1", MODEL_PROXY_CATALOG_SYNC_SECS: "0" },
@@ -920,11 +920,11 @@ wait
       exited.then(() => { throw Error("proxy exited before startup"); })]);
     ctx.env.MODEL_PROXY_URL = `${base}/v1`;
     ctx.env.MODEL_PROXY_TOKEN = token;
-    return () => JSON.parse(fs.readFileSync(path.join(dir, "usage-exodus.json")));
+    return () => JSON.parse(fs.readFileSync(path.join(dir, "usage-default.json")));
   }
 
   if (process.env.PROXY_BIN) {
-    test("Q: required project token bills both turns to exodus", async t => {
+    test("Q: required project token bills both turns to default", async t => {
       const ctx = await setup({ handler: body => messagesHaveToolResult(body)
         ? { text: "done" }
         : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Q" } }] } });
@@ -988,7 +988,7 @@ wait
       }
       assert.equal(ctx.mcp.state.prs.length, 0);
       fs.unlinkSync(blocker);
-      const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+      const cwd = path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1");
       git(["switch", "-c", "other"], { cwd });
       const wrong = spawnWorker(ctx.env);
       assert.equal((await wrong.exited).code, 1);
@@ -1063,16 +1063,16 @@ wait
       assert.deepEqual(ctx.model.requests[0].body.tools.map(t => t.function.name).sort(),
         ["bash", "codemode", "edit", "find", "grep", "list_prs", "ls", "open_pr", "post_chat", "read", "tool_search", "write"]);
       assert.match(toolResultContents(ctx.model.requests[1].body).join(" "), /\[\]/);
-      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/ok"), "utf8"), "Bolt");
+      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1/ok"), "utf8"), "Bolt");
     } finally { await ctx.cleanup(); }
   });
 
   if (process.env.BOLT_DIR) test("Bolt: load checkout AGENTS.md into context", async () => {
     const ctx = await setup({ handler() { return { text: "done" }; } });
     try {
-      fs.mkdirSync(path.join(ctx.workspaceRoot, "worktrees/exodus"), { recursive: true });
+      fs.mkdirSync(path.join(ctx.workspaceRoot, "worktrees/default"), { recursive: true });
       fs.writeFileSync(path.join(ctx.workspaceRoot, "AGENTS.md"), "OUTSIDE_CONTEXT");
-      fs.writeFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/AGENTS.md"), "OUTSIDE_CONTEXT");
+      fs.writeFileSync(path.join(ctx.workspaceRoot, "worktrees/default/AGENTS.md"), "OUTSIDE_CONTEXT");
       const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "bolt",
         WORKER_BOLT_BIN: path.join(process.env.BOLT_DIR, "pi") });
       assert.equal((await worker.exited).code, 0, worker.stderr);
@@ -1124,7 +1124,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
       if (body.messages.filter(m => m.role === "tool").length === 7) {
         for (const name of ["lab", "deferred"]) {
           const pid = fs.readFileSync(path.join(ctx.workspaceRoot,
-            `worktrees/exodus/agent-agent-1/.git/${name}.pid`), "utf8");
+            `worktrees/default/agent-agent-1/.git/${name}.pid`), "utf8");
           try {
             serverStates.push(fs.readFileSync(`/proc/${pid}/status`, "utf8").match(/^State:\s+(\w)/m)?.[1]);
           } catch (err) {
@@ -1211,7 +1211,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
       assert.equal((await worker.exited).code, 0, worker.stderr);
       const output = toolResultContents(ctx.model.requests[1].body).join(" ");
       assert.ok(output.includes(`uid=${process.getuid()} token=unset git=0`));
-      assert.match(output, /pwd=.*worktrees\/exodus\/agent-agent-1/);
+      assert.match(output, /pwd=.*worktrees\/default\/agent-agent-1/);
     } finally { await ctx.cleanup(); }
   });
 
@@ -1232,7 +1232,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
       assert.match(toolResultContents(ctx.model.requests[2].body).at(-1), /codemode-done/);
       assert.match(toolResultContents(ctx.model.requests[3].body).at(-1), /codemode-done/);
       assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot,
-        "worktrees/exodus/agent-agent-1/code.txt"), "utf8"), "codemode-done\n");
+        "worktrees/default/agent-agent-1/code.txt"), "utf8"), "codemode-done\n");
     } finally { await ctx.cleanup(); }
   });
 
@@ -1255,7 +1255,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
       const output = toolResultContents(ctx.model.requests[3].body).at(-1);
       assert.match(output, /checkout closed/);
       assert.equal(fs.existsSync(path.join(ctx.workspaceRoot,
-        "worktrees/exodus/agent-agent-1/nested-late")), false);
+        "worktrees/default/agent-agent-1/nested-late")), false);
       assert.doesNotMatch(toolResultContents(ctx.model.requests[1].body).at(-1), /OUTSIDE_SECRET/);
     } finally { await ctx.cleanup(); }
   });
@@ -1285,7 +1285,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
         assert.equal(receipt.pr_id, pr.pr_id);
         assert.equal(receipt.branch, pr.branch);
       }
-      const cwd = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+      const cwd = path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1");
       assert.equal(fs.existsSync(path.join(cwd, "after")), false);
       assert.equal(fs.existsSync(path.join(cwd, "after-bash")), false);
       assert.match(toolResultContents(ctx.model.requests[5].body).at(-1), /checkout closed/);
@@ -1337,7 +1337,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
     const ctx = await setup({ handler(body) {
       const count = body.messages.filter(m => m.role === "tool").length;
       if (!count) {
-        const checkout = path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1");
+        const checkout = path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1");
         fs.writeFileSync(path.join(ctx.tmp, "secret.txt"), "EXTERNAL-SECRET");
         fs.symlinkSync(path.join(ctx.tmp, "secret.txt"), path.join(checkout, "escape"));
         fs.symlinkSync(ctx.tmp, path.join(checkout, "escape-dir"));
@@ -1362,7 +1362,7 @@ exec "${path.join(process.env.BOLT_DIR, 'pi')}" "$@"
       assert.doesNotMatch(results, /EXTERNAL-SECRET/);
       assert.equal((results.match(/outside the checkout/g) ?? []).length, 6);
       assert.match(results, /outside the checkout/);
-      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/exodus/agent-agent-1/allowed.txt"), "utf8"), "ok");
+      assert.equal(fs.readFileSync(path.join(ctx.workspaceRoot, "worktrees/default/agent-agent-1/allowed.txt"), "utf8"), "ok");
       assert.equal(fs.existsSync(path.join(ctx.tmp, "escape-out.txt")), false);
       assert.equal(fs.readFileSync(path.join(ctx.tmp, "secret.txt"), "utf8"), "EXTERNAL-SECRET");
     } finally { await ctx.cleanup(); }
@@ -1376,17 +1376,17 @@ test("e2e: a fresh Q job ignores another project's context with the same Durable
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({
       project_id: "other", ticket_id: "T-1", attempt: 1,
-      durable_task_id: "exodus/T-1/attempt-1", conversation_id: "foreign-conversation",
+      durable_task_id: "default/T-1/attempt-1", conversation_id: "foreign-conversation",
       active_request_id: "foreign-request", continues: 2,
     }));
     const worker = spawnWorker(ctx.env);
     assert.equal((await worker.exited).code, 0, worker.stderr);
     const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-    assert.equal(saved.project_id, "exodus");
+    assert.equal(saved.project_id, "default");
     assert.equal(saved.ticket_id, "T-1");
     assert.equal(saved.attempt, 1);
     assert.notEqual(saved.conversation_id, "foreign-conversation");
-    assert.equal(saved.active_request_id, "worker:exodus/T-1/attempt-1:initial");
+    assert.equal(saved.active_request_id, "worker:default/T-1/attempt-1:initial");
     assert.equal(saved.continues, 0);
   } finally { await ctx.cleanup(); }
 });
@@ -1455,7 +1455,7 @@ test("e2e: implements with write, opens PR automatically and releases completed"
     const checkout = path.join(
       ctx.workspaceRoot,
       "worktrees",
-      "exodus",
+      "default",
       "agent-agent-1",
     );
     assert.equal(
@@ -1468,7 +1468,7 @@ test("e2e: implements with write, opens PR automatically and releases completed"
     const sharedBundle = path.join(
       ctx.sharedRoot,
       "incoming",
-      "exodus",
+      "default",
       "feat%2FT-1-attempt-1.bundle",
     );
     assert.equal(fs.lstatSync(sharedBundle).isFile(), true);
@@ -1482,7 +1482,7 @@ test("e2e: implements with write, opens PR automatically and releases completed"
     const runs = ctx.mcp.state.runs.filter((run) => run.ticket_id === "T-1");
     assert.equal(runs.length, 1);
     assert.equal(runs[0].status, "completed");
-    assert.equal(runs[0].durable_task_id, "exodus/T-1/attempt-1");
+    assert.equal(runs[0].durable_task_id, "default/T-1/attempt-1");
 
     const releaseCalls = ctx.mcp.calls("release_lease");
     assert.equal(releaseCalls.length, 1);
@@ -1559,7 +1559,7 @@ test("e2e: worker uses approved profile prompt and commands, with generic fallba
       )
       .join("\n");
     assert.match(systemText, /implementation worker for a software project/);
-    assert.doesNotMatch(systemText, /Exodus/);
+    assert.doesNotMatch(systemText, /Sample Project/);
   } finally {
     await fallbackCtx.cleanup();
   }
@@ -1633,7 +1633,7 @@ test("e2e: explicit open_pr commits, post_chat uses agent sender and finalizer d
     const checkout = path.join(
       ctx.workspaceRoot,
       "worktrees",
-      "exodus",
+      "default",
       "agent-agent-1",
     );
     assert.equal(fs.readFileSync(path.join(checkout, "src.txt"), "utf8"), "abc\n");
@@ -1857,8 +1857,8 @@ test("e2e: model commands do not inherit orchestrator token or supervisor secret
     ctx.env.DISPLAY = ":97";
     ctx.env.WORKER_DB_HOST = "worker-1-db";
     ctx.env.WORKER_DB_PORT = "3306";
-    ctx.env.WORKER_DB_NAME = "exodus";
-    ctx.env.WORKER_DB_USER = "exodus";
+    ctx.env.WORKER_DB_NAME = "default";
+    ctx.env.WORKER_DB_USER = "default";
     ctx.env.WORKER_DB_PASSWORD = "dev-db-only";
     const worker = spawnWorker(ctx.env);
     const exit = await worker.exited;
@@ -1874,7 +1874,7 @@ test("e2e: model commands do not inherit orchestrator token or supervisor secret
     assert.match(toolOutput, /ADMIN_MARKER=missing/);
     assert.match(toolOutput, /GITHUB_MARKER=missing/);
     assert.match(toolOutput, /DISPLAY_MARKER=:97/);
-    assert.match(toolOutput, /DB_MARKER=worker-1-db\/exodus/);
+    assert.match(toolOutput, /DB_MARKER=worker-1-db\/default/);
     assert.match(toolOutput, /WORKER_DB_PASSWORD=dev-db-only/);
     if (process.getuid() === 0) assert.match(toolOutput, /^10001$/m);
     assert.doesNotMatch(toolOutput, /wrk_test|admin_secret|gh_secret/);

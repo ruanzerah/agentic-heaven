@@ -1,5 +1,5 @@
 {
-  "name": "@infra-exodus/pm",
+  "name": "@agentic-heaven/pm",
   "version": "0.1.0",
   "private": true,
   "description": "PM/Brainstormer with clean context, chat via MCP, read-only ticket/repo tools and recorded model decision",

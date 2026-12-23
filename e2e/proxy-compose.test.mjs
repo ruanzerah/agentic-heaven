@@ -80,7 +80,7 @@ test('default project volumes agree with service environments', () => {
   for (const [slot, purposes] of Object.entries(privateVolumes)) {
     const field = slot === 'worker' ? 'PROJECT_ID' : `${slot.toUpperCase()}_PROJECT_ID`;
     const id = config.services[slot].environment[field];
-    assert.equal(id, 'exodus');
+    assert.equal(id, 'default');
     for (const purpose of purposes) {
       const key = `${slot}-${purpose}`;
       assert.equal(config.volumes[key].name, `${config.name}.${key}.${id}`);

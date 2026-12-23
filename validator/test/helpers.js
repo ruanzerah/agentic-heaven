@@ -35,7 +35,7 @@ function clone(value) {
 
 export async function startMockMcp(options = {}) {
   const state = {
-    projectId: options.projectId ?? "exodus",
+    projectId: options.projectId ?? "default",
     agentId: options.agentId ?? "validator-1",
     validations: new Map(),
     claims: [],
@@ -270,7 +270,7 @@ export function createGitRepo(baseDir) {
 
 export function makeValidation({
   validationId = "VAL-0001",
-  projectId = "exodus",
+  projectId = "default",
   ticketId = "T-1",
   prId = "PR-1",
   headSha,

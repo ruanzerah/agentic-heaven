@@ -742,11 +742,11 @@ mod tests {
     #[test]
     fn validate_repo_rejects_traversal_and_accepts_owner_name() {
         assert_eq!(
-            validate_repo("ruanzerah/exodus").unwrap(),
-            "ruanzerah/exodus"
+            validate_repo("example/project").unwrap(),
+            "example/project"
         );
         assert_eq!(
-            validate_repo("https://github.com/ruanzerah/exodus.git")
+            validate_repo("https://github.com/example/project.git")
                 .unwrap_err()
                 .0
                 .contains("invalid"),

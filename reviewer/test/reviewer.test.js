@@ -22,7 +22,7 @@ function baseEnv(ctx, extra = {}) {
   return {
     ORCHESTRATOR_MCP_URL: ctx.mcpUrl,
     REVIEWER_TOKEN: TOKEN,
-    REVIEWER_PROJECT_ID: "exodus",
+    REVIEWER_PROJECT_ID: "default",
     REVIEWER_AGENT_ID: "reviewer-1",
     MODEL_PROXY_URL: ctx.proxyUrl,
     REVIEWER_WORK_DIR: ctx.workDir,
@@ -88,7 +88,7 @@ test("config requires REVIEWER_TOKEN (no fallback to ORCHESTRATOR_TOKEN) and nor
   });
   assert.equal(config.reviewerToken, "tok");
   assert.equal(config.modelProxyUrl, "http://proxy:4000/v1");
-  assert.equal(config.projectId, "exodus");
+  assert.equal(config.projectId, "default");
   assert.equal(config.agentId, "reviewer-1");
   assert.equal(config.childUid, 10001);
   assert.equal(config.modelMaxTokens, 4096);
@@ -175,7 +175,7 @@ test("reviewer uses approved profile prompt and falls back without profile", asy
     const system = ctx.proxy.state.requests[0].messages.find((m) => m.role === "system");
     assert.match(system.content, /^Approved reviewer role prompt\./);
     assert.match(system.content, /untrusted data/i);
-    assert.doesNotMatch(system.content, /Exodus/);
+    assert.doesNotMatch(system.content, /Sample Project/);
   } finally {
     await ctx.cleanup();
   }
@@ -216,7 +216,7 @@ test("complete approve review with context, model decision, and no token leak", 
     assert.equal(ctx.mcp.state.reviewArgs.length, 1);
     const args = ctx.mcp.state.reviewArgs[0];
     assert.deepEqual(args, {
-      project_id: "exodus",
+      project_id: "default",
       pr_id: "PR-0001",
       reviewer_id: "reviewer-1",
       decision: "approve",

@@ -45,7 +45,7 @@ async function setup({ tickets, handler }) {
     checkoutDir: path.join(
       workspaceRoot,
       "worktrees",
-      "exodus",
+      "default",
       "agent-agent-1",
     ),
     async cleanup() {
@@ -71,9 +71,9 @@ function counterLines(counterPath) {
 
 function staleJob(ticketId, overrides = {}) {
   const now = new Date().toISOString();
-  const durableTaskId = `exodus/${ticketId}/attempt-1`;
+  const durableTaskId = `default/${ticketId}/attempt-1`;
   return {
-    project_id: "exodus",
+    project_id: "default",
     worker_id: "worker-1",
     agent_id: "agent-1",
     ticket_id: ticketId,
@@ -83,7 +83,7 @@ function staleJob(ticketId, overrides = {}) {
     durable_task_id: durableTaskId,
     run_id: "RUN-0001",
     lease: {
-      project_id: "exodus",
+      project_id: "default",
       ticket_id: ticketId,
       worker_id: "worker-1",
       agent_id: "agent-1",
@@ -274,7 +274,7 @@ async function recoverExpiredLease(lost, failRefresh = false) {
     const claims = ctx.mcp.calls("claim_ticket");
     assert.equal(claims.length, lost ? 3 : 2);
     assert.equal(claims[1].args.ticket_id, "T-11");
-    assert.equal(claims[1].args.durable_task_id, "exodus/T-11/attempt-1");
+    assert.equal(claims[1].args.durable_task_id, "default/T-11/attempt-1");
     if (lost) assert.deepEqual(claims[2].args, claims[1].args);
     assert.equal(claims.at(-1).error, null);
 
@@ -302,7 +302,7 @@ async function recoverExpiredLease(lost, failRefresh = false) {
     assert.equal(runs.length, 2);
     assert.equal(runs[0].status, "abandoned");
     assert.equal(runs[1].status, "completed");
-    assert.equal(runs[1].durable_task_id, "exodus/T-11/attempt-1");
+    assert.equal(runs[1].durable_task_id, "default/T-11/attempt-1");
 
     const logs = second.logs();
     if (!failRefresh) assert.ok(logs.some((entry) => /lease reacquired/.test(entry.msg ?? "")));
@@ -668,26 +668,26 @@ test("recovery: expired lease with PR already open finalizes run completed and c
   try {
     const expired = new Date(Date.now() - 5000).toISOString();
     const lease = {
-      project_id: "exodus",
+      project_id: "default",
       ticket_id: "T-13",
       worker_id: "worker-1",
       agent_id: "agent-1",
       attempt: 1,
-      durable_task_id: "exodus/T-13/attempt-1",
+      durable_task_id: "default/T-13/attempt-1",
       acquired_at: expired,
       renewed_at: expired,
       expires_at: expired,
     };
     ctx.mcp.state.leases.set("T-13", lease);
     ctx.mcp.state.runs.push({
-      project_id: "exodus",
+      project_id: "default",
       run_id: "RUN-0001",
       ticket_id: "T-13",
       role: "worker",
       agent_id: "agent-1",
       worker_id: "worker-1",
       attempt: 1,
-      durable_task_id: "exodus/T-13/attempt-1",
+      durable_task_id: "default/T-13/attempt-1",
       status: "running",
       started_at: expired,
       updated_at: expired,

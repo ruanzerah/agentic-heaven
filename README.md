@@ -39,7 +39,7 @@ validator/           Validator image, visual harness and phase tests
 reviewer/            Reviewer compatibility tests
 pm/                  PM/Brainstormer compatibility tests
 openbot/             Operator UI (openbot/public/) container and tests
-profiles/            Versioned core and exodus profile presets
+profiles/            Versioned core and sample profile presets
 deploy/              Compose baseline, optional overrides and sandbox config
 e2e/                 Compose end-to-end test, CI verifiers and Pi-Bolt helper
 docs/                Architecture, runbooks and specialized documentation

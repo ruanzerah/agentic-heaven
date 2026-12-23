@@ -46,7 +46,7 @@ async function setup(options = {}) {
   const env = {
     ORCHESTRATOR_MCP_URL: mcp.url,
     ORCHESTRATOR_TOKEN: TOKEN,
-    VALIDATOR_PROJECT_ID: "exodus",
+    VALIDATOR_PROJECT_ID: "default",
     VALIDATOR_AGENT_ID: "validator-1",
     VALIDATOR_ONCE: "1",
     VALIDATOR_SOURCE_ROOT: tmp,
@@ -139,8 +139,8 @@ test("validation passes through phases, checks out exact head and registers logs
     assert.match(luaLog, /lua-ok/);
     // Temporary checkout is cleaned at the end (no leftover empty directory).
     assert.equal(
-      fs.existsSync(path.join(ctx.workDir, "exodus")) &&
-        fs.readdirSync(path.join(ctx.workDir, "exodus")).length > 0,
+      fs.existsSync(path.join(ctx.workDir, "default")) &&
+        fs.readdirSync(path.join(ctx.workDir, "default")).length > 0,
       false,
     );
   } finally {

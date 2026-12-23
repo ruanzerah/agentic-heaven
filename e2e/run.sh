@@ -34,7 +34,7 @@ token() {
   orch "$@" | dc run --rm -T --no-deps provider node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).token)'
 }
 role() {
-  token issue-worker-token --project-id exodus --role "$1" --worker-id "$2" --agent-id "$2"
+  token issue-worker-token --project-id default --role "$1" --worker-id "$2" --agent-id "$2"
 }
 admin=$(token issue-admin-token)
 owner=
@@ -42,13 +42,13 @@ check() {
   printf '%s\n%s\n' "$admin" "$owner" | dc run --rm -T --no-deps provider node /e2e/check.mjs "$1"
 }
 dc exec -T orchestrator bash -ec '
-  git init -b main /data/workspace/repos/exodus
-  cd /data/workspace/repos/exodus
+  git init -b main /data/workspace/repos/default
+  cd /data/workspace/repos/default
   git -c user.name=Fixture -c user.email=test@localhost commit --allow-empty -m init
 '
 check start
 owner=$(role owner owner)
-PM_TOKEN=$(role pm pm-exodus)
+PM_TOKEN=$(role pm pm-agent)
 export PM_TOKEN
 OWNER_TOKEN="$owner" dc up -d --wait --no-deps openbot
 check chat
@@ -61,7 +61,7 @@ VALIDATOR_TOKEN=$(role validator validator-1)
 export WORKER_TOKEN REVIEWER_TOKEN VALIDATOR_TOKEN
 worker() { dc run --rm -T --no-deps -e WORKER_ONCE=1 worker; }
 worker
-ORCHESTRATOR_TOKEN="$admin" dc exec -T -e ORCHESTRATOR_TOKEN orchestrator orchestrator tick --project-id exodus
+ORCHESTRATOR_TOKEN="$admin" dc exec -T -e ORCHESTRATOR_TOKEN orchestrator orchestrator tick --project-id default
 check validate
 dc run --rm -T --no-deps -e VALIDATOR_ONCE=1 validator
 dc run --rm -T --no-deps -e REVIEWER_ONCE=1 reviewer

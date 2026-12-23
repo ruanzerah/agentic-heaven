@@ -10,7 +10,7 @@ import { receipt, result, wait } from "../bolt/ci-task.js";
 // deleting the database, so replay can reopen an existing terminal task.
 const [db, status] = process.argv.slice(2);
 const registry = createRegistry();
-registry.install(defineExtension({ name: "exodus-ci", tasks: [wait] }));
+registry.install(defineExtension({ name: "agentic-heaven-ci", tasks: [wait] }));
 const storage = await openNodeSqliteStorage(db);
 const harness = await Harness.open(storage, { models: createModels(), registry }, ctx);
 try {

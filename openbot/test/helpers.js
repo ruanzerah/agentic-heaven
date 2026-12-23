@@ -60,16 +60,16 @@ function defaultProjects(projectId) {
 
 export async function startMockMcp(options = {}) {
   const state = {
-    projectId: options.projectId ?? "exodus",
+    projectId: options.projectId ?? "default",
     expectedToken: options.token ?? null,
-    projects: options.projects ? clone(options.projects) : defaultProjects(options.projectId ?? "exodus"),
+    projects: options.projects ? clone(options.projects) : defaultProjects(options.projectId ?? "default"),
     calls: [],
     chat: [],
     nextChatId: 1,
     approvals: options.approvals ?? [
       {
         approval_id: "AP-1",
-        project_id: "exodus",
+        project_id: "default",
         pr_id: 12,
         head_sha: "abcdef1234567890",
         kind: "pr_merge",
@@ -441,7 +441,7 @@ export async function startOpenBot({
   mcpUrl,
   token = "owner_secret_123",
   accessToken,
-  projectId = "exodus",
+  projectId = "default",
   workspaceToken,
 } = {}) {
   const env = {

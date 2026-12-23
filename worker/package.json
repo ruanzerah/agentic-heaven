@@ -1,8 +1,8 @@
 {
-  "name": "@infra-exodus/worker",
+  "name": "@agentic-heaven/worker",
   "version": "0.1.0",
   "private": true,
-  "description": "Durable runner for the Exodus worker (Pi Durable + model-proxy)",
+  "description": "Durable runner for the Agentic Heaven worker (Pi Durable + model-proxy)",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
