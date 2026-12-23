@@ -232,12 +232,14 @@ The normalized descriptor has this exact shape:
   `services` and `endpoints` and `manifest_present: false`.
 
 The descriptor is returned as `stack` in project registration, get, list and
-update responses and in worker `claim_ticket`, reviewer `claim_review` and
-validator `claim_validation` responses (including `claimed: false`). The PM
-reads the same project-scoped `stack` through project responses. `register_project`
-performs discovery once; `update_project` accepts `refresh_stack: true` to
-rescan the repository explicitly. A failed refresh returns `validation_error`
-and leaves the previously stored descriptor unchanged.
+update responses, on successful worker `claim_ticket` responses (including
+idempotent replay/resume), and in reviewer `claim_review` and validator
+`claim_validation` responses (including `claimed: false`). A `claim_ticket`
+call with no eligible ticket returns the existing HTTP 404 `no_ready_ticket`
+error. The PM reads the same project-scoped `stack` through project responses.
+`register_project` performs discovery once; `update_project` accepts
+`refresh_stack: true` to rescan the repository explicitly. A failed refresh
+returns `validation_error` and leaves the previously stored descriptor unchanged.
 
 ## Runtime consumption
 
