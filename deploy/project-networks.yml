@@ -1,0 +1,23 @@
+# Optional offline agents. Apply after the base file; see docs/upgrades/u4c-networks.md.
+services:
+  orchestrator:
+    networks: [default, worker1-api, worker2-api, validator-api, reviewer-api, pm-api]
+  model-proxy:
+    networks: [default, worker1-api, worker2-api, reviewer-api, pm-api]
+  worker-1:
+    networks: !override [worker1-api, db1]
+  worker-2:
+    networks: !override [worker2-api, db2]
+  validator:
+    networks: [validator-api]
+  reviewer:
+    networks: [reviewer-api]
+  pm:
+    networks: [pm-api]
+
+networks:
+  worker1-api: { internal: true }
+  worker2-api: { internal: true }
+  validator-api: { internal: true }
+  reviewer-api: { internal: true }
+  pm-api: { internal: true }

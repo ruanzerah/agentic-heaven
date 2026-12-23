@@ -28,6 +28,33 @@ function render(extraFiles = [], projects = {}) {
 }
 const { services } = render();
 
+test('internal agent networks expose only the required service peers', () => {
+  const files = ['-f', 'project-networks.yml'];
+  for (const extra of [files, ['-f', 'project-cache.yml', ...files]]) {
+    const config = render(extra, { WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta' });
+    const peers = {
+      'worker-1': ['model-proxy', 'orchestrator', 'worker-1-db'],
+      'worker-2': ['model-proxy', 'orchestrator', 'worker-2-db'],
+      'worker-1-db': ['worker-1'],
+      'worker-2-db': ['worker-2'],
+      validator: ['orchestrator'],
+      reviewer: ['model-proxy', 'orchestrator'],
+      pm: ['model-proxy', 'orchestrator'],
+    };
+    for (const [name, expected] of Object.entries(peers)) {
+      const attached = Object.keys(config.services[name].networks);
+      for (const net of attached) assert.equal(config.networks[net].internal, true, `${name}: ${net}`);
+      const actual = Object.keys(config.services).filter(other => other !== name &&
+        attached.some(net => Object.hasOwn(config.services[other].networks, net)));
+      assert.deepEqual(actual.sort(), expected, name);
+    }
+    for (const name of ['openbot', 'orchestrator', 'model-proxy']) {
+      assert.ok(Object.hasOwn(config.services[name].networks, 'default'), name);
+    }
+    assert.ok(!config.networks.default.internal);
+  }
+});
+
 test('project cache mounts expose only the selected repository and preserve private volumes', () => {
   const projects = { WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta', VALIDATOR_PROJECT_ID: 'gamma' };
   const { services: isolated } = render(['-f', 'project-cache.yml'], {
