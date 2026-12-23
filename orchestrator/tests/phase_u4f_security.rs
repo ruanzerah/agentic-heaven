@@ -2,6 +2,7 @@ use orchestrator::stack;
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 struct TempRepo {
@@ -905,12 +906,28 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
         "dockerfile": "Dockerfile",
         "compose_file": Value::Null,
         "manifest_present": false,
-        "services": [{"name": "app", "role": "server"}],
+        "services": [{"name": "app", "role": "other"}],
         "endpoints": []
     });
     assert_eq!(
         stack::validate_stored(&valid_dockerfile).unwrap(),
         valid_dockerfile
+    );
+
+    let valid_compose_without_manifest = json!({
+        "mode": "compose",
+        "dockerfile": Value::Null,
+        "compose_file": "compose.yaml",
+        "manifest_present": false,
+        "services": [
+            {"name": "db", "role": "other"},
+            {"name": "web", "role": "other"}
+        ],
+        "endpoints": []
+    });
+    assert_eq!(
+        stack::validate_stored(&valid_compose_without_manifest).unwrap(),
+        valid_compose_without_manifest
     );
 
     let valid_compose = json!({
@@ -984,6 +1001,51 @@ fn stored_stack_descriptor_validation_rejects_corruption() {
         {"name": "worker", "role": "other"}
     ]);
     bad.push(("dockerfile two services".into(), dockerfile_two_services));
+
+    let mut dockerfile_no_manifest_role = valid_dockerfile.clone();
+    dockerfile_no_manifest_role["services"] = json!([{"name": "app", "role": "server"}]);
+    bad.push((
+        "dockerfile without manifest must use other role".into(),
+        dockerfile_no_manifest_role,
+    ));
+
+    let mut dockerfile_no_manifest_name = valid_dockerfile.clone();
+    dockerfile_no_manifest_name["services"] = json!([{"name": "web", "role": "other"}]);
+    bad.push((
+        "dockerfile without manifest must name service app".into(),
+        dockerfile_no_manifest_name,
+    ));
+
+    let mut dockerfile_no_manifest_endpoint = valid_dockerfile.clone();
+    dockerfile_no_manifest_endpoint["endpoints"] = json!([{
+        "service": "app",
+        "host_env": "PROJECT_APP_HOST",
+        "port_env": "PROJECT_APP_PORT",
+        "port": 3000
+    }]);
+    bad.push((
+        "dockerfile without manifest must have no endpoints".into(),
+        dockerfile_no_manifest_endpoint,
+    ));
+
+    let mut compose_no_manifest_endpoint = valid_compose.clone();
+    compose_no_manifest_endpoint["manifest_present"] = json!(false);
+    compose_no_manifest_endpoint["services"] = json!([
+        {"name": "db", "role": "other"},
+        {"name": "web", "role": "other"}
+    ]);
+    bad.push((
+        "compose without manifest must have no endpoints".into(),
+        compose_no_manifest_endpoint,
+    ));
+
+    let mut compose_no_manifest_role = valid_compose.clone();
+    compose_no_manifest_role["manifest_present"] = json!(false);
+    compose_no_manifest_role["endpoints"] = json!([]);
+    bad.push((
+        "compose without manifest must use other roles".into(),
+        compose_no_manifest_role,
+    ));
 
     let mut manifest_wrong_type = valid_dockerfile.clone();
     manifest_wrong_type["manifest_present"] = json!("yes");
@@ -1232,6 +1294,93 @@ volumes:
 }
 
 #[test]
+fn compose_ports_publishing_is_rejected() {
+    reject_compose(
+        "ports-publishing",
+        &[
+            (
+                "loopback short port",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - "127.0.0.1:8080:80"
+"#,
+            ),
+            (
+                "wildcard-free short port",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - "8080:80"
+"#,
+            ),
+            (
+                "wildcard ipv4 short port",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - "0.0.0.0:5432:5432"
+"#,
+            ),
+            (
+                "wildcard ipv6 short port",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - "[::]:8080:80"
+"#,
+            ),
+            (
+                "port range",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - "8000-8005:8000-8005"
+"#,
+            ),
+            (
+                "single port",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - "8080"
+"#,
+            ),
+            (
+                "long syntax",
+                r#"services:
+  app:
+    image: example
+    ports:
+      - target: 80
+        published: 8080
+        protocol: tcp
+"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn symlinked_repository_root_is_rejected() {
+    let real = TempRepo::new("symlink-root-target");
+    real.write("docker-compose.yml", "services:\n  app:\n    image: example\n");
+    let links = TempRepo::new("symlink-root-link");
+    let linked_root = links.path.join("repo");
+    symlink(&real.path, &linked_root).unwrap();
+    let err = stack::discover(&linked_root)
+        .err()
+        .expect("symlinked repo root must be rejected");
+    assert_eq!(err.code, "validation_error");
+}
+
+#[test]
 fn safe_minimal_compose_still_discovers() {
     let repo = TempRepo::new("safe-minimal");
     repo.write(
@@ -1246,8 +1395,6 @@ services:
       - daemon off;
     environment:
       APP_ENV: local
-    ports:
-      - "127.0.0.1:8080:80"
     volumes:
       - web-data:/usr/share/nginx/html
     healthcheck:

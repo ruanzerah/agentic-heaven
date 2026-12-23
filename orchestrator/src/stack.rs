@@ -13,7 +13,11 @@
 //! phases) and the agents/control plane.
 
 use serde_json::{json, Value};
-use std::fs;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::errors::OrchestratorError;
@@ -79,38 +83,106 @@ pub fn generic_stack() -> Value {
     })
 }
 
-/// Reads an optional regular file below the repository root, rejecting
-/// symlink components, directories and oversized files. Missing files return
-/// `Ok(None)`.
+/// Opens the repository root as a directory without following a symlink.
+/// Missing roots return `Ok(None)` for the generic fallback.
+fn open_repo_root(root: &Path) -> Result<Option<File>, OrchestratorError> {
+    let cpath = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| invalid("project repo_path contains a NUL byte"))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd >= 0 {
+        return Ok(Some(unsafe { File::from_raw_fd(fd) }));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOENT) => Ok(None),
+        Some(libc::ELOOP) => Err(invalid(format!(
+            "project repo_path must not be a symbolic link: {}",
+            root.display()
+        ))),
+        Some(libc::ENOTDIR) => Err(invalid(format!(
+            "project repo_path is not a directory: {}",
+            root.display()
+        ))),
+        _ => Err(invalid(format!(
+            "cannot inspect project repo_path {}: {err}",
+            root.display()
+        ))),
+    }
+}
+
+/// Reads an optional regular file below an already-opened repository root,
+/// walking each component with `openat` + `O_NOFOLLOW` so symlink components
+/// cannot be raced or followed. Directories, special files and oversized files
+/// are rejected. Missing files return `Ok(None)`.
 fn read_repo_file(
-    root: &Path,
+    root: &File,
     rel: &str,
     max_bytes: u64,
 ) -> Result<Option<(String, Vec<u8>)>, OrchestratorError> {
-    let mut current = root.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
-    for part in &parts {
-        current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(invalid(format!(
-                        "stack file path must not contain symlinks: {rel}"
-                    )));
-                }
-                if part != parts.last().unwrap() && !meta.is_dir() {
-                    return Err(invalid(format!(
-                        "stack path component is not a directory: {rel}"
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(invalid(format!("cannot inspect stack file {rel}: {err}")));
-            }
-        }
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(invalid(format!("stack file path is invalid: {rel}")));
     }
-    let meta = fs::symlink_metadata(root.join(rel))
+    let mut dir = root
+        .try_clone()
+        .map_err(|err| invalid(format!("cannot inspect stack file {rel}: {err}")))?;
+    let (last, parents) = parts.split_last().expect("non-empty parts");
+    for part in parents {
+        let cpart = CString::new(*part)
+            .map_err(|_| invalid(format!("stack file path is invalid: {rel}")))?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                cpart.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                Some(libc::ELOOP) => Err(invalid(format!(
+                    "stack file path must not contain symlinks: {rel}"
+                ))),
+                Some(libc::ENOTDIR) => Err(invalid(format!(
+                    "stack path component is not a directory: {rel}"
+                ))),
+                _ => Err(invalid(format!("cannot inspect stack file {rel}: {err}"))),
+            };
+        }
+        dir = unsafe { File::from_raw_fd(fd) };
+    }
+    let clast = CString::new(*last)
+        .map_err(|_| invalid(format!("stack file path is invalid: {rel}")))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            clast.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(invalid(format!(
+                "stack file path must not contain symlinks: {rel}"
+            ))),
+            _ => Err(invalid(format!("cannot inspect stack file {rel}: {err}"))),
+        };
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
         .map_err(|err| invalid(format!("cannot inspect stack file {rel}: {err}")))?;
     if !meta.file_type().is_file() {
         return Err(invalid(format!(
@@ -122,8 +194,16 @@ fn read_repo_file(
             "stack file exceeds {max_bytes} bytes: {rel}"
         )));
     }
-    let bytes =
-        fs::read(root.join(rel)).map_err(|err| invalid(format!("cannot read {rel}: {err}")))?;
+    let mut bytes = Vec::new();
+    let mut limited = (&file).take(max_bytes + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| invalid(format!("cannot read {rel}: {err}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(invalid(format!(
+            "stack file exceeds {max_bytes} bytes: {rel}"
+        )));
+    }
     Ok(Some((rel.to_string(), bytes)))
 }
 
@@ -486,6 +566,22 @@ pub fn validate_stored(value: &Value) -> Result<Value, String> {
         }
         _ => unreachable!(),
     }
+    if !manifest_present {
+        if !endpoints.is_empty() {
+            return Err("stored stack without manifest must not declare endpoints".into());
+        }
+        if services
+            .iter()
+            .any(|service| service.get("role").and_then(Value::as_str) != Some("other"))
+        {
+            return Err("stored stack without manifest must use role other".into());
+        }
+        if mode == "dockerfile"
+            && services[0].get("name").and_then(Value::as_str) != Some("app")
+        {
+            return Err("stored dockerfile stack without manifest must declare app".into());
+        }
+    }
     Ok(value.clone())
 }
 
@@ -723,6 +819,11 @@ fn check_mapping_security(
                     "compose line {line_no}: external networks/volumes are not allowed"
                 )));
             }
+        }
+        "ports" => {
+            return Err(invalid(format!(
+                "compose line {line_no}: publishing container ports on the host is not allowed"
+            )));
         }
         "extends" | "include" | "container_name" | "volumes_from" | "devices"
         | "driver_opts" | "cap_add" | "cgroup_parent" | "external_links"
@@ -1147,30 +1248,15 @@ fn parse_compose_services(file_name: &str, text: &str) -> Result<Vec<String>, Or
 /// - Dockerfile and/or compose plus optional manifest -> normalized descriptor
 /// - invalid/unsafe manifest or compose -> `validation_error` (fail closed)
 pub fn discover(repo_path: &Path) -> Result<Value, OrchestratorError> {
-    match fs::metadata(repo_path) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(invalid(format!(
-                "project repo_path is not a directory: {}",
-                repo_path.display()
-            )));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(generic_stack());
-        }
-        Err(err) => {
-            return Err(invalid(format!(
-                "cannot inspect project repo_path {}: {err}",
-                repo_path.display()
-            )));
-        }
-    }
+    let Some(root) = open_repo_root(repo_path)? else {
+        return Ok(generic_stack());
+    };
 
-    let dockerfile = read_repo_file(repo_path, DOCKERFILE, MAX_DOCKERFILE_BYTES)?;
+    let dockerfile = read_repo_file(&root, DOCKERFILE, MAX_DOCKERFILE_BYTES)?;
     let mut compose: Option<(String, String)> = None;
     for candidate in COMPOSE_CANDIDATES {
         if let Some((_, bytes)) =
-            read_repo_file(repo_path, candidate, MAX_COMPOSE_BYTES)?
+            read_repo_file(&root, candidate, MAX_COMPOSE_BYTES)?
         {
             if compose.is_some() {
                 return Err(invalid(
@@ -1183,7 +1269,7 @@ pub fn discover(repo_path: &Path) -> Result<Value, OrchestratorError> {
             compose = Some((candidate.to_string(), text));
         }
     }
-    let manifest = read_repo_file(repo_path, MANIFEST_REL, MAX_MANIFEST_BYTES)?;
+    let manifest = read_repo_file(&root, MANIFEST_REL, MAX_MANIFEST_BYTES)?;
 
     if dockerfile.is_none() && compose.is_none() && manifest.is_none() {
         return Ok(generic_stack());

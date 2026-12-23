@@ -26,9 +26,12 @@ the stored descriptor.
   `stack_json` receive the neutral generic descriptor. Removing all stack files
   and refreshing returns to the generic descriptor.
 
-Discovery never executes repository code. Symlinks in any path component of a
-stack file, non-regular files and oversized files are rejected fail-closed.
-Invalid UTF-8, invalid JSON or inconsistent stack declarations return
+Discovery never executes repository code. A symlinked repository root, symlinks
+in any relative path component of a stack file or the stack file itself,
+non-regular files and oversized files are rejected fail-closed. Discovery opens
+the root and walks relative components with `openat`/`O_NOFOLLOW`, so a
+component swap cannot escape the repository between validation and read. Invalid
+UTF-8, invalid JSON or inconsistent stack declarations return
 `validation_error`.
 
 ### Defaults without a manifest
@@ -127,8 +130,10 @@ constructs with `validation_error`.
 
 ### Filesystem and paths
 
-- Symlink components, non-regular files and files over the discovery limits are
-  rejected.
+- Symlink components (including a symlinked repository root), non-regular files
+  and files over the discovery limits are rejected. The root and relative
+  components are opened with `openat`/`O_NOFOLLOW` and file metadata is checked
+  on the opened descriptor.
 - Paths referenced by compose (`build`, `context`, `dockerfile`, `env_file`,
   `file`, `path`, and path list items) are syntactically confined to relative
   in-repository paths: absolute paths, `~`, `$`, backslashes, `:`, `..` and
@@ -161,6 +166,10 @@ constructs with `validation_error`.
 - Host or cross-container namespaces: `pid`, `ipc`, `uts`, `userns`,
   `userns_mode`, `cgroup`/`cgroup_parent` and `utsns` allow only omitted,
   `private` or `none`; `external_links` is rejected.
+- Host port publishing: any `ports` mapping is rejected, including loopback
+  short syntax (`127.0.0.1:8080:80`), host-wide short syntax (`8080:80`,
+  `0.0.0.0:5432:5432`, `[::]:8080:80`), ranges and long syntax. Services are
+  reached internally through declared stack endpoints.
 - Docker socket access and host/bind mounts; `external: true` (or empty) on
   networks and volumes; explicit network or volume `name`; host/container/service
   `network` values.
@@ -193,7 +202,10 @@ privilege, host mounts or a Docker socket.
 with `add_column_if_missing` for existing databases. Empty rows (legacy or
 manually cleared) read as the generic stack. Non-empty stored descriptors are
 validated again on every read; corrupted, truncated or inconsistent rows fail
-closed with `internal_error` (HTTP 500).
+closed with `internal_error` (HTTP 500). This includes the no-manifest defaults:
+descriptors with `manifest_present: false` must have empty `endpoints`, all
+services with role `other`, and (for `dockerfile` mode) the single service named
+`app`.
 
 The normalized descriptor has this exact shape:
 
@@ -258,8 +270,9 @@ and leaves the previously stored descriptor unchanged.
   descriptor and declared endpoint env metadata/env names only.
 - Actual container lifecycle and isolation are deployment-layer
   responsibilities and must enforce the validated descriptor: per-project
-  networks and volumes, healthchecks, image build/start/stop, resource limits
-  and isolation from the host, other projects and platform credentials.
+  networks and volumes (no host port publishing), healthchecks, image
+  build/start/stop, resource limits and isolation from the host, other projects
+  and platform credentials.
 - Compose support is an intentionally strict subset, not full Compose
   semantics; unsupported or ambiguous syntax fails closed.
 - ZeroClaw is an unrelated future optional exploratory-only evaluation for phase

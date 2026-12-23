@@ -142,8 +142,6 @@ services:
       - sleep 3600
     depends_on:
       - db
-    ports:
-      - "127.0.0.1:8080:8080"
     networks:
       - backend
 networks:
