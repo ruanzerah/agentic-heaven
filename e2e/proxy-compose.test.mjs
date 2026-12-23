@@ -16,9 +16,10 @@ const owners = {
   ...Object.fromEntries(Object.entries(agents).map(([service, key]) => [key, [service]])),
 };
 const fixtures = Object.fromEntries(Object.keys(owners).map(key => [key, `fixture-${key}`]));
-function render(extraFiles = [], projects = {}) {
+function render(extraFiles = [], projects = {}, profile = '*') {
   return JSON.parse(execFileSync('docker', [
-    'compose', '--env-file', '/dev/null', '-f', 'docker-compose.yml', ...extraFiles, '--profile', '*',
+    'compose', '--env-file', '/dev/null', '-f', 'docker-compose.yml', ...extraFiles,
+    ...(profile ? ['--profile', profile] : []),
     'config', '--format', 'json',
   ], {
     cwd: new URL('../deploy/', import.meta.url),
@@ -28,10 +29,16 @@ function render(extraFiles = [], projects = {}) {
 }
 const { services } = render();
 
-test('internal agent networks expose only the required service peers', () => {
+for (const profile of [null, 'second']) {
+  test(`internal agent networks expose only required peers (${profile ?? 'single'})`, () => {
+    checkAgentNetworks(profile);
+  });
+}
+
+function checkAgentNetworks(profile) {
   const files = ['-f', 'project-networks.yml'];
   for (const extra of [files, ['-f', 'project-cache.yml', ...files]]) {
-    const config = render(extra, { WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta' });
+    const config = render(extra, { WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta' }, profile);
     const peers = {
       'worker-1': ['model-proxy', 'orchestrator', 'worker-1-db'],
       'worker-2': ['model-proxy', 'orchestrator', 'worker-2-db'],
@@ -42,6 +49,10 @@ test('internal agent networks expose only the required service peers', () => {
       pm: ['model-proxy', 'orchestrator'],
     };
     for (const [name, expected] of Object.entries(peers)) {
+      if (!profile && ['worker-2', 'worker-2-db'].includes(name)) {
+        assert.ok(!Object.hasOwn(config.services, name), name);
+        continue;
+      }
       const attached = Object.keys(config.services[name].networks);
       for (const net of attached) assert.equal(config.networks[net].internal, true, `${name}: ${net}`);
       const actual = Object.keys(config.services).filter(other => other !== name &&
@@ -53,7 +64,7 @@ test('internal agent networks expose only the required service peers', () => {
     }
     assert.ok(!config.networks.default.internal);
   }
-});
+}
 
 test('project cache mounts expose only the selected repository and preserve private volumes', () => {
   const projects = { WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta', VALIDATOR_PROJECT_ID: 'gamma' };
