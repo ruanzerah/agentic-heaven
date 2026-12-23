@@ -1,0 +1,30 @@
+# Fresh installations only. See docs/upgrades/u4c-volumes.md.
+# Compose project names cannot contain dots. Keep the fixed slot and purpose
+# before the project ID so that neither variable field can absorb the other.
+volumes:
+  worker-1-data:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-1-data.${WORKER1_PROJECT_ID:-exodus}
+  worker-1-db:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-1-db.${WORKER1_PROJECT_ID:-exodus}
+  worker-1-inbox:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-1-inbox.${WORKER1_PROJECT_ID:-exodus}
+  worker-1-workspace:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-1-workspace.${WORKER1_PROJECT_ID:-exodus}
+  worker-2-data:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-2-data.${WORKER2_PROJECT_ID:-exodus}
+  worker-2-db:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-2-db.${WORKER2_PROJECT_ID:-exodus}
+  worker-2-inbox:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-2-inbox.${WORKER2_PROJECT_ID:-exodus}
+  worker-2-workspace:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.worker-2-workspace.${WORKER2_PROJECT_ID:-exodus}
+  validator-work:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.validator-work.${VALIDATOR_PROJECT_ID:-exodus}
+  validator-artifacts:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.validator-artifacts.${VALIDATOR_PROJECT_ID:-exodus}
+  reviewer-work:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.reviewer-work.${REVIEWER_PROJECT_ID:-exodus}
+  pm-work:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.pm-work.${PM_PROJECT_ID:-exodus}
+  pm-state:
+    name: ${COMPOSE_PROJECT_NAME:?missing Compose project}.pm-state.${PM_PROJECT_ID:-exodus}

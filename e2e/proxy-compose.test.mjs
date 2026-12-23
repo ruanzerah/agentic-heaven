@@ -29,6 +29,71 @@ function render(extraFiles = [], projects = {}, profile = '*') {
 }
 const { services } = render();
 
+const privateVolumes = {
+  'worker-1': ['data', 'db', 'workspace', 'inbox'],
+  'worker-2': ['data', 'db', 'workspace', 'inbox'],
+  validator: ['work', 'artifacts'], reviewer: ['work'], pm: ['state', 'work'],
+};
+const assignments = {
+  COMPOSE_PROJECT_NAME: 'fixture_stack', WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta',
+  VALIDATOR_PROJECT_ID: 'gamma', REVIEWER_PROJECT_ID: 'delta', PM_PROJECT_ID: 'epsilon',
+  WORKER1_AGENT_ID: 'first', WORKER2_AGENT_ID: 'second',
+};
+const volumeFiles = ['-f', 'project-volumes.yml'];
+
+for (const profile of [null, 'second']) {
+  test(`private volumes follow the assigned project (${profile ?? 'single'})`, () => {
+    for (const extra of [[], ['-f', 'project-cache.yml', '-f', 'project-networks.yml']]) {
+      const baseline = render(extra, assignments, profile);
+      const config = render([...extra, ...volumeFiles], assignments, profile);
+      assert.deepEqual(config.services, baseline.services);
+      assert.equal(config.name, assignments.COMPOSE_PROJECT_NAME);
+      const expected = structuredClone(baseline.volumes);
+      for (const [slot, purposes] of Object.entries(privateVolumes)) {
+        const id = assignments[`${slot.toUpperCase().replace('-', '')}_PROJECT_ID`];
+        for (const purpose of purposes) {
+          const key = `${slot}-${purpose}`;
+          // The control plane mounts both inboxes even with worker 2 disabled.
+          if (!profile && slot === 'worker-2' && purpose !== 'inbox' && !expected[key]) continue;
+          assert.equal(expected[key].name, `${config.name}_${key}`);
+          expected[key].name = `${config.name}.${key}.${id}`;
+        }
+      }
+      assert.deepEqual(config.volumes, expected);
+      const mounts = config.services.orchestrator.volumes;
+      for (const [target, source] of [['/inboxes/first', 'worker-1-inbox'],
+        ['/inboxes/second', 'worker-2-inbox'], ['/artifacts', 'validator-artifacts']]) {
+        const mount = mounts.find(v => v.target === target);
+        assert.equal(mount.source, source);
+        assert.equal(!!mount.read_only, target === '/artifacts');
+      }
+    }
+  });
+}
+
+test('remapping one worker to the same project as another keeps separate storage', () => {
+  const initial = render(volumeFiles, assignments, 'second');
+  const next = render(volumeFiles, { ...assignments, WORKER1_PROJECT_ID: 'beta' }, 'second');
+  for (const [key, volume] of Object.entries(initial.volumes)) {
+    assert.equal(volume.name !== next.volumes[key].name, key.startsWith('worker-1-'), key);
+  }
+  const names = Object.values(next.volumes).map(v => v.name);
+  assert.equal(new Set(names).size, names.length);
+});
+
+test('default project volumes agree with service environments', () => {
+  const config = render(volumeFiles, { WORKER2_PROJECT_ID: '' }, 'second');
+  for (const [slot, purposes] of Object.entries(privateVolumes)) {
+    const field = slot.startsWith('worker') ? 'PROJECT_ID' : `${slot.toUpperCase()}_PROJECT_ID`;
+    const id = config.services[slot].environment[field];
+    assert.equal(id, 'exodus');
+    for (const purpose of purposes) {
+      const key = `${slot}-${purpose}`;
+      assert.equal(config.volumes[key].name, `${config.name}.${key}.${id}`);
+    }
+  }
+});
+
 for (const profile of [null, 'second']) {
   test(`internal agent networks expose only required peers (${profile ?? 'single'})`, () => {
     checkAgentNetworks(profile);
