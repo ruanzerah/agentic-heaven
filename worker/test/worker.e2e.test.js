@@ -154,8 +154,9 @@ read -r shutdown || :
     try {
       const supervisor = path.join(ctx.tmp, "supervisor");
       fs.mkdirSync(supervisor);
-      const paths = ["XDG_CACHE_HOME", "NODE_PATH", "NPM_CONFIG_CACHE", "npm_config_cache",
-        "NPM_CONFIG_PREFIX", "BUN_INSTALL", "BUN_INSTALL_CACHE_DIR", "PNPM_HOME"];
+      const paths = ["XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "NODE_PATH", "NPM_CONFIG_CACHE", "npm_config_cache", "NPM_CONFIG_PREFIX",
+        "NPM_CONFIG_USERCONFIG", "NPM_CONFIG_GLOBALCONFIG", "BUN_INSTALL", "BUN_INSTALL_CACHE_DIR", "PNPM_HOME"];
       const env = {
         ...fakePi(ctx, { startup: `
 "${process.execPath}" - "$@" >> "${ctx.tmp}/observations" <<'NODE'
@@ -936,6 +937,12 @@ wait
         const billed = usage();
         assert.equal(billed.requests, 2);
         assert.ok(billed.cost_usd > 0);
+        const legacyPath = path.join(ctx.tmp, "proxy", "usage.json");
+        if (fs.existsSync(legacyPath)) {
+          const legacy = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
+          assert.equal(legacy.requests, 0);
+          assert.equal(legacy.cost_usd, 0);
+        }
       } finally { await ctx.cleanup(); }
     });
 
