@@ -304,6 +304,116 @@ fn check_local_head(bolt: bool) {
 }
 
 #[test]
+fn open_pr_q_fence_without_local_head_requires_active_lease_and_run() {
+    let f = Fixture::new();
+    f.register_project("localproj", "");
+    let worker = f.token("localproj", "agent-w", "worker");
+    let ticket_id = f.ready_ticket(&worker, "localproj");
+    let runs = f
+        .service
+        .call_tool(
+            &f.admin,
+            "list_agent_runs",
+            &json!({"project_id":"localproj"}),
+        )
+        .unwrap();
+    let run = runs[0]["run_id"].clone();
+    let args = json!({
+        "project_id": "localproj",
+        "ticket_id": ticket_id,
+        "branch": "feat/T-0001",
+        "title": "fenced q",
+        "description": "local",
+        "expected_attempt": 1,
+        "expected_run_id": run
+    });
+    assert!(args.get("expected_local_head").is_none());
+    assert!(args.get("bolt_checkpoint").is_none());
+
+    let mut wrong_attempt = args.clone();
+    wrong_attempt["expected_attempt"] = json!(2);
+    let err = f
+        .service
+        .call_tool(&worker, "open_pr", &wrong_attempt)
+        .unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    assert_eq!(err.status, 409);
+
+    let mut wrong_run = args.clone();
+    wrong_run["expected_run_id"] = json!("wrong-run");
+    let err = f
+        .service
+        .call_tool(&worker, "open_pr", &wrong_run)
+        .unwrap_err();
+    assert_eq!(err.code, "lease_expired");
+    assert_eq!(err.status, 409);
+
+    {
+        let db = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
+        db.execute("UPDATE leases SET expires_at = '2000-01-01T00:00:00Z'", [])
+            .unwrap();
+    }
+    let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    assert_eq!(err.status, 409);
+    {
+        let db = rusqlite::Connection::open(f.tmp.join("orchestrator.db")).unwrap();
+        db.execute("UPDATE leases SET expires_at = '2999-01-01T00:00:00Z'", [])
+            .unwrap();
+    }
+
+    let pr = f.service.call_tool(&worker, "open_pr", &args).unwrap();
+    assert_eq!(pr["status"], "open");
+    assert_eq!(pr["github_sync"]["status"], "local_only");
+}
+
+#[test]
+fn open_pr_q_fence_prevalidates_before_github_and_keeps_checkpoint_rejection() {
+    let f = Fixture::new();
+    f.register_project("ghproj", "example/project");
+    let worker = f.token("ghproj", "agent-w", "worker");
+    let ticket_id = f.ready_ticket(&worker, "ghproj");
+    let runs = f
+        .service
+        .call_tool(&f.admin, "list_agent_runs", &json!({"project_id":"ghproj"}))
+        .unwrap();
+    let run = runs[0]["run_id"].clone();
+    let args = json!({
+        "project_id": "ghproj",
+        "ticket_id": ticket_id,
+        "branch": "feat/T-0001",
+        "title": "fenced q",
+        "description": "github",
+        "expected_attempt": 1,
+        "expected_run_id": run
+    });
+    let mut wrong_attempt = args.clone();
+    wrong_attempt["expected_attempt"] = json!(2);
+    let err = f
+        .service
+        .call_tool(&worker, "open_pr", &wrong_attempt)
+        .unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    assert_eq!(err.status, 409);
+    let mut wrong_run = args.clone();
+    wrong_run["expected_run_id"] = json!("wrong-run");
+    let err = f
+        .service
+        .call_tool(&worker, "open_pr", &wrong_run)
+        .unwrap_err();
+    assert_eq!(err.code, "lease_expired");
+    assert_eq!(err.status, 409);
+    let mut checkpoint = args.clone();
+    checkpoint["expected_local_head"] = json!("a".repeat(40));
+    let err = f
+        .service
+        .call_tool(&worker, "open_pr", &checkpoint)
+        .unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    assert_eq!(err.status, 409);
+}
+
+#[test]
 fn open_pr_with_github_repo_fails_closed_without_credentials() {
     // Test environment without App configured (empty values count as absent).
     std::env::set_var("GITHUB_APP_ID", "");

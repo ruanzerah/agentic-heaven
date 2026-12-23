@@ -614,12 +614,17 @@ and existing PR references. Deliver in verifiable steps:
     when the PR is missing, ambiguous, foreign or divergent. Bolt retains its
     `release_intent` replay, lease verification and `checkpoint_mismatch`
     path. Local Rust/Node suites cover the replay, rejection and receipt
-    cases; no hosted CI or real Bolt/provider run has exercised them.
+    cases. A local Compose E2E exercised the integrated stack with the real
+    Pi-Bolt v1.6.0 JIT binary and the synthetic Rust fixture provider,
+    orchestrator and OpenBot; hosted CI, real provider billing/TLS, real GitHub
+    and Bolt loss/recovery were not exercised.
     Explicit PR edits after `open_pr` are not re-verified before delivery.
   - **Open gaps:** cross-project scheduling, guaranteed process/context
     cleanup when one physical worker switches projects, and reconciliation
     of external effects after lease loss remain open. Local queue/lease/worker
-    tests do not establish these guarantees.
+    tests (including a synthetic Q worker kill/resume and project-switch test
+    against a mock orchestrator) do not establish a real Compose two-stack
+    switch, Bolt loss/resume or external charge reconciliation.
 - [ ] **U.4e — Acceptance.** Run two independent projects, one of them
   without the sample preset, with equal ticket IDs. Test denial of cross access
   in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
@@ -631,15 +636,22 @@ and existing PR references. Deliver in verifiable steps:
     tests cover project budgets/queues and the opt-in 5xx stop; the backup guard
     restricts legacy volume replacement to verified storage with
     `--replace-volumes --apply --confirm-restore`, preserves SQLite and the
-    pre-restore copy and is tested with shell fixtures; OpenBot selection and
-    worker descendant cleanup have local tests.
+    pre-restore copy and is tested with shell fixtures plus a local synthetic
+    Docker/Compose exercise (`e2e/u4b-backup-restore-real.sh`, real SQLite and
+    named volumes); OpenBot selection, worker descendant cleanup, a synthetic
+    Q worker kill/resume/project-switch test and service-level two-project
+    switch/reclaim tests have local coverage. A local Compose E2E exercised
+    the real Pi-Bolt v1.6.0 JIT binary against the synthetic Rust fixture
+    provider, orchestrator and OpenBot.
   - **Still required:** a full two-project acceptance run (including a project
-    without the sample preset), effective A→B ticket alternation by one worker,
-    kill/resume proof without duplicate PRs or charges in both Q and Bolt, a
-    real backup/restore
-    exercise with databases and volumes, hosted CI, independent review and
-    real GitHub/Bolt/provider billing evidence. Authorization between owners,
-    full Durable conversation continuity, idempotent delivery/chat and durable
+    without the sample preset), effective A→B ticket alternation by one worker
+    in a real Compose two-stack switch, kill/resume proof without duplicate PRs
+    or charges in both Q and Bolt/real provider, an off-host backup/restore
+    exercise with real data, hosted CI, independent published review
+    and real GitHub/provider billing/TLS evidence. The local Compose E2E and
+    synthetic backup/restore are local evidence only and do not establish
+    these items. Authorization between owners, full Durable conversation
+    continuity, idempotent delivery/chat and durable
     receipts remain open. The U.4b backup guard is described in
     [docs/upgrades/u4b.md](upgrades/u4b.md).
 - [x] **U.4f — Project stacks.** Let each project repository supply its own
@@ -767,10 +779,11 @@ Document the choice per hardware and how to unload models.
 | U.1–U.2 | Local commands, hooks, reasoning, sessions, context files, skills, tools and MCP resources; production profile classified in [docs/bolt-worker.md](bolt-worker.md) (extension commands owner-deferred as in Q). 23 tests in Bubblewrap and 23 in systrap. | Branch `feat/phase-u-parity` (PR #4); [Linux matrix](../e2e/pi-lab/README.md) |
 | U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, sample preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
 | U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Merged in `8312c2d` (PR #13) |
-| U.4b backup guard | Volume replacement allowed only for verified legacy storage with default local volumes, canonical `/data` mounts and an operator-provided `--replace-volumes --apply --confirm-restore`; requires rendered Compose inventory, preserves the restored SQLite database and pre-restore copy, and ignores `orchestrator-data` archives. Shell fixture test only; no live Docker restore was run. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
+| U.4b backup guard | Volume replacement allowed only for verified legacy storage with default local volumes, canonical `/data` mounts and an operator-provided `--replace-volumes --apply --confirm-restore`; requires rendered Compose inventory, preserves the restored SQLite database and pre-restore copy, and ignores `orchestrator-data` archives. Shell fixture tests plus a local synthetic Docker/Compose backup/simulate/restore exercise (`e2e/u4b-backup-restore-real.sh`) pass; no off-host restore with real user data. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
 | U.4c | Role-gated MCP surfaces, project-local artifacts with canonical subdirectory checks, verified project GitHub repository/installation binding, project bearer tokens with isolated proxy budgets/usage/queues, project inference credentials and rule-engine status, optional project volumes/internal networks/cache mounts/log rotation and Compose model tests. U.4e acceptance and live multi-project deployment still pending. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
 | U.4d | Automatic per-project queue ordering with priority, queue-entry FIFO ties and eight-dispatch waiting promotion; transactional queue clock; single active lease per `(project_id, worker_id)` with `lease_active` (409) and replay-before-limit; Linux subreaper descendant cleanup preserving baseline children; OpenBot project-selection epoch/reset and post-create manual-selection preservation; Q `reclaim_intent`/guarded replay with immediate renewal and Q PR receipt/full-reconciliation for conflicts and `invalid_state`/`in_review`. | Local branch `test/u4e-integrated`; static independent review complete, not merged or hosted-CI validated |
-| U.4e | Partial local evidence only: equal IDs across projects, Q/Bolt launch isolation, proxy project separation and opt-in 5xx stop, backup guard fixtures and descendant cleanup. No two-project end-to-end run, real backup restore, hosted CI, real Bolt/billing or independent review yet. | Pending |
+| U.4e | Partial local evidence only: equal IDs across projects, Q/Bolt launch isolation, proxy project separation and opt-in 5xx stop, backup guard fixtures and local synthetic backup/restore, descendant cleanup, synthetic Q worker kill/resume/project-switch and service-level two-project switch/reclaim tests. A local Compose E2E exercised the real Pi-Bolt v1.6.0 JIT binary with the synthetic Rust fixture provider, orchestrator and OpenBot. No two-project Compose acceptance run, off-host/real-data restore, hosted CI, real GitHub/provider billing/TLS or independent published review yet. | Pending |
+| U.4c–U.4e local Compose E2E | Local `bash e2e/run.sh` with the verified signed Pi-Bolt v1.6.0 JIT archive and the synthetic Rust fixture provider/orchestrator/OpenBot; markers `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`. Synthetic local evidence only: not hosted CI, real provider billing/TLS, real GitHub, off-host/real-data restore, independent published review or a two-project real acceptance run. | Local branch `test/u4e-integrated`; not merged or hosted-CI validated |
 | U.4f | Project-owned worker stacks via root `Dockerfile`/compose and optional `.agentic-heaven/stack.json`; strict manifest validation, safe compose subset, declared endpoint env names delivered to worker and validator claims, fail-closed stored descriptors. See [docs/stacks.md](stacks.md). | Merged in `3d49d52` (PR #23) |
 | U.4g | Initial ZeroClaw evaluation only for optional out-of-the-box exploratory testing, never a deterministic gate, merge authority or required check. See [docs/zeroclaw-evaluation.md](zeroclaw-evaluation.md). | Documented in `1ce89d6`; runtime implementation not started |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |

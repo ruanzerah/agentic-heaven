@@ -10,12 +10,7 @@ fn json_env(v: &Value) -> String {
 
 // Run the rejection matrix against the binary. A regression that starts serving
 // must fail promptly instead of hanging the suite.
-fn reject_raw(
-    tokens: &str,
-    policies: &str,
-    extra: &[(&str, &str)],
-    expected_error: Option<&str>,
-) {
+fn reject_raw(tokens: &str, policies: &str, extra: &[(&str, &str)], expected_error: Option<&str>) {
     let dir = std::env::temp_dir().join(format!("proxy-config-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let seed = dir.join("seed.json");
@@ -164,10 +159,7 @@ fn project_credentials_are_unique_explicit_and_distinct_from_reserved_values() {
     ] {
         reject(json!({"alpha": value}), json!({}));
     }
-    reject(
-        json!({"alpha": token, "beta": token}),
-        json!({}),
-    );
+    reject(json!({"alpha": token, "beta": token}), json!({}));
     reject(
         json!({"alpha": token}),
         json!({"alpha": {"token": "fixture-inline"}}),
@@ -192,7 +184,12 @@ fn invalid_project_limits_fail_startup() {
     let fields = [
         (
             "budget_usd",
-            vec![json!(-0.01), json!(null), json!(true), json!("fixture-secret")],
+            vec![
+                json!(-0.01),
+                json!(null),
+                json!(true),
+                json!("fixture-secret"),
+            ],
         ),
         (
             "rate_limit_rpm",

@@ -120,7 +120,10 @@ impl Resources {
     }
     #[allow(dead_code)]
     pub fn get(&self, service: &str) -> Option<&Resource> {
-        self.entries.iter().find(|(k, _)| k == service).map(|(_, v)| v)
+        self.entries
+            .iter()
+            .find(|(k, _)| k == service)
+            .map(|(_, v)| v)
     }
 }
 
@@ -165,7 +168,9 @@ pub fn is_project_id(id: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes[1..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 pub fn is_github_repo(repo: &str) -> bool {
@@ -250,7 +255,10 @@ fn check_string(value: &Value, label: &str, min: usize, max: usize) -> Result<St
     };
     let len = js_string_len(s);
     if len < min || len > max {
-        return fail(format!("{} length must be between {} and {}", label, min, max));
+        return fail(format!(
+            "{} length must be between {} and {}",
+            label, min, max
+        ));
     }
     Ok(s.clone())
 }
@@ -261,7 +269,10 @@ fn normalize_cpus(value: &Value, label: &str) -> Result<String> {
         _ => return fail(format!("{} must be a string such as \"1.0\"", label)),
     };
     if !is_cpus_format(s) {
-        return fail(format!("{} must be a positive decimal with up to 3 places", label));
+        return fail(format!(
+            "{} must be a positive decimal with up to 3 places",
+            label
+        ));
     }
     let numeric: f64 = s.parse().unwrap_or(f64::NAN);
     if !numeric.is_finite() || numeric <= 0.0 || numeric > 16.0 {
@@ -280,15 +291,60 @@ fn normalize_cpus(value: &Value, label: &str) -> Result<String> {
 
 fn defaults_for(service: &str) -> Resource {
     match service {
-        "orchestrator" => Resource { memory_mib: 512, cpus: "1.0".into(), pids: 256, tmpfs_mib: 32 },
-        "model-proxy" => Resource { memory_mib: 192, cpus: "0.5".into(), pids: 128, tmpfs_mib: 0 },
-        "worker-db" => Resource { memory_mib: 256, cpus: "0.5".into(), pids: 128, tmpfs_mib: 0 },
-        "worker" => Resource { memory_mib: 1024, cpus: "2.0".into(), pids: 512, tmpfs_mib: 128 },
-        "validator" => Resource { memory_mib: 768, cpus: "1.5".into(), pids: 512, tmpfs_mib: 256 },
-        "reviewer" => Resource { memory_mib: 128, cpus: "0.5".into(), pids: 64, tmpfs_mib: 32 },
-        "pm" => Resource { memory_mib: 128, cpus: "0.5".into(), pids: 64, tmpfs_mib: 32 },
-        "openbot" => Resource { memory_mib: 128, cpus: "0.5".into(), pids: 64, tmpfs_mib: 16 },
-        _ => Resource { memory_mib: 0, cpus: "0.5".into(), pids: 16, tmpfs_mib: 0 },
+        "orchestrator" => Resource {
+            memory_mib: 512,
+            cpus: "1.0".into(),
+            pids: 256,
+            tmpfs_mib: 32,
+        },
+        "model-proxy" => Resource {
+            memory_mib: 192,
+            cpus: "0.5".into(),
+            pids: 128,
+            tmpfs_mib: 0,
+        },
+        "worker-db" => Resource {
+            memory_mib: 256,
+            cpus: "0.5".into(),
+            pids: 128,
+            tmpfs_mib: 0,
+        },
+        "worker" => Resource {
+            memory_mib: 1024,
+            cpus: "2.0".into(),
+            pids: 512,
+            tmpfs_mib: 128,
+        },
+        "validator" => Resource {
+            memory_mib: 768,
+            cpus: "1.5".into(),
+            pids: 512,
+            tmpfs_mib: 256,
+        },
+        "reviewer" => Resource {
+            memory_mib: 128,
+            cpus: "0.5".into(),
+            pids: 64,
+            tmpfs_mib: 32,
+        },
+        "pm" => Resource {
+            memory_mib: 128,
+            cpus: "0.5".into(),
+            pids: 64,
+            tmpfs_mib: 32,
+        },
+        "openbot" => Resource {
+            memory_mib: 128,
+            cpus: "0.5".into(),
+            pids: 64,
+            tmpfs_mib: 16,
+        },
+        _ => Resource {
+            memory_mib: 0,
+            cpus: "0.5".into(),
+            pids: 16,
+            tmpfs_mib: 0,
+        },
     }
 }
 
@@ -308,7 +364,13 @@ fn assert_known_keys(table: &BTreeMap<String, Value>, allowed: &[&str], label: &
     Ok(())
 }
 
-fn required_string(table: &BTreeMap<String, Value>, key: &str, label: &str, min: usize, max: usize) -> Result<String> {
+fn required_string(
+    table: &BTreeMap<String, Value>,
+    key: &str,
+    label: &str,
+    min: usize,
+    max: usize,
+) -> Result<String> {
     match table.get(key) {
         Some(v) => check_string(v, label, min, max),
         None => fail(format!("{} must be a string", label)),
@@ -321,7 +383,12 @@ pub fn normalize_config(raw: &Value) -> Result<Config> {
     if !matches!(raw.get("version"), Some(Value::Int(1))) {
         return fail("version must be 1");
     }
-    let project_id = check_string(raw.get("project_id").unwrap_or(&Value::Bool(false)), "project_id", 0, 63)?;
+    let project_id = check_string(
+        raw.get("project_id").unwrap_or(&Value::Bool(false)),
+        "project_id",
+        0,
+        63,
+    )?;
     if !is_project_id(&project_id) {
         return fail("project_id has invalid format");
     }
@@ -387,7 +454,11 @@ pub fn normalize_config(raw: &Value) -> Result<Config> {
         Some(v) => as_table(v, "setup")?,
     };
     assert_known_keys(setup_raw, &SETUP_KEYS, "setup")?;
-    let mut setup = Setup { dockerfile: String::new(), compose_file: String::new(), manifest: String::new() };
+    let mut setup = Setup {
+        dockerfile: String::new(),
+        compose_file: String::new(),
+        manifest: String::new(),
+    };
     if let Some(v) = setup_raw.get("dockerfile") {
         let value = check_string(v, "setup.dockerfile", 0, 255)?;
         if !value.is_empty() && value != "Dockerfile" {
@@ -422,12 +493,19 @@ pub fn normalize_config(raw: &Value) -> Result<Config> {
     };
     assert_known_keys(features_raw, &FEATURE_KEYS, "features")?;
     let default_feature = profile == "sample";
-    let mut features = Features { database: default_feature, visual: default_feature };
+    let mut features = Features {
+        database: default_feature,
+        visual: default_feature,
+    };
     for key in FEATURE_KEYS {
         if let Some(v) = features_raw.get(key) {
             match v {
                 Value::Bool(b) => {
-                    if key == "database" { features.database = *b; } else { features.visual = *b; }
+                    if key == "database" {
+                        features.database = *b;
+                    } else {
+                        features.visual = *b;
+                    }
                 }
                 _ => return fail(format!("features.{} must be a boolean", key)),
             }
@@ -458,7 +536,11 @@ pub fn normalize_config(raw: &Value) -> Result<Config> {
             None => &empty_map,
             Some(v) => as_table(v, &format!("resources.{}", service))?,
         };
-        assert_known_keys(override_map, &RESOURCE_KEYS, &format!("resources.{}", service))?;
+        assert_known_keys(
+            override_map,
+            &RESOURCE_KEYS,
+            &format!("resources.{}", service),
+        )?;
         let memory = match override_map.get("memory_mib") {
             None => defaults.memory_mib,
             Some(Value::Int(n)) if (32..=65536).contains(n) => *n,
@@ -494,7 +576,15 @@ pub fn normalize_config(raw: &Value) -> Result<Config> {
             }
         };
         memory_total += memory;
-        entries.push((service.to_string(), Resource { memory_mib: memory, cpus, pids, tmpfs_mib: tmpfs }));
+        entries.push((
+            service.to_string(),
+            Resource {
+                memory_mib: memory,
+                cpus,
+                pids,
+                tmpfs_mib: tmpfs,
+            },
+        ));
     }
     if memory_total > MAX_MEMORY_MIB {
         return fail(format!(
@@ -554,7 +644,9 @@ pub fn resolve_path(raw: &str) -> String {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
     };
     path_to_string(&lexical_normalize(&abs))
 }
@@ -612,24 +704,51 @@ pub fn render_config_toml(config: &Config) -> String {
         format!("env_file = {}", json_string(&config.env_file)),
     ];
     if !config.github_repo.is_empty() {
-        lines.push(format!("github_repo = {}", json_string(&config.github_repo)));
+        lines.push(format!(
+            "github_repo = {}",
+            json_string(&config.github_repo)
+        ));
     }
-    lines.push(format!("base_branch = {}", json_string(&config.base_branch)));
-    lines.push(format!("required_approvals = {}", config.required_approvals));
-    lines.push(format!("ticket_ready_mode = {}", json_string(&config.ticket_ready_mode)));
-    lines.push(format!("human_approval_required = {}", config.human_approval_required));
+    lines.push(format!(
+        "base_branch = {}",
+        json_string(&config.base_branch)
+    ));
+    lines.push(format!(
+        "required_approvals = {}",
+        config.required_approvals
+    ));
+    lines.push(format!(
+        "ticket_ready_mode = {}",
+        json_string(&config.ticket_ready_mode)
+    ));
+    lines.push(format!(
+        "human_approval_required = {}",
+        config.human_approval_required
+    ));
     lines.push(format!("auto_merge = {}", config.auto_merge));
     if !config.ci_cmd.is_empty() {
         lines.push(format!("ci_cmd = {}", json_string(&config.ci_cmd)));
     }
     if !config.smoke_test_cmd.is_empty() {
-        lines.push(format!("smoke_test_cmd = {}", json_string(&config.smoke_test_cmd)));
+        lines.push(format!(
+            "smoke_test_cmd = {}",
+            json_string(&config.smoke_test_cmd)
+        ));
     }
     lines.push(String::new());
     lines.push("[setup]".into());
-    lines.push(format!("dockerfile = {}", json_string(&config.setup.dockerfile)));
-    lines.push(format!("compose_file = {}", json_string(&config.setup.compose_file)));
-    lines.push(format!("manifest = {}", json_string(&config.setup.manifest)));
+    lines.push(format!(
+        "dockerfile = {}",
+        json_string(&config.setup.dockerfile)
+    ));
+    lines.push(format!(
+        "compose_file = {}",
+        json_string(&config.setup.compose_file)
+    ));
+    lines.push(format!(
+        "manifest = {}",
+        json_string(&config.setup.manifest)
+    ));
     lines.push(String::new());
     lines.push("[features]".into());
     lines.push(format!("database = {}", config.features.database));
@@ -783,7 +902,10 @@ pub fn random_secret(bytes: usize) -> String {
     out
 }
 
-pub fn compose_env_for_project(_env_values: &HashMap<String, String>, config: &Config) -> Vec<(String, String)> {
+pub fn compose_env_for_project(
+    _env_values: &HashMap<String, String>,
+    config: &Config,
+) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut set = |key: &str, value: String| {
         if let Some(existing) = env.iter_mut().find(|(k, _)| k == key) {
@@ -829,7 +951,10 @@ pub fn compose_file_args(root_dir: &str, config: &Config) -> Vec<String> {
     ];
     if config.features.database {
         args.push("-f".to_string());
-        args.push(join_path(&join_path(&deploy_dir, "features"), "database.yml"));
+        args.push(join_path(
+            &join_path(&deploy_dir, "features"),
+            "database.yml",
+        ));
     }
     if config.features.visual {
         args.push("-f".to_string());
@@ -858,7 +983,12 @@ pub fn read_project_env(project_dir: &str, config: &Config) -> Result<EnvInfo> {
     let env_path = project_env_path(project_dir, config);
     let stat = match fs::symlink_metadata(&env_path) {
         Ok(s) => s,
-        Err(_) => return fail(format!("{} is missing; run deploy/ah add or setup first", env_path)),
+        Err(_) => {
+            return fail(format!(
+                "{} is missing; run deploy/ah add or setup first",
+                env_path
+            ))
+        }
     };
     if stat.file_type().is_symlink() || !stat.is_file() {
         return fail(format!("{} must be a regular file", env_path));
@@ -870,10 +1000,15 @@ pub fn read_project_env(project_dir: &str, config: &Config) -> Result<EnvInfo> {
             env_path
         ));
     }
-    let bytes = fs::read(&env_path).map_err(|e| ConfigError::new(format!("cannot read {}: {}", env_path, e)))?;
+    let bytes = fs::read(&env_path)
+        .map_err(|e| ConfigError::new(format!("cannot read {}: {}", env_path, e)))?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let values = parse_env_text(&text)?;
-    Ok(EnvInfo { path: env_path, values, mode })
+    Ok(EnvInfo {
+        path: env_path,
+        values,
+        mode,
+    })
 }
 
 pub fn initial_env_text(config: &Config, generated: &HashMap<String, String>) -> String {
@@ -888,8 +1023,14 @@ pub fn initial_env_text(config: &Config, generated: &HashMap<String, String>) ->
         format!("OPENBOT_ACCESS_TOKEN={}", g("OPENBOT_ACCESS_TOKEN")),
         "MODEL_PROXY_BUDGET_USD=0".into(),
         format!("MODEL_PROXY_PROJECT_TOKENS={}", map_str),
-        format!("WORKER_MODEL_PROXY_TOKEN={}", g("MODEL_PROXY_PROJECT_TOKEN")),
-        format!("REVIEWER_MODEL_PROXY_TOKEN={}", g("MODEL_PROXY_PROJECT_TOKEN")),
+        format!(
+            "WORKER_MODEL_PROXY_TOKEN={}",
+            g("MODEL_PROXY_PROJECT_TOKEN")
+        ),
+        format!(
+            "REVIEWER_MODEL_PROXY_TOKEN={}",
+            g("MODEL_PROXY_PROJECT_TOKEN")
+        ),
         format!("PM_MODEL_PROXY_TOKEN={}", g("MODEL_PROXY_PROJECT_TOKEN")),
         String::new(),
         "# Provider keys and GitHub App credentials are operator-supplied.".into(),
@@ -1042,7 +1183,10 @@ pub fn ensure_env_file(
             .get("WORKER_MODEL_PROXY_TOKEN")
             .cloned()
             .unwrap_or_default();
-        project_tokens.insert(config.project_id.clone(), serde_json::Value::String(worker_token));
+        project_tokens.insert(
+            config.project_id.clone(),
+            serde_json::Value::String(worker_token),
+        );
         let serialized = serde_json::to_string(&serde_json::Value::Object(project_tokens))
             .unwrap_or_else(|_| "{}".to_string());
         text = set_env_line(&text, "MODEL_PROXY_PROJECT_TOKENS", &serialized);

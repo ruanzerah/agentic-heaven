@@ -1,7 +1,7 @@
-#[path = "../src/bin/ah/toml.rs"]
-mod toml;
 #[path = "../src/bin/ah/config.rs"]
 mod config;
+#[path = "../src/bin/ah/toml.rs"]
+mod toml;
 
 use config::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -65,7 +65,9 @@ fn normalize_ok(raw: BTreeMap<String, Value>) -> Config {
 }
 
 fn normalize_err(raw: BTreeMap<String, Value>) -> String {
-    normalize_config(&Value::Table(raw)).expect_err("config should fail").0
+    normalize_config(&Value::Table(raw))
+        .expect_err("config should fail")
+        .0
 }
 
 fn table(entries: Vec<(&str, Value)>) -> Value {
@@ -109,11 +111,20 @@ fn toml_parser_is_strict() {
         ("[a]\nx = 1\n[a]\ny = 2\n", "line 3: duplicate table [a]"),
         ("a\t= 1\n", "line 1: tab characters are not supported"),
         ("a = 1.5\n", "line 1: unsupported bare value: 1.5"),
-        ("a = 2024-01-01\n", "line 1: unsupported bare value: 2024-01-01"),
+        (
+            "a = 2024-01-01\n",
+            "line 1: unsupported bare value: 2024-01-01",
+        ),
         ("a = \"unterminated\n", "line 1: unterminated basic string"),
         ("a = \"bad\\q\"\n", "line 1: unsupported escape \\q"),
-        ("a = [\"x\", 1]\n", "line 1: arrays may contain only strings"),
-        ("a = [\n\"x\"]\n", "line 1: multiline arrays are not supported"),
+        (
+            "a = [\"x\", 1]\n",
+            "line 1: arrays may contain only strings",
+        ),
+        (
+            "a = [\n\"x\"]\n",
+            "line 1: multiline arrays are not supported",
+        ),
         ("[a\n", "line 1: unterminated table header"),
         ("[[a]]\n", "line 1: array tables are not supported"),
         ("a = 01\n", "line 1: unsupported bare value: 01"),
@@ -127,7 +138,9 @@ fn toml_parser_is_strict() {
             parse_toml(text).expect("table parent after child should parse");
             continue;
         }
-        let err = parse_toml(text).expect_err("invalid TOML should fail").to_string();
+        let err = parse_toml(text)
+            .expect_err("invalid TOML should fail")
+            .to_string();
         assert_eq!(err, expected, "input: {:?}", text);
     }
 }
@@ -156,7 +169,15 @@ fn normalize_config_applies_defaults_and_budget() {
     let names: Vec<&str> = config.resources.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         names,
-        ["orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot"]
+        [
+            "orchestrator",
+            "model-proxy",
+            "worker",
+            "validator",
+            "reviewer",
+            "pm",
+            "openbot"
+        ]
     );
     let worker = config.resources.get("worker").unwrap();
     assert_eq!(worker.memory_mib, 1024);
@@ -232,7 +253,10 @@ fn normalize_config_sample_and_overrides() {
     assert_eq!(validator.memory_mib, 512);
     assert_eq!(validator.cpus, "1.000");
     assert_eq!(validator.pids, 128);
-    assert_eq!(config.memory_total, 512 + 192 + 1024 + 512 + 128 + 128 + 128 + 128);
+    assert_eq!(
+        config.memory_total,
+        512 + 192 + 1024 + 512 + 128 + 128 + 128 + 128
+    );
 }
 
 #[test]
@@ -282,7 +306,14 @@ fn normalize_config_rejects_invalid_values_fail_closed() {
     for bad_env in ["", ".", "..", "sub/.env", "bad env"] {
         let mut raw = base_raw();
         raw.insert("env_file".into(), s(bad_env));
-        cases.push((raw, if bad_env.is_empty() { "env_file length must be between 1 and 255" } else { "env_file must be a plain file name next to project.toml" }));
+        cases.push((
+            raw,
+            if bad_env.is_empty() {
+                "env_file length must be between 1 and 255"
+            } else {
+                "env_file must be a plain file name next to project.toml"
+            },
+        ));
     }
 
     for bad in [0, 6, -1] {
@@ -304,62 +335,138 @@ fn normalize_config_rejects_invalid_values_fail_closed() {
     cases.push((raw, "auto_merge must be a boolean"));
 
     let mut raw = base_raw();
-    raw.insert("setup".into(), table(vec![("dockerfile", s("docker/Dockerfile"))]));
+    raw.insert(
+        "setup".into(),
+        table(vec![("dockerfile", s("docker/Dockerfile"))]),
+    );
     cases.push((raw, "setup.dockerfile must be the root Dockerfile or empty"));
 
     let mut raw = base_raw();
-    raw.insert("setup".into(), table(vec![("compose_file", s("other.yml"))]));
+    raw.insert(
+        "setup".into(),
+        table(vec![("compose_file", s("other.yml"))]),
+    );
     cases.push((raw, "setup.compose_file must be one of: docker-compose.yml, docker-compose.yaml, compose.yml, compose.yaml"));
 
     let mut raw = base_raw();
-    raw.insert("setup".into(), table(vec![("manifest", s("manifest.json"))]));
-    cases.push((raw, "setup.manifest must be .agentic-heaven/stack.json or empty"));
+    raw.insert(
+        "setup".into(),
+        table(vec![("manifest", s("manifest.json"))]),
+    );
+    cases.push((
+        raw,
+        "setup.manifest must be .agentic-heaven/stack.json or empty",
+    ));
 
     let mut raw = base_raw();
-    raw.insert("setup".into(), table(vec![("manifest", s(".agentic-heaven/stack.json"))]));
-    cases.push((raw, "setup.manifest requires setup.dockerfile or setup.compose_file"));
+    raw.insert(
+        "setup".into(),
+        table(vec![("manifest", s(".agentic-heaven/stack.json"))]),
+    );
+    cases.push((
+        raw,
+        "setup.manifest requires setup.dockerfile or setup.compose_file",
+    ));
 
     let mut raw = base_raw();
     raw.insert("profile".into(), s("sample"));
-    raw.insert("features".into(), table(vec![("database", Value::Bool(false))]));
-    cases.push((raw, "sample profile requires features.database = true and features.visual = true"));
+    raw.insert(
+        "features".into(),
+        table(vec![("database", Value::Bool(false))]),
+    );
+    cases.push((
+        raw,
+        "sample profile requires features.database = true and features.visual = true",
+    ));
 
     let mut raw = base_raw();
     raw.insert("features".into(), table(vec![("database", s("true"))]));
     cases.push((raw, "features.database must be a boolean"));
 
     let mut raw = base_raw();
-    raw.insert("resources".into(), table(vec![("worker-db", table(vec![]))]));
+    raw.insert(
+        "resources".into(),
+        table(vec![("worker-db", table(vec![]))]),
+    );
     cases.push((raw, "unknown or inactive resources.worker-db"));
 
     let mut raw = base_raw();
-    raw.insert("features".into(), table(vec![("database", Value::Bool(true))]));
-    raw.insert("resources".into(), table(vec![("worker-db", table(vec![("memory_mib", Value::Int(64))]))]));
-    cases.push((raw, "resources.worker-db.memory_mib must be at least 128 (MariaDB floor)"));
+    raw.insert(
+        "features".into(),
+        table(vec![("database", Value::Bool(true))]),
+    );
+    raw.insert(
+        "resources".into(),
+        table(vec![(
+            "worker-db",
+            table(vec![("memory_mib", Value::Int(64))]),
+        )]),
+    );
+    cases.push((
+        raw,
+        "resources.worker-db.memory_mib must be at least 128 (MariaDB floor)",
+    ));
 
     let mut raw = base_raw();
-    raw.insert("resources".into(), table(vec![("validator", table(vec![("memory_mib", Value::Int(128))]))]));
-    cases.push((raw, "resources.validator.memory_mib must cover the 256 MiB /tmp tmpfs"));
+    raw.insert(
+        "resources".into(),
+        table(vec![(
+            "validator",
+            table(vec![("memory_mib", Value::Int(128))]),
+        )]),
+    );
+    cases.push((
+        raw,
+        "resources.validator.memory_mib must cover the 256 MiB /tmp tmpfs",
+    ));
 
     let mut raw = base_raw();
-    raw.insert("resources".into(), table(vec![("worker", table(vec![("memory_mib", Value::Int(16))]))]));
-    cases.push((raw, "resources.worker.memory_mib must be an integer between 32 and 65536"));
+    raw.insert(
+        "resources".into(),
+        table(vec![(
+            "worker",
+            table(vec![("memory_mib", Value::Int(16))]),
+        )]),
+    );
+    cases.push((
+        raw,
+        "resources.worker.memory_mib must be an integer between 32 and 65536",
+    ));
 
     let mut raw = base_raw();
-    raw.insert("resources".into(), table(vec![("worker", table(vec![("pids", Value::Int(4))]))]));
-    cases.push((raw, "resources.worker.pids must be an integer between 16 and 65536"));
+    raw.insert(
+        "resources".into(),
+        table(vec![("worker", table(vec![("pids", Value::Int(4))]))]),
+    );
+    cases.push((
+        raw,
+        "resources.worker.pids must be an integer between 16 and 65536",
+    ));
 
     for bad_cpus in ["0", "16.1", "17", "1.2345", "1.", ".5", "1,0", "001"] {
         let mut raw = base_raw();
-        raw.insert("resources".into(), table(vec![("worker", table(vec![("cpus", s(bad_cpus))]))]));
-        cases.push((raw, if matches!(bad_cpus, "0" | "16.1" | "17") { "resources.worker.cpus must be > 0 and <= 16" } else { "resources.worker.cpus must be a positive decimal with up to 3 places" }));
+        raw.insert(
+            "resources".into(),
+            table(vec![("worker", table(vec![("cpus", s(bad_cpus))]))]),
+        );
+        cases.push((
+            raw,
+            if matches!(bad_cpus, "0" | "16.1" | "17") {
+                "resources.worker.cpus must be > 0 and <= 16"
+            } else {
+                "resources.worker.cpus must be a positive decimal with up to 3 places"
+            },
+        ));
     }
 
     let mut raw = base_raw();
-    raw.insert("resources".into(), table(vec![
-        ("worker", table(vec![("memory_mib", Value::Int(3000))])),
-        ("validator", table(vec![("memory_mib", Value::Int(2000))])),
-    ]));
+    raw.insert(
+        "resources".into(),
+        table(vec![
+            ("worker", table(vec![("memory_mib", Value::Int(3000))])),
+            ("validator", table(vec![("memory_mib", Value::Int(2000))])),
+        ]),
+    );
     cases.push((raw, "total memory 6088 MiB exceeds the 4095 MiB budget"));
 
     for (raw, expected) in cases {
@@ -375,7 +482,9 @@ fn render_config_toml_round_trips() {
     assert!(rendered.starts_with("# Agentic Heaven project configuration (non-secret).\n"));
     assert!(rendered.contains("[setup]\ndockerfile = \"\"\ncompose_file = \"\"\nmanifest = \"\"\n"));
     assert!(rendered.contains("[features]\ndatabase = true\nvisual = true\n"));
-    assert!(rendered.contains("[resources.worker]\nmemory_mib = 1024\ncpus = \"2.0\"\npids = 512\n"));
+    assert!(
+        rendered.contains("[resources.worker]\nmemory_mib = 1024\ncpus = \"2.0\"\npids = 512\n")
+    );
     assert!(rendered.ends_with('\n'));
     let parsed = parse_toml(&rendered).expect("rendered TOML must parse");
     let reloaded = normalize_config(&parsed).expect("rendered config must normalize");
@@ -424,13 +533,19 @@ fn validate_repo_setup_checks_files_and_symlinks() {
     let link_config = config_with_repo(&link_repo.to_string_lossy(), table(vec![]));
     assert_eq!(
         validate_repo_setup(&link_config).unwrap_err().0,
-        format!("repo_path {} must not be a symlink", link_repo.to_string_lossy())
+        format!(
+            "repo_path {} must not be a symlink",
+            link_repo.to_string_lossy()
+        )
     );
 
     let file_repo = tmp.join("file-repo");
     fs::write(&file_repo, "not a dir").unwrap();
     let file_config = config_with_repo(&file_repo.to_string_lossy(), table(vec![]));
-    assert!(validate_repo_setup(&file_config).unwrap_err().0.contains("must be a directory"));
+    assert!(validate_repo_setup(&file_config)
+        .unwrap_err()
+        .0
+        .contains("must be a directory"));
 
     let symlink_file = tmp.join("symlink-file-repo");
     fs::create_dir_all(&symlink_file).unwrap();
@@ -489,7 +604,10 @@ fn compose_planning_and_env_whitelist() {
     let sample = sample_config();
     let root = "/tmp/ah-root";
     assert_eq!(project_stack_name(&core), "ah-alpha");
-    assert_eq!(project_env_path("/r/deploy/projects/alpha", &core), "/r/deploy/projects/alpha/.env");
+    assert_eq!(
+        project_env_path("/r/deploy/projects/alpha", &core),
+        "/r/deploy/projects/alpha/.env"
+    );
 
     assert_eq!(
         compose_file_args(root, &core),
@@ -508,23 +626,59 @@ fn compose_planning_and_env_whitelist() {
     );
 
     let secrets = HashMap::from([
-        ("MODEL_PROXY_ADMIN_TOKEN".to_string(), "secret-admin".to_string()),
+        (
+            "MODEL_PROXY_ADMIN_TOKEN".to_string(),
+            "secret-admin".to_string(),
+        ),
         ("WORKER_TOKEN".to_string(), "secret-worker".to_string()),
     ]);
     let env = env_values_map(&compose_env_for_project(&secrets, &sample));
-    assert_eq!(env.get("WORKER_PROJECT_ID").map(String::as_str), Some("alpha"));
+    assert_eq!(
+        env.get("WORKER_PROJECT_ID").map(String::as_str),
+        Some("alpha")
+    );
     assert_eq!(env.get("WORKER_ID").map(String::as_str), Some("worker"));
-    assert_eq!(env.get("WORKER_AGENT_ID").map(String::as_str), Some("worker"));
-    assert_eq!(env.get("VALIDATOR_AGENT_ID").map(String::as_str), Some("validator-1"));
-    assert_eq!(env.get("REVIEWER_AGENT_ID").map(String::as_str), Some("reviewer-1"));
+    assert_eq!(
+        env.get("WORKER_AGENT_ID").map(String::as_str),
+        Some("worker")
+    );
+    assert_eq!(
+        env.get("VALIDATOR_AGENT_ID").map(String::as_str),
+        Some("validator-1")
+    );
+    assert_eq!(
+        env.get("REVIEWER_AGENT_ID").map(String::as_str),
+        Some("reviewer-1")
+    );
     assert_eq!(env.get("PM_AGENT_ID").map(String::as_str), Some("pm-agent"));
-    assert_eq!(env.get("OPENBOT_PROJECT_ID").map(String::as_str), Some("alpha"));
-    assert_eq!(env.get("AH_ORCHESTRATOR_MEM").map(String::as_str), Some("512m"));
-    assert_eq!(env.get("AH_ORCHESTRATOR_CPUS").map(String::as_str), Some("1.0"));
-    assert_eq!(env.get("AH_ORCHESTRATOR_PIDS").map(String::as_str), Some("256"));
-    assert_eq!(env.get("AH_WORKER_DB_MEM").map(String::as_str), Some("256m"));
-    assert_eq!(env.get("AH_WORKER_DB_CPUS").map(String::as_str), Some("0.5"));
-    assert_eq!(env.get("AH_WORKER_DB_PIDS").map(String::as_str), Some("128"));
+    assert_eq!(
+        env.get("OPENBOT_PROJECT_ID").map(String::as_str),
+        Some("alpha")
+    );
+    assert_eq!(
+        env.get("AH_ORCHESTRATOR_MEM").map(String::as_str),
+        Some("512m")
+    );
+    assert_eq!(
+        env.get("AH_ORCHESTRATOR_CPUS").map(String::as_str),
+        Some("1.0")
+    );
+    assert_eq!(
+        env.get("AH_ORCHESTRATOR_PIDS").map(String::as_str),
+        Some("256")
+    );
+    assert_eq!(
+        env.get("AH_WORKER_DB_MEM").map(String::as_str),
+        Some("256m")
+    );
+    assert_eq!(
+        env.get("AH_WORKER_DB_CPUS").map(String::as_str),
+        Some("0.5")
+    );
+    assert_eq!(
+        env.get("AH_WORKER_DB_PIDS").map(String::as_str),
+        Some("128")
+    );
     assert!(!env.contains_key("MODEL_PROXY_ADMIN_TOKEN"));
     assert!(!env.contains_key("WORKER_TOKEN"));
     assert!(!env.values().any(|v| v.contains("secret-")));
@@ -532,23 +686,32 @@ fn compose_planning_and_env_whitelist() {
 
 #[test]
 fn parse_env_text_and_secret_helpers() {
-    let parsed = parse_env_text(
-        "# c\nA=1\r\nB = \"two words\"\nC='three'\nD=\nE=''\nF=\"\n",
-    )
-    .unwrap();
+    let parsed =
+        parse_env_text("# c\nA=1\r\nB = \"two words\"\nC='three'\nD=\nE=''\nF=\"\n").unwrap();
     assert_eq!(parsed.get("A").map(String::as_str), Some("1"));
     assert_eq!(parsed.get("B").map(String::as_str), Some("two words"));
     assert_eq!(parsed.get("C").map(String::as_str), Some("three"));
     assert_eq!(parsed.get("D").map(String::as_str), Some(""));
     assert_eq!(parsed.get("E").map(String::as_str), Some(""));
     assert_eq!(parsed.get("F").map(String::as_str), Some(""));
-    assert_eq!(parse_env_text("NO_EQUALS\n").unwrap_err().0, "invalid .env line: NO_EQUALS");
-    assert_eq!(parse_env_text("1BAD=x\n").unwrap_err().0, "invalid .env key: 1BAD");
-    assert_eq!(parse_env_text("BAD-KEY=x\n").unwrap_err().0, "invalid .env key: BAD-KEY");
+    assert_eq!(
+        parse_env_text("NO_EQUALS\n").unwrap_err().0,
+        "invalid .env line: NO_EQUALS"
+    );
+    assert_eq!(
+        parse_env_text("1BAD=x\n").unwrap_err().0,
+        "invalid .env key: 1BAD"
+    );
+    assert_eq!(
+        parse_env_text("BAD-KEY=x\n").unwrap_err().0,
+        "invalid .env key: BAD-KEY"
+    );
 
     let secret = random_secret(24);
     assert_eq!(secret.len(), 48);
-    assert!(secret.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert!(secret
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     assert_ne!(random_secret(24), secret);
     assert_eq!(random_secret(32).len(), 64);
 
@@ -583,7 +746,11 @@ fn make_env_dir(name: &str) -> (TempDir, String, Config) {
 }
 
 fn env_line(text: &str, key: &str) -> String {
-    parse_env_text(text).unwrap().get(key).cloned().unwrap_or_default()
+    parse_env_text(text)
+        .unwrap()
+        .get(key)
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[test]
@@ -596,7 +763,9 @@ fn ensure_env_file_creates_0600_and_is_idempotent() {
     assert_eq!(env_path, PathBuf::from(&ensured.path));
     assert_eq!(fs::metadata(&env_path).unwrap().mode() & 0o777, 0o600);
     let text = fs::read_to_string(&env_path).unwrap();
-    assert!(text.starts_with("# Project-local secrets for Agentic Heaven (0600, ignored by git).\n"));
+    assert!(
+        text.starts_with("# Project-local secrets for Agentic Heaven (0600, ignored by git).\n")
+    );
     assert!(text.contains("# project_id=alpha\n"));
     assert!(text.contains("MODEL_PROXY_BUDGET_USD=0\n"));
     assert!(!text.contains("WORKER_DB_PASSWORD="));
@@ -610,10 +779,15 @@ fn ensure_env_file_creates_0600_and_is_idempotent() {
     assert_eq!(env_line(&text, "REVIEWER_MODEL_PROXY_TOKEN"), model);
     assert_eq!(env_line(&text, "PM_MODEL_PROXY_TOKEN"), model);
     assert_eq!(env_line(&text, "MODEL_PROXY_PROJECT_TOKEN"), model);
-    assert!(text.trim_end().ends_with(&format!("MODEL_PROXY_PROJECT_TOKEN={}", model)));
+    assert!(text
+        .trim_end()
+        .ends_with(&format!("MODEL_PROXY_PROJECT_TOKEN={}", model)));
     let map: serde_json::Value =
         serde_json::from_str(&env_line(&text, "MODEL_PROXY_PROJECT_TOKENS")).unwrap();
-    assert_eq!(map.get("alpha").and_then(|v| v.as_str()), Some(model.as_str()));
+    assert_eq!(
+        map.get("alpha").and_then(|v| v.as_str()),
+        Some(model.as_str())
+    );
 
     let second = ensure_env_file(&dir, &config, &[], false, &[]).unwrap();
     assert!(!second.created);
@@ -623,7 +797,10 @@ fn ensure_env_file_creates_0600_and_is_idempotent() {
     let info = read_project_env(&dir, &config).unwrap();
     assert_eq!(info.path, ensured.path);
     assert_eq!(info.mode, 0o600);
-    assert_eq!(info.values.get("WORKER_TOKEN").map(String::as_str), Some(""));
+    assert_eq!(
+        info.values.get("WORKER_TOKEN").map(String::as_str),
+        Some("")
+    );
 }
 
 #[test]
@@ -634,7 +811,9 @@ fn ensure_env_file_database_defaults_and_operator_updates() {
     let dir_s = dir.to_string_lossy().into_owned();
     let config = sample_config();
     let first = ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap();
-    assert!(first.text.contains("# MariaDB password for the project-scoped worker-db service."));
+    assert!(first
+        .text
+        .contains("# MariaDB password for the project-scoped worker-db service."));
     let db_pass = env_line(&first.text, "WORKER_DB_PASSWORD");
     assert_eq!(db_pass.len(), 48);
 
@@ -645,8 +824,14 @@ fn ensure_env_file_database_defaults_and_operator_updates() {
     ];
     let second = ensure_env_file(&dir_s, &config, &updates, false, &[]).unwrap();
     assert!(second.changed);
-    assert_eq!(second.values.get("GITHUB_APP_ID").map(String::as_str), Some("123"));
-    assert_eq!(second.values.get("WORKER_TOKEN").map(String::as_str), Some("tok1"));
+    assert_eq!(
+        second.values.get("GITHUB_APP_ID").map(String::as_str),
+        Some("123")
+    );
+    assert_eq!(
+        second.values.get("WORKER_TOKEN").map(String::as_str),
+        Some("tok1")
+    );
     assert!(!second.values.contains_key("EMPTY_VALUE"));
 
     let overwrite = vec![
@@ -655,24 +840,54 @@ fn ensure_env_file_database_defaults_and_operator_updates() {
     ];
     let third = ensure_env_file(&dir_s, &config, &overwrite, false, &[]).unwrap();
     assert!(!third.changed);
-    assert_eq!(third.values.get("GITHUB_APP_ID").map(String::as_str), Some("123"));
-    assert_eq!(third.values.get("WORKER_TOKEN").map(String::as_str), Some("tok1"));
+    assert_eq!(
+        third.values.get("GITHUB_APP_ID").map(String::as_str),
+        Some("123")
+    );
+    assert_eq!(
+        third.values.get("WORKER_TOKEN").map(String::as_str),
+        Some("tok1")
+    );
 
-    let forced = ensure_env_file(&dir_s, &config, &overwrite, false, &["GITHUB_APP_ID".to_string()]).unwrap();
+    let forced = ensure_env_file(
+        &dir_s,
+        &config,
+        &overwrite,
+        false,
+        &["GITHUB_APP_ID".to_string()],
+    )
+    .unwrap();
     assert!(forced.changed);
-    assert_eq!(forced.values.get("GITHUB_APP_ID").map(String::as_str), Some("999"));
-    assert_eq!(forced.values.get("WORKER_TOKEN").map(String::as_str), Some("tok1"));
+    assert_eq!(
+        forced.values.get("GITHUB_APP_ID").map(String::as_str),
+        Some("999")
+    );
+    assert_eq!(
+        forced.values.get("WORKER_TOKEN").map(String::as_str),
+        Some("tok1")
+    );
 
     let force_all = ensure_env_file(&dir_s, &config, &overwrite, true, &[]).unwrap();
     assert!(force_all.changed);
-    assert_eq!(force_all.values.get("WORKER_TOKEN").map(String::as_str), Some("tok2"));
+    assert_eq!(
+        force_all.values.get("WORKER_TOKEN").map(String::as_str),
+        Some("tok2")
+    );
 
     let bad_key = vec![("bad-key".to_string(), "x".to_string())];
     assert_eq!(
-        ensure_env_file(&dir_s, &config, &bad_key, false, &[]).unwrap_err().0,
+        ensure_env_file(&dir_s, &config, &bad_key, false, &[])
+            .unwrap_err()
+            .0,
         "invalid env key: bad-key"
     );
-    assert_eq!(env_line(&fs::read_to_string(dir.join(".env")).unwrap(), "WORKER_TOKEN"), "tok2");
+    assert_eq!(
+        env_line(
+            &fs::read_to_string(dir.join(".env")).unwrap(),
+            "WORKER_TOKEN"
+        ),
+        "tok2"
+    );
 }
 
 #[test]
@@ -683,42 +898,81 @@ fn ensure_env_file_preserves_project_token_map_entries() {
     let dir_s = dir.to_string_lossy().into_owned();
     let config = normalize_ok(base_raw());
     let env_path = dir.join(".env");
-    let base = "MODEL_PROXY_ADMIN_TOKEN=aaa\nOPENBOT_ACCESS_TOKEN=bbb\nWORKER_MODEL_PROXY_TOKEN=wtok\n";
+    let base =
+        "MODEL_PROXY_ADMIN_TOKEN=aaa\nOPENBOT_ACCESS_TOKEN=bbb\nWORKER_MODEL_PROXY_TOKEN=wtok\n";
 
-    fs::write(&env_path, format!("{}MODEL_PROXY_PROJECT_TOKENS={{\"other\":\"keep\",\"alpha\":\"\"}}\n", base)).unwrap();
+    fs::write(
+        &env_path,
+        format!(
+            "{}MODEL_PROXY_PROJECT_TOKENS={{\"other\":\"keep\",\"alpha\":\"\"}}\n",
+            base
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
     let ensured = ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap();
     assert!(ensured.changed);
-    assert_eq!(ensured.values.get("REVIEWER_MODEL_PROXY_TOKEN").map(String::as_str), Some("wtok"));
-    let map: serde_json::Value = serde_json::from_str(&ensured.values["MODEL_PROXY_PROJECT_TOKENS"]).unwrap();
+    assert_eq!(
+        ensured
+            .values
+            .get("REVIEWER_MODEL_PROXY_TOKEN")
+            .map(String::as_str),
+        Some("wtok")
+    );
+    let map: serde_json::Value =
+        serde_json::from_str(&ensured.values["MODEL_PROXY_PROJECT_TOKENS"]).unwrap();
     assert_eq!(map.get("other").and_then(|v| v.as_str()), Some("keep"));
     assert_eq!(map.get("alpha").and_then(|v| v.as_str()), Some("wtok"));
     assert_eq!(env_line(&ensured.text, "MODEL_PROXY_ADMIN_TOKEN"), "aaa");
     assert_eq!(env_line(&ensured.text, "OPENBOT_ACCESS_TOKEN"), "bbb");
-    assert!(!ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap().changed);
+    assert!(
+        !ensure_env_file(&dir_s, &config, &[], false, &[])
+            .unwrap()
+            .changed
+    );
 
     let custom = ensured.text.replace(
-        &ensured.text.lines().find(|l| l.starts_with("MODEL_PROXY_PROJECT_TOKENS=")).unwrap().to_string(),
+        &ensured
+            .text
+            .lines()
+            .find(|l| l.starts_with("MODEL_PROXY_PROJECT_TOKENS="))
+            .unwrap()
+            .to_string(),
         "MODEL_PROXY_PROJECT_TOKENS={\"alpha\":\"custom\",\"other\":\"keep\"}",
     );
     fs::write(&env_path, &custom).unwrap();
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
     let custom_ensured = ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap();
     assert!(!custom_ensured.changed);
-    assert!(custom_ensured.text.contains("MODEL_PROXY_PROJECT_TOKENS={\"alpha\":\"custom\",\"other\":\"keep\"}\n"));
-    let map: serde_json::Value = serde_json::from_str(&custom_ensured.values["MODEL_PROXY_PROJECT_TOKENS"]).unwrap();
+    assert!(custom_ensured
+        .text
+        .contains("MODEL_PROXY_PROJECT_TOKENS={\"alpha\":\"custom\",\"other\":\"keep\"}\n"));
+    let map: serde_json::Value =
+        serde_json::from_str(&custom_ensured.values["MODEL_PROXY_PROJECT_TOKENS"]).unwrap();
     assert_eq!(map.get("alpha").and_then(|v| v.as_str()), Some("custom"));
 
-    fs::write(&env_path, format!("{}MODEL_PROXY_PROJECT_TOKENS=not-json\n", base)).unwrap();
+    fs::write(
+        &env_path,
+        format!("{}MODEL_PROXY_PROJECT_TOKENS=not-json\n", base),
+    )
+    .unwrap();
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
-        ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap_err().0,
+        ensure_env_file(&dir_s, &config, &[], false, &[])
+            .unwrap_err()
+            .0,
         "MODEL_PROXY_PROJECT_TOKENS must be a JSON object"
     );
-    fs::write(&env_path, format!("{}MODEL_PROXY_PROJECT_TOKENS=[]\n", base)).unwrap();
+    fs::write(
+        &env_path,
+        format!("{}MODEL_PROXY_PROJECT_TOKENS=[]\n", base),
+    )
+    .unwrap();
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
-        ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap_err().0,
+        ensure_env_file(&dir_s, &config, &[], false, &[])
+            .unwrap_err()
+            .0,
         "MODEL_PROXY_PROJECT_TOKENS must be a JSON object"
     );
 }
@@ -734,7 +988,10 @@ fn env_file_permissions_and_symlinks_fail_closed() {
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(
         read_project_env(&dir, &config).unwrap_err().0,
-        format!("{} must not be accessible by group/other (chmod 600)", env_path.to_string_lossy())
+        format!(
+            "{} must not be accessible by group/other (chmod 600)",
+            env_path.to_string_lossy()
+        )
     );
     let fixed = ensure_env_file(&dir, &config, &[], false, &[]).unwrap();
     assert!(fixed.changed);
@@ -751,7 +1008,9 @@ fn env_file_permissions_and_symlinks_fail_closed() {
         format!("{} must be a regular file", env_path.to_string_lossy())
     );
     assert_eq!(
-        ensure_env_file(&dir, &config, &[], false, &[]).unwrap_err().0,
+        ensure_env_file(&dir, &config, &[], false, &[])
+            .unwrap_err()
+            .0,
         format!("{} must be a regular file", env_path.to_string_lossy())
     );
 }
@@ -912,7 +1171,11 @@ impl Fixture {
         let cgroup = root.join("cgroup");
         fs::create_dir_all(&cgroup).unwrap();
         fs::write(cgroup.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
-        fs::write(cgroup.join("cgroup.subtree_control"), "+cpu +memory +pids\n").unwrap();
+        fs::write(
+            cgroup.join("cgroup.subtree_control"),
+            "+cpu +memory +pids\n",
+        )
+        .unwrap();
         write_fake_docker(&root);
         Self { root }
     }
@@ -923,7 +1186,10 @@ impl Fixture {
             .current_dir(self.root.path())
             .env_clear()
             .env("AH_ROOT", self.root.str())
-            .env("PATH", format!("{}:/usr/bin:/bin", self.root.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
+            )
             .env("HOME", self.root.str())
             .env("CI_CGROUP_ROOT", self.root.join("cgroup"))
             .env("SECRET_PARENT", "must-not-leak");
@@ -1014,7 +1280,9 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     assert!(!r.stderr.contains(&worker_token));
     assert!(!r.stdout.contains("SECRET_PARENT"));
     assert_eq!(
-        fs::read_to_string(root.join("deploy/projects/.active")).unwrap().trim(),
+        fs::read_to_string(root.join("deploy/projects/.active"))
+            .unwrap()
+            .trim(),
         "alpha"
     );
 
@@ -1029,15 +1297,18 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
         .iter()
         .map(|a| a.as_str().unwrap())
         .collect();
-    assert_eq!(&cargs[0..7], &[
-        "compose",
-        "--env-file",
-        env_path.to_str().unwrap(),
-        "-p",
-        "ah-alpha",
-        "-f",
-        root.join("deploy/docker-compose.yml").to_str().unwrap(),
-    ]);
+    assert_eq!(
+        &cargs[0..7],
+        &[
+            "compose",
+            "--env-file",
+            env_path.to_str().unwrap(),
+            "-p",
+            "ah-alpha",
+            "-f",
+            root.join("deploy/docker-compose.yml").to_str().unwrap(),
+        ]
+    );
     assert_eq!(&cargs[7..], &["up", "-d", "--wait"]);
     let env_obj = first_compose["env"].as_object().unwrap();
     assert!(env_obj.contains_key("WORKER_PROJECT_ID"));
@@ -1045,30 +1316,68 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     assert!(!env_obj.contains_key("SECRET_PARENT"));
     assert!(!env_obj.contains_key("ORCHESTRATOR_TOKEN"));
     let allowed: HashSet<&str> = [
-        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR",
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "XDG_RUNTIME_DIR",
     ]
-        .into_iter()
-        .chain([
-            "WORKER_PROJECT_ID", "WORKER_ID", "WORKER_AGENT_ID",
-            "VALIDATOR_PROJECT_ID", "VALIDATOR_AGENT_ID",
-            "REVIEWER_PROJECT_ID", "REVIEWER_AGENT_ID",
-            "PM_PROJECT_ID", "PM_AGENT_ID", "OPENBOT_PROJECT_ID",
-            "AH_ORCHESTRATOR_MEM", "AH_ORCHESTRATOR_CPUS", "AH_ORCHESTRATOR_PIDS",
-            "AH_MODEL_PROXY_MEM", "AH_MODEL_PROXY_CPUS", "AH_MODEL_PROXY_PIDS",
-            "AH_WORKER_MEM", "AH_WORKER_CPUS", "AH_WORKER_PIDS",
-            "AH_VALIDATOR_MEM", "AH_VALIDATOR_CPUS", "AH_VALIDATOR_PIDS",
-            "AH_REVIEWER_MEM", "AH_REVIEWER_CPUS", "AH_REVIEWER_PIDS",
-            "AH_PM_MEM", "AH_PM_CPUS", "AH_PM_PIDS",
-            "AH_OPENBOT_MEM", "AH_OPENBOT_CPUS", "AH_OPENBOT_PIDS",
-        ])
-        .collect();
+    .into_iter()
+    .chain([
+        "WORKER_PROJECT_ID",
+        "WORKER_ID",
+        "WORKER_AGENT_ID",
+        "VALIDATOR_PROJECT_ID",
+        "VALIDATOR_AGENT_ID",
+        "REVIEWER_PROJECT_ID",
+        "REVIEWER_AGENT_ID",
+        "PM_PROJECT_ID",
+        "PM_AGENT_ID",
+        "OPENBOT_PROJECT_ID",
+        "AH_ORCHESTRATOR_MEM",
+        "AH_ORCHESTRATOR_CPUS",
+        "AH_ORCHESTRATOR_PIDS",
+        "AH_MODEL_PROXY_MEM",
+        "AH_MODEL_PROXY_CPUS",
+        "AH_MODEL_PROXY_PIDS",
+        "AH_WORKER_MEM",
+        "AH_WORKER_CPUS",
+        "AH_WORKER_PIDS",
+        "AH_VALIDATOR_MEM",
+        "AH_VALIDATOR_CPUS",
+        "AH_VALIDATOR_PIDS",
+        "AH_REVIEWER_MEM",
+        "AH_REVIEWER_CPUS",
+        "AH_REVIEWER_PIDS",
+        "AH_PM_MEM",
+        "AH_PM_CPUS",
+        "AH_PM_PIDS",
+        "AH_OPENBOT_MEM",
+        "AH_OPENBOT_CPUS",
+        "AH_OPENBOT_PIDS",
+    ])
+    .collect();
     for key in env_obj.keys() {
-        assert!(allowed.contains(key.as_str()), "unexpected compose env key {}", key);
+        assert!(
+            allowed.contains(key.as_str()),
+            "unexpected compose env key {}",
+            key
+        );
     }
 
     let orchestrator_call = calls
         .iter()
-        .find(|c| c["args"].as_array().unwrap().iter().any(|a| a == "call-tool"))
+        .find(|c| {
+            c["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "call-tool")
+        })
         .unwrap();
     let oargs: Vec<&str> = orchestrator_call["args"]
         .as_array()
@@ -1077,12 +1386,21 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
         .map(|a| a.as_str().unwrap())
         .collect();
     let run_pos = oargs.iter().position(|a| *a == "run").unwrap();
-    assert_eq!(&oargs[run_pos..run_pos + 4], &["run", "--rm", "--no-deps", "-T"]);
+    assert_eq!(
+        &oargs[run_pos..run_pos + 4],
+        &["run", "--rm", "--no-deps", "-T"]
+    );
     assert!(oargs.contains(&"ORCHESTRATOR_TOKEN"));
     assert_eq!(orchestrator_call["token"].as_str(), Some("adm_test"));
     let issue_admin = calls
         .iter()
-        .find(|c| c["args"].as_array().unwrap().iter().any(|a| a == "issue-admin-token"))
+        .find(|c| {
+            c["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "issue-admin-token")
+        })
         .unwrap();
     assert_eq!(issue_admin["token"].as_str(), Some(""));
     let register_payload = calls
@@ -1105,7 +1423,10 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     r.ok();
     assert_eq!(fs::read_to_string(&env_path).unwrap(), env_text1);
     assert_eq!(
-        fx.calls().iter().filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "up")).count(),
+        fx.calls()
+            .iter()
+            .filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "up"))
+            .count(),
         2
     );
 
@@ -1124,8 +1445,14 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     let listed: serde_json::Value = serde_json::from_str(r.stdout.trim()).unwrap();
     let rows = listed.as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows.iter().find(|x| x["project_id"] == "alpha").unwrap()["active"], true);
-    assert_eq!(rows.iter().find(|x| x["project_id"] == "beta").unwrap()["active"], false);
+    assert_eq!(
+        rows.iter().find(|x| x["project_id"] == "alpha").unwrap()["active"],
+        true
+    );
+    assert_eq!(
+        rows.iter().find(|x| x["project_id"] == "beta").unwrap()["active"],
+        false
+    );
 
     let r = fx.run(&["config", "beta"]);
     r.ok();
@@ -1143,11 +1470,16 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     let r = fx.run(&["switch", "beta"]);
     r.ok();
     assert_eq!(
-        fs::read_to_string(root.join("deploy/projects/.active")).unwrap().trim(),
+        fs::read_to_string(root.join("deploy/projects/.active"))
+            .unwrap()
+            .trim(),
         "beta"
     );
     assert_eq!(
-        fx.calls().iter().filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "down")).count(),
+        fx.calls()
+            .iter()
+            .filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "down"))
+            .count(),
         1
     );
     let beta_compose = fx
@@ -1165,8 +1497,14 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
         .collect();
     assert!(bargs.iter().any(|a| a.ends_with("/features/database.yml")));
     assert!(bargs.iter().any(|a| a.ends_with("/features/visual.yml")));
-    assert_eq!(beta_compose["env"]["AH_WORKER_DB_MEM"].as_str(), Some("256m"));
-    assert!(beta_compose["env"].as_object().unwrap().contains_key("AH_WORKER_DB_MEM"));
+    assert_eq!(
+        beta_compose["env"]["AH_WORKER_DB_MEM"].as_str(),
+        Some("256m")
+    );
+    assert!(beta_compose["env"]
+        .as_object()
+        .unwrap()
+        .contains_key("AH_WORKER_DB_MEM"));
 
     let r = fx.run(&["status", "--json"]);
     r.ok();
@@ -1188,13 +1526,13 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     let after = fs::read_to_string(&env_path).unwrap();
     assert_ne!(before, after);
     assert!(after.contains("\"alpha\":\""));
-    assert_ne!(env_line(&before, "WORKER_TOKEN"), env_line(&after, "WORKER_TOKEN"));
+    assert_ne!(
+        env_line(&before, "WORKER_TOKEN"),
+        env_line(&after, "WORKER_TOKEN")
+    );
 
     let missing_cgroup = root.join("missing-cgroup").to_string_lossy().into_owned();
-    let r = fx.run_env(
-        &["up", "alpha"],
-        &[("CI_CGROUP_ROOT", &missing_cgroup)],
-    );
+    let r = fx.run_env(&["up", "alpha"], &[("CI_CGROUP_ROOT", &missing_cgroup)]);
     r.failed();
     assert!(r.stderr.contains("cgroup root"));
 
@@ -1239,7 +1577,10 @@ fn cli_update_project_sends_repo_path_and_has_no_drift_warning() {
         .collect();
     assert!(!updates.is_empty());
     assert!(updates.iter().all(|p| p.get("repo_path").is_some()));
-    assert_eq!(updates.last().unwrap()["repo_path"].as_str(), Some(repo2.as_str()));
+    assert_eq!(
+        updates.last().unwrap()["repo_path"].as_str(),
+        Some(repo2.as_str())
+    );
 }
 
 #[test]
@@ -1250,8 +1591,13 @@ fn cli_up_with_repo_and_init_help_errors() {
 
     let r = fx.run(&["init"]);
     r.ok();
-    assert!(r.stdout.contains("Projects directory ready: deploy/projects"));
-    assert_eq!(fs::metadata(root.join("deploy/projects")).unwrap().mode() & 0o777, 0o700);
+    assert!(r
+        .stdout
+        .contains("Projects directory ready: deploy/projects"));
+    assert_eq!(
+        fs::metadata(root.join("deploy/projects")).unwrap().mode() & 0o777,
+        0o700
+    );
 
     let r = fx.run(&["up", "gamma", "--repo", &repo]);
     r.ok();
@@ -1283,4 +1629,1102 @@ fn cli_up_with_repo_and_init_help_errors() {
     r.ok();
     let st: serde_json::Value = serde_json::from_str(r.stdout.trim()).unwrap();
     assert!(st.get("projects").is_none() || st["active"].as_str() == Some("gamma"));
+}
+
+fn repo_config(root: &TempDir, id: &str) -> Config {
+    load_project_config(
+        &root
+            .join(&format!("deploy/projects/{}", id))
+            .to_string_lossy(),
+    )
+    .expect("load project config")
+}
+
+fn assert_no_secret_leak(run: &CliRun, env_path: &Path) {
+    let text = fs::read_to_string(env_path).expect("read env file");
+    let values = parse_env_text(&text).expect("parse env file");
+    for key in [
+        "MODEL_PROXY_ADMIN_TOKEN",
+        "OPENBOT_ACCESS_TOKEN",
+        "WORKER_MODEL_PROXY_TOKEN",
+        "REVIEWER_MODEL_PROXY_TOKEN",
+        "PM_MODEL_PROXY_TOKEN",
+        "MODEL_PROXY_PROJECT_TOKEN",
+        "WORKER_DB_PASSWORD",
+        "WORKER_TOKEN",
+        "VALIDATOR_TOKEN",
+        "REVIEWER_TOKEN",
+        "PM_TOKEN",
+        "OWNER_TOKEN",
+        "OPENBOT_WORKSPACE_TOKEN",
+        "ORCHESTRATOR_ADMIN_TOKEN",
+    ] {
+        if let Some(secret) = values.get(key) {
+            if secret.len() >= 8 {
+                assert!(
+                    !run.stdout.contains(secret),
+                    "secret {} leaked to stdout: {}",
+                    key,
+                    run.stdout
+                );
+                assert!(
+                    !run.stderr.contains(secret),
+                    "secret {} leaked to stderr: {}",
+                    key,
+                    run.stderr
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_github_repo_urls_and_flag_validation() {
+    let fx = Fixture::new("ah-cli-repo-url");
+    let cases = [
+        ("gh-https", "https://github.com/owner/repo"),
+        ("gh-git", "https://github.com/owner/repo.git"),
+        ("gh-http-slash", "http://github.com/owner/repo/"),
+        ("gh-ssh", "git@github.com:owner/repo.git"),
+    ];
+    for (id, url) in cases {
+        let r = fx.run(&["add", id, "--repo", url]);
+        r.ok();
+        assert!(r.stdout.contains("(GitHub owner/repo)"));
+        let cfg = repo_config(&fx.root, id);
+        assert_eq!(cfg.repo_path, format!("/data/workspace/repos/{}", id));
+        assert_eq!(cfg.github_repo, "owner/repo");
+    }
+    let r = fx.run(&[
+        "add",
+        "gh-match",
+        "--repo",
+        "https://github.com/owner/repo",
+        "--github",
+        "owner/repo",
+    ]);
+    r.ok();
+    assert_eq!(repo_config(&fx.root, "gh-match").github_repo, "owner/repo");
+    let r = fx.run(&[
+        "add",
+        "gh-mismatch",
+        "--repo",
+        "https://github.com/owner/repo",
+        "--github",
+        "other/repo",
+    ]);
+    r.failed();
+    assert!(r.stderr.contains("--github does not match --repo URL"));
+    assert!(!fx.root.join("deploy/projects/gh-mismatch").exists());
+}
+
+#[test]
+fn cli_repo_url_rejections_local_github_and_unsafe_sync_paths() {
+    let fx = Fixture::new("ah-cli-local");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+
+    let bad_urls = [
+        "https://gitlab.com/a/b",
+        "ssh://git@github.com/owner/repo.git",
+        "ftp://github.com/owner/repo",
+        "git@gitlab.com:owner/repo.git",
+        "https://github.com/owner/repo/extra",
+        "https://github.com/owner",
+        "https://github.com/owner/bad$name",
+        "https://github.com/bad owner/repo",
+    ];
+    for (idx, url) in bad_urls.iter().enumerate() {
+        let id = format!("gh-bad-{}", idx);
+        let r = fx.run(&["add", &id, "--repo", url]);
+        r.failed();
+        assert!(
+            r.stderr
+                .contains("only local paths and GitHub HTTPS/SSH links are supported"),
+            "url: {} stderr: {}",
+            url,
+            r.stderr
+        );
+        assert!(!root.join(&format!("deploy/projects/{}", id)).exists());
+    }
+    let r = fx.run(&["add", "gh-repo-missing"]);
+    r.failed();
+    assert!(r.stderr.contains("--repo is required"));
+
+    let r = fx.run(&["add", "localgh", "--repo", &repo, "--github", "owner/repo"]);
+    r.ok();
+    let cfg = repo_config(root, "localgh");
+    assert_eq!(cfg.repo_path, repo);
+    assert_eq!(cfg.github_repo, "owner/repo");
+
+    for bad in ["bad", "a/b/c", "owner/"] {
+        let r = fx.run(&["add", "badgh", "--repo", &repo, "--github", bad]);
+        r.failed();
+        assert!(
+            r.stderr.contains("github_repo must use owner/repo format"),
+            "bad {} stderr {}",
+            bad,
+            r.stderr
+        );
+    }
+    assert!(!root.join("deploy/projects/badgh").exists());
+
+    for (id, name) in [("colon", "repo:colon"), ("comma", "repo,comma")] {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("Dockerfile"), "FROM scratch\n").unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+        fx.run(&["add", id, "--repo", &dir_s]).ok();
+        let r = fx.run(&["up", id]);
+        r.failed();
+        assert!(
+            r.stderr.contains(
+                "repo_path containing ':' or ',' is not supported for local repository sync"
+            ),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!root.join("deploy/projects/.active").exists());
+    }
+}
+
+#[test]
+fn cli_add_profile_features_and_resource_overrides() {
+    let fx = Fixture::new("ah-cli-add-options");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+
+    fx.run(&["add", "coredef", "--repo", &repo]).ok();
+    let cfg = repo_config(root, "coredef");
+    assert_eq!(cfg.profile, "core");
+    assert!(!cfg.features.database);
+    assert!(!cfg.features.visual);
+    assert_eq!(cfg.memory_total, 2880);
+    assert_eq!(cfg.resources.get("orchestrator").unwrap().cpus, "1.000");
+    assert!(cfg.resources.get("worker-db").is_none());
+
+    fx.run(&["add", "sampledef", "--repo", &repo, "--profile", "sample"])
+        .ok();
+    let cfg = repo_config(root, "sampledef");
+    assert_eq!(cfg.profile, "sample");
+    assert!(cfg.features.database);
+    assert!(cfg.features.visual);
+    assert_eq!(cfg.memory_total, 3136);
+    assert_eq!(cfg.resources.get("worker-db").unwrap().memory_mib, 256);
+
+    fx.run(&[
+        "add",
+        "dbfeat",
+        "--repo",
+        &repo,
+        "--profile",
+        "core",
+        "--database",
+    ])
+    .ok();
+    let cfg = repo_config(root, "dbfeat");
+    assert!(cfg.features.database);
+    assert!(!cfg.features.visual);
+    assert!(cfg.resources.get("worker-db").is_some());
+
+    fx.run(&[
+        "add",
+        "visfeat",
+        "--repo",
+        &repo,
+        "--no-database",
+        "--visual",
+    ])
+    .ok();
+    let cfg = repo_config(root, "visfeat");
+    assert!(!cfg.features.database);
+    assert!(cfg.features.visual);
+
+    let r = fx.run(&[
+        "add",
+        "mutdb",
+        "--repo",
+        &repo,
+        "--database",
+        "--no-database",
+    ]);
+    r.failed();
+    assert!(r
+        .stderr
+        .contains("--database and --no-database are mutually exclusive"));
+    let r = fx.run(&["add", "mutvis", "--repo", &repo, "--visual", "--no-visual"]);
+    r.failed();
+    assert!(r
+        .stderr
+        .contains("--visual and --no-visual are mutually exclusive"));
+    let r = fx.run(&["add", "badprof", "--repo", &repo, "--profile", "enterprise"]);
+    r.failed();
+    assert!(r.stderr.contains("profile must be one of: core, sample"));
+    let r = fx.run(&[
+        "add",
+        "sampledb",
+        "--repo",
+        &repo,
+        "--profile",
+        "sample",
+        "--no-database",
+    ]);
+    r.failed();
+    assert!(r
+        .stderr
+        .contains("sample profile requires features.database = true and features.visual = true"));
+    let r = fx.run(&[
+        "add",
+        "samplevis",
+        "--repo",
+        &repo,
+        "--profile",
+        "sample",
+        "--no-visual",
+    ]);
+    r.failed();
+    assert!(r
+        .stderr
+        .contains("sample profile requires features.database = true"));
+}
+
+#[test]
+fn cli_add_resource_overrides_and_validation() {
+    let fx = Fixture::new("ah-cli-resources");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+
+    let r = fx.run(&[
+        "add",
+        "res",
+        "--repo",
+        &repo,
+        "--memory",
+        "worker=896,validator=512",
+        "--cpus",
+        "orchestrator=1.5,worker=1.25",
+        "--pids",
+        "worker=300,pm=32",
+    ]);
+    r.ok();
+    let cfg = repo_config(root, "res");
+    assert_eq!(cfg.resources.get("worker").unwrap().memory_mib, 896);
+    assert_eq!(cfg.resources.get("validator").unwrap().memory_mib, 512);
+    assert_eq!(cfg.resources.get("orchestrator").unwrap().cpus, "1.500");
+    assert_eq!(cfg.resources.get("worker").unwrap().cpus, "1.250");
+    assert_eq!(cfg.resources.get("worker").unwrap().pids, 300);
+    assert_eq!(cfg.resources.get("pm").unwrap().pids, 32);
+    assert_eq!(cfg.memory_total, 512 + 192 + 896 + 512 + 128 + 128 + 128);
+    let toml_text = fs::read_to_string(root.join("deploy/projects/res/project.toml")).unwrap();
+    assert!(
+        toml_text.contains("[resources.worker]\nmemory_mib = 896\ncpus = \"1.250\"\npids = 300\n")
+    );
+
+    fx.run(&[
+        "add",
+        "sres",
+        "--repo",
+        &repo,
+        "--profile",
+        "sample",
+        "--memory",
+        "worker-db=384",
+        "--cpus",
+        "worker-db=1.25",
+        "--pids",
+        "worker-db=200",
+    ])
+    .ok();
+    let cfg = repo_config(root, "sres");
+    let db = cfg.resources.get("worker-db").unwrap();
+    assert_eq!(
+        (db.memory_mib, db.cpus.as_str(), db.pids),
+        (384, "1.250", 200)
+    );
+
+    let bad = |args: &[&str], needle: &str| {
+        let r = fx.run(args);
+        r.failed();
+        assert!(
+            r.stderr.contains(needle),
+            "args {:?}: expected {:?}, stderr {}",
+            args,
+            needle,
+            r.stderr
+        );
+    };
+    bad(
+        &["add", "badopt", "--repo", &repo, "--memory", "nope=100"],
+        "unknown resource service nope",
+    );
+    bad(
+        &[
+            "add",
+            "badopt",
+            "--repo",
+            &repo,
+            "--memory",
+            "worker-db=300",
+        ],
+        "unknown resource service worker-db",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--memory", "worker=abc"],
+        "--memory worker expects an integer MiB",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--memory", "worker=16"],
+        "resources.worker.memory_mib must be an integer between 32 and 65536",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--pids", "worker=abc"],
+        "--pids worker expects an integer",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--pids", "worker=4"],
+        "resources.worker.pids must be an integer between 16 and 65536",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--cpus", "worker=abc"],
+        "resources.worker.cpus must be a positive decimal with up to 3 places",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--cpus", "worker=0"],
+        "resources.worker.cpus must be > 0 and <= 16",
+    );
+    bad(
+        &["add", "badopt", "--repo", &repo, "--memory", "worker"],
+        "--memory expects SERVICE=VALUE",
+    );
+    assert!(!root.join("deploy/projects/badopt").exists());
+}
+
+#[test]
+fn cli_add_setup_env_file_force_and_option_errors() {
+    let fx = Fixture::new("ah-cli-setup");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+    let repo2 = root.join("repo2").to_string_lossy().into_owned();
+    let missing = root.join("missing-repo").to_string_lossy().into_owned();
+
+    let r = fx.run(&[
+        "add",
+        "custom",
+        "--repo",
+        &missing,
+        "--dockerfile",
+        "Dockerfile",
+        "--compose-file",
+        "compose.yaml",
+        "--manifest",
+        ".agentic-heaven/stack.json",
+        "--env-file",
+        "custom.env",
+    ]);
+    r.ok();
+    let cfg = repo_config(root, "custom");
+    assert_eq!(cfg.setup.dockerfile, "Dockerfile");
+    assert_eq!(cfg.setup.compose_file, "compose.yaml");
+    assert_eq!(cfg.setup.manifest, ".agentic-heaven/stack.json");
+    assert_eq!(cfg.env_file, "custom.env");
+    let env_path = root.join("deploy/projects/custom/custom.env");
+    assert_eq!(fs::metadata(&env_path).unwrap().mode() & 0o777, 0o600);
+    let toml_text = fs::read_to_string(root.join("deploy/projects/custom/project.toml")).unwrap();
+    assert!(toml_text.contains("env_file = \"custom.env\""));
+    assert!(!root.join("deploy/projects/custom/.env").exists());
+
+    fx.run(&["add", "forcep", "--repo", &repo]).ok();
+    let env_path = root.join("deploy/projects/forcep/.env");
+    let before = fs::read_to_string(&env_path).unwrap();
+    let r = fx.run(&["add", "forcep", "--repo", &repo2]);
+    r.failed();
+    assert!(r
+        .stderr
+        .contains("already exists; use --force to rewrite project.toml"));
+    assert_eq!(repo_config(root, "forcep").repo_path, repo);
+    let r = fx.run(&["add", "forcep", "--repo", &repo2, "--force"]);
+    r.ok();
+    assert_eq!(repo_config(root, "forcep").repo_path, repo2);
+    assert_eq!(fs::read_to_string(&env_path).unwrap(), before);
+
+    let bad = |args: &[&str], needle: &str| {
+        let r = fx.run(args);
+        r.failed();
+        assert!(
+            r.stderr.contains(needle),
+            "args {:?}: expected {:?}, stderr {}",
+            args,
+            needle,
+            r.stderr
+        );
+    };
+    bad(
+        &[
+            "add",
+            "badset",
+            "--repo",
+            &repo,
+            "--dockerfile",
+            "docker/Dockerfile",
+        ],
+        "setup.dockerfile must be the root Dockerfile or empty",
+    );
+    bad(
+        &["add", "badset", "--repo", &repo, "--compose-file", "other.yml"],
+        "setup.compose_file must be one of: docker-compose.yml, docker-compose.yaml, compose.yml, compose.yaml",
+    );
+    bad(
+        &["add", "badset", "--repo", &repo, "--manifest", "other.json"],
+        "setup.manifest must be .agentic-heaven/stack.json or empty",
+    );
+    let empty_repo = root.join("empty-repo");
+    fs::create_dir_all(&empty_repo).unwrap();
+    let empty_repo_s = empty_repo.to_string_lossy().into_owned();
+    bad(
+        &[
+            "add",
+            "badset",
+            "--repo",
+            &empty_repo_s,
+            "--manifest",
+            ".agentic-heaven/stack.json",
+        ],
+        "setup.manifest requires setup.dockerfile or setup.compose_file",
+    );
+    bad(
+        &[
+            "add",
+            "badset",
+            "--repo",
+            &repo,
+            "--manifest",
+            ".agentic-heaven/stack.json",
+        ],
+        "setup.manifest declares .agentic-heaven/stack.json, which is missing",
+    );
+    bad(
+        &["add", "badset", "--repo", &repo, "--env-file", "../escape"],
+        "env_file must be a plain file name next to project.toml",
+    );
+    bad(
+        &["add", "badset", "--repo", &repo, "--env-file", "."],
+        "env_file must be a plain file name next to project.toml",
+    );
+    bad(
+        &["add", "badset", "--repo", &repo, "--bogus"],
+        "unknown option --bogus",
+    );
+    bad(
+        &["add", "badset", "--repo", &repo, "--repo", &repo2],
+        "--repo was provided more than once",
+    );
+    bad(
+        &["add", "badset", "--force=1", "--repo", &repo],
+        "--force does not accept a value",
+    );
+    bad(&["add", "badset", "--repo"], "--repo requires a value");
+    bad(
+        &["add", "badset", "--repo", &repo, "--profile"],
+        "--profile requires a value",
+    );
+    bad(
+        &["add", "--repo", &repo],
+        "usage: deploy/ah add <project_id> --repo <path-or-github-url> [options]",
+    );
+    bad(
+        &["add", "badset", "extra", "--repo", &repo],
+        "usage: deploy/ah add <project_id> --repo <path-or-github-url> [options]",
+    );
+    assert!(!root.join("deploy/projects/badset").exists());
+}
+
+#[test]
+fn cli_config_toml_list_status_text_and_down_volumes() {
+    let fx = Fixture::new("ah-cli-inspect");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+
+    let r = fx.run(&["list"]);
+    r.ok();
+    assert!(r.stdout.contains("No projects configured"));
+
+    let r = fx.run(&["status"]);
+    r.ok();
+    assert_eq!(r.stdout.trim(), "No active project. Run: deploy/ah list");
+    let r = fx.run(&["down"]);
+    r.failed();
+    assert!(r.stderr.contains("no active project"));
+
+    fx.run(&["add", "alpha", "--repo", &repo]).ok();
+    fx.run(&["add", "beta", "--repo", &repo, "--profile", "sample"])
+        .ok();
+
+    let r = fx.run(&["config", "beta", "--toml"]);
+    r.ok();
+    let parsed = parse_toml(&r.stdout).expect("config --toml output parses");
+    let cfg = normalize_config(&parsed).expect("config --toml output normalizes");
+    assert_eq!(cfg.project_id, "beta");
+    assert_eq!(cfg.profile, "sample");
+    assert!(cfg.features.database && cfg.features.visual);
+    assert_eq!(cfg.memory_total, 3136);
+    assert_eq!(cfg.resources.get("worker-db").unwrap().memory_mib, 256);
+
+    let r = fx.run(&["config", "beta"]);
+    r.ok();
+    assert!(r.stdout.contains("project: beta"));
+    assert!(r
+        .stdout
+        .contains("profile=sample; database=true; visual=true; memory=3136 MiB"));
+    assert!(r.stdout.contains("compose: "));
+    assert!(r.stdout.contains("features/database.yml"));
+    assert!(r.stdout.contains("features/visual.yml"));
+
+    let r = fx.run(&["up", "beta"]);
+    r.ok();
+    let r = fx.run(&["list"]);
+    r.ok();
+    assert!(r
+        .stdout
+        .contains("* beta  profile=sample db=true visual=true mem=3136MiB"));
+    assert!(r
+        .stdout
+        .contains("  alpha  profile=core db=false visual=false mem=2880MiB"));
+
+    let r = fx.run(&["status"]);
+    r.ok();
+    assert!(r.stdout.contains("active: beta"));
+    assert!(r
+        .stdout
+        .contains("project: beta (stack ah-beta, profile=sample, memory=3136 MiB)"));
+    assert!(r.stdout.contains("NAME STATUS"));
+
+    let r = fx.run(&["status", "alpha"]);
+    r.ok();
+    assert!(r.stdout.contains("active: beta"));
+    assert!(r
+        .stdout
+        .contains("project: alpha (stack ah-alpha, profile=core, memory=2880 MiB)"));
+
+    let r = fx.run(&["down", "beta", "--volumes"]);
+    r.ok();
+    assert!(r
+        .stdout
+        .contains("Stopped project beta stack (ah-beta) and removed volumes"));
+    assert!(!root.join("deploy/projects/.active").exists());
+    let down_call = fx
+        .calls()
+        .iter()
+        .rev()
+        .find(|c| c["args"].as_array().unwrap().iter().any(|a| a == "down"))
+        .unwrap()
+        .clone();
+    let args: Vec<&str> = down_call["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let down_pos = args.iter().position(|a| *a == "down").unwrap();
+    assert_eq!(
+        &args[down_pos..],
+        &["down", "-t", "1", "--remove-orphans", "-v"]
+    );
+
+    fx.run(&["up", "alpha"]).ok();
+    let r = fx.run(&["down"]);
+    r.ok();
+    assert!(r.stdout.contains("; volumes preserved"));
+    let down_call = fx
+        .calls()
+        .iter()
+        .rev()
+        .find(|c| c["args"].as_array().unwrap().iter().any(|a| a == "down"))
+        .unwrap()
+        .clone();
+    let args: Vec<&str> = down_call["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert!(!args.contains(&"-v"));
+}
+
+#[test]
+fn cli_switch_with_repo_build_and_invalid_ids_and_symlinks() {
+    let fx = Fixture::new("ah-cli-switch");
+    let root = &fx.root;
+    let repo = root.join("repo").to_string_lossy().into_owned();
+    let repo2 = root.join("repo2").to_string_lossy().into_owned();
+
+    for (args, needle) in [
+        (vec!["add", "Bad", "--repo", &repo], "project_id must match"),
+        (vec!["up", "Bad"], "project_id must match"),
+        (vec!["switch", "Bad"], "project_id must match"),
+        (vec!["down", "Bad"], "project_id must match"),
+        (vec!["status", "Bad"], "project_id must match"),
+        (vec!["config", "Bad"], "project_id must match"),
+        (vec!["config", "alpha", "--bogus"], "unknown option --bogus"),
+        (vec!["list", "extra"], "usage: deploy/ah list [--json]"),
+        (vec!["switch"], "usage: deploy/ah switch"),
+        (vec!["config"], "usage: deploy/ah config"),
+        (vec!["status", "a", "b"], "usage: deploy/ah status"),
+        (vec!["down", "a", "b"], "usage: deploy/ah down"),
+    ] {
+        let r = fx.run(&args);
+        r.failed();
+        assert!(
+            r.stderr.contains(needle),
+            "args {:?}: expected {:?}, stderr {}",
+            args,
+            needle,
+            r.stderr
+        );
+    }
+
+    fx.run(&["add", "alpha", "--repo", &repo]).ok();
+    fx.run(&["up", "alpha"]).ok();
+    let r = fx.run(&["switch", "beta"]);
+    r.failed();
+    assert!(r.stderr.contains("project beta is not configured"));
+    let r = fx.run(&["switch", "beta", "--repo", &repo2, "--build"]);
+    r.ok();
+    assert_eq!(
+        fs::read_to_string(root.join("deploy/projects/.active"))
+            .unwrap()
+            .trim(),
+        "beta"
+    );
+    let cfg = repo_config(root, "beta");
+    assert_eq!(cfg.repo_path, repo2);
+    let calls = fx.calls();
+    assert!(calls
+        .iter()
+        .any(|c| c["args"].as_array().unwrap().iter().any(|a| a == "build")));
+    let last_up = calls
+        .iter()
+        .rev()
+        .find(|c| c["args"].as_array().unwrap().iter().any(|a| a == "up"))
+        .unwrap();
+    let args: Vec<&str> = last_up["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let up_pos = args.iter().position(|a| *a == "up").unwrap();
+    assert_eq!(&args[up_pos..], &["up", "-d", "--wait"]);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c["args"].as_array().unwrap().iter().any(|a| a == "down"))
+            .count(),
+        1
+    );
+
+    let project = root.join("deploy/projects/beta");
+    let outside = root.join("outside-beta");
+    fs::rename(&project, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &project).unwrap();
+    let r = fx.run(&["config", "beta"]);
+    r.failed();
+    assert!(r.stderr.contains("project directory"));
+    assert!(r.stderr.contains("must be a real directory"));
+    fs::remove_file(&project).unwrap();
+    fs::rename(&outside, &project).unwrap();
+
+    let env_path = project.join(".env");
+    let outside_env = root.join("outside.env");
+    fs::rename(&env_path, &outside_env).unwrap();
+    std::os::unix::fs::symlink(&outside_env, &env_path).unwrap();
+    let r = fx.run(&["down", "beta"]);
+    r.failed();
+    assert!(
+        r.stderr.contains("must be a regular file"),
+        "stderr: {}",
+        r.stderr
+    );
+    let r = fx.run(&["config", "beta"]);
+    r.ok();
+    assert!(r.stdout.contains("env note:"));
+    assert!(r.stdout.contains("must be a regular file"));
+    let r = fx.run(&["status", "beta"]);
+    r.ok();
+    assert!(r.stdout.contains("warning:"));
+    assert!(r.stdout.contains("must be a regular file"));
+    assert_eq!(
+        fs::read_to_string(root.join("deploy/projects/.active"))
+            .unwrap()
+            .trim(),
+        "beta"
+    );
+}
+
+fn json_as_i64(value: &serde_json::Value) -> i64 {
+    if let Some(n) = value.as_i64() {
+        return n;
+    }
+    if let Some(s) = value.as_str() {
+        if let Ok(n) = s.parse::<i64>() {
+            return n;
+        }
+    }
+    panic!("expected integer JSON value, got {:?}", value);
+}
+
+fn json_as_f64(value: &serde_json::Value) -> f64 {
+    if let Some(n) = value.as_f64() {
+        return n;
+    }
+    if let Some(s) = value.as_str() {
+        if let Ok(n) = s.parse::<f64>() {
+            return n;
+        }
+    }
+    panic!("expected decimal JSON value, got {:?}", value);
+}
+
+fn run_ah_at(root: &TempDir, path: &str, args: &[&str]) -> CliRun {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    cmd.args(args)
+        .current_dir(root.path())
+        .env_clear()
+        .env("AH_ROOT", root.str())
+        .env("PATH", path)
+        .env("HOME", root.str());
+    let output = cmd.output().expect("run ah binary");
+    CliRun {
+        code: output.status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn cli_generated_projects_validate_with_real_docker_compose() {
+    let version = std::process::Command::new("docker")
+        .args(["compose", "version"])
+        .output()
+        .expect("host must provide real docker compose (docker compose version failed to start)");
+    assert!(
+        version.status.success(),
+        "host must provide real docker compose: {}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+
+    let root = TempDir::new("ah-real-compose");
+    let temp_bin = root.join("bin");
+    fs::create_dir_all(&temp_bin).unwrap();
+    let path = format!(
+        "{}:{}",
+        temp_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let real_path = std::env::var("PATH").unwrap_or_default();
+    for name in ["core-repo", "sample-repo"] {
+        let repo = root.join(name);
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("Dockerfile"), "FROM scratch\n").unwrap();
+    }
+    let core_repo = root.join("core-repo").to_string_lossy().into_owned();
+    let sample_repo = root.join("sample-repo").to_string_lossy().into_owned();
+
+    let core_add = run_ah_at(
+        &root,
+        &path,
+        &[
+            "add",
+            "core",
+            "--repo",
+            &core_repo,
+            "--memory",
+            "worker=896",
+            "--cpus",
+            "worker=1.25",
+            "--pids",
+            "worker=300",
+        ],
+    );
+    core_add.ok();
+    let core_cfg = repo_config(&root, "core");
+    assert_eq!(core_cfg.profile, "core");
+    assert!(!core_cfg.features.database);
+    assert_eq!(core_cfg.resources.get("worker").unwrap().memory_mib, 896);
+    assert_eq!(core_cfg.resources.get("worker").unwrap().cpus, "1.250");
+    assert_eq!(core_cfg.resources.get("worker").unwrap().pids, 300);
+    let core_env_file = root.join("deploy/projects/core/.env");
+    assert_eq!(fs::metadata(&core_env_file).unwrap().mode() & 0o777, 0o600);
+    assert_no_secret_leak(&core_add, &core_env_file);
+    let core_env_text = fs::read_to_string(&core_env_file).unwrap();
+    let core_env_values = parse_env_text(&core_env_text).unwrap();
+    assert!(!core_env_values
+        .get("OPENBOT_ACCESS_TOKEN")
+        .unwrap_or(&String::new())
+        .is_empty());
+    assert!(!core_env_values.contains_key("WORKER_DB_PASSWORD"));
+
+    let sample_add = run_ah_at(
+        &root,
+        &path,
+        &[
+            "add",
+            "sample",
+            "--repo",
+            &sample_repo,
+            "--profile",
+            "sample",
+        ],
+    );
+    sample_add.ok();
+    let sample_cfg = repo_config(&root, "sample");
+    assert_eq!(sample_cfg.profile, "sample");
+    assert!(sample_cfg.features.database && sample_cfg.features.visual);
+    let sample_env_file = root.join("deploy/projects/sample/.env");
+    assert_eq!(
+        fs::metadata(&sample_env_file).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert_no_secret_leak(&sample_add, &sample_env_file);
+    let sample_env_text = fs::read_to_string(&sample_env_file).unwrap();
+    let sample_env_values = parse_env_text(&sample_env_text).unwrap();
+    for key in ["OPENBOT_ACCESS_TOKEN", "WORKER_DB_PASSWORD"] {
+        assert!(
+            sample_env_values
+                .get(key)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
+            "sample .env must contain non-empty {}",
+            key
+        );
+    }
+
+    for args in [
+        vec!["list"],
+        vec!["config", "core"],
+        vec!["config", "core", "--json"],
+        vec!["config", "core", "--toml"],
+        vec!["config", "sample"],
+        vec!["config", "sample", "--json"],
+        vec!["config", "sample", "--toml"],
+    ] {
+        let run = run_ah_at(&root, &path, &args);
+        run.ok();
+        assert_no_secret_leak(&run, &core_env_file);
+        assert_no_secret_leak(&run, &sample_env_file);
+        for output in [&run.stdout, &run.stderr] {
+            for key in ["OPENBOT_ACCESS_TOKEN=", "WORKER_DB_PASSWORD="] {
+                assert!(
+                    !output.contains(key),
+                    "CLI output must not include {} lines",
+                    key
+                );
+            }
+        }
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("native crate sits inside repository root")
+        .to_path_buf();
+    let compose_yml = repo_root.join("deploy/docker-compose.yml");
+    let database_yml = repo_root.join("deploy/features/database.yml");
+    let visual_yml = repo_root.join("deploy/features/visual.yml");
+    let env_example = repo_root.join("deploy/.env.example");
+    for file in [&compose_yml, &database_yml, &visual_yml, &env_example] {
+        assert!(
+            file.is_file(),
+            "missing repository compose fixture {}",
+            file.display()
+        );
+    }
+
+    let run_compose = |env_file: &Path,
+                       project: &str,
+                       features: &[&Path],
+                       env_pairs: &[(String, String)]|
+     -> (bool, String, String) {
+        let mut cmd = std::process::Command::new("docker");
+        cmd.current_dir(&repo_root)
+            .arg("compose")
+            .arg("--env-file")
+            .arg(env_file)
+            .arg("-p")
+            .arg(project)
+            .arg("-f")
+            .arg(&compose_yml);
+        for feature in features {
+            cmd.arg("-f").arg(feature);
+        }
+        cmd.args(["config", "--format", "json"]);
+        cmd.env_clear()
+            .env("PATH", &real_path)
+            .env("HOME", root.str());
+        for (key, value) in env_pairs {
+            cmd.env(key, value);
+        }
+        let output = cmd.output().expect("run real docker compose");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let core_dir = root.join("deploy/projects/core");
+    let core_info = read_project_env(&core_dir.to_string_lossy(), &core_cfg).unwrap();
+    let core_pairs = compose_env_for_project(&core_info.values, &core_cfg);
+    assert!(core_pairs
+        .iter()
+        .any(|(k, v)| k == "AH_WORKER_MEM" && v == "896m"));
+    assert!(core_pairs
+        .iter()
+        .any(|(k, v)| k == "AH_WORKER_CPUS" && v == "1.250"));
+    assert!(core_pairs
+        .iter()
+        .any(|(k, v)| k == "AH_WORKER_PIDS" && v == "300"));
+    assert!(!core_pairs.iter().any(|(k, _)| k == "AH_WORKER_DB_MEM"));
+
+    let (ok, out, err) = run_compose(&core_env_file, "ah-core", &[], &core_pairs);
+    assert!(ok, "docker compose config failed for core: {}", err);
+    let core_rendered: serde_json::Value = serde_json::from_str(&out).expect("compose JSON");
+    let core_services = core_rendered["services"].as_object().unwrap();
+    let mut core_names: Vec<&str> = core_services.keys().map(String::as_str).collect();
+    core_names.sort();
+    assert_eq!(
+        core_names,
+        vec![
+            "model-proxy",
+            "openbot",
+            "orchestrator",
+            "pm",
+            "reviewer",
+            "validator",
+            "worker"
+        ]
+    );
+
+    let check_limits = |services: &serde_json::Map<String, serde_json::Value>,
+                        name: &str,
+                        mem_mib: i64,
+                        cpus: f64,
+                        pids: i64| {
+        let service = &services[name];
+        let expected_mem = mem_mib * 1024 * 1024;
+        assert_eq!(
+            json_as_i64(&service["mem_limit"]),
+            expected_mem,
+            "{} mem_limit",
+            name
+        );
+        assert_eq!(
+            json_as_i64(&service["memswap_limit"]),
+            expected_mem,
+            "{} memswap_limit",
+            name
+        );
+        let actual_cpus = json_as_f64(&service["cpus"]);
+        assert!(
+            (actual_cpus - cpus).abs() < 1e-9,
+            "{} cpus rendered {} expected {}",
+            name,
+            actual_cpus,
+            cpus
+        );
+        assert_eq!(
+            json_as_i64(&service["pids_limit"]),
+            pids,
+            "{} pids_limit",
+            name
+        );
+    };
+
+    check_limits(core_services, "orchestrator", 512, 1.0, 256);
+    check_limits(core_services, "model-proxy", 192, 0.5, 128);
+    check_limits(core_services, "worker", 896, 1.25, 300);
+    check_limits(core_services, "validator", 768, 1.5, 512);
+    check_limits(core_services, "reviewer", 128, 0.5, 64);
+    check_limits(core_services, "pm", 128, 0.5, 64);
+    check_limits(core_services, "openbot", 128, 0.5, 64);
+    assert!(core_rendered["services"].get("worker-db").is_none());
+
+    let sample_dir = root.join("deploy/projects/sample");
+    let sample_info = read_project_env(&sample_dir.to_string_lossy(), &sample_cfg).unwrap();
+    let sample_pairs = compose_env_for_project(&sample_info.values, &sample_cfg);
+    assert!(sample_pairs
+        .iter()
+        .any(|(k, v)| k == "AH_WORKER_DB_MEM" && v == "256m"));
+    assert!(sample_pairs
+        .iter()
+        .any(|(k, v)| k == "AH_WORKER_DB_PIDS" && v == "128"));
+    let (ok, out, err) = run_compose(
+        &sample_env_file,
+        "ah-sample",
+        &[&database_yml, &visual_yml],
+        &sample_pairs,
+    );
+    assert!(ok, "docker compose config failed for sample: {}", err);
+    let sample_rendered: serde_json::Value = serde_json::from_str(&out).expect("compose JSON");
+    let sample_services = sample_rendered["services"].as_object().unwrap();
+    let mut sample_names: Vec<&str> = sample_services.keys().map(String::as_str).collect();
+    sample_names.sort();
+    assert_eq!(
+        sample_names,
+        vec![
+            "model-proxy",
+            "openbot",
+            "orchestrator",
+            "pm",
+            "reviewer",
+            "validator",
+            "worker",
+            "worker-db"
+        ]
+    );
+    check_limits(sample_services, "orchestrator", 512, 1.0, 256);
+    check_limits(sample_services, "model-proxy", 192, 0.5, 128);
+    check_limits(sample_services, "worker", 1024, 2.0, 512);
+    check_limits(sample_services, "validator", 768, 1.5, 512);
+    check_limits(sample_services, "reviewer", 128, 0.5, 64);
+    check_limits(sample_services, "pm", 128, 0.5, 64);
+    check_limits(sample_services, "openbot", 128, 0.5, 64);
+    check_limits(sample_services, "worker-db", 256, 0.5, 128);
+    let worker_env = sample_services["worker"]["environment"]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        worker_env.get("WORKER_DB_HOST").and_then(|v| v.as_str()),
+        Some("worker-db")
+    );
+    assert_eq!(
+        worker_env.get("DISPLAY").and_then(|v| v.as_str()),
+        Some(":91")
+    );
+
+    let (ok, _out, err) = run_compose(&env_example, "ah-example", &[], &[]);
+    assert!(
+        !ok,
+        "empty deploy/.env.example must fail closed on required variables"
+    );
+    assert!(
+        err.contains("OPENBOT_ACCESS_TOKEN"),
+        "expected missing OPENBOT_ACCESS_TOKEN, stderr: {}",
+        err
+    );
+    assert!(
+        err.to_lowercase().contains("required variable")
+            && err.to_lowercase().contains("missing a value"),
+        "expected docker compose missing-variable error, stderr: {}",
+        err
+    );
+
+    let (ok, _out, err) = run_compose(&core_env_file, "ah-core-db", &[&database_yml], &core_pairs);
+    assert!(
+        !ok,
+        "core .env without WORKER_DB_PASSWORD must fail when database.yml is merged"
+    );
+    assert!(
+        err.contains("WORKER_DB_PASSWORD"),
+        "expected missing WORKER_DB_PASSWORD, stderr: {}",
+        err
+    );
 }

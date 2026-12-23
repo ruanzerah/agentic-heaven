@@ -44,7 +44,11 @@ BOLT_ARCHIVE="$(bash e2e/bolt-runtime.sh --archive)" bash e2e/run.sh
 ```
 
 The `default` variant keeps the binary without JIT for comparison. See
-[latency and memory cost](../e2e/pi-lab/README.md).
+[latency and memory cost](../e2e/pi-lab/README.md). The local Compose E2E has
+exercised this flow with the verified Pi-Bolt v1.6.0 JIT archive against the
+synthetic Rust fixture provider, orchestrator and OpenBot (`E2E_BOLT_OK`);
+this is local synthetic evidence only, not hosted CI, real provider billing/TLS,
+real GitHub or a two-project acceptance run.
 
 The test assumes `worker` dependencies are installed. As root, the
 supervisor accepts only `/opt/pi-bolt/pi`, with the distribution directory

@@ -7,12 +7,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::{
-    path::PathBuf,
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, Command},
@@ -399,10 +394,7 @@ fn handle_tool_call(state: &mut MockState, name: &str, args: &Value) -> ToolOutc
             Ok(message)
         }
         "decide_approval" => {
-            let ids = args["approval_ids"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let ids = args["approval_ids"].as_array().cloned().unwrap_or_default();
             let decision = args["decision"].as_str().unwrap_or("");
             let mut applied = Vec::new();
             for approval in state.approvals.iter_mut() {
@@ -566,9 +558,7 @@ async fn mock_handler(
     let expected = st.expected_token.clone();
     if let Some(expected) = expected {
         let expected_header = format!("Bearer {expected}");
-        let authorized = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
+        let authorized = headers.get("authorization").and_then(|v| v.to_str().ok())
             == Some(expected_header.as_str());
         if !authorized {
             if st.rpc_auth_error {
@@ -640,7 +630,9 @@ async fn start_mock(options: MockOptions) -> MockMcp {
     let state = MockState {
         project_id: project_id.clone(),
         expected_token: options.token,
-        projects: options.projects.unwrap_or_else(|| default_projects(&project_id)),
+        projects: options
+            .projects
+            .unwrap_or_else(|| default_projects(&project_id)),
         tickets: options.tickets.unwrap_or_else(default_tickets),
         approvals: options.approvals.unwrap_or_else(default_approvals),
         chat: Vec::new(),
@@ -883,9 +875,7 @@ async fn fetch_text(base_url: &str, path: &str) -> (u16, reqwest::header::Header
 
 async fn run_openbot_expect_failure(envs: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_openbot"));
-    cmd.env_clear()
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.env_clear().stdin(Stdio::null()).kill_on_drop(true);
     for (key, value) in envs {
         cmd.env(key, value);
     }
@@ -1006,10 +996,9 @@ async fn config_supports_workspace_mode_and_rejects_malformed_workspace_token() 
 #[tokio::test]
 async fn http_requires_openbot_access_token_and_ui_never_stores_credentials() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(
-        OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN).access_token(ACCESS_TOKEN),
-    )
-    .await;
+    let openbot =
+        start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN).access_token(ACCESS_TOKEN))
+            .await;
     let base = &openbot.base_url;
 
     let health = get(base, "/health").await;
@@ -1035,9 +1024,19 @@ async fn http_requires_openbot_access_token_and_ui_never_stores_credentials() {
     assert_eq!(ok.data["counts"]["open_prs"], 1);
     assert_eq!(ok.data["counts"]["pending_approvals"], 1);
 
-    let via_header = api(base, "GET", "/api/artifacts/ART-1/content", Some(ACCESS_TOKEN), None).await;
+    let via_header = api(
+        base,
+        "GET",
+        "/api/artifacts/ART-1/content",
+        Some(ACCESS_TOKEN),
+        None,
+    )
+    .await;
     assert_eq!(via_header.status, 200);
-    assert_eq!(via_header.header("content-type").as_deref(), Some("image/png"));
+    assert_eq!(
+        via_header.header("content-type").as_deref(),
+        Some("image/png")
+    );
     assert_eq!(
         via_header.header("x-content-type-options").as_deref(),
         Some("nosniff")
@@ -1342,10 +1341,7 @@ async fn unavailable_control_plane_becomes_502_without_crashing() {
     mcp.close().await;
     let status = get(base, "/api/status").await;
     assert_eq!(status.status, 502);
-    assert_eq!(
-        status.data["error"]["code"],
-        "control_plane_unavailable"
-    );
+    assert_eq!(status.data["error"]["code"], "control_plane_unavailable");
 
     let chat = get(base, "/api/chat").await;
     assert_eq!(chat.status, 502);
@@ -1486,7 +1482,10 @@ async fn tool_errors_echoing_the_workspace_token_are_redacted() {
     assert!(response.status >= 400);
     let text = response.data.to_string();
     assert!(!text.contains(WORKSPACE_TOKEN));
-    assert!(text.contains("[redacted]"), "redacted error missing: {text}");
+    assert!(
+        text.contains("[redacted]"),
+        "redacted error missing: {text}"
+    );
 
     openbot.close().await;
     mcp.close().await;
@@ -1514,10 +1513,7 @@ async fn workspace_mode_requires_explicit_project_id_on_domain_routes() {
     ] {
         let response = get(base, path).await;
         assert_eq!(response.status, 400, "{path}");
-        assert_eq!(
-            response.data["error"]["code"], "validation_error",
-            "{path}"
-        );
+        assert_eq!(response.data["error"]["code"], "validation_error", "{path}");
     }
     let post_chat = post(base, "/api/chat", json!({"message": "hello"})).await;
     assert_eq!(post_chat.status, 400);
@@ -1532,12 +1528,7 @@ async fn workspace_mode_requires_explicit_project_id_on_domain_routes() {
     assert_eq!(post_decide.status, 400);
     assert_eq!(post_decide.data["error"]["code"], "validation_error");
 
-    let post_ready = post(
-        base,
-        "/api/tickets/T-0001/ready",
-        json!({"reason": "x"}),
-    )
-    .await;
+    let post_ready = post(base, "/api/tickets/T-0001/ready", json!({"reason": "x"})).await;
     assert_eq!(post_ready.status, 400);
     assert_eq!(post_ready.data["error"]["code"], "validation_error");
 
@@ -1582,7 +1573,10 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
         "get_project",
     ] {
         let args = mcp.last_call(tool).await;
-        assert_eq!(args["project_id"], "default", "{tool} must receive project_id");
+        assert_eq!(
+            args["project_id"], "default",
+            "{tool} must receive project_id"
+        );
     }
 
     let project = get(base, "/api/project?project_id=default").await;
@@ -1605,7 +1599,10 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
     )
     .await;
     assert_eq!(chat_post.status, 200);
-    assert_eq!(chat_post.header("x-openbot-project").as_deref(), Some("default"));
+    assert_eq!(
+        chat_post.header("x-openbot-project").as_deref(),
+        Some("default")
+    );
     assert_eq!(mcp.last_call("post_chat").await["project_id"], "default");
 
     let decided = post(
@@ -1615,8 +1612,14 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
     )
     .await;
     assert_eq!(decided.status, 200);
-    assert_eq!(decided.header("x-openbot-project").as_deref(), Some("default"));
-    assert_eq!(mcp.last_call("decide_approval").await["project_id"], "default");
+    assert_eq!(
+        decided.header("x-openbot-project").as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        mcp.last_call("decide_approval").await["project_id"],
+        "default"
+    );
 
     let promoted = post(
         base,
@@ -1625,7 +1628,10 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
     )
     .await;
     assert_eq!(promoted.status, 200);
-    assert_eq!(promoted.header("x-openbot-project").as_deref(), Some("default"));
+    assert_eq!(
+        promoted.header("x-openbot-project").as_deref(),
+        Some("default")
+    );
     assert_eq!(
         mcp.last_call("update_ticket_status").await["project_id"],
         "default"
@@ -1633,7 +1639,10 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
 
     let approvals = get(base, "/api/approvals?project_id=default&status=pending").await;
     assert_eq!(approvals.status, 200);
-    assert_eq!(mcp.last_call("list_approvals").await["project_id"], "default");
+    assert_eq!(
+        mcp.last_call("list_approvals").await["project_id"],
+        "default"
+    );
 
     let prs = get(base, "/api/prs?project_id=default").await;
     assert_eq!(prs.status, 200);
@@ -1645,11 +1654,17 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
 
     let artifacts = get(base, "/api/artifacts?project_id=default&kind=log").await;
     assert_eq!(artifacts.status, 200);
-    assert_eq!(mcp.last_call("list_artifacts").await["project_id"], "default");
+    assert_eq!(
+        mcp.last_call("list_artifacts").await["project_id"],
+        "default"
+    );
 
     let artifact = get(base, "/api/artifacts/ART-2?project_id=default").await;
     assert_eq!(artifact.status, 200);
-    assert_eq!(mcp.last_call("read_artifact").await["project_id"], "default");
+    assert_eq!(
+        mcp.last_call("read_artifact").await["project_id"],
+        "default"
+    );
 
     let content = get(base, "/api/artifacts/ART-1/content?project_id=default").await;
     assert_eq!(content.status, 200);
@@ -1658,7 +1673,10 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
         content.header("x-content-type-options").as_deref(),
         Some("nosniff")
     );
-    assert_eq!(mcp.last_call("read_artifact").await["project_id"], "default");
+    assert_eq!(
+        mcp.last_call("read_artifact").await["project_id"],
+        "default"
+    );
 
     openbot.close().await;
     mcp.close().await;
@@ -1822,7 +1840,10 @@ async fn workspace_project_lifecycle_and_validation() {
     )
     .await;
     assert_eq!(patched.status, 200);
-    assert_eq!(patched.header("x-openbot-project").as_deref(), Some("default"));
+    assert_eq!(
+        patched.header("x-openbot-project").as_deref(),
+        Some("default")
+    );
     assert_eq!(patched.data["smoke_test_cmd"], "npm run smoke");
     assert_eq!(patched.data["required_approvals"], 3);
     let update_args = mcp.last_call("update_project").await;
@@ -1846,7 +1867,12 @@ async fn workspace_project_lifecycle_and_validation() {
     assert_eq!(invalid_id_patch.status, 400);
     assert_eq!(invalid_id_patch.data["error"]["code"], "validation_error");
 
-    let update_archived = patch(base, "/api/projects/legacy-app", json!({"auto_merge": true})).await;
+    let update_archived = patch(
+        base,
+        "/api/projects/legacy-app",
+        json!({"auto_merge": true}),
+    )
+    .await;
     assert_eq!(update_archived.status, 409);
     assert_eq!(update_archived.data["error"]["code"], "invalid_state");
 
@@ -2145,8 +2171,7 @@ async fn workspace_token_authenticates_mcp_and_is_never_leaked() {
     mcp.close().await;
 
     let bad_mcp = start_mock(MockOptions::token("some_other_token")).await;
-    let bad_openbot =
-        start_openbot(OpenBotOptions::workspace(&bad_mcp.url, WORKSPACE_TOKEN)).await;
+    let bad_openbot = start_openbot(OpenBotOptions::workspace(&bad_mcp.url, WORKSPACE_TOKEN)).await;
     let failed = get(&bad_openbot.base_url, "/api/status?project_id=default").await;
     assert_eq!(failed.status, 401);
     assert_eq!(failed.data["error"]["code"], "unauthorized");
@@ -2185,8 +2210,7 @@ async fn malformed_percent_encoding_returns_validation_error_not_500() {
     mcp.close().await;
 
     let ws_mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let ws_openbot =
-        start_openbot(OpenBotOptions::workspace(&ws_mcp.url, WORKSPACE_TOKEN)).await;
+    let ws_openbot = start_openbot(OpenBotOptions::workspace(&ws_mcp.url, WORKSPACE_TOKEN)).await;
     let ws_base = &ws_openbot.base_url;
     for (method, path, body) in [
         (
@@ -2227,7 +2251,9 @@ async fn ui_defines_chat_polling_and_declares_browser_valid_input_patterns() {
         .map(|i| script_start + i)
         .expect("closing script tag");
     let script = &body[script_start..script_end];
-    let timer_def = script.find("function startChatTimer").expect("startChatTimer must be defined");
+    let timer_def = script
+        .find("function startChatTimer")
+        .expect("startChatTimer must be defined");
     let timer_after = script[timer_def + "function startChatTimer".len()..].trim_start();
     assert!(
         timer_after.starts_with('('),
@@ -2244,8 +2270,14 @@ async fn ui_defines_chat_polling_and_declares_browser_valid_input_patterns() {
     for pattern in patterns {
         let matcher = PatternMatcher::parse(&pattern)
             .unwrap_or_else(|| panic!("unsupported or invalid pattern: {pattern}"));
-        assert!(matcher.matches("good-id"), "pattern {pattern} rejected good-id");
-        assert!(!matcher.matches("Bad_ID"), "pattern {pattern} accepted Bad_ID");
+        assert!(
+            matcher.matches("good-id"),
+            "pattern {pattern} rejected good-id"
+        );
+        assert!(
+            !matcher.matches("Bad_ID"),
+            "pattern {pattern} accepted Bad_ID"
+        );
     }
 
     openbot.close().await;
@@ -2305,7 +2337,10 @@ fn extract_patterns(html: &str) -> Vec<String> {
 
 enum Piece {
     Literal(char),
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
 impl Piece {
@@ -2314,7 +2349,11 @@ impl Piece {
             Piece::Literal(lit) => *lit == c,
             Piece::Class { negated, ranges } => {
                 let hit = ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c));
-                if *negated { !hit } else { hit }
+                if *negated {
+                    !hit
+                } else {
+                    hit
+                }
             }
         }
     }
@@ -2381,9 +2420,7 @@ impl PatternMatcher {
                     }
                     Piece::Class { negated, ranges }
                 }
-                '(' | ')' | '^' | '$' | '.' | '*' | '+' | '?' | '{' | '}' | '|' => {
-                    return None
-                }
+                '(' | ')' | '^' | '$' | '.' | '*' | '+' | '?' | '{' | '}' | '|' => return None,
                 c => {
                     i += 1;
                     Piece::Literal(c)

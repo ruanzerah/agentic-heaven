@@ -90,6 +90,11 @@ for (const [scenario, options] of [
       mcp.state.tickets.get(ticket_id).status = "in_review";
       mcp.state.prs.push(pr);
     }
+    if (options.publish) {
+      // Let open_pr create the synthetic PR with an unresolvable head so the
+      // worker must reject the unexpected SHA returned in the reply.
+      mcp.state.skipLocalHeadCheck = true;
+    }
     if (options.duplicate) mcp.state.prs.push({ ...pr, pr_id: "PR-0002" });
     if (options.unrelated) {
       mcp.state.prs.unshift({ ...pr, ticket_id: "T-42", branch: "other", pr_id: "PR-0003" });

@@ -46,7 +46,10 @@ fn project_dir(root_dir: &str, id: &str) -> Result<String> {
         }
     };
     if stat.file_type().is_symlink() || !stat.is_dir() {
-        return fail(format!("project directory {} must be a real directory", dir));
+        return fail(format!(
+            "project directory {} must be a real directory",
+            dir
+        ));
     }
     Ok(dir)
 }
@@ -82,7 +85,8 @@ fn read_active(root_dir: &str) -> Result<String> {
     if stat.file_type().is_symlink() || !stat.is_file() {
         return fail(format!("{} must be a regular file", file));
     }
-    let bytes = fs::read(&file).map_err(|e| ConfigError::new(format!("cannot read {}: {}", file, e)))?;
+    let bytes =
+        fs::read(&file).map_err(|e| ConfigError::new(format!("cannot read {}: {}", file, e)))?;
     let id = String::from_utf8_lossy(&bytes).trim().to_string();
     if id.is_empty() {
         return Ok(String::new());
@@ -127,7 +131,11 @@ struct ParsedOptions {
     positional: Vec<String>,
 }
 
-fn parse_options(argv: &[String], value_keys: &[&str], flag_keys: &[&str]) -> Result<ParsedOptions> {
+fn parse_options(
+    argv: &[String],
+    value_keys: &[&str],
+    flag_keys: &[&str],
+) -> Result<ParsedOptions> {
     let mut values = HashMap::new();
     let mut flags = HashSet::new();
     let mut positional = Vec::new();
@@ -172,11 +180,19 @@ fn parse_options(argv: &[String], value_keys: &[&str], flag_keys: &[&str]) -> Re
         }
         return fail(format!("unknown option --{}", name));
     }
-    Ok(ParsedOptions { values, flags, positional })
+    Ok(ParsedOptions {
+        values,
+        flags,
+        positional,
+    })
 }
 
 fn detect_setup(repo_path: &str) -> Result<Setup> {
-    let mut setup = Setup { dockerfile: String::new(), compose_file: String::new(), manifest: String::new() };
+    let mut setup = Setup {
+        dockerfile: String::new(),
+        compose_file: String::new(),
+        manifest: String::new(),
+    };
     if repo_path.is_empty() || !Path::new(repo_path).is_absolute() {
         return Ok(setup);
     }
@@ -196,7 +212,11 @@ fn detect_setup(repo_path: &str) -> Result<Setup> {
     if regular("Dockerfile") {
         setup.dockerfile = "Dockerfile".to_string();
     }
-    let candidates: Vec<&str> = COMPOSE_FILES.iter().copied().filter(|c| regular(c)).collect();
+    let candidates: Vec<&str> = COMPOSE_FILES
+        .iter()
+        .copied()
+        .filter(|c| regular(c))
+        .collect();
     if candidates.len() > 1 {
         return fail(format!(
             "repository {} has multiple compose candidates: {}",
@@ -213,7 +233,11 @@ fn detect_setup(repo_path: &str) -> Result<Setup> {
     Ok(setup)
 }
 
-fn parse_resource_override(raw: &str, allowed_services: &[&str], field: &str) -> Result<(String, String)> {
+fn parse_resource_override(
+    raw: &str,
+    allowed_services: &[&str],
+    field: &str,
+) -> Result<(String, String)> {
     let eq = raw.find('=');
     let eq = match eq {
         Some(pos) if pos >= 1 => pos,
@@ -362,7 +386,11 @@ fn add_command(root_dir: &str, argv: &[String]) -> Result<()> {
     if opts.flags.contains("visual") && opts.flags.contains("no-visual") {
         return fail("--visual and --no-visual are mutually exclusive");
     }
-    let profile = opts.values.get("profile").cloned().unwrap_or_else(|| "core".to_string());
+    let profile = opts
+        .values
+        .get("profile")
+        .cloned()
+        .unwrap_or_else(|| "core".to_string());
     let repo = parse_repo_arg(
         opts.values.get("repo").map(|s| s.as_str()),
         &id,
@@ -426,7 +454,10 @@ fn add_command(root_dir: &str, argv: &[String]) -> Result<()> {
                     if !all_digits(&value) {
                         return fail(format!("--memory {} expects an integer MiB", service));
                     }
-                    inner.insert("memory_mib".to_string(), Value::Int(digits_to_i64_or_max(&value)));
+                    inner.insert(
+                        "memory_mib".to_string(),
+                        Value::Int(digits_to_i64_or_max(&value)),
+                    );
                 }
                 "cpus" => {
                     inner.insert("cpus".to_string(), Value::String(value));
@@ -458,6 +489,7 @@ fn add_command(root_dir: &str, argv: &[String]) -> Result<()> {
         raw.insert("env_file".to_string(), sv(env_file));
     }
     let config = normalize_config(&Value::Table(raw))?;
+    let warnings = validate_repo_setup(&config)?.warnings;
     let projects = ensure_projects_dir(root_dir)?;
     let dir = join_path(&projects, &id);
     let mut exists = false;
@@ -504,9 +536,12 @@ fn add_command(root_dir: &str, argv: &[String]) -> Result<()> {
     if let Err(e) = write_res {
         return fail(format!("cannot write {}: {}", config_path, e));
     }
-    let warnings = validate_repo_setup(&config)?.warnings;
     ensure_env_file(&dir, &config, &[], false, &[])?;
-    println!("Configured project {} at {}", id, display_path(root_dir, &dir));
+    println!(
+        "Configured project {} at {}",
+        id,
+        display_path(root_dir, &dir)
+    );
     println!(
         "  repo: {}{}",
         config.repo_path,
@@ -599,7 +634,11 @@ fn list_command(root_dir: &str, argv: &[String]) -> Result<()> {
     }
     for row in rows {
         match row {
-            ListRow::Error { project_id, error, active } => {
+            ListRow::Error {
+                project_id,
+                error,
+                active,
+            } => {
                 println!(
                     "{} {}  invalid: {}",
                     if active { "*" } else { " " },
@@ -765,11 +804,7 @@ impl Runner {
     }
 }
 
-fn create_runner(
-    root_dir: &str,
-    config: &Config,
-    _env_info: &EnvInfo,
-) -> Result<Runner> {
+fn create_runner(root_dir: &str, config: &Config, _env_info: &EnvInfo) -> Result<Runner> {
     let stack = project_stack_name(config);
     let dir = project_dir(root_dir, &config.project_id)?;
     let env_path = project_env_path(&dir, config);
@@ -784,7 +819,10 @@ fn create_runner(
 }
 
 fn load_profile(root_dir: &str, profile_id: &str) -> Result<JsonValue> {
-    let file = join_path(&join_path(&join_path(root_dir, "profiles"), profile_id), "1.json");
+    let file = join_path(
+        &join_path(&join_path(root_dir, "profiles"), profile_id),
+        "1.json",
+    );
     let shown = display_path(root_dir, &file);
     let stat = match lstat(&file) {
         Some(s) => s,
@@ -819,9 +857,8 @@ fn check_cgroup(env_values: &HashMap<String, String>, skip: bool) -> Result<Opti
     if skip {
         return Ok(None);
     }
-    let from_env = |key: &str| -> Option<String> {
-        env_values.get(key).filter(|v| !v.is_empty()).cloned()
-    };
+    let from_env =
+        |key: &str| -> Option<String> { env_values.get(key).filter(|v| !v.is_empty()).cloned() };
     let root = from_env("CI_CGROUP_ROOT")
         .or_else(|| {
             std::env::var("CI_CGROUP_ROOT")
@@ -921,7 +958,9 @@ fn call_tool_json(
 }
 
 fn result_text(result: &ExecResult) -> String {
-    format!("{}\n{}", result.stderr, result.stdout).trim().to_string()
+    format!("{}\n{}", result.stderr, result.stdout)
+        .trim()
+        .to_string()
 }
 
 fn looks_unauthorized(result: &ExecResult) -> bool {
@@ -1038,7 +1077,10 @@ fn sync_project_repo(
         Some(s) => s,
         None => {
             if sync_flag {
-                return fail(format!("repo_path {} does not exist; cannot sync it", source));
+                return fail(format!(
+                    "repo_path {} does not exist; cannot sync it",
+                    source
+                ));
             }
             warnings.push(format!(
                 "repo_path {} does not exist yet; skipping initial repository sync",
@@ -1055,7 +1097,10 @@ fn sync_project_repo(
         .unwrap_or(false);
     if !git_mark {
         if sync_flag {
-            return fail(format!("repo_path {} is not a git repository; cannot sync it", source));
+            return fail(format!(
+                "repo_path {} is not a git repository; cannot sync it",
+                source
+            ));
         }
         warnings.push(format!(
             "repo_path {} is not a git repository; skipping initial repository sync",
@@ -1112,16 +1157,37 @@ fn set_update(updates: &mut Vec<(String, String)>, key: &str, value: String) {
 
 fn project_update_args(config: &Config) -> JsonValue {
     let mut map = Map::new();
-    map.insert("project_id".into(), JsonValue::String(config.project_id.clone()));
+    map.insert(
+        "project_id".into(),
+        JsonValue::String(config.project_id.clone()),
+    );
     map.insert("ci_config".into(), json!({ "cmd": config.ci_cmd }));
-    map.insert("smoke_test_cmd".into(), JsonValue::String(config.smoke_test_cmd.clone()));
-    map.insert("required_approvals".into(), json!(config.required_approvals));
-    map.insert("ticket_ready_mode".into(), JsonValue::String(config.ticket_ready_mode.clone()));
-    map.insert("human_approval_required".into(), JsonValue::Bool(config.human_approval_required));
+    map.insert(
+        "smoke_test_cmd".into(),
+        JsonValue::String(config.smoke_test_cmd.clone()),
+    );
+    map.insert(
+        "required_approvals".into(),
+        json!(config.required_approvals),
+    );
+    map.insert(
+        "ticket_ready_mode".into(),
+        JsonValue::String(config.ticket_ready_mode.clone()),
+    );
+    map.insert(
+        "human_approval_required".into(),
+        JsonValue::Bool(config.human_approval_required),
+    );
     map.insert("auto_merge".into(), JsonValue::Bool(config.auto_merge));
-    map.insert("repo_path".into(), JsonValue::String(config.repo_path.clone()));
+    map.insert(
+        "repo_path".into(),
+        JsonValue::String(config.repo_path.clone()),
+    );
     if !config.github_repo.is_empty() {
-        map.insert("github_repo".into(), JsonValue::String(config.github_repo.clone()));
+        map.insert(
+            "github_repo".into(),
+            JsonValue::String(config.github_repo.clone()),
+        );
     }
     JsonValue::Object(map)
 }
@@ -1131,7 +1197,11 @@ struct BootstrapResult {
     warnings: Vec<String>,
 }
 
-fn bootstrap_project(root_dir: &str, config: &Config, options: &CmdOptions) -> Result<BootstrapResult> {
+fn bootstrap_project(
+    root_dir: &str,
+    config: &Config,
+    options: &CmdOptions,
+) -> Result<BootstrapResult> {
     let dir = project_dir(root_dir, &config.project_id)?;
     ensure_env_file(&dir, config, &[], false, &[])?;
     let env_info = read_project_env(&dir, config)?;
@@ -1214,20 +1284,41 @@ fn bootstrap_project(root_dir: &str, config: &Config, options: &CmdOptions) -> R
                 ));
             }
         }
-        call_tool(&runner, &admin, "update_project", &project_update_args(config), false)?;
+        call_tool(
+            &runner,
+            &admin,
+            "update_project",
+            &project_update_args(config),
+            false,
+        )?;
     }
 
     let profile = load_profile(root_dir, &config.profile)?;
     let mut profile_args = Map::new();
     profile_args.insert("project_id".into(), JsonValue::String(project_id.clone()));
-    profile_args.insert("profile_id".into(), JsonValue::String(config.profile.clone()));
+    profile_args.insert(
+        "profile_id".into(),
+        JsonValue::String(config.profile.clone()),
+    );
     profile_args.insert("version".into(), json!(1));
     let profile_args_val = JsonValue::Object(profile_args.clone());
     let mut register_profile = profile_args;
     register_profile.insert("profile".into(), profile);
-    call_tool(&runner, &admin, "register_profile", &JsonValue::Object(register_profile), false)?;
+    call_tool(
+        &runner,
+        &admin,
+        "register_profile",
+        &JsonValue::Object(register_profile),
+        false,
+    )?;
     call_tool(&runner, &admin, "approve_profile", &profile_args_val, false)?;
-    call_tool(&runner, &admin, "select_project_profile", &profile_args_val, false)?;
+    call_tool(
+        &runner,
+        &admin,
+        "select_project_profile",
+        &profile_args_val,
+        false,
+    )?;
 
     let should_sync = options.sync || (created && !options.no_sync);
     let mut synced = false;
@@ -1491,7 +1582,9 @@ fn down_command(root_dir: &str, argv: &[String]) -> Result<()> {
 fn switch_command(root_dir: &str, argv: &[String]) -> Result<()> {
     let opts = parse_options(argv, &UP_VALUE_KEYS, &UP_FLAG_KEYS)?;
     if opts.positional.len() != 1 {
-        return fail("usage: deploy/ah switch <project_id> [--repo <path-or-github-url>] [--build]");
+        return fail(
+            "usage: deploy/ah switch <project_id> [--repo <path-or-github-url>] [--build]",
+        );
     }
     let id = project_id_or_fail(&opts.positional[0])?;
     let cmd_options = up_options_from_parsed(&opts.flags)?;
@@ -1604,7 +1697,10 @@ fn status_command(root_dir: &str, argv: &[String]) -> Result<()> {
         println!("{}", text);
         return Ok(());
     }
-    println!("active: {}", if active.is_empty() { "none" } else { &active });
+    println!(
+        "active: {}",
+        if active.is_empty() { "none" } else { &active }
+    );
     println!(
         "project: {} (stack {}, profile={}, memory={} MiB)",
         id,
@@ -1793,7 +1889,11 @@ pub fn main(args: Vec<String>, root_dir: &str) -> i32 {
         .filter(|s| !s.is_empty())
         .cloned()
         .unwrap_or_else(|| "help".to_string());
-    let rest: Vec<String> = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
+    let rest: Vec<String> = if args.is_empty() {
+        Vec::new()
+    } else {
+        args[1..].to_vec()
+    };
     let result = match command.as_str() {
         "init" => init_command(root_dir, &rest),
         "add" => add_command(root_dir, &rest),

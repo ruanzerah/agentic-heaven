@@ -11,11 +11,22 @@ Local verification is split by component and by end-to-end flow:
   closed if unavailable.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
-  TOML/env handling (with a fake `docker` in `PATH`), model-proxy (`proxy`,
-  `proxy_config`, `proxy_limits`), the worker supervisor (`worker`), validator,
-  reviewer, PM and OpenBot. These suites spawn the real Rust binaries against
-  temporary repositories, local mock MCP/HTTP servers and synthetic scripts;
-  no network or real credentials are used.
+  TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency
+  cases, plus `cli_generated_projects_validate_with_real_docker_compose` which
+  requires the host `docker compose` and checks generated core/sample project
+  `.env` files against the real Compose files, rendered limits, fail-closed
+  empty `deploy/.env.example` and missing `WORKER_DB_PASSWORD`), model-proxy
+  (`proxy`, `proxy_config`, `proxy_limits`), the worker supervisor (`worker`),
+  validator, reviewer, PM and OpenBot. These suites spawn the real Rust
+  binaries against temporary repositories, local mock MCP/HTTP servers and
+  synthetic scripts; no network or real credentials are used. The worker suite
+  includes `physical_worker_kill_resume_and_project_switch_are_isolated`,
+  which runs the real Rust worker binary (Q executor) against a mock
+  orchestrator with two project configs/data dirs (`alpha`/`beta`), kills the
+  process before lease release, resumes without duplicate `post_chat`/`open_pr`,
+  and verifies a project switch with identical worker/agent/ticket IDs gets
+  fresh state without cross-project tokens or arguments. This is a synthetic
+  Q-process test, not a Compose two-stack/Bolt/billing acceptance run.
 - **Mandatory worker JavaScript suites:** `worker` keeps only the Pi Durable
   child chain (`worker/src/`) and Pi-Bolt extensions (`worker/bolt/`). With
   `WORKER_BIN`, `WORKER_NODE` and `PROXY_BIN` set, `node --test
@@ -54,10 +65,23 @@ Local verification is split by component and by end-to-end flow:
   key fingerprint and Ed25519 signature over `SHA256SUMS`, and checks the
   signed archive SHA-256; no version or hash is pinned. The test mounts the
   archive read-only in temporary workers and expects `E2E_BOLT_OK` after two
-  sequential Bolt RPC sessions. Production Compose remains Q by default;
+  sequential Bolt RPC sessions. This is local synthetic evidence with the Rust
+  fixture provider/orchestrator/OpenBot; it does not cover hosted CI, real
+  provider billing/TLS, real GitHub, real backup/restore or a two-project
+  acceptance run. Production Compose remains Q by default;
   Bolt requires a local project (no GitHub remote). On Ubuntu AppArmor
   hosts, `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
   deployment setting.
+- **Real local backup/restore exercise:** `bash e2e/u4b-backup-restore-real.sh`
+  (Linux, Docker Compose, local `agentic-heaven/orchestrator:local` image, `jq`,
+  `tar`) runs Phase U.4b `backup`, `simulate` and
+  `restore --apply --replace-volumes --confirm-restore` against a disposable
+  Compose project with real SQLite backup/restore, real named volumes and
+  synthetic sentinel data, then removes its own containers, volumes, networks
+  and temp directory and prints `U4B_REAL_BACKUP_RESTORE_OK`. The existing
+  `e2e/u4b-backup-guard.test.mjs` still covers guard/rejection paths with fake
+  `docker` mocks. This exercise is local synthetic evidence; it does not cover
+  off-host backup copies, real user data or hosted CI.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
   it is separate from the Rust integration suite and does not replace the
   OpenBot HTTP/MCP or Rust tests.

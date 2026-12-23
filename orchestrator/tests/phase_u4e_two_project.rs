@@ -139,11 +139,7 @@ fn two_projects_switch_and_keep_resources_and_mutations_project_scoped() {
     );
     assert_eq!(updated["smoke_test_cmd"], "beta-smoke-2");
     assert_eq!(
-        f.call(
-            &f.admin,
-            "get_project",
-            &json!({"project_id": "alpha"})
-        )["smoke_test_cmd"],
+        f.call(&f.admin, "get_project", &json!({"project_id": "alpha"}))["smoke_test_cmd"],
         "alpha-smoke"
     );
     let active = f.call(&f.admin, "list_projects", &json!({"status": "active"}));
@@ -880,10 +876,7 @@ fn two_projects_scope_idempotency_keys_and_lease_recovery() {
         "request_id": shared_chat_req
     });
     let alpha_chat = f.call(&worker_a, "post_chat", &alpha_chat_args);
-    assert_eq!(
-        f.call(&worker_a, "post_chat", &alpha_chat_args),
-        alpha_chat
-    );
+    assert_eq!(f.call(&worker_a, "post_chat", &alpha_chat_args), alpha_chat);
     let alpha_chat_conflict = f.err(
         &worker_a,
         "post_chat",
@@ -912,10 +905,7 @@ fn two_projects_scope_idempotency_keys_and_lease_recovery() {
     let beta_chat = f.call(&worker_b, "post_chat", &beta_chat_args);
     assert_eq!(beta_chat["project_id"], "beta");
     assert_eq!(beta_chat["message"], "beta hello");
-    assert_eq!(
-        f.call(&worker_b, "post_chat", &beta_chat_args),
-        beta_chat
-    );
+    assert_eq!(f.call(&worker_b, "post_chat", &beta_chat_args), beta_chat);
 
     let alpha_msgs = f.call(&f.admin, "read_chat", &json!({"project_id": "alpha"}));
     let beta_msgs = f.call(&f.admin, "read_chat", &json!({"project_id": "beta"}));

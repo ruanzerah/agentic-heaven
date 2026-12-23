@@ -232,7 +232,9 @@ async fn begin(m: &Mcp, state: &mut Value) -> Result<()> {
                 list.iter()
                     .find(|project| project["project_id"] == m.project)
                     .and_then(|project| {
-                        project["effective_profile"]["prompts"]["pm"].as_str().map(String::from)
+                        project["effective_profile"]["prompts"]["pm"]
+                            .as_str()
+                            .map(String::from)
                     })
             })
         })

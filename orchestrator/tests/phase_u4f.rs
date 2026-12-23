@@ -253,16 +253,10 @@ fn stack_discovery_handles_generic_dockerfile_and_compose() {
 #[test]
 fn stack_discovery_rejects_unsafe_or_inconsistent_metadata() {
     let root = fresh_dir("reject-meta");
-    let ok_manifest = manifest(
-        json!([{"name": "app", "role": "server"}]),
-        json!([]),
-    );
+    let ok_manifest = manifest(json!([{"name": "app", "role": "server"}]), json!([]));
     // Manifest without any stack file.
     write_file(&root, ".agentic-heaven/stack.json", &ok_manifest);
-    assert_eq!(
-        stack::discover(&root).unwrap_err().code,
-        "validation_error"
-    );
+    assert_eq!(stack::discover(&root).unwrap_err().code, "validation_error");
     write_file(&root, "Dockerfile", "FROM scratch\n");
 
     let bad_manifests = [
@@ -286,10 +280,7 @@ fn stack_discovery_rejects_unsafe_or_inconsistent_metadata() {
             })
             .to_string(),
         ),
-        (
-            "empty services",
-            manifest(json!([]), json!([])),
-        ),
+        ("empty services", manifest(json!([]), json!([]))),
         (
             "two services on Dockerfile-only stack",
             manifest(
@@ -446,11 +437,7 @@ fn stack_discovery_rejects_unsafe_or_inconsistent_metadata() {
         "validation_error"
     );
     // Multiple root compose files are ambiguous.
-    write_file(
-        &root,
-        ".agentic-heaven/stack.json",
-        COMPOSE_MANIFEST,
-    );
+    write_file(&root, ".agentic-heaven/stack.json", COMPOSE_MANIFEST);
     write_file(&root, "docker-compose.yml", SAFE_COMPOSE);
     assert_eq!(
         stack::discover(&root).err().expect("multiple").code,

@@ -498,7 +498,9 @@ fn bolt_chat_replays_receipt_but_rejects_new_messages_after_release() {
         "expected_run_id":claim["run"]["run_id"],"request_id":"bolt-chat:1"});
     let post = |body: &Value| f.service.call_tool(&worker, "post_chat", body);
     let receipt = post(&msg).unwrap();
-    f.service.call_tool(&worker, "release_lease", &args).unwrap();
+    f.service
+        .call_tool(&worker, "release_lease", &args)
+        .unwrap();
     assert_eq!(post(&msg).unwrap(), receipt);
     msg["request_id"] = json!("bolt-chat:2");
     assert_eq!(post(&msg).unwrap_err().code, "lease_expired");

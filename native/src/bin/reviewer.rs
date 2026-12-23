@@ -234,10 +234,7 @@ fn context_keeps_requirements_before_bulky_artifacts() {
     });
     let ctx = build_context(&claim, 200000);
     assert!(ctx.contains("responds 42"), "acceptance criterion lost");
-    assert!(
-        ctx.contains("/artifacts/build.log"),
-        "artifact path lost"
-    );
+    assert!(ctx.contains("/artifacts/build.log"), "artifact path lost");
     assert!(ctx.contains("build ok"), "CI log lost");
     assert!(
         ctx.find("TICKET").unwrap() < ctx.find("ARTIFACTS").unwrap(),

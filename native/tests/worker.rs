@@ -10,12 +10,14 @@ use serde_json::{json, Value};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Output,
     time::Duration,
 };
 
 const TOKEN: &str = "wrk_test";
+const DELIVERY_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
 struct TempDir {
     path: PathBuf,
@@ -171,6 +173,7 @@ struct Mock {
     project_id: String,
     repo_path: String,
     stack: Value,
+    github_repo: String,
     log: std::sync::Arc<std::sync::Mutex<MockLog>>,
 }
 
@@ -180,8 +183,13 @@ impl Mock {
             project_id: project_id.into(),
             repo_path,
             stack,
+            github_repo: String::new(),
             log: Default::default(),
         }
+    }
+    fn with_github_repo(mut self, repo: &str) -> Self {
+        self.github_repo = repo.into();
+        self
     }
 }
 
@@ -333,12 +341,26 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
                     json!([{
                         "project_id": ctx.project_id,
                         "repo_path": ctx.repo_path,
+                        "github_repo": ctx.github_repo,
                         "effective_profile": {},
                         "stack": ctx.stack
                     }]),
                 ),
                 "renew_lease" => tool_ok(&id, lease(&ctx)),
                 "post_chat" => post_chat(&ctx, &id, &args),
+                "list_prs" => tool_ok(&id, json!([])),
+                "open_pr" => tool_ok(
+                    &id,
+                    json!({
+                        "project_id": ctx.project_id,
+                        "ticket_id": args["ticket_id"],
+                        "branch": args["branch"],
+                        "author_agent_id": "agent-1",
+                        "pr_id": "PR-1",
+                        "head_sha": DELIVERY_HEAD,
+                        "status": "open"
+                    }),
+                ),
                 "release_lease" => {
                     tool_ok(&id, json!({"released": true, "ticket_status": "ready"}))
                 }
@@ -661,6 +683,117 @@ process.stdin.on("data", (chunk) => {{
     }
 }
 
+const Q_DELIVERY_SCRIPT: &str = r#"const fs = require("node:fs");
+let buffer = "";
+const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    const msg = JSON.parse(line);
+    if (msg.type === "open") {
+      reply({type:"opened",checkoutDir:"/tmp/checkout",reused:false});
+    } else if (msg.type === "run") {
+      reply({type:"result",result:{status:"done",answer:"done",commitError:null,commitHead:"__HEAD__"}});
+    } else if (msg.type === "close" || msg.type === "abort") {
+      process.exit(0);
+    }
+  }
+});
+"#;
+
+async fn run_q_delivery(github_repo: &str) -> (Vec<Value>, Output) {
+    let tmp = TempDir::new("q-delivery");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("workspace")).unwrap();
+    fs::write(
+        root.join("src/agent-child.js"),
+        Q_DELIVERY_SCRIPT.replace("__HEAD__", DELIVERY_HEAD),
+    )
+    .unwrap();
+    let mock = Mock::new("default", root.to_string_lossy().into_owned(), json!({}))
+        .with_github_repo(github_repo);
+    let log = mock.log.clone();
+    let (port, server) = start_mock(mock).await;
+    let out = run_worker_in(root, &worker_env(root, port)).await;
+    server.abort();
+    let calls = log.lock().unwrap().calls.clone();
+    (calls, out)
+}
+
+#[tokio::test]
+async fn q_delivery_renews_lease_and_sends_local_checkpoint_fence() {
+    let (calls, out) = run_q_delivery("").await;
+    assert!(
+        out.status.success(),
+        "worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let renew_index = calls
+        .iter()
+        .position(|call| call["name"] == "renew_lease")
+        .expect("renew_lease");
+    let open_index = calls
+        .iter()
+        .position(|call| call["name"] == "open_pr")
+        .expect("open_pr");
+    let release_index = calls
+        .iter()
+        .position(|call| call["name"] == "release_lease")
+        .expect("release_lease");
+    assert!(renew_index < open_index, "calls: {calls:?}");
+    assert!(open_index < release_index, "calls: {calls:?}");
+    let renew = &calls[renew_index]["args"];
+    assert_eq!(renew["expected_attempt"], 1);
+    assert_eq!(renew["expected_run_id"], "run-1");
+    let open = &calls[open_index]["args"];
+    assert_eq!(open["expected_local_head"], DELIVERY_HEAD);
+    assert_eq!(open["expected_attempt"], 1);
+    assert_eq!(open["expected_run_id"], "run-1");
+    assert!(
+        open.get("bolt_checkpoint").is_none(),
+        "unexpected bolt flag: {open}"
+    );
+    let release = &calls[release_index]["args"];
+    assert_eq!(release["expected_attempt"], 1);
+    assert_eq!(release["expected_run_id"], "run-1");
+    assert_eq!(release["final_status"], "completed");
+}
+
+#[tokio::test]
+async fn q_delivery_omits_local_head_for_github_linked_project() {
+    let (calls, out) = run_q_delivery("example/project").await;
+    assert!(
+        out.status.success(),
+        "worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let renew_index = calls
+        .iter()
+        .position(|call| call["name"] == "renew_lease")
+        .expect("renew_lease");
+    let open_index = calls
+        .iter()
+        .position(|call| call["name"] == "open_pr")
+        .expect("open_pr");
+    let release_index = calls
+        .iter()
+        .position(|call| call["name"] == "release_lease")
+        .expect("release_lease");
+    assert!(renew_index < open_index, "calls: {calls:?}");
+    assert!(open_index < release_index, "calls: {calls:?}");
+    let open = &calls[open_index]["args"];
+    assert!(open.get("expected_local_head").is_none(), "args: {open}");
+    assert_eq!(open["expected_attempt"], 1);
+    assert_eq!(open["expected_run_id"], "run-1");
+    assert!(open.get("bolt_checkpoint").is_none(), "args: {open}");
+}
+
 #[tokio::test]
 async fn child_env_forwards_only_safe_declared_stack_endpoints() {
     let reserved_paths = [
@@ -814,4 +947,553 @@ async fn custom_config_reaches_child_and_normalizes_proxy_url() {
     assert_eq!(config["modelContextWindow"], 64_000);
     assert_eq!(config["modelMaxTokens"], 2_048);
     assert_eq!(config["modelProxyUrl"], "http://proxy:4000/api/v1");
+}
+
+#[derive(Clone)]
+struct SwitchProject {
+    project_id: String,
+    token: String,
+    ticket_status: String,
+    lease_active: bool,
+    run_id: String,
+    attempt: u64,
+    pr: Option<Value>,
+    chats: Vec<Value>,
+    open_pr_calls: u32,
+    post_chat_calls: u32,
+}
+
+struct SwitchState {
+    calls: Vec<Value>,
+    projects: std::collections::HashMap<String, SwitchProject>,
+    release_blocked: bool,
+}
+
+#[derive(Clone)]
+struct SwitchMock {
+    root: String,
+    state: std::sync::Arc<std::sync::Mutex<SwitchState>>,
+    release_seen: std::sync::Arc<tokio::sync::Notify>,
+    release_allowed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl SwitchMock {
+    fn new(root: &Path) -> Self {
+        let mut projects = std::collections::HashMap::new();
+        for (project_id, token) in [("alpha", "wrk_alpha"), ("beta", "wrk_beta")] {
+            projects.insert(
+                project_id.to_string(),
+                SwitchProject {
+                    project_id: project_id.to_string(),
+                    token: token.to_string(),
+                    ticket_status: "ready".to_string(),
+                    lease_active: false,
+                    run_id: format!("RUN-{project_id}-0001"),
+                    attempt: 1,
+                    pr: None,
+                    chats: Vec::new(),
+                    open_pr_calls: 0,
+                    post_chat_calls: 0,
+                },
+            );
+        }
+        Self {
+            root: root.to_string_lossy().into_owned(),
+            state: std::sync::Arc::new(std::sync::Mutex::new(SwitchState {
+                calls: Vec::new(),
+                projects,
+                release_blocked: true,
+            })),
+            release_seen: std::sync::Arc::new(tokio::sync::Notify::new()),
+            release_allowed: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn branch(project_id: &str) -> String {
+        let _ = project_id;
+        "feat/T-1-attempt-1".to_string()
+    }
+
+    fn ticket(p: &SwitchProject) -> Value {
+        json!({
+            "project_id": p.project_id,
+            "ticket_id": "T-1",
+            "title": format!("{} ticket", p.project_id),
+            "description": format!("desc {}", p.project_id),
+            "status": p.ticket_status,
+            "attempts": p.attempt
+        })
+    }
+
+    fn lease(p: &SwitchProject) -> Value {
+        json!({
+            "project_id": p.project_id,
+            "ticket_id": "T-1",
+            "agent_id": "agent-1",
+            "worker_id": "worker-1",
+            "durable_task_id": format!("{}/T-1/attempt-1", p.project_id),
+            "attempt": p.attempt,
+            "run_id": p.run_id,
+            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(300))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+    }
+
+    fn run(p: &SwitchProject) -> Value {
+        json!({
+            "run_id": p.run_id,
+            "attempt": p.attempt,
+            "durable_task_id": format!("{}/T-1/attempt-1", p.project_id),
+            "project_id": p.project_id,
+            "ticket_id": "T-1",
+            "agent_id": "agent-1",
+            "worker_id": "worker-1",
+            "status": "running"
+        })
+    }
+
+    fn project_snapshot(&self, project_id: &str) -> Value {
+        let state = self.state.lock().unwrap();
+        let p = state.projects.get(project_id).unwrap();
+        json!({
+            "ticket_status": p.ticket_status,
+            "lease_active": p.lease_active,
+            "run_id": p.run_id,
+            "pr": p.pr,
+            "chats": p.chats,
+            "open_pr_calls": p.open_pr_calls,
+            "post_chat_calls": p.post_chat_calls,
+        })
+    }
+}
+
+async fn switch_mcp_handler(
+    State(mock): State<SwitchMock>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let auth = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = auth.strip_prefix("Bearer ").unwrap_or("");
+    let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let Some(id) = payload.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let method = payload["method"].as_str().unwrap_or("");
+    if method == "initialize" {
+        return axum::Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "switch-mock", "version": "0.1.0"}
+            }
+        }))
+        .into_response();
+    }
+    if method != "tools/call" {
+        return axum::Json(tool_err(&id, "rpc", "unexpected method")).into_response();
+    }
+    let name = payload["params"]["name"].as_str().unwrap_or("");
+    let args = payload["params"]["arguments"].clone();
+
+    let project_id = {
+        let state = mock.state.lock().unwrap();
+        state
+            .projects
+            .iter()
+            .find(|(_, p)| p.token == token)
+            .map(|(id, _)| id.clone())
+    };
+    let Some(project_id) = project_id else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    };
+
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.calls.push(json!({
+            "name": name,
+            "args": args,
+            "token_project": project_id,
+        }));
+    }
+
+    if name == "list_projects" {
+        let projects: Vec<Value> = ["alpha", "beta"]
+            .iter()
+            .map(|pid| {
+                json!({
+                    "project_id": pid,
+                    "repo_path": mock.root,
+                    "github_repo": "",
+                    "effective_profile": {},
+                    "stack": {"mode": "generic", "services": [], "endpoints": []}
+                })
+            })
+            .collect();
+        return axum::Json(tool_ok(&id, json!(projects))).into_response();
+    }
+
+    if args["project_id"] != json!(project_id) {
+        return axum::Json(tool_err(&id, "cross_project", "project mismatch")).into_response();
+    }
+
+    let response = match name {
+        "claim_ticket" => {
+            let mut state = mock.state.lock().unwrap();
+            let p = state.projects.get_mut(&project_id).unwrap();
+            if p.ticket_status != "ready" {
+                tool_err(&id, "no_ready_ticket", "no ready ticket")
+            } else {
+                p.ticket_status = "in_progress".to_string();
+                p.lease_active = true;
+                let p = p.clone();
+                tool_ok(
+                    &id,
+                    json!({
+                        "ticket": SwitchMock::ticket(&p),
+                        "run": SwitchMock::run(&p),
+                        "lease": SwitchMock::lease(&p),
+                        "model_decision": {"model_alias": "worker-fast", "effort": "low"},
+                        "effective_profile": {}
+                    }),
+                )
+            }
+        }
+        "renew_lease" => {
+            let state = mock.state.lock().unwrap();
+            let p = state.projects.get(&project_id).unwrap();
+            if !p.lease_active
+                || args["expected_run_id"] != json!(p.run_id)
+                || args["expected_attempt"] != json!(p.attempt)
+            {
+                tool_err(&id, "lease_expired", "lease expired")
+            } else {
+                tool_ok(&id, SwitchMock::lease(p))
+            }
+        }
+        "post_chat" => {
+            let mut state = mock.state.lock().unwrap();
+            let p = state.projects.get_mut(&project_id).unwrap();
+            p.post_chat_calls += 1;
+            if args["expected_run_id"] != json!(p.run_id) || args["sender"] != "agent-1" {
+                tool_err(&id, "lease_expired", "chat run inactive")
+            } else if let Some(existing) = p
+                .chats
+                .iter()
+                .find(|chat| chat["request_id"] == args["request_id"])
+            {
+                if existing["message"] != args["message"] {
+                    tool_err(&id, "conflict", "request_id reused")
+                } else {
+                    tool_ok(&id, existing["response"].clone())
+                }
+            } else {
+                let response = json!({
+                    "project_id": p.project_id,
+                    "message_id": p.chats.len() + 1,
+                    "sender": "agent-1",
+                    "message": args["message"],
+                    "created_at": "2026-01-01T00:00:00Z"
+                });
+                p.chats.push(json!({
+                    "request_id": args["request_id"],
+                    "sender": "agent-1",
+                    "message": args["message"],
+                    "response": response.clone()
+                }));
+                tool_ok(&id, response)
+            }
+        }
+        "list_prs" => {
+            let state = mock.state.lock().unwrap();
+            let p = state.projects.get(&project_id).unwrap();
+            let prs =
+                p.pr.as_ref()
+                    .filter(|pr| pr["status"] == "open")
+                    .map(|pr| vec![pr.clone()])
+                    .unwrap_or_default();
+            tool_ok(&id, json!(prs))
+        }
+        "open_pr" => {
+            let mut state = mock.state.lock().unwrap();
+            let p = state.projects.get_mut(&project_id).unwrap();
+            p.open_pr_calls += 1;
+            if p.pr.is_some() {
+                tool_err(&id, "conflict", "PR already exists")
+            } else if args["expected_attempt"] != json!(p.attempt)
+                || args["expected_run_id"] != json!(p.run_id)
+                || args.get("expected_local_head").and_then(Value::as_str) != Some(DELIVERY_HEAD)
+                || args.get("bolt_checkpoint").is_some()
+                || args["branch"] != json!(SwitchMock::branch(&project_id))
+            {
+                tool_err(&id, "checkpoint_mismatch", "bad open_pr fence")
+            } else {
+                let pr = json!({
+                    "project_id": p.project_id,
+                    "ticket_id": "T-1",
+                    "branch": SwitchMock::branch(&project_id),
+                    "author_agent_id": "agent-1",
+                    "pr_id": format!("PR-{}", p.project_id),
+                    "head_sha": DELIVERY_HEAD,
+                    "status": "open"
+                });
+                p.pr = Some(pr.clone());
+                tool_ok(&id, pr)
+            }
+        }
+        "get_tickets" => {
+            let state = mock.state.lock().unwrap();
+            let p = state.projects.get(&project_id).unwrap();
+            tool_ok(&id, json!([SwitchMock::ticket(p)]))
+        }
+        "release_lease" => {
+            let should_block = {
+                let mut state = mock.state.lock().unwrap();
+                let should_block = project_id == "alpha" && state.release_blocked;
+                if should_block {
+                    state.release_blocked = false;
+                }
+                should_block
+            };
+            if should_block {
+                mock.release_seen.notify_one();
+                mock.release_allowed.notified().await;
+                // The worker is killed before this response can commit.
+                return axum::Json(tool_err(&id, "transport", "simulated kill")).into_response();
+            }
+            let mut state = mock.state.lock().unwrap();
+            let p = state.projects.get_mut(&project_id).unwrap();
+            if !p.lease_active
+                || args["expected_attempt"] != json!(p.attempt)
+                || args
+                    .get("expected_run_id")
+                    .is_some_and(|v| v != &json!(p.run_id))
+            {
+                tool_err(&id, "not_found", "lease not found")
+            } else {
+                p.lease_active = false;
+                p.ticket_status = "in_review".to_string();
+                tool_ok(
+                    &id,
+                    json!({
+                        "released": true,
+                        "project_id": p.project_id,
+                        "ticket_id": "T-1",
+                        "run_id": p.run_id,
+                        "attempt": p.attempt,
+                        "final_status": args["final_status"],
+                        "ticket_status": "in_review"
+                    }),
+                )
+            }
+        }
+        _ => tool_err(&id, "not_found", &format!("unexpected tool: {name}")),
+    };
+    axum::Json(response).into_response()
+}
+
+fn switch_worker_env(
+    root: &Path,
+    port: u16,
+    project_id: &str,
+    token: &str,
+) -> Vec<(String, String)> {
+    let project_root = root.join(project_id);
+    fs::create_dir_all(project_root.join("data")).unwrap();
+    fs::create_dir_all(project_root.join("workspace")).unwrap();
+    vec![
+        ("PROJECT_ID".to_string(), project_id.to_string()),
+        ("WORKER_ID".to_string(), "worker-1".to_string()),
+        ("AGENT_ID".to_string(), "agent-1".to_string()),
+        ("ORCHESTRATOR_TOKEN".to_string(), token.to_string()),
+        (
+            "ORCHESTRATOR_MCP_URL".to_string(),
+            format!("http://127.0.0.1:{port}/mcp"),
+        ),
+        ("WORKER_ONCE".to_string(), "1".to_string()),
+        (
+            "WORKER_DATA_DIR".to_string(),
+            project_root.join("data").to_string_lossy().into_owned(),
+        ),
+        (
+            "WORKER_WORKSPACE_ROOT".to_string(),
+            project_root
+                .join("workspace")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("WORKER_NODE".to_string(), find_node()),
+        (
+            "MODEL_PROXY_URL".to_string(),
+            "http://proxy:4000".to_string(),
+        ),
+        ("WORKER_TIMEOUT_SECONDS".to_string(), "10".to_string()),
+    ]
+}
+
+fn switch_script() -> String {
+    format!(
+        r#"let buffer = "";
+let projectId = "";
+const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\n")) !== -1) {{
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    const msg = JSON.parse(line);
+    if (msg.type === "open") {{
+      projectId = msg.job.project_id;
+      reply({{type:"opened",checkoutDir:"/tmp/checkout",reused:false}});
+    }} else if (msg.type === "run") {{
+      reply({{type:"mcp_call",id:1,name:"post_chat",args:{{
+        message:"hello-" + projectId,
+        request_id:"q-chat:switch-test"
+      }}}});
+    }} else if (msg.type === "mcp_response") {{
+      if (msg.id === 1) {{
+        reply({{type:"result",result:{{
+          status:"done",
+          answer:"done-" + projectId,
+          commitError:null,
+          commitHead:"{DELIVERY_HEAD}"
+        }}}});
+      }}
+    }} else if (msg.type === "close" || msg.type === "abort") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#
+    )
+}
+
+#[tokio::test]
+async fn physical_worker_kill_resume_and_project_switch_are_isolated() {
+    let tmp = TempDir::new("switch");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/agent-child.js"), switch_script()).unwrap();
+
+    let mock = SwitchMock::new(root);
+    let app = Router::new()
+        .route("/mcp", post(switch_mcp_handler))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Start alpha and wait until it has posted chat, opened a PR and is about
+    // to release the lease; then kill the worker process before release.
+    let alpha_env = switch_worker_env(root, port, "alpha", "wrk_alpha");
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_worker"));
+    cmd.env_clear();
+    for (key, value) in &alpha_env {
+        cmd.env(key, value);
+    }
+    cmd.current_dir(root);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut first = cmd.spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), mock.release_seen.notified())
+        .await
+        .expect("worker never reached release");
+    let pid = first.id().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(5), first.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    mock.release_allowed.notify_one();
+
+    let alpha_before = mock.project_snapshot("alpha");
+    assert_eq!(alpha_before["chats"].as_array().unwrap().len(), 1);
+    assert_eq!(alpha_before["open_pr_calls"], 1);
+    assert_eq!(alpha_before["ticket_status"], "in_progress");
+    assert_eq!(alpha_before["lease_active"], true);
+    assert!(alpha_before["pr"].is_object());
+    let alpha_state_file = root.join("alpha/data/state.json");
+    let state = load(
+        &alpha_state_file,
+        json!({"version":1,"job":null,"pending_claim":null}),
+    )
+    .unwrap();
+    assert_eq!(state["job"]["project_id"], "alpha");
+    assert_eq!(state["job"]["delivery"]["status"], "done");
+    assert_eq!(state["job"]["chat_receipts"].as_array().unwrap().len(), 1);
+
+    // Resume alpha: it must reuse the existing PR and chat receipt without
+    // issuing duplicate open_pr or post_chat calls, then release the lease.
+    let resumed = run_worker_in(root, &alpha_env).await;
+    assert!(
+        resumed.status.success(),
+        "alpha resume failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let alpha = mock.project_snapshot("alpha");
+    assert_eq!(alpha["open_pr_calls"], 1);
+    assert_eq!(alpha["post_chat_calls"], 1);
+    assert_eq!(alpha["chats"].as_array().unwrap().len(), 1);
+    assert_eq!(alpha["ticket_status"], "in_review");
+    assert_eq!(alpha["lease_active"], false);
+    assert!(load(
+        &alpha_state_file,
+        json!({"version":1,"job":null,"pending_claim":null})
+    )
+    .unwrap()["job"]
+        .is_null());
+
+    // Switch the single physical worker to beta with the same worker/agent
+    // identity and equal ticket ID; beta must get fresh project-scoped state.
+    let beta_env = switch_worker_env(root, port, "beta", "wrk_beta");
+    let beta_out = run_worker_in(root, &beta_env).await;
+    assert!(
+        beta_out.status.success(),
+        "beta worker failed: {}",
+        String::from_utf8_lossy(&beta_out.stderr)
+    );
+    let beta = mock.project_snapshot("beta");
+    assert_eq!(beta["open_pr_calls"], 1);
+    assert_eq!(beta["post_chat_calls"], 1);
+    assert_eq!(beta["chats"].as_array().unwrap().len(), 1);
+    assert_eq!(beta["chats"][0]["message"], "hello-beta");
+    assert_eq!(beta["pr"]["pr_id"], "PR-beta");
+    assert_eq!(beta["run_id"], "RUN-beta-0001");
+    assert_ne!(beta["run_id"], alpha["run_id"]);
+    assert_eq!(beta["ticket_status"], "in_review");
+    assert_eq!(beta["lease_active"], false);
+
+    // Alpha remains untouched and no call used a foreign token/project.
+    let alpha_after = mock.project_snapshot("alpha");
+    assert_eq!(alpha_after["open_pr_calls"], 1);
+    assert_eq!(alpha_after["post_chat_calls"], 1);
+    assert_eq!(alpha_after["chats"][0]["message"], "hello-alpha");
+    assert_eq!(alpha_after["pr"]["pr_id"], "PR-alpha");
+    let state = mock.state.lock().unwrap();
+    for call in &state.calls {
+        let expected = call["token_project"].as_str().unwrap();
+        if call["name"] == "list_projects" {
+            continue;
+        }
+        assert_eq!(
+            call["args"]["project_id"], expected,
+            "cross-project call: {call}"
+        );
+    }
+    server.abort();
 }

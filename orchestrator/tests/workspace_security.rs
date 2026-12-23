@@ -422,7 +422,10 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     let inboxes = f.tmp.join("inboxes");
     fs::create_dir(&inboxes).unwrap();
     std::env::set_var("ORCHESTRATOR_INBOXES", &inboxes);
-    let merged = f.service.merge_pr_git(&f.admin, "default", pr_b_id).unwrap();
+    let merged = f
+        .service
+        .merge_pr_git(&f.admin, "default", pr_b_id)
+        .unwrap();
     assert_eq!(merged["status"], "merged");
     assert_eq!(merged["git_merged"], true);
     f.assert_no_markers("merge_pr_git bundle");
@@ -457,7 +460,11 @@ fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
     let (ticket, worker) = f.ready_ticket();
     let runs = f
         .service
-        .call_tool(&f.admin, "list_agent_runs", &json!({"project_id":"default"}))
+        .call_tool(
+            &f.admin,
+            "list_agent_runs",
+            &json!({"project_id":"default"}),
+        )
         .unwrap();
     let run = &runs[0]["run_id"];
     let branch = "feat/checkpoint";
@@ -465,7 +472,9 @@ fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
     git(&cache, &["branch", branch]);
     let original = git(&cache, &["rev-parse", branch]);
     let (wt, head) = f.make_malicious_worktree("checkpoint", branch);
-    let bundle = f.workspace.join("incoming/default/feat%2Fcheckpoint.bundle");
+    let bundle = f
+        .workspace
+        .join("incoming/default/feat%2Fcheckpoint.bundle");
     fs::create_dir_all(bundle.parent().unwrap()).unwrap();
     git(
         &wt,

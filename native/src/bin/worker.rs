@@ -575,21 +575,31 @@ impl Worker {
             self.persist(&j)?;
         }
         let r = &j["delivery"];
+        let answer = text(r, "answer").to_owned();
+        let done = r["status"] == "done" && r["commitError"].is_null();
         let mut reason = if r["status"] == "failed" {
-            text(&r["settled"], "reason")
+            text(&r["settled"], "reason").to_owned()
         } else {
-            "pr_failed"
+            "pr_failed".to_owned()
         };
         let mut status = "failed";
         let mut pr = String::new();
-        if r["status"] == "done" && r["commitError"].is_null() {
+        if done {
             if j["executor"] == "bolt" {
                 bolt::verify_lease(&j, &self.renew(m, &j).await?)?;
+            } else {
+                let lease = match self.renew(m, &j).await {
+                    Ok(v) => v,
+                    Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
+                    Err(e) => return Err(e.into()),
+                };
+                self.accept_renewal(&mut j, lease)?;
+                self.persist(&j)?;
             }
-            match deliver(m, &j, text(r, "answer")).await {
+            match deliver(m, &j, &answer).await {
                 Ok(v) => {
                     pr = v;
-                    reason = "done";
+                    reason = "done".to_owned();
                     status = "completed"
                 }
                 Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
@@ -601,10 +611,9 @@ impl Worker {
             }
         }
         let note = format!(
-            "ticket={}\nbranch={}\nresult={reason}\npr={pr}\n{}",
+            "ticket={}\nbranch={}\nresult={reason}\npr={pr}\n{answer}",
             text(&j, "ticket_id"),
-            text(&j, "branch"),
-            text(r, "answer")
+            text(&j, "branch")
         );
         if j["executor"] == "bolt" {
             j["release_intent"] = json!({"request_id":format!("bolt-release:{}",uuid::Uuid::new_v4()),
@@ -1131,8 +1140,15 @@ fn existing_pr<'a>(j: &Value, prs: &'a Value) -> Result<Option<&'a Value>, Failu
 
 async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
     let bolt = j["executor"] == "bolt";
+    let mut github_linked = false;
     if !bolt {
         q_pr_head(j)?;
+        let projects = m.call("list_projects", json!({})).await?;
+        let project = projects
+            .as_array()
+            .and_then(|list| list.iter().find(|p| p["project_id"] == m.project))
+            .ok_or_else(|| Failure("not_found".into(), "project missing".into()))?;
+        github_linked = !text(project, "github_repo").trim().is_empty();
     }
     for pass in 0..2 {
         let prs = m.call("list_prs", json!({"status":"open"})).await?;
@@ -1149,18 +1165,20 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
             "{}\n\nWorker result:\n{answer}",
             text(&j["ticket"], "description")
         );
-        let mut args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000)});
-        if j["executor"] == "bolt" {
+        let mut args = json!({"ticket_id":j["ticket_id"],"branch":j["branch"],"title":clip(text(&j["ticket"],"title"),300),"description":clip(&desc,20000),
+            "expected_attempt":if bolt { j["attempt"].clone() } else { j["lease"]["attempt"].clone() },
+            "expected_run_id":j["run_id"].clone()});
+        if bolt {
             args["expected_local_head"] = j["bolt_commit"]["head"].clone();
             args["bolt_checkpoint"] = json!(true);
-            args["expected_attempt"] = j["attempt"].clone();
-            args["expected_run_id"] = j["run_id"].clone();
             for key in ["title", "description"] {
                 let value = text(&j["bolt_pr"], key).trim();
                 if !value.is_empty() {
                     args[key] = json!(value);
                 }
             }
+        } else if !github_linked {
+            args["expected_local_head"] = json!(q_pr_head(j)?);
         }
         match m.call("open_pr", args).await {
             Err(e) if e.0 == "conflict" => continue,

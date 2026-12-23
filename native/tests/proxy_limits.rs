@@ -206,7 +206,13 @@ async fn send_bytes(
 
 async fn send_json(stream: &mut TcpStream, status: u16, value: &Value) -> std::io::Result<()> {
     let body = serde_json::to_vec(value).unwrap();
-    send_bytes(stream, status, &[("content-type", "application/json")], &body).await
+    send_bytes(
+        stream,
+        status,
+        &[("content-type", "application/json")],
+        &body,
+    )
+    .await
 }
 
 async fn send_sse_headers(stream: &mut TcpStream, status: u16) -> std::io::Result<()> {
@@ -849,7 +855,14 @@ async fn rate_limiter_queue_is_bounded_and_rejects_excess_with_429_queue_full() 
     let second_client = client.clone();
     let second_url = url.clone();
     let second = tokio::spawn(async move {
-        request(&second_client, "POST", &second_url, None, Some(&second_body)).await
+        request(
+            &second_client,
+            "POST",
+            &second_url,
+            None,
+            Some(&second_body),
+        )
+        .await
     });
     sleep(Duration::from_millis(20)).await;
     let third = request(&client, "POST", &url, None, Some(&make("a"))).await;
@@ -867,18 +880,9 @@ async fn rate_limiter_queue_is_bounded_and_rejects_excess_with_429_queue_full() 
         .into_iter()
         .filter(|c| c.path == "/v1/chat/completions")
         .collect();
+    assert_eq!(chats.iter().filter(|c| c.json["model"] == "m").count(), 2);
     assert_eq!(
-        chats
-            .iter()
-            .filter(|c| c.json["model"] == "m")
-            .count(),
-        2
-    );
-    assert_eq!(
-        chats
-            .iter()
-            .filter(|c| c.json["model"] == "backup")
-            .count(),
+        chats.iter().filter(|c| c.json["model"] == "backup").count(),
         1
     );
     proxy.close().await;
@@ -981,8 +985,12 @@ async fn partial_usage_case(stream: bool) {
             return;
         }
         if !stream_server {
-            let _ = send_json(&mut stream, 200, &chat_ok("hi", json!({ "prompt_tokens": 10 })))
-                .await;
+            let _ = send_json(
+                &mut stream,
+                200,
+                &chat_ok("hi", json!({ "prompt_tokens": 10 })),
+            )
+            .await;
             return;
         }
         let _ = send_sse_headers(&mut stream, 200).await;
@@ -1136,12 +1144,8 @@ async fn disconnected_client_is_removed_from_queue_and_frees_space() {
         (handles, rx)
     }
 
-    let (cancelled_handles, mut cancelled_rx) = open_pair(
-        &client,
-        &url,
-        ["cancelled-0".into(), "cancelled-1".into()],
-    )
-    .await;
+    let (cancelled_handles, mut cancelled_rx) =
+        open_pair(&client, &url, ["cancelled-0".into(), "cancelled-1".into()]).await;
     let mut statuses = vec![];
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && statuses.len() < 2 {
@@ -1353,10 +1357,7 @@ async fn ambiguous_stop_case(status: u16, wire: &'static str, stream: bool) {
         let _ = send_bytes(
             &mut stream,
             status,
-            &[
-                ("content-type", "application/json"),
-                ("retry-after", "1"),
-            ],
+            &[("content-type", "application/json"), ("retry-after", "1")],
             br#"{"error":{"message":"private upstream detail"}}"#,
         )
         .await;
@@ -1405,7 +1406,11 @@ async fn ambiguous_stop_case(status: u16, wire: &'static str, stream: bool) {
     for (k, v) in prompt.as_object().unwrap() {
         body[k] = v.clone();
     }
-    body[if chat { "max_tokens" } else { "max_output_tokens" }] = json!(32);
+    body[if chat {
+        "max_tokens"
+    } else {
+        "max_output_tokens"
+    }] = json!(32);
     let result = request(
         &client,
         "POST",
@@ -1681,10 +1686,7 @@ async fn pre_connection_failure_does_not_charge_and_allows_fallback() {
     let usage = usage_of(&client, &proxy).await;
     assert_eq!(usage["requests"], 1);
     let actual = usage["cost_usd"].as_f64().unwrap();
-    assert!(
-        (actual - 0.00006).abs() < 1e-8,
-        "unexpected cost: {actual}"
-    );
+    assert!((actual - 0.00006).abs() < 1e-8, "unexpected cost: {actual}");
     proxy.close().await;
     upstream.close().await;
 }
@@ -1748,7 +1750,10 @@ async fn sse_parser_accepts_crlf_terminators_in_translated_responses() {
     )
     .await;
     assert_eq!(collected.status, 200);
-    assert_eq!(collected.json["choices"][0]["message"]["content"], "hello world");
+    assert_eq!(
+        collected.json["choices"][0]["message"]["content"],
+        "hello world"
+    );
     assert_eq!(collected.json["usage"]["prompt_tokens"], 12);
     assert_eq!(collected.json["usage"]["completion_tokens"], 7);
     let mut stream_body = body.clone();
@@ -1774,7 +1779,11 @@ async fn sse_parser_accepts_crlf_terminators_in_translated_responses() {
             continue;
         }
         if let Ok(value) = serde_json::from_str::<Value>(&data) {
-            text.push_str(value["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+            text.push_str(
+                value["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .unwrap_or(""),
+            );
         }
     }
     assert_eq!(text, "hello world");
@@ -1828,11 +1837,7 @@ fn invalid_project_limits_fail_startup() {
                     ("MODEL_PROXY_PROJECTS".into(), projects),
                 ],
             );
-            assert_eq!(
-                code,
-                Some(1),
-                "field={field} value={value} stderr={err}"
-            );
+            assert_eq!(code, Some(1), "field={field} value={value} stderr={err}");
             assert!(out.is_empty());
             assert!(
                 err.starts_with("Error: invalid project limit"),

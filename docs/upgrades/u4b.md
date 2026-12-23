@@ -105,6 +105,22 @@ Quiesce writers (stop dependent services) before archiving database/data
 volumes so the archive is consistent. Keep archives off-host with the SQLite
 backup.
 
+Local synthetic exercise:
+
+```sh
+bash e2e/u4b-backup-restore-real.sh
+```
+
+It creates a disposable Compose project using the local
+`agentic-heaven/orchestrator:local` image, writes synthetic SQLite and volume
+sentinels, and exercises the real `backup`, `simulate` and
+`restore --apply --replace-volumes --confirm-restore` paths with real named
+volumes and tar archives (including proving that an `orchestrator-data.tar`
+archive is ignored in favor of SQLite restore). It removes only its own
+containers, volumes, networks and temporary directory on exit and prints
+`U4B_REAL_BACKUP_RESTORE_OK`. This remains local synthetic evidence: it does
+not replace off-host backup copies, backups of real user data or hosted CI.
+
 ## Verify and simulate restore
 
 Verify the manifest, file size, SHA-256, SQLite integrity, schema hash and

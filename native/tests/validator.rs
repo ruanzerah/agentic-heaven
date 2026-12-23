@@ -111,12 +111,16 @@ fn call_tool(ctx: &MockCtx, name: &str, args: &Value) -> Result<Value, (String, 
                     None => return Err(("not_found".into(), "validation does not exist".into())),
                     Some(found) => {
                         let status = found["status"].as_str().unwrap_or("");
-                        let own = found["claimed_by"].as_str() == Some(ctx.options.agent_id.as_str());
+                        let own =
+                            found["claimed_by"].as_str() == Some(ctx.options.agent_id.as_str());
                         if status == "running" && own {
                             resumed = true;
                         } else if status == "pending" {
                         } else {
-                            return Err(("invalid_state".into(), "validation is not pending".into()));
+                            return Err((
+                                "invalid_state".into(),
+                                "validation is not pending".into(),
+                            ));
                         }
                         found_id = Some(req.to_string());
                     }
@@ -238,7 +242,10 @@ async fn mcp_handler(State(ctx): State<MockCtx>, headers: HeaderMap, body: Strin
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if auth != format!("Bearer {}", ctx.options.token) {
-        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"})))
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        )
             .into_response();
     }
     let payload: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
@@ -438,33 +445,50 @@ impl Setup {
         let validator_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("validator");
-        let default_phase_path = std::env::var("PATH").unwrap_or_else(|_| {
-            "/usr/local/bin:/usr/bin:/bin".into()
-        });
+        let default_phase_path =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
         let mut env = vec![
-            ("ORCHESTRATOR_MCP_URL".to_string(), format!("http://127.0.0.1:{}/mcp", addr.port())),
+            (
+                "ORCHESTRATOR_MCP_URL".to_string(),
+                format!("http://127.0.0.1:{}/mcp", addr.port()),
+            ),
             ("ORCHESTRATOR_TOKEN".to_string(), TOKEN.to_string()),
             ("VALIDATOR_PROJECT_ID".to_string(), "default".to_string()),
             ("VALIDATOR_AGENT_ID".to_string(), "validator-1".to_string()),
             ("VALIDATOR_ONCE".to_string(), "1".to_string()),
-            ("VALIDATOR_SOURCE_ROOT".to_string(), root.to_string_lossy().into_owned()),
-            ("VALIDATOR_WORK_DIR".to_string(), work_dir.to_string_lossy().into_owned()),
-            ("VALIDATOR_ARTIFACTS_DIR".to_string(), artifacts_dir.to_string_lossy().into_owned()),
+            (
+                "VALIDATOR_SOURCE_ROOT".to_string(),
+                root.to_string_lossy().into_owned(),
+            ),
+            (
+                "VALIDATOR_WORK_DIR".to_string(),
+                work_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "VALIDATOR_ARTIFACTS_DIR".to_string(),
+                artifacts_dir.to_string_lossy().into_owned(),
+            ),
             (
                 "VALIDATOR_PHASE_PATH".to_string(),
                 options.phase_path.unwrap_or(default_phase_path),
             ),
             (
                 "VALIDATOR_VISUAL_HARNESS".to_string(),
-                options
-                    .visual_harness
-                    .unwrap_or_else(|| validator_root.join("bin/visual-harness.sh").to_string_lossy().into_owned()),
+                options.visual_harness.unwrap_or_else(|| {
+                    validator_root
+                        .join("bin/visual-harness.sh")
+                        .to_string_lossy()
+                        .into_owned()
+                }),
             ),
             (
                 "VALIDATOR_SCREENSHOT_HELPER".to_string(),
-                options
-                    .screenshot_helper
-                    .unwrap_or_else(|| validator_root.join("bin/validator-screenshot").to_string_lossy().into_owned()),
+                options.screenshot_helper.unwrap_or_else(|| {
+                    validator_root
+                        .join("bin/validator-screenshot")
+                        .to_string_lossy()
+                        .into_owned()
+                }),
             ),
             ("VALIDATOR_MCP_TIMEOUT_MS".to_string(), "5000".to_string()),
             ("VALIDATOR_LOG_LEVEL".to_string(), "debug".to_string()),
@@ -512,9 +536,7 @@ impl Setup {
 
     fn set_validation_config(&self, config: Value) {
         let mut st = self.state.lock().unwrap();
-        st.validations
-            .get_mut(&self.validation_id)
-            .unwrap()["validation_config"] = config;
+        st.validations.get_mut(&self.validation_id).unwrap()["validation_config"] = config;
     }
 
     fn validations(&self) -> HashMap<String, Value> {
@@ -712,9 +734,7 @@ async fn validation_passes_phases_checks_out_head_and_registers_artifacts() {
 
 impl Setup {
     fn repo_first_sha(&self) -> String {
-        git(&self.repo, &["rev-parse", "main"])
-            .trim()
-            .to_string()
+        git(&self.repo, &["rev-parse", "main"]).trim().to_string()
     }
 }
 
@@ -779,7 +799,10 @@ async fn validator_exposes_only_declared_stack_endpoint_env_to_phases() {
     assert_eq!(ctx.validation("VAL-0001")["status"], "pass");
     for artifact in ctx.artifacts() {
         let content = fs::read_to_string(artifact["path"].as_str().unwrap()).unwrap();
-        assert!(!content.contains("secret-marker"), "secret leaked into artifact");
+        assert!(
+            !content.contains("secret-marker"),
+            "secret leaked into artifact"
+        );
     }
 }
 
@@ -804,9 +827,7 @@ async fn validator_excludes_agent_and_package_paths_from_stack_endpoints() {
     let mut cmd = String::from("set -eu; test \"$PROJECT_DB_HOST\" = db\n");
     for key in keys {
         if key == "XDG_CACHE_HOME" || key == "XDG_CONFIG_HOME" {
-            cmd.push_str(&format!(
-                "test \"${{{key}:-}}\" != /fixture/operator\n"
-            ));
+            cmd.push_str(&format!("test \"${{{key}:-}}\" != /fixture/operator\n"));
         } else {
             cmd.push_str(&format!("test -z \"${{{key}:-}}\"\n"));
         }
@@ -893,7 +914,10 @@ async fn timeout_terminates_process_and_fails_phase() {
     let out = ctx.run_validator(&[]).await;
     let elapsed = started.elapsed();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(elapsed < Duration::from_secs(8), "timeout took too long: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "timeout took too long: {elapsed:?}"
+    );
     let records = ctx.records();
     let final_record = records.last().unwrap();
     assert_eq!(final_record["status"], "fail");
@@ -1119,7 +1143,10 @@ async fn visual_phase_uses_harness_and_registers_valid_screenshots() {
         .iter()
         .map(|a| a["metadata"]["filename"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(filenames, vec!["00-initial.png", "99-final.png", "app-test.png"]);
+    assert_eq!(
+        filenames,
+        vec!["00-initial.png", "99-final.png", "app-test.png"]
+    );
     let mut paths = std::collections::HashSet::new();
     for shot in &screenshots {
         assert_eq!(shot["mime"], "image/png");
@@ -1127,7 +1154,10 @@ async fn visual_phase_uses_harness_and_registers_valid_screenshots() {
         assert_eq!(shot["metadata"]["height"], 3);
         let path = shot["path"].as_str().unwrap();
         assert!(Path::new(path).exists());
-        assert!(paths.insert(path.to_string()), "screenshots must be distinct files");
+        assert!(
+            paths.insert(path.to_string()),
+            "screenshots must be distinct files"
+        );
     }
     let log_artifact = artifacts
         .iter()

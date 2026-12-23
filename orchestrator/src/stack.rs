@@ -171,8 +171,8 @@ fn read_repo_file(
         }
         dir = unsafe { File::from_raw_fd(fd) };
     }
-    let clast = CString::new(*last)
-        .map_err(|_| invalid(format!("stack file path is invalid: {rel}")))?;
+    let clast =
+        CString::new(*last).map_err(|_| invalid(format!("stack file path is invalid: {rel}")))?;
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
@@ -195,9 +195,7 @@ fn read_repo_file(
         .metadata()
         .map_err(|err| invalid(format!("cannot inspect stack file {rel}: {err}")))?;
     if !meta.file_type().is_file() {
-        return Err(invalid(format!(
-            "stack file must be a regular file: {rel}"
-        )));
+        return Err(invalid(format!("stack file must be a regular file: {rel}")));
     }
     if meta.len() > max_bytes {
         return Err(invalid(format!(
@@ -247,17 +245,26 @@ fn valid_env_name(name: &str) -> bool {
 
 fn validate_endpoint_env(name: &str, field: &str) -> Result<(), String> {
     if !valid_env_name(name) {
-        return Err(format!("{field} must be an uppercase environment variable name"));
+        return Err(format!(
+            "{field} must be an uppercase environment variable name"
+        ));
     }
-    if SENSITIVE_ENV_MARKERS.iter().any(|marker| name.contains(marker)) {
+    if SENSITIVE_ENV_MARKERS
+        .iter()
+        .any(|marker| name.contains(marker))
+    {
         return Err(format!(
             "{field} must not name credential/secret storage: {name}"
         ));
     }
-    if RESERVED_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    if RESERVED_ENV_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         || RESERVED_ENV_KEYS.contains(&name)
     {
-        return Err(format!("{field} uses a platform-reserved environment variable: {name}"));
+        return Err(format!(
+            "{field} uses a platform-reserved environment variable: {name}"
+        ));
     }
     Ok(())
 }
@@ -289,10 +296,14 @@ fn parse_services(value: &Value) -> Result<Vec<Value>, String> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("manifest services[{index}].name is required"))?;
         if !valid_service_name(name) {
-            return Err(format!("manifest services[{index}].name is invalid: {name}"));
+            return Err(format!(
+                "manifest services[{index}].name is invalid: {name}"
+            ));
         }
         if !names.insert(name.to_string()) {
-            return Err(format!("manifest services contains duplicate service: {name}"));
+            return Err(format!(
+                "manifest services contains duplicate service: {name}"
+            ));
         }
         let role = obj
             .get("role")
@@ -328,10 +339,7 @@ fn parse_endpoints(value: &Value, services: &[Value]) -> Result<Vec<Value>, Stri
             return Err(format!("manifest endpoints[{index}] must be an object"));
         };
         for key in obj.keys() {
-            if !matches!(
-                key.as_str(),
-                "service" | "host_env" | "port_env" | "port"
-            ) {
+            if !matches!(key.as_str(), "service" | "host_env" | "port_env" | "port") {
                 return Err(format!(
                     "manifest endpoints[{index}] has unsupported field: {key}"
                 ));
@@ -429,7 +437,9 @@ fn validate_stored_services(services: &[Value]) -> Result<(), String> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("stored stack services[{index}].name invalid"))?;
         if !valid_service_name(name) || !names.insert(name.to_string()) {
-            return Err(format!("stored stack services[{index}].name invalid or duplicated"));
+            return Err(format!(
+                "stored stack services[{index}].name invalid or duplicated"
+            ));
         }
         let role = obj
             .get("role")
@@ -450,9 +460,7 @@ fn validate_stored_endpoints(endpoints: &[Value], services: &[Value]) -> Result<
     let mut env_names = std::collections::BTreeSet::new();
     for (index, item) in endpoints.iter().enumerate() {
         let Some(obj) = item.as_object() else {
-            return Err(format!(
-                "stored stack endpoints[{index}] must be an object"
-            ));
+            return Err(format!("stored stack endpoints[{index}] must be an object"));
         };
         let keys_ok = obj.len() == 4
             && ["service", "host_env", "port_env", "port"]
@@ -480,8 +488,14 @@ fn validate_stored_endpoints(endpoints: &[Value], services: &[Value]) -> Result<
             .get("port_env")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("stored stack endpoints[{index}].port_env invalid"))?;
-        validate_endpoint_env(host_env, &format!("stored stack endpoints[{index}].host_env"))?;
-        validate_endpoint_env(port_env, &format!("stored stack endpoints[{index}].port_env"))?;
+        validate_endpoint_env(
+            host_env,
+            &format!("stored stack endpoints[{index}].host_env"),
+        )?;
+        validate_endpoint_env(
+            port_env,
+            &format!("stored stack endpoints[{index}].port_env"),
+        )?;
         if host_env == port_env {
             return Err(format!(
                 "stored stack endpoints[{index}] environment variables must differ"
@@ -586,9 +600,7 @@ pub fn validate_stored(value: &Value) -> Result<Value, String> {
         {
             return Err("stored stack without manifest must use role other".into());
         }
-        if mode == "dockerfile"
-            && services[0].get("name").and_then(Value::as_str) != Some("app")
-        {
+        if mode == "dockerfile" && services[0].get("name").and_then(Value::as_str) != Some("app") {
             return Err("stored dockerfile stack without manifest must declare app".into());
         }
     }
@@ -786,11 +798,7 @@ fn security_opt_allowed(value: &str) -> bool {
     normalized == "no-new-privileges:true"
 }
 
-fn check_mapping_security(
-    key: &str,
-    value: &str,
-    line_no: usize,
-) -> Result<(), OrchestratorError> {
+fn check_mapping_security(key: &str, value: &str, line_no: usize) -> Result<(), OrchestratorError> {
     reject_unsupported_syntax(key, line_no, "mapping keys")?;
     reject_unsupported_syntax(value, line_no, "mapping values")?;
     let key = unquote(key).trim().to_ascii_lowercase();
@@ -835,12 +843,31 @@ fn check_mapping_security(
                 "compose line {line_no}: publishing container ports on the host is not allowed"
             )));
         }
-        "extends" | "include" | "container_name" | "volumes_from" | "devices"
-        | "driver_opts" | "cap_add" | "cgroup_parent" | "external_links"
-        | "secrets" | "configs" | "name" | "extra_hosts" | "runtime" | "gpus"
-        | "storage_opt" | "device_cgroup_rules" | "sysctls"
-        | "additional_contexts" | "dockerfile_inline" | "entitlements" | "ssh"
-        | "credential_spec" | "seccomp" | "apparmor" => {
+        "extends"
+        | "include"
+        | "container_name"
+        | "volumes_from"
+        | "devices"
+        | "driver_opts"
+        | "cap_add"
+        | "cgroup_parent"
+        | "external_links"
+        | "secrets"
+        | "configs"
+        | "name"
+        | "extra_hosts"
+        | "runtime"
+        | "gpus"
+        | "storage_opt"
+        | "device_cgroup_rules"
+        | "sysctls"
+        | "additional_contexts"
+        | "dockerfile_inline"
+        | "entitlements"
+        | "ssh"
+        | "credential_spec"
+        | "seccomp"
+        | "apparmor" => {
             return Err(invalid(format!(
                 "compose line {line_no}: {key} is not allowed in a project stack"
             )));
@@ -943,9 +970,7 @@ fn data_mapping_key(section: &str, parent: Option<&ComposeContext>, key: &str) -
         if parent.key == "healthcheck" && key == "test" {
             return true;
         }
-    } else if matches!(section, "volumes" | "networks")
-        && parent.key != section
-        && key == "labels"
+    } else if matches!(section, "volumes" | "networks") && parent.key != section && key == "labels"
     {
         return true;
     }
@@ -1136,10 +1161,7 @@ fn parse_compose_services(file_name: &str, text: &str) -> Result<Vec<String>, Or
                     "compose line {line_no}: empty list items are not supported"
                 )));
             }
-            let parent = contexts
-                .iter()
-                .rev()
-                .find(|ctx| ctx.indent < indent);
+            let parent = contexts.iter().rev().find(|ctx| ctx.indent < indent);
             let parent_key = parent.map(|ctx| ctx.key.as_str());
             let parent_data = parent.map(|ctx| ctx.data).unwrap_or(false);
 
@@ -1265,17 +1287,14 @@ pub fn discover(repo_path: &Path) -> Result<Value, OrchestratorError> {
     let dockerfile = read_repo_file(&root, DOCKERFILE, MAX_DOCKERFILE_BYTES)?;
     let mut compose: Option<(String, String)> = None;
     for candidate in COMPOSE_CANDIDATES {
-        if let Some((_, bytes)) =
-            read_repo_file(&root, candidate, MAX_COMPOSE_BYTES)?
-        {
+        if let Some((_, bytes)) = read_repo_file(&root, candidate, MAX_COMPOSE_BYTES)? {
             if compose.is_some() {
                 return Err(invalid(
                     "project stack must provide at most one root compose file",
                 ));
             }
-            let text = String::from_utf8(bytes).map_err(|_| {
-                invalid(format!("{candidate}: compose file must be valid UTF-8"))
-            })?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| invalid(format!("{candidate}: compose file must be valid UTF-8")))?;
             compose = Some((candidate.to_string(), text));
         }
     }

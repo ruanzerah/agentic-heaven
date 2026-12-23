@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-#[path = "ah/toml.rs"]
-mod toml;
-#[path = "ah/config.rs"]
-mod config;
 #[path = "ah/cli.rs"]
 mod cli;
+#[path = "ah/config.rs"]
+mod config;
+#[path = "ah/toml.rs"]
+mod toml;
 
 fn resolve_root() -> PathBuf {
     if let Ok(value) = std::env::var("AH_ROOT") {

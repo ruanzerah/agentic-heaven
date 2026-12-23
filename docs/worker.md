@@ -50,15 +50,19 @@ limits in [Pi-Bolt worker](bolt-worker.md).
   same `request_id` returns the persisted receipt without a second chat;
   orchestrator `mutation_requests` dedupe covers a lost response or receipt.
   Lease loss or an inactive run fails closed without posting under a stale run.
-- **Delivery/idempotent finalization:** delivery first looks for an open PR on
-  the claimed branch/ticket, verifies author/head/ticket where applicable
-  and reuses it; otherwise it calls `open_pr` with the deterministic request
-  ID and retries on conflict. For Q it records the opened head
-  (`q_opened_head`) and validates the complete PR receipt (project, head,
-  branch, ticket, author and open PR ID); it re-lists once after a conflict
-  or `invalid_state` (including the `in_review` race), and missing,
-  ambiguous, foreign or divergent PRs return `checkpoint_mismatch` without
-  releasing the job, checkpoint or attempt. Final release reports
+- **Delivery/idempotent finalization:** for Q delivery renews the lease before
+  publishing and lists project metadata to detect a GitHub-linked project, then
+  looks for an open PR on the claimed branch/ticket, verifies
+  author/head/ticket where applicable and reuses it. Otherwise it calls
+  `open_pr` with `expected_attempt`, `expected_run_id` and, for local
+  projects only, `expected_local_head`, retrying on `conflict`/`invalid_state`.
+  GitHub-linked projects omit `expected_local_head` and rely on the
+  attempt/run fence because their head is managed remotely. For Q it records
+  the opened head (`q_opened_head`) and validates the complete PR receipt
+  (project, head, branch, ticket, author and open PR ID); it re-lists once
+  after a conflict or `invalid_state` (including the `in_review` race), and
+  missing, ambiguous, foreign or divergent PRs return `checkpoint_mismatch`
+  without releasing the job, checkpoint or attempt. Final release reports
   `completed`/`failed`; after a committed release with a lost response,
   `not_found` for the lease is accepted only when the ticket already reached
   the matching terminal state. Bolt additionally records `bolt_started`,

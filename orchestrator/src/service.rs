@@ -806,6 +806,59 @@ fn run_on_lease(
     .map_err(db_err)
 }
 
+fn validate_open_pr_fence(
+    conn: &Connection,
+    project_id: &str,
+    ticket_id: &str,
+    project: &Value,
+    ctx: &AuthContext,
+    attempt: Option<i64>,
+    expected_run: Option<&str>,
+    checkpoint: bool,
+) -> Result<(), OrchestratorError> {
+    let Some(attempt) = attempt else {
+        return Ok(());
+    };
+    let mismatch =
+        || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
+    let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
+    let owned: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
+             AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
+            params![
+                project_id,
+                ticket_id,
+                worker,
+                ctx.agent_id,
+                attempt,
+                now_utc()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+    if ctx.role != "worker" || !owned || (checkpoint && !s(project, "github_repo").is_empty()) {
+        return Err(mismatch());
+    }
+    let lease = conn
+        .query_row(
+            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+            params![project_id, ticket_id],
+            row_to_lease,
+        )
+        .map_err(db_err)?;
+    if let Some(run_id) = expected_run {
+        if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+            return Err(OrchestratorError::new(
+                "lease_expired",
+                "lease run inactive",
+                409,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn row_to_lease(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
@@ -4167,9 +4220,9 @@ impl OrchestratorService {
         let mismatch =
             || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
         let bolt = args["bolt_checkpoint"] == true;
-        if checkpoint.is_some() != attempt.is_some()
-            || (bolt && expected_run.is_none())
+        if (checkpoint.is_some() && attempt.is_none())
             || (expected_run.is_some() && attempt.is_none())
+            || (bolt && (checkpoint.is_none() || expected_run.is_none()))
         {
             return Err(mismatch());
         }
@@ -4187,11 +4240,21 @@ impl OrchestratorService {
         // must not hold the SQLite lock.
         let project = self.db.with_conn(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
-            self.project(conn, project_id)?;
+            let project = self.project(conn, project_id)?;
             self.ticket(conn, project_id, &ticket_id)?;
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
             }
+            validate_open_pr_fence(
+                conn,
+                project_id,
+                &ticket_id,
+                &project,
+                ctx,
+                attempt,
+                expected_run,
+                checkpoint.is_some(),
+            )?;
             let status: String = conn
                 .query_row(
                     "SELECT status FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
@@ -4221,7 +4284,7 @@ impl OrchestratorService {
                     409,
                 ));
             }
-            self.project(conn, project_id)
+            Ok(project)
         })?;
         let raw_repo_path = project["repo_path"].as_str().unwrap_or("").to_string();
         let repo_path = self.effective_repo_path(project_id, &raw_repo_path);
@@ -4316,45 +4379,17 @@ impl OrchestratorService {
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
             }
-            if let Some(attempt) = attempt {
-                let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
-                let owned: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM leases WHERE project_id=?1 AND ticket_id=?2 \
-                         AND worker_id=?3 AND agent_id=?4 AND attempt=?5 AND expires_at>?6)",
-                        params![
-                            project_id,
-                            ticket_id,
-                            worker,
-                            ctx.agent_id,
-                            attempt,
-                            now_utc()
-                        ],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_err)?;
-                if ctx.role != "worker"
-                    || !owned
-                    || !s(&project, "github_repo").is_empty()
-                {
-                    return Err(mismatch());
-                }
-                let lease = conn
-                    .query_row(
-                        "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
-                        params![project_id, ticket_id],
-                        row_to_lease,
-                    )
-                    .map_err(db_err)?;
-                if let Some(run_id) = expected_run {
-                    if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
-                        return Err(OrchestratorError::new(
-                            "lease_expired",
-                            "lease run inactive",
-                            409,
-                        ));
-                    }
-                }
+            if attempt.is_some() {
+                validate_open_pr_fence(
+                    conn,
+                    project_id,
+                    &ticket_id,
+                    &project,
+                    ctx,
+                    attempt,
+                    expected_run,
+                    checkpoint.is_some(),
+                )?;
                 if bolt {
                     conn.execute(
                         "DELETE FROM bolt_generations WHERE project_id=?1 AND ticket_id=?2",

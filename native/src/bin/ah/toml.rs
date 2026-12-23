@@ -34,7 +34,10 @@ pub struct TomlError {
 
 impl TomlError {
     pub fn new(message: impl Into<String>, line: usize) -> Self {
-        Self { line, message: message.into() }
+        Self {
+            line,
+            message: message.into(),
+        }
     }
 }
 
@@ -261,7 +264,11 @@ fn is_bare_value(value: &str) -> bool {
 
 fn parse_key(raw: &str, line: usize) -> Result<String> {
     let key = raw.trim();
-    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         let shown = if key.is_empty() { "(empty)" } else { key };
         return fail(line, format!("invalid key: {}", shown));
     }
@@ -307,10 +314,17 @@ pub fn parse_toml(text: &str) -> Result<Value> {
             // Validate conflicts by walking the root.
             let mut target = &mut root;
             for part in &parts {
-                let entry = target.entry(part.clone()).or_insert_with(|| Value::Table(BTreeMap::new()));
+                let entry = target
+                    .entry(part.clone())
+                    .or_insert_with(|| Value::Table(BTreeMap::new()));
                 match entry {
                     Value::Table(t) => target = t,
-                    _ => return fail(line_no, format!("table [{}] conflicts with an existing value", key)),
+                    _ => {
+                        return fail(
+                            line_no,
+                            format!("table [{}] conflicts with an existing value", key),
+                        )
+                    }
                 }
             }
             continue;

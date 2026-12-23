@@ -181,6 +181,7 @@ export async function startMcpServer(options = {}) {
     claimFailWith: null,
     renewHook: null,
     openPrHook: null,
+    skipLocalHeadCheck: false,
     releaseHook: null,
     postChatHook: null,
     mutationRequests: new Map(),
@@ -517,10 +518,6 @@ export async function startMcpServer(options = {}) {
       );
     }
     checkAttempt(args, state.leases.get(args.ticket_id));
-    const head = resolveHead(args.branch);
-    if (args.expected_local_head !== undefined && args.expected_local_head !== head) {
-      throw new MockToolFailure("checkpoint_mismatch", "local checkpoint diverged");
-    }
     const existing = state.prs.find(
       (pr) =>
         pr.project_id === state.projectId &&
@@ -528,6 +525,14 @@ export async function startMcpServer(options = {}) {
         pr.status === "open",
     );
     if (existing) throw new MockToolFailure("conflict", "an open PR already exists for the branch");
+    const head = resolveHead(args.branch);
+    if (
+      !state.skipLocalHeadCheck &&
+      args.expected_local_head !== undefined &&
+      args.expected_local_head !== head
+    ) {
+      throw new MockToolFailure("checkpoint_mismatch", "local checkpoint diverged");
+    }
     const now = isoNow();
     state.prSeq += 1;
     const pr = {

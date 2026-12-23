@@ -89,8 +89,7 @@ impl Reply {
     }
 }
 
-type Handler =
-    Arc<dyn Fn(Call) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
+type Handler = Arc<dyn Fn(Call) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
 
 struct MockState {
     handler: Handler,
@@ -431,15 +430,31 @@ async fn explicit_mode_0_keeps_anonymous_discovery_alongside_project_authenticat
         200
     );
     assert_eq!(
-        request(&client, &proxy.base, "GET", models, Some("alpha-key"), None, &[])
-            .await
-            .status,
+        request(
+            &client,
+            &proxy.base,
+            "GET",
+            models,
+            Some("alpha-key"),
+            None,
+            &[]
+        )
+        .await
+        .status,
         200
     );
     assert_eq!(
-        request(&client, &proxy.base, "GET", models, Some("local"), None, &[])
-            .await
-            .status,
+        request(
+            &client,
+            &proxy.base,
+            "GET",
+            models,
+            Some("local"),
+            None,
+            &[]
+        )
+        .await
+        .status,
         401
     );
     proxy.close().await;
@@ -466,14 +481,19 @@ async fn required_project_authentication_gates_models_and_inference_before_provi
     .await;
     let client = reqwest::Client::new();
     let chat = json!({"model": "worker", "max_tokens": 1});
-    let req = |path: &'static str, method: &'static str, token: Option<&'static str>, body: Option<Value>| {
+    let req = |path: &'static str,
+               method: &'static str,
+               token: Option<&'static str>,
+               body: Option<Value>| {
         let client = client.clone();
         let base = proxy.base.clone();
         async move { request(&client, &base, method, path, token, body.as_ref(), &[]).await }
     };
     assert_eq!(req("/health", "GET", None, None).await.status, 200);
     assert_eq!(
-        req("/admin/status", "GET", Some("alpha-key"), None).await.status,
+        req("/admin/status", "GET", Some("alpha-key"), None)
+            .await
+            .status,
         401
     );
     assert_eq!(
@@ -649,13 +669,14 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     for secret in ["alpha-key", "beta-key", "provider-key", "operator"] {
         assert!(!pending.text.contains(secret), "leaked {secret}");
     }
-    assert!(pending.json["projects"]["alpha"]["budget"]["reserved_usd"]
-        .as_f64()
-        .unwrap()
-        > 0.0);
+    assert!(
+        pending.json["projects"]["alpha"]["budget"]["reserved_usd"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
     assert_eq!(
-        pending.json["projects"]["beta"]["budget"]["reserved_usd"]
-            .as_f64(),
+        pending.json["projects"]["beta"]["budget"]["reserved_usd"].as_f64(),
         Some(0.0)
     );
     let update = |path: String, body: Value| {
@@ -675,35 +696,37 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
         }
     };
     assert_eq!(
-        update(
-            "/admin/aliases/extra".into(),
-            json!({"targets": ["p/m"]})
-        )
-        .await
-        .status,
+        update("/admin/aliases/extra".into(), json!({"targets": ["p/m"]}))
+            .await
+            .status,
         200
     );
-    assert_eq!(post(&proxy.base, Some("alpha-key"), "worker").await.status, 429);
-    let renamed = update(
-        "/admin/providers/p".into(),
-        json!({"name": "Renamed"}),
-    )
-    .await;
-    assert_eq!(renamed.status, 200);
-    assert_eq!(post(&proxy.base, Some("alpha-key"), "worker").await.status, 429);
     assert_eq!(
-        update(
-            "/admin/providers/p".into(),
-            json!({"max_concurrent": 2})
-        )
-        .await
-        .status,
+        post(&proxy.base, Some("alpha-key"), "worker").await.status,
+        429
+    );
+    let renamed = update("/admin/providers/p".into(), json!({"name": "Renamed"})).await;
+    assert_eq!(renamed.status, 200);
+    assert_eq!(
+        post(&proxy.base, Some("alpha-key"), "worker").await.status,
+        429
+    );
+    assert_eq!(
+        update("/admin/providers/p".into(), json!({"max_concurrent": 2}))
+            .await
+            .status,
         409
     );
-    assert_eq!(post(&proxy.base, Some("beta-key"), "worker").await.status, 200);
+    assert_eq!(
+        post(&proxy.base, Some("beta-key"), "worker").await.status,
+        200
+    );
     release.notify_one();
     assert_eq!(first.await.unwrap().status, 200);
-    assert_eq!(post(&proxy.base, Some("alpha-key"), "budget").await.status, 429);
+    assert_eq!(
+        post(&proxy.base, Some("alpha-key"), "budget").await.status,
+        429
+    );
     assert_eq!(post(&proxy.base, None, "worker").await.status, 200);
     for call in upstream.calls() {
         assert_eq!(
@@ -729,8 +752,14 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     assert!(!combined.contains("private-header"));
     proxy.close().await;
     proxy = spawn_proxy(options.clone()).await;
-    assert_eq!(post(&proxy.base, Some("alpha-key"), "worker").await.status, 402);
-    assert_eq!(post(&proxy.base, Some("beta-key"), "worker").await.status, 200);
+    assert_eq!(
+        post(&proxy.base, Some("alpha-key"), "worker").await.status,
+        402
+    );
+    assert_eq!(
+        post(&proxy.base, Some("beta-key"), "worker").await.status,
+        200
+    );
     let info = status(&proxy.base).await;
     assert_eq!(info.json["usage"]["requests"], 1);
     assert_eq!(info.json["projects"]["alpha"]["usage"]["requests"], 1);
@@ -803,9 +832,17 @@ async fn provider_alias_validation_and_secrets_are_never_exposed() {
     assert_eq!(health.status, 200);
     assert_eq!(health.json["status"], "ok");
     assert_eq!(
-        request(&client, &proxy.base, "GET", "/admin/status", None, None, &[])
-            .await
-            .status,
+        request(
+            &client,
+            &proxy.base,
+            "GET",
+            "/admin/status",
+            None,
+            None,
+            &[]
+        )
+        .await
+        .status,
         401
     );
     assert_eq!(
@@ -966,7 +1003,8 @@ async fn provider_alias_validation_and_secrets_are_never_exposed() {
 #[tokio::test]
 async fn provider_and_alias_state_persists_across_restarts() {
     let mut upstream = mock(|_| async { Reply::json(200, json!({"data": []})) }).await;
-    let data_dir = std::env::temp_dir().join(format!("model-proxy-persist-{}", uuid::Uuid::new_v4()));
+    let data_dir =
+        std::env::temp_dir().join(format!("model-proxy-persist-{}", uuid::Uuid::new_v4()));
     let config = json!({
         "providers": [{"id": "p1", "base_url": format!("{}/v1", upstream.url), "api_key_env": "P1_KEY", "wire": "chat"}],
         "aliases": {"a1": [{"provider": "p1", "model": "model-1", "effort": "medium"}]},
@@ -1127,7 +1165,9 @@ async fn catalog_sync_normalizes_metadata_and_preserves_last_good_catalog_on_fai
     )
     .await;
     assert_eq!(catalog.json["providers"]["cat"]["ok"], false);
-    assert!(catalog.json["providers"]["cat"]["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(catalog.json["providers"]["cat"]["error"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
     assert!(catalog.json["models"]
         .as_array()
         .unwrap()
@@ -1257,7 +1297,10 @@ async fn chat_via_alias_routes_applies_effort_retries_falls_back_and_records_usa
         .into_iter()
         .find(|c| c.url == "/v1/chat/completions")
         .unwrap();
-    assert_eq!(cheap_call.headers.get("authorization").map(String::as_str), Some("Bearer cheap-key"));
+    assert_eq!(
+        cheap_call.headers.get("authorization").map(String::as_str),
+        Some("Bearer cheap-key")
+    );
     assert_eq!(cheap_call.json["model"], "cheap-model");
     assert_eq!(cheap_call.json["reasoning_effort"], "low");
     assert_eq!(cheap_call.json["messages"][0]["content"], "sys");
@@ -1273,7 +1316,10 @@ async fn chat_via_alias_routes_applies_effort_retries_falls_back_and_records_usa
     )
     .await;
     assert_eq!(fallback.status, 200);
-    assert_eq!(fallback.json["choices"][0]["message"]["content"], "from cheap");
+    assert_eq!(
+        fallback.json["choices"][0]["message"]["content"],
+        "from cheap"
+    );
     let bad_chat_calls = bad
         .calls()
         .into_iter()
@@ -1301,7 +1347,10 @@ async fn chat_via_alias_routes_applies_effort_retries_falls_back_and_records_usa
     )
     .await;
     assert_eq!(retried.status, 200);
-    assert_eq!(retried.json["choices"][0]["message"]["content"], "after retry");
+    assert_eq!(
+        retried.json["choices"][0]["message"]["content"],
+        "after retry"
+    );
     assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
     let retry_last = retry
         .calls()
@@ -1348,7 +1397,9 @@ async fn chat_via_alias_routes_applies_effort_retries_falls_back_and_records_usa
         "POST",
         "/v1/chat/completions",
         None,
-        Some(&json!({"model": "cheap/cheap-model", "messages": [{"role": "user", "content": "x"}]})),
+        Some(
+            &json!({"model": "cheap/cheap-model", "messages": [{"role": "user", "content": "x"}]}),
+        ),
         &[],
     )
     .await;
@@ -1371,7 +1422,8 @@ async fn chat_via_alias_routes_applies_effort_retries_falls_back_and_records_usa
 }
 
 #[tokio::test]
-async fn initial_sync_without_scheduling_records_missing_key_and_incomplete_responses_preserve_text() {
+async fn initial_sync_without_scheduling_records_missing_key_and_incomplete_responses_preserve_text(
+) {
     let mut upstream = mock(|call| async move {
         if call.url == "/v1/models" {
             return Reply::json(200, json!({"data": [{"id": "m"}]}));
@@ -1484,10 +1536,19 @@ async fn responses_only_provider_chat_becomes_responses_with_streaming_and_tools
     )
     .await;
     assert_eq!(collected.status, 200);
-    assert_eq!(collected.json["choices"][0]["message"]["content"], "hello world");
+    assert_eq!(
+        collected.json["choices"][0]["message"]["content"],
+        "hello world"
+    );
     assert!(collected.json["created"].as_i64().is_some_and(|n| n > 0));
-    assert_eq!(collected.json["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "run");
-    assert_eq!(collected.json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"x\":1}");
+    assert_eq!(
+        collected.json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "run"
+    );
+    assert_eq!(
+        collected.json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        "{\"x\":1}"
+    );
     assert_eq!(collected.json["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(collected.json["usage"]["prompt_tokens"], 12);
     assert_eq!(collected.json["usage"]["completion_tokens"], 7);
@@ -1497,7 +1558,10 @@ async fn responses_only_provider_chat_becomes_responses_with_streaming_and_tools
         .find(|c| c.method == "POST")
         .unwrap();
     assert_eq!(posted.url, "/v1/responses");
-    assert_eq!(posted.headers.get("authorization").map(String::as_str), Some("Bearer resp-key"));
+    assert_eq!(
+        posted.headers.get("authorization").map(String::as_str),
+        Some("Bearer resp-key")
+    );
     assert_eq!(posted.json["model"], "resp-model");
     assert_eq!(posted.json["instructions"], "Be terse");
     assert_eq!(posted.json["reasoning"]["effort"], "high");
@@ -1505,7 +1569,10 @@ async fn responses_only_provider_chat_becomes_responses_with_streaming_and_tools
     assert_eq!(posted.json["tools"][0]["type"], "function");
     assert_eq!(posted.json["tools"][0]["name"], "run");
     assert_eq!(posted.json["tool_choice"]["name"], "run");
-    assert_eq!(posted.json["input"].as_array().unwrap().last().unwrap()["output"], "{\"ok\":true}");
+    assert_eq!(
+        posted.json["input"].as_array().unwrap().last().unwrap()["output"],
+        "{\"ok\":true}"
+    );
 
     let mut streamed_body = body.clone();
     streamed_body["stream"] = json!(true);
@@ -1543,9 +1610,9 @@ async fn responses_only_provider_chat_becomes_responses_with_streaming_and_tools
         .iter()
         .filter(|e| e["choices"][0]["delta"]["tool_calls"].is_array())
         .collect::<Vec<_>>();
-    assert!(tool_chunks.iter().any(|e| {
-        e["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "run"
-    }));
+    assert!(tool_chunks
+        .iter()
+        .any(|e| { e["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "run" }));
     assert!(tool_chunks.iter().any(|e| {
         e["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":1}"
     }));
@@ -1579,7 +1646,10 @@ async fn responses_only_provider_chat_becomes_responses_with_streaming_and_tools
     )
     .await;
     assert_eq!(result.json["choices"][0]["message"]["content"], Value::Null);
-    assert_eq!(result.json["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "run");
+    assert_eq!(
+        result.json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "run"
+    );
     proxy.close().await;
     upstream.close().await;
 }
@@ -1640,7 +1710,8 @@ async fn without_budget_and_usage_does_not_invent_cost_and_empty_direct_model_st
     .await;
     assert_eq!(usage.json["cost_usd"].as_f64().unwrap(), 0.0);
     assert_eq!(
-        usage.json["input_tokens"].as_u64().unwrap() + usage.json["output_tokens"].as_u64().unwrap(),
+        usage.json["input_tokens"].as_u64().unwrap()
+            + usage.json["output_tokens"].as_u64().unwrap(),
         0
     );
     proxy.close().await;
@@ -1758,7 +1829,10 @@ async fn chat_only_provider_converts_v1_responses_non_stream_and_stream() {
     let output = response.json["output"].as_array().unwrap();
     let message = output.iter().find(|i| i["type"] == "message").unwrap();
     assert_eq!(message["content"][0]["text"], "answer");
-    let tool_call = output.iter().find(|i| i["type"] == "function_call").unwrap();
+    let tool_call = output
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .unwrap();
     assert_eq!(tool_call["name"], "do");
     assert_eq!(tool_call["arguments"], "{\"a\":2}");
     assert_eq!(tool_call["call_id"], "call_x");
@@ -1790,7 +1864,9 @@ async fn chat_only_provider_converts_v1_responses_non_stream_and_stream() {
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        args.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(),
+        args.iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         vec![
             "response.function_call_arguments.delta",
             "response.function_call_arguments.done"
@@ -1806,8 +1882,13 @@ async fn chat_only_provider_converts_v1_responses_non_stream_and_stream() {
         .find(|e| e["type"] == "response.completed")
         .unwrap();
     assert_eq!(completed["response"]["status"], "completed");
-    assert!(completed["response"]["created_at"].as_i64().is_some_and(|n| n > 0));
-    assert_eq!(events[0]["response"]["created_at"], completed["response"]["created_at"]);
+    assert!(completed["response"]["created_at"]
+        .as_i64()
+        .is_some_and(|n| n > 0));
+    assert_eq!(
+        events[0]["response"]["created_at"],
+        completed["response"]["created_at"]
+    );
     assert_eq!(completed["response"]["usage"]["input_tokens"], 9);
     proxy.close().await;
     upstream.close().await;
@@ -1969,7 +2050,10 @@ async fn invalid_2xx_response_from_first_target_falls_back_without_retrying_same
     )
     .await;
     assert_eq!(response.status, 200);
-    assert_eq!(response.json["choices"][0]["message"]["content"], "from fallback");
+    assert_eq!(
+        response.json["choices"][0]["message"]["content"],
+        "from fallback"
+    );
     assert_eq!(
         badjson
             .calls()
@@ -2149,7 +2233,16 @@ async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhau
         let base = proxy.base.clone();
         let body = body.clone();
         tokio::spawn(async move {
-            request(&client, &base, "POST", "/v1/chat/completions", None, Some(&body), &[]).await
+            request(
+                &client,
+                &base,
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(&body),
+                &[],
+            )
+            .await
         })
     };
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2158,7 +2251,16 @@ async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhau
         let base = proxy.base.clone();
         let body = body.clone();
         tokio::spawn(async move {
-            request(&client, &base, "POST", "/v1/chat/completions", None, Some(&body), &[]).await
+            request(
+                &client,
+                &base,
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(&body),
+                &[],
+            )
+            .await
         })
     };
     let mut reserved = 0.0;
@@ -2206,7 +2308,9 @@ async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhau
     )
     .await;
     assert_eq!(status.json["budget"]["exhausted"], true);
-    assert!(status.json["budget"]["spent_usd"].as_f64().is_some_and(|n| n > 0.5));
+    assert!(status.json["budget"]["spent_usd"]
+        .as_f64()
+        .is_some_and(|n| n > 0.5));
     assert_eq!(status.json["budget"]["reserved_usd"].as_f64(), Some(0.0));
     let mut downgraded_body = body.clone();
     downgraded_body["model"] = json!("budget");
@@ -2351,7 +2455,10 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
         .await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, Some(1), "max_concurrent={bad}");
-        assert_eq!(error, "Error: invalid concurrency\n", "max_concurrent={bad}");
+        assert_eq!(
+            error, "Error: invalid concurrency\n",
+            "max_concurrent={bad}"
+        );
     }
 }
 
@@ -2383,16 +2490,14 @@ async fn spawn_proxy_error(
         .await
         .expect("config rejection should exit promptly")
         .unwrap();
-    (
-        out.status.code(),
-        String::from_utf8(out.stderr).unwrap(),
-    )
+    (out.status.code(), String::from_utf8(out.stderr).unwrap())
 }
 
 #[tokio::test]
 async fn direct_url_and_alias_validation_matches_server_rules() {
     let seed_dir = |tag: &str| {
-        let dir = std::env::temp_dir().join(format!("model-proxy-url-{tag}-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("model-proxy-url-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };
@@ -2403,12 +2508,7 @@ async fn direct_url_and_alias_validation_matches_server_rules() {
             false,
             "Error: HTTPS required\n",
         ),
-        (
-            "ftp",
-            "ftp://example.com/v1",
-            true,
-            "Error: invalid URL\n",
-        ),
+        ("ftp", "ftp://example.com/v1", true, "Error: invalid URL\n"),
         (
             "credentials",
             "https://user:pass@example.com/v1",
@@ -2431,12 +2531,8 @@ async fn direct_url_and_alias_validation_matches_server_rules() {
         assert_eq!(error, expected, "{tag}");
     }
     let dir = seed_dir("empty-alias");
-    let (status, error) = spawn_proxy_error(
-        &dir,
-        json!({"providers": [], "aliases": {"a": []}}),
-        true,
-    )
-    .await;
+    let (status, error) =
+        spawn_proxy_error(&dir, json!({"providers": [], "aliases": {"a": []}}), true).await;
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(status, Some(1));
     assert_eq!(error, "Error: invalid targets\n");
@@ -2476,7 +2572,10 @@ async fn direct_url_and_alias_validation_matches_server_rules() {
         &[],
     )
     .await;
-    assert_eq!(providers.json["providers"][0]["base_url"], format!("{}/v1", upstream.url));
+    assert_eq!(
+        providers.json["providers"][0]["base_url"],
+        format!("{}/v1", upstream.url)
+    );
     proxy.close().await;
     upstream.close().await;
 }
