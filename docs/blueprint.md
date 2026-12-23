@@ -525,7 +525,7 @@ and existing PR references. Deliver in verifiable steps:
   in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
   and resume the worker, prove absence of duplicate PR and charge,
   restore the backup and record independent review evidence.
-- [ ] **U.4f — Project stacks.** Let each project repository supply its own
+- [x] **U.4f — Project stacks.** Let each project repository supply its own
   worker stack (root `Dockerfile`/compose plus optional
   `.agentic-heaven/stack.json`) with a validated manifest of services and
   declared endpoint host/port environment variable names. Keep the platform
@@ -649,5 +649,7 @@ Document the choice per hardware and how to unload models.
 | T — recovery/CI wait | PR #3: Durable CI wait and terminal cleanup as uid 10001, startup sweep skipping non-file entries. 77 worker tests with `WORKER_BIN`; 30 in JS reference mode. | Merged in `2d889c4` |
 | U.1–U.2 | Local commands, hooks, reasoning, sessions, context files, skills, tools and MCP resources; production profile classified in [docs/bolt-worker.md](bolt-worker.md) (extension commands owner-deferred as in Q). 23 tests in Bubblewrap and 23 in systrap. | Branch `feat/phase-u-parity` (PR #4); [Linux matrix](../e2e/pi-lab/README.md) |
 | U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, Exodus preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
-| U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Branch `feat/phase-u4b-registration`; awaiting review |
+| U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Merged in `8312c2d` (PR #13) |
+| U.4f | Project-owned worker stacks via root `Dockerfile`/compose and optional `.agentic-heaven/stack.json`; strict manifest validation, safe compose subset, declared endpoint env names delivered to worker and validator claims, fail-closed stored descriptors. See [docs/stacks.md](stacks.md). | Merged in `3d49d52` (PR #23) |
+| U.4g | Initial ZeroClaw evaluation only for optional out-of-the-box exploratory testing, never a deterministic gate, merge authority or required check. See [docs/zeroclaw-evaluation.md](zeroclaw-evaluation.md). | Documented in `1ce89d6`; runtime implementation not started |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |

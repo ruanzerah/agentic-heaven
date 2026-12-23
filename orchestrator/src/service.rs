@@ -2475,6 +2475,12 @@ impl OrchestratorService {
         if role == "admin" {
             return true;
         }
+        if matches!(
+            name,
+            "register_project" | "update_project" | "archive_project"
+        ) {
+            return role == "workspace_operator";
+        }
         let role = if role == "workspace_operator" {
             "owner"
         } else {
@@ -2484,8 +2490,10 @@ impl OrchestratorService {
             "update_ticket" | "list_files" | "read_file" | "search_code" => {
                 matches!(role, "pm")
             }
-            "claim_review" | "release_review" => matches!(role, "reviewer"),
-            "claim_ticket" | "renew_lease" | "release_lease" => matches!(role, "worker"),
+            "open_pr" | "claim_ticket" | "renew_lease" | "release_lease" => {
+                matches!(role, "worker")
+            }
+            "review_pr" | "claim_review" | "release_review" => matches!(role, "reviewer"),
             "claim_validation" | "record_validation" | "register_artifact" => {
                 matches!(role, "validator")
             }
@@ -7091,6 +7099,23 @@ impl OrchestratorService {
                 503,
             ));
         }
+        // Artifacts are shared as one volume across projects, so the project_id
+        // prefix is a security boundary, not just layout. Reject a symlinked
+        // project directory before resolving the candidate file.
+        let project_root = root.join(project_id);
+        let project_meta = fs::symlink_metadata(&project_root).map_err(|_| {
+            OrchestratorError::new("not_found", "project artifacts directory not found", 404)
+        })?;
+        if project_meta.file_type().is_symlink() || !project_meta.is_dir() {
+            return Err(OrchestratorError::new(
+                "validation_error",
+                "project artifacts directory must be a real directory",
+                400,
+            ));
+        }
+        let project_root = fs::canonicalize(&project_root).map_err(|_| {
+            OrchestratorError::new("not_found", "project artifacts directory not found", 404)
+        })?;
         let raw_path = artifact["path"].as_str().unwrap_or("");
         if raw_path.trim().is_empty() {
             return Err(OrchestratorError::new(
@@ -7155,10 +7180,10 @@ impl OrchestratorService {
                 404,
             )
         })?;
-        if !resolved.starts_with(&root) {
+        if !resolved.starts_with(&project_root) {
             return Err(OrchestratorError::new(
                 "validation_error",
-                "artifact outside the configured artifacts directory",
+                "artifact outside the project artifacts directory",
                 400,
             ));
         }
