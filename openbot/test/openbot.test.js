@@ -852,6 +852,7 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
         required_approvals: 3,
         ci_config: { checks: ["build"] },
         auto_merge: true,
+        refresh_stack: true,
       },
     });
     assert.equal(patched.status, 200);
@@ -862,12 +863,14 @@ test("workspace list/get/create/update/archive lifecycle and validation", async 
     assert.equal(updateArgs.project_id, "exodus");
     assert.equal(updateArgs.required_approvals, 3);
     assert.equal(updateArgs.auto_merge, true);
+    assert.equal(updateArgs.refresh_stack, true);
 
     for (const [path, body] of [
       ["/api/projects/exodus", {}],
       ["/api/projects/exodus", { bogus: 1 }],
       ["/api/projects/exodus", { required_approvals: 9 }],
       ["/api/projects/exodus", { ci_config: "nope" }],
+      ["/api/projects/exodus", { refresh_stack: "yes" }],
       ["/api/projects/Bad_ID", { auto_merge: true }],
     ]) {
       const response = await getJson(openbot.baseUrl, path, { method: "PATCH", body });

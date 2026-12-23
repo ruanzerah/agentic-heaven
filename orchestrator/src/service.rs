@@ -15,6 +15,7 @@ use crate::errors::OrchestratorError;
 use crate::github::{self, GitHubApp};
 use crate::rule_engine::{self, Availability, ManualOverride, RuleDecision, RuleInput};
 use crate::schemas::{profile_schema, validate, validate_tool, ValidationError};
+use crate::stack;
 use crate::util::{
     dumps, loads, now_minus_secs, now_plus_secs, now_utc, random_hex, sha256_hex, token_hash,
 };
@@ -593,6 +594,25 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
             Err(reason) => return Err(snapshot_error(&reason)),
         }
     };
+    let stack_json: String = row.get("stack_json")?;
+    let project_stack = if stack_json.trim().is_empty() {
+        stack::generic_stack()
+    } else {
+        let loaded = loads(&stack_json, Value::Null);
+        match stack::validate_stored(&loaded) {
+            Ok(descriptor) => descriptor,
+            Err(reason) => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("project stack descriptor invalid: {reason}"),
+                    )),
+                ));
+            }
+        }
+    };
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
         "repo_path": row.get::<_, String>("repo_path")?,
@@ -608,6 +628,7 @@ fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Value> {
         "profile_id": profile_id,
         "profile_version": profile_version,
         "effective_profile": effective_profile,
+        "stack": project_stack,
         "round": row.get::<_, i64>("round")?,
         "status": row.get::<_, String>("status")?,
         "created_at": row.get::<_, String>("created_at")?,
@@ -2818,6 +2839,9 @@ impl OrchestratorService {
             .get("auto_merge")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let effective_repo = self.effective_repo_path(project_id, repo_path);
+        let project_stack = stack::discover(Path::new(&effective_repo))?;
+        let stack_json = dumps(&project_stack);
         let now = now_utc();
         self.db.with_tx(|conn| {
             let exists: Option<i64> = conn
@@ -2836,8 +2860,8 @@ impl OrchestratorService {
                 ));
             }
             conn.execute(
-                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, validation_config_json, auto_merge, round, status, created_at, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 'active', ?12, ?13)",
+                "INSERT INTO projects(project_id, repo_path, ci_config_json, smoke_test_cmd, required_approvals, ticket_ready_mode, human_approval_required, github_repo, model_policy_json, validation_config_json, auto_merge, stack_json, round, status, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 'active', ?13, ?14)",
                 params![
                     project_id,
                     repo_path,
@@ -2850,6 +2874,7 @@ impl OrchestratorService {
                     dumps(&model_policy),
                     dumps(&validation_config),
                     if auto_merge { 1i64 } else { 0i64 },
+                    stack_json,
                     now,
                     now
                 ],
@@ -2864,7 +2889,8 @@ impl OrchestratorService {
                 &json!({
                     "repo_path": repo_path,
                     "ticket_ready_mode": ticket_ready_mode,
-                    "human_approval_required": human_approval_required
+                    "human_approval_required": human_approval_required,
+                    "stack_mode": project_stack["mode"],
                 }),
             )?;
             self.project(conn, project_id)
@@ -2879,6 +2905,10 @@ impl OrchestratorService {
         self.check("update_project", args)?;
         self.require_project_manager(ctx)?;
         let project_id = s(args, "project_id");
+        let refresh_stack = args
+            .get("refresh_stack")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut changed: Vec<&str> = Vec::new();
         for key in [
             "ci_config",
@@ -2894,6 +2924,9 @@ impl OrchestratorService {
             if args.get(key).is_some() {
                 changed.push(key);
             }
+        }
+        if refresh_stack {
+            changed.push("refresh_stack");
         }
         if changed.is_empty() {
             return Err(OrchestratorError::new(
@@ -2950,10 +2983,18 @@ impl OrchestratorService {
                 .get("auto_merge")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| current["auto_merge"].as_bool().unwrap_or(false));
+            let stack_json = if refresh_stack {
+                let raw_repo = current["repo_path"].as_str().unwrap_or("");
+                let effective_repo = self.effective_repo_path(project_id, raw_repo);
+                dumps(&stack::discover(Path::new(&effective_repo))?)
+            } else {
+                dumps(&current["stack"])
+            };
             conn.execute(
                 "UPDATE projects SET ci_config_json = ?1, smoke_test_cmd = ?2, required_approvals = ?3, \
                  ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, \
-                 model_policy_json = ?7, validation_config_json = ?8, auto_merge = ?9, updated_at = ?10 WHERE project_id = ?11",
+                 model_policy_json = ?7, validation_config_json = ?8, auto_merge = ?9, stack_json = ?10, \
+                 updated_at = ?11 WHERE project_id = ?12",
                 params![
                     dumps(&ci_config),
                     smoke_test_cmd,
@@ -2964,6 +3005,7 @@ impl OrchestratorService {
                     dumps(&model_policy),
                     dumps(&validation_config),
                     if auto_merge { 1i64 } else { 0i64 },
+                    stack_json,
                     now_utc(),
                     project_id
                 ],
@@ -4846,6 +4888,7 @@ impl OrchestratorService {
             "artifacts": artifacts,
             "model_decision": model_decision,
             "effective_profile": project["effective_profile"],
+            "stack": project["stack"],
         }))
     }
 
@@ -5084,6 +5127,7 @@ impl OrchestratorService {
                     "claimed": false,
                     "task": Value::Null,
                     "effective_profile": project["effective_profile"],
+                    "stack": project["stack"],
                 }));
             };
             // Never allow the author to review their own PR, including when
@@ -5608,6 +5652,7 @@ impl OrchestratorService {
                                 "run": run,
                                 "model_decision": model_decision,
                                 "effective_profile": project["effective_profile"],
+                                "stack": project["stack"],
                             }));
                         }
                     }
@@ -5876,6 +5921,7 @@ impl OrchestratorService {
                 "run": run,
                 "model_decision": model_decision,
                 "effective_profile": project["effective_profile"],
+                "stack": project["stack"],
             }))
         })
     }
@@ -6582,6 +6628,7 @@ impl OrchestratorService {
                     "claimed": false,
                     "validation": Value::Null,
                     "effective_profile": project["effective_profile"],
+                    "stack": project["stack"],
                 }));
             };
             let validation_id = existing["validation_id"]
@@ -6673,6 +6720,7 @@ impl OrchestratorService {
                 "pr_head_sha": pr["head_sha"],
                 "validation_config": effective_validation_config(&project),
                 "effective_profile": project["effective_profile"],
+                "stack": project["stack"],
             }))
         })
     }

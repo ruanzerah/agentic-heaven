@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS projects (
   profile_id TEXT NOT NULL DEFAULT '',
   profile_version INTEGER NOT NULL DEFAULT 0 CHECK (profile_version >= 0),
   profile_json TEXT NOT NULL DEFAULT '',
+  stack_json TEXT NOT NULL DEFAULT '',
   round INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL,
