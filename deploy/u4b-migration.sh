@@ -57,9 +57,9 @@ Commands:
 
   restore --backup FILE [--apply] [--replace-volumes --confirm-restore]
       Defaults to dry-run. Requires --apply to write the target database.
-      Always stops/refuses while the orchestrator container is running.
+      Refuses while the orchestrator container is running.
       --replace-volumes only works with --apply and --confirm-restore and
-      restores enumerated compose named volumes from FILE's volumes/*.tar.
+      restores existing legacy volumes except orchestrator-data (requires jq).
       Never uses \`docker compose down -v\`.
 
 Examples:
@@ -85,33 +85,42 @@ abs_file() {
   echo "$dir/$base"
 }
 
-project_name() {
-  if [[ -n "${COMPOSE_PROJECT_NAME:-}" ]]; then
-    echo "$COMPOSE_PROJECT_NAME"
-    return
-  fi
-  local name
-  name="$(compose config --format json 2>/dev/null \
-    | sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n1 || true)"
-  if [[ -n "$name" ]]; then
-    echo "$name"
-  else
-    basename "$REPO_ROOT"
-  fi
+legacy_volume_inventory() {
+  # Emit only validated names. The full Compose model can contain secrets.
+  compose config --format json | jq -ers --arg service "$ORCHESTRATOR_SERVICE" '
+    select(length == 1) | .[0] | .name as $project
+    | select($project | test("^[a-z0-9][a-z0-9_-]*\\z"))
+    | select(.volumes | type == "object" and has("orchestrator-data"))
+    | .services[$service].volumes as $mounts
+    # Require canonical targets and reserve /backup for the read-only backup bind.
+    | select(all($mounts[].target; startswith("/") and . != "/" and . != "/backup"
+        and (startswith("/backup/") or test("//|/\\.{1,2}(/|$)") | not)))
+    | ([$mounts[] | select(.target == "/data" or (.target | startswith("/data/")))
+        | [.target, .type, .source]] | sort) as $data
+    | select($data[0] == ["/data", "volume", "orchestrator-data"])
+    | select(($data | length) == 1 or (($data | length) == 2
+        and $data[1] == ["/data/workspace", "volume", "orchestrator-workspace"]
+        and (.volumes | has("orchestrator-workspace"))))
+    | .volumes | to_entries
+    | select(all(.[]; (.key | test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*\\z"))
+        and (.value.external | not) and .value.name == ($project + "_" + .key)
+        and (.value.driver == null or .value.driver == "local")
+        and (.value.driver_opts == null or .value.driver_opts == {})))
+    | .[] | [$project, .key, .value.name] | @tsv
+  ' 2>/dev/null
 }
 
-resolve_volume() {
-  local logical="$1" project="$2" found
-  found="$(docker volume ls -q \
-    --filter "label=com.docker.compose.project=$project" \
-    --filter "label=com.docker.compose.volume=$logical" \
-    2>/dev/null | head -n1 || true)"
-  if [[ -n "$found" ]]; then
-    echo "$found"
-  else
-    echo "${project}_${logical}"
-  fi
+legacy_volume_mountpoint() {
+  # Existing volumes may predate the Compose model. Never print driver options.
+  docker volume inspect "$3" | jq -ers --arg project "$1" --arg key "$2" --arg name "$3" '
+    select(length == 1) | .[0] | select(type == "array" and length == 1) | .[0]
+    | select(.Name == $name and .Driver == "local" and has("Options")
+        and (.Options == null or .Options == {})
+        and .Labels["com.docker.compose.project"] == $project
+        and .Labels["com.docker.compose.volume"] == $key)
+    | .Mountpoint | select(startswith("/") and (endswith("/") or
+        test("[[:cntrl:]]|//|/\\.{1,2}(/|$)") | not))
+  ' 2>/dev/null
 }
 
 cmd_backup() {
@@ -272,17 +281,34 @@ cmd_restore() {
 
   # Refuse to restore while the orchestrator container is running.
   local running
-  running="$(compose ps --status running --services 2>/dev/null \
-    | grep -x "$ORCHESTRATOR_SERVICE" || true)"
-  if [[ -n "$running" ]]; then
+  running="$(compose ps --status running --services)" || die "cannot determine running services"
+  if grep -Fxq -- "$ORCHESTRATOR_SERVICE" <<< "$running"; then
     die "orchestrator container is running; stop it first: docker compose stop $ORCHESTRATOR_SERVICE (then verify with: docker compose ps) and retry"
   fi
 
   local volumes=() archives=()
   if [[ "$replace_volumes" -eq 1 ]]; then
-    local vol
-    while IFS= read -r vol; do
-      [[ -n "$vol" ]] || continue
+    local inventory project vol actual found users mountpoint previous
+    local mountpoints=()
+    [[ "$ORCHESTRATOR_DB" == /data/orchestrator.db ]] || die "volume replacement requires the default database path"
+    command -v jq >/dev/null || die "volume replacement requires jq"
+    inventory="$(legacy_volume_inventory)" || die "volume replacement requires a valid legacy Compose model; custom or external volumes are unsupported"
+    while IFS=$'\t' read -r project vol actual; do
+      found="$(docker volume ls -q \
+        --filter "label=com.docker.compose.project=$project" \
+        --filter "label=com.docker.compose.volume=$vol")" || die "cannot list volumes for $vol"
+      [[ "$found" == "$actual" ]] || die "missing, mismatched or ambiguous volume: $vol"
+      mountpoint="$(legacy_volume_mountpoint "$project" "$vol" "$actual")" ||
+        die "cannot verify an option-free local volume: $vol"
+      for previous in "${mountpoints[@]}"; do
+        [[ "$mountpoint/" != "$previous/"* && "$previous/" != "$mountpoint/"* ]] ||
+          die "overlapping volume mountpoints: $vol"
+      done
+      mountpoints+=("$mountpoint")
+      users="$(docker ps -q --filter "volume=$actual")" || die "cannot check users of $actual"
+      [[ -z "$users" ]] || die "stop all containers using $actual before volume replacement"
+      # SQLite owns this volume, including the pre-restore copy.
+      [[ "$vol" != orchestrator-data ]] || continue
       local archive=""
       if [[ -f "$backup_dir/volumes/$vol.tar" ]]; then
         archive="$backup_dir/volumes/$vol.tar"
@@ -291,10 +317,10 @@ cmd_restore() {
       else
         die "missing volume archive for $vol: expected $backup_dir/volumes/$vol.tar"
       fi
-      volumes+=("$vol")
+      volumes+=("$actual")
       archives+=("$archive")
-    done < <(compose config --volumes)
-    [[ "${#volumes[@]}" -gt 0 ]] || die "no compose volumes enumerated by docker compose config --volumes"
+    done <<< "$inventory"
+    [[ "${#volumes[@]}" -gt 0 ]] || die "no eligible legacy volumes to replace"
   fi
 
   local run_args=(--rm --no-deps -v "$backup_dir:/backup:ro" "$ORCHESTRATOR_SERVICE"
@@ -314,14 +340,11 @@ cmd_restore() {
   fi
 
   if [[ "$replace_volumes" -eq 1 ]]; then
-    local project
-    project="$(project_name)"
-    local i vol archive actual
+    local i
     for i in "${!volumes[@]}"; do
-      vol="${volumes[$i]}"
+      actual="${volumes[$i]}"
       archive="${archives[$i]}"
-      actual="$(resolve_volume "$vol" "$project")"
-      echo "restoring volume $vol ($actual) from $archive"
+      echo "restoring volume $actual from $archive"
       docker run --rm --user 0:0 \
         -v "$actual:/restore" \
         -v "$archive:/archive.tar:ro" \
