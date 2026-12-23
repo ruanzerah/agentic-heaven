@@ -28,20 +28,23 @@ impl Queue {
             admin,
             dir,
         };
-        let repo = queue.dir.join("repo");
-        fs::create_dir(&repo).unwrap();
+        queue.register("queue");
         queue
-            .service
+    }
+
+    fn register(&self, project: &str) {
+        let repo = self.dir.join(project);
+        fs::create_dir(&repo).unwrap();
+        self.service
             .call_tool(
-                &queue.admin,
+                &self.admin,
                 "register_project",
                 &json!({
-                    "project_id": "queue", "repo_path": repo, "ci_config": {"cmd": "true"},
+                    "project_id": project, "repo_path": repo, "ci_config": {"cmd": "true"},
                     "smoke_test_cmd": "true", "required_approvals": 1
                 }),
             )
             .unwrap();
-        queue
     }
 
     fn create(&self, priority: &str, deps: &[&str]) -> String {
@@ -49,13 +52,17 @@ impl Queue {
     }
 
     fn create_in(&self, priority: &str, deps: &[&str], status: &str) -> String {
+        self.create_for("queue", priority, deps, status)
+    }
+
+    fn create_for(&self, project: &str, priority: &str, deps: &[&str], status: &str) -> String {
         let ticket = self
             .service
             .call_tool(
                 &self.admin,
                 "create_ticket",
                 &json!({
-                    "project_id": "queue", "payload": {
+                    "project_id": project, "payload": {
                         "type": "feature", "title": "Queue test", "description": "Check ordering",
                         "acceptance_criteria": ["Claim in order"], "depends_on": deps,
                         "priority": priority, "status": status
@@ -87,18 +94,42 @@ impl Queue {
     }
 
     fn worker(&self, worker: &str) -> AuthContext {
+        self.worker_for("queue", worker)
+    }
+
+    fn worker_for(&self, project: &str, worker: &str) -> AuthContext {
         let token = self
             .service
-            .issue_worker_token("queue", worker, worker, "worker", "")
+            .issue_worker_token(project, worker, worker, "worker", "")
             .unwrap();
         self.service.authenticate(Some(&token)).unwrap()
     }
 
     fn claim_with(&self, worker: &str, args: serde_json::Value) -> String {
-        let ctx = self.worker(worker);
+        let ctx = self.worker_for(args["project_id"].as_str().unwrap(), worker);
         let claim = self.service.call_tool(&ctx, "claim_ticket", &args).unwrap();
+        assert_eq!(claim["ticket"]["project_id"], args["project_id"]);
         claim["ticket"]["ticket_id"].as_str().unwrap().to_owned()
     }
+}
+
+#[test]
+fn dispatches_in_another_project_do_not_promote_equal_ticket_ids() {
+    let q = Queue::new();
+    q.register("other");
+    let waiting = q.create_in("low", &[], "ready");
+    for project in ["other", "queue"] {
+        for i in 0..8 {
+            let urgent = q.create_for(project, "urgent", &[], "ready");
+            if project == "other" && i == 0 {
+                assert_eq!(urgent, waiting);
+            }
+            let worker = format!("worker-{i}");
+            assert_eq!(q.claim_with(&worker, json!({"project_id":project})), urgent);
+        }
+    }
+    q.create_in("urgent", &[], "ready");
+    assert_eq!(q.claim("worker-8"), waiting);
 }
 
 #[test]
