@@ -525,6 +525,21 @@ and existing PR references. Deliver in verifiable steps:
   in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
   and resume the worker, prove absence of duplicate PR and charge,
   restore the backup and record independent review evidence.
+- [ ] **U.4f — Project stacks.** Let each project repository supply its own
+  worker stack (root `Dockerfile`/compose plus optional
+  `.agentic-heaven/stack.json`) with a validated manifest of services and
+  declared endpoint host/port environment variable names. Keep the platform
+  validator, agents and control plane generic; reject unsafe compose features,
+  secrets and paths outside the repository. See
+  [docs/stacks.md](stacks.md).
+- [ ] **U.4g — Optional autonomous validation.** Evaluate ZeroClaw only for
+  out-of-the-box exploratory testing, to see whether unexpected results appear.
+  It is an opt-in, isolated advisory layer behind the mandatory deterministic
+  Validator — never a replacement for build, Lua, server, visual or smoke
+  gates, never the merge authority and never a required CI check. Require
+  separate sandboxing, model-proxy-only inference, bounded resources and no
+  platform credentials or host access. See
+  [docs/zeroclaw-evaluation.md](zeroclaw-evaluation.md).
 
 #### Runtime continuation
 

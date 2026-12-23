@@ -155,3 +155,14 @@ Register, approve and select a preset as the operator:
 Profiles are immutable per version; publish changes as a new version and
 select it after approval. This keeps a rollback to the previous approved
 version explicit and auditable.
+
+## Profiles versus project stacks
+
+Approved operator profiles define prompts, commands, validation phases,
+database env requirements and permissions. A project-owned stack is a separate
+declaration in the repository (root `Dockerfile` and/or compose plus optional
+`.agentic-heaven/stack.json`); see [`stacks.md`](stacks.md). Profiles do not
+embed stack secrets, service values or container definitions, and the stack
+manifest contains no credentials: it only declares service names/roles and
+endpoint host/port environment variable names and ports, validated fail-closed
+and propagated by the platform.
