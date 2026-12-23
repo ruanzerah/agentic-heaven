@@ -73,7 +73,7 @@ impl Harness {
         let (a_ctx, a_token) =
             register_and_token(&service, &admin, &tmp, "project-a", "w-a", "agent-a");
         let a2_token = service
-            .issue_worker_token("project-a", "w-a2", "agent-a2", "worker", "")
+            .issue_worker_token("project-a", "r-a2", "agent-a2", "reviewer", "")
             .unwrap();
         let a2_ctx = service.authenticate(Some(&a2_token)).unwrap();
         let (b_ctx, _b_token) =
@@ -182,6 +182,7 @@ fn domain_tables_are_project_scoped() {
     let conn = rusqlite::Connection::open(&h.db_path).unwrap();
     let tables = [
         "projects",
+        "profiles",
         "workers",
         "tickets",
         "chat_messages",
@@ -191,7 +192,37 @@ fn domain_tables_are_project_scoped() {
         "private_notes",
         "smoke_runs",
         "audit_log",
+        "leases",
+        "bolt_generations",
+        "agent_runs",
+        "approval_requests",
+        "validations",
+        "artifacts",
+        "decisions",
+        "claim_requests",
+        "review_tasks",
+        "merge_queue",
+        "mutation_requests",
     ];
+    let mut discovered = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+    };
+    discovered.sort();
+    let mut expected_tables = tables.to_vec();
+    expected_tables.extend(["admins", "workspace_operators", "workspace_audit_log"]);
+    expected_tables.sort();
+    assert_eq!(
+        discovered, expected_tables,
+        "every SQLite table must be either project-scoped or explicitly global"
+    );
     for table in tables {
         let mut stmt = conn
             .prepare(&format!("PRAGMA table_info({table})"))
@@ -400,11 +431,16 @@ fn full_cycle_with_stale_review_dismissal() {
             }),
         )
         .unwrap();
-    // Auto-review blocked.
+    // Auto-review blocked even when the same agent holds a reviewer token.
+    let self_reviewer_token = h
+        .service
+        .issue_worker_token("project-a", "r-self", "agent-a", "reviewer", "")
+        .unwrap();
+    let self_reviewer = h.service.authenticate(Some(&self_reviewer_token)).unwrap();
     let err = h
         .service
         .call_tool(
-            &h.a_ctx,
+            &self_reviewer,
             "review_pr",
             &json!({
                 "project_id": "project-a",

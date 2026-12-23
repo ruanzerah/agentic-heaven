@@ -541,9 +541,10 @@ limits in [docs/bolt-worker.md](docs/bolt-worker.md) and
   (`backlog|ready|blocked`) with `depends_on` validation (existence and no
   self-dependency); status changes remain in `update_ticket_status`.
 - `read_artifact` (admin/PM/owner): reads the registered artifact inside
-  `ORCHESTRATOR_ARTIFACTS_ROOT`, blocking path traversal/symlink/escape from the
-  canonical root, with an 8 MiB limit; UTF-8 text <=2 MiB returns `utf8`, otherwise
-  `base64` (PNG screenshots from the validator).
+  `ORCHESTRATOR_ARTIFACTS_ROOT/<project_id>`, blocking path traversal, symlinked
+  project directories or files and escape from the canonical project root, with
+  an 8 MiB limit; UTF-8 text <=2 MiB returns `utf8`, otherwise `base64` (PNG
+  screenshots from the validator).
 - **Mutation idempotency**: `create_ticket`, `update_ticket`,
   `update_ticket_status` and `post_chat` accept an optional deterministic
   `request_id` (table `mutation_requests`, PK `project_id + request_id`, original
@@ -667,8 +668,11 @@ chat as `owner`, status/artifacts), `workspace_operator` (project
 registration/editing/archiving plus owner-scoped domain tools by explicit
 `project_id`, with archived projects read-only), `worker`, `reviewer`,
 `validator` and `admin`. `update_ticket` is admin/PM; `read_artifact` is
-admin/PM/owner/workspace_operator. PM/operator mutations (`create_ticket`, `update_ticket`,
-`update_ticket_status`, `post_chat`) accept idempotent `request_id`.
+admin/PM/owner/workspace_operator; `open_pr` is worker-only and `review_pr` is
+reviewer-only (admin allowed); project lifecycle tools are
+workspace_operator-only (admin allowed). PM/operator mutations (`create_ticket`,
+`update_ticket`, `update_ticket_status`, `post_chat`) accept idempotent
+`request_id`.
 
 Input schemas are strict (`additionalProperties: false`). Administrative tools
 require an admin token; each role only sees its own `project_id`.

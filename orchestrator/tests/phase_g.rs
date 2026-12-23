@@ -705,7 +705,7 @@ fn read_artifact_serves_text_binary_and_blocks_escapes() {
     let ticket_id = ticket["ticket_id"].as_str().unwrap();
 
     let artifacts = f.tmp.join("artifacts");
-    let validation_dir = artifacts.join("exodus").join("VAL-0001");
+    let validation_dir = artifacts.join("proj").join("VAL-0001");
     fs::create_dir_all(&validation_dir).unwrap();
     let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 255];
     let png_path = validation_dir.join("00-initial.png");
