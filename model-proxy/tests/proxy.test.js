@@ -181,6 +181,21 @@ function parseSse(text) {
     .filter(Boolean);
 }
 
+test('explicit mode 0 keeps anonymous discovery alongside project authentication', async () => {
+  const proxy = await startProxy({
+    env: {MODEL_PROXY_REQUIRE_PROJECT_TOKEN: '0', MODEL_PROXY_PROJECT_TOKENS: '{"alpha":"alpha-key"}'},
+    config: {providers: [], aliases: {}},
+  });
+  try {
+    const models = `${proxy.base}/v1/models`;
+    assert.equal((await jsonRequest(models)).status, 200);
+    assert.equal((await jsonRequest(models, {token: 'alpha-key'})).status, 200);
+    assert.equal((await jsonRequest(models, {token: 'local'})).status, 401);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test('required project authentication gates models and inference before provider use', async () => {
   const upstream = await startServer((req, res) => sendChatOk(res));
   const proxy = await startProxy({
@@ -192,6 +207,8 @@ test('required project authentication gates models and inference before provider
     const request = (path, opts) => jsonRequest(`${proxy.base}${path}`, opts);
     const chat = {method: 'POST', body: {model: 'worker', max_tokens: 1}};
     assert.equal((await request('/health')).status, 200);
+    assert.equal((await request('/admin/status', {token: 'alpha-key'})).status, 401);
+    assert.equal((await request('/admin/sync-catalog', {method: 'POST', token: 'alpha-key'})).status, 401);
     for (const token of [undefined, 'local', 'operator', 'unknown']) {
       assert.equal((await request('/v1/models', {token})).status, 401);
       assert.equal((await request('/v1/models', {token, method: 'HEAD'})).status, 401);
