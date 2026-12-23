@@ -552,6 +552,7 @@ fn equal_review_and_validation_ids_keep_claims_and_results_project_local() {
     let val_a = validator("alpha");
     let rev_b = reviewer("beta");
     let val_b = validator("beta");
+    let mut review_runs = Vec::new();
     for (project, rev, val) in [("alpha", &rev_a, &val_a), ("beta", &rev_b, &val_b)] {
         let check = f.call(val, "claim_validation", &validation(project));
         assert_eq!(check["resumed"], false);
@@ -565,7 +566,9 @@ fn equal_review_and_validation_ids_keep_claims_and_results_project_local() {
         }
         assert_eq!(task["diff"], format!("diff for {project}"));
         assert_eq!(task["validations"], json!([check["validation"]]));
+        review_runs.push(task["task"]["run_id"].as_str().unwrap().to_owned());
     }
+    assert_eq!(review_runs[0], review_runs[1]);
     let record = |project: &str| {
         json!({"project_id": project, "validation_id": ids["validation_id"],
         "status": "pass", "phases": [{"name": "build", "status": "pass"}]})
@@ -596,7 +599,26 @@ fn equal_review_and_validation_ids_keep_claims_and_results_project_local() {
     assert_eq!(check["validation"]["status"], "running");
     let task = f.call(&rev_b, "claim_review", &review("beta"));
     assert_eq!(task["resumed"], true);
+    assert_eq!(task["task"]["run_id"], review_runs[1]);
     assert_eq!(task["validations"], json!([check["validation"]]));
+
+    // A resumable task alone does not establish that its run is still active.
+    for (project, expected) in [("alpha", "completed"), ("beta", "running")] {
+        let runs = f.call(
+            &f.admin,
+            "list_agent_runs",
+            &json!({"project_id": project, "ticket_id": ids["ticket_id"]}),
+        );
+        let run = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|run| run["run_id"] == review_runs[0])
+            .unwrap();
+        assert_eq!(run["project_id"], project);
+        assert_eq!(run["role"], "reviewer");
+        assert_eq!(run["status"], expected, "{project}");
+    }
 }
 
 #[test]
