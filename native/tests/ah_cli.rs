@@ -2232,6 +2232,22 @@ fn cli_add_is_atomic_when_env_validation_or_commit_fails() {
     assert!(dir.join("project.toml").is_dir());
     assert!(!env_path.exists());
     assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+
+    // A pre-existing .env with non-default mode and non-normalized trailing
+    // bytes must be restored exactly when the project.toml rename fails.
+    let original_env = b"KEEP=1\n\nTRAILING=value";
+    fs::write(&env_path, original_env).unwrap();
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o640)).unwrap();
+    let r = fx.run(&["add", "alpha", "--repo", &repo2, "--force"]);
+    r.failed();
+    assert!(r.stderr.contains("cannot write"), "{}", r.stderr);
+    assert!(dir.join("project.toml").is_dir());
+    assert_eq!(fs::read(&env_path).unwrap(), original_env);
+    assert_eq!(
+        fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
 }
 
 #[test]
