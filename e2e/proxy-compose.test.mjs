@@ -151,6 +151,41 @@ test('project cache mounts expose only the selected repository and preserve priv
   assert.deepEqual(isolated.orchestrator.volumes, services.orchestrator.volumes);
 });
 
+for (const profile of [null, 'second']) {
+  test(`project logs rotate per container and follow slot assignments (${profile ?? 'single'})`, () => {
+    const combined = ['-f', 'project-cache.yml', '-f', 'project-networks.yml',
+      ...volumeFiles, '-f', 'project-proxy.yml'];
+    for (const files of [[], combined]) {
+      // Empty and unset assignments share the default project.
+      const shared = { ...assignments, WORKER2_PROJECT_ID: assignments.WORKER1_PROJECT_ID };
+      for (const projects of [assignments, shared, { WORKER2_PROJECT_ID: '' }]) {
+        const expected = render(files, projects, profile);
+        const actual = render([...files, '-f', 'project-logs.yml'], projects, profile);
+        const slots = ['worker-1', 'validator', 'reviewer', 'pm'];
+        if (profile) slots.push('worker-2');
+        for (const slot of slots) {
+          const worker = slot.startsWith('worker');
+          const field = worker ? 'PROJECT_ID' : `${slot.toUpperCase()}_PROJECT_ID`;
+          const id = expected.services[slot].environment[field];
+          for (const name of worker ? [slot, `${slot}-db`] : [slot]) {
+            const service = expected.services[name];
+            assert.equal(service.logging, undefined, name);
+            service.labels = { 'io.agentic-heaven.project': id };
+            service.logging = {
+              driver: 'json-file',
+              options: {
+                'max-size': '10m', 'max-file': '3',
+                labels: 'io.agentic-heaven.project,com.docker.compose.project,com.docker.compose.service',
+              },
+            };
+          }
+        }
+        assert.deepEqual(actual, expected);
+      }
+    }
+  });
+}
+
 test('the authenticated proxy override only changes proxy enforcement', () => {
   const files = ['-f', 'project-cache.yml', '-f', 'project-networks.yml', '-f', 'project-volumes.yml'];
   const baseline = render(files, assignments);
