@@ -921,6 +921,9 @@ async fn deliver(m: &Mcp, j: &Value, answer: &str) -> Result<String, Failure> {
         }
         match m.call("open_pr", args).await {
             Err(e) if e.0 == "conflict" => continue,
+            // Another process may have opened the PR, moving the ticket to
+            // in_review before open_pr checks the branch for conflicts.
+            Err(e) if !bolt && e.0 == "invalid_state" => continue,
             v => return checked_pr(j, &v?),
         }
     }

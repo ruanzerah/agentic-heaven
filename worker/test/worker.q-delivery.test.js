@@ -33,6 +33,14 @@ for (const [scenario, options] of [
   ["recheck after conflict", { conflict: true, accept: true }],
   ["stop on unresolved conflict", { conflict: true, absent: true }],
   ["reject changed author after conflict", { conflict: true, pr: { author_agent_id: "agent-2" } }],
+  ["recheck after in_review race", { invalidState: true, accept: true }],
+  ["stop on divergent SHA after in_review race", {
+    invalidState: true, pr: { head_sha: "b".repeat(40) },
+  }],
+  ["stop on divergent author after in_review race", {
+    invalidState: true, pr: { author_agent_id: "agent-2" },
+  }],
+  ["stop when in_review race leaves no matching PR", { invalidState: true, absent: true }],
   ["reject unexpected SHA returned by open_pr", { absent: true, publish: true }],
 ]) {
   if (!process.env.WORKER_BIN) continue;
@@ -71,6 +79,13 @@ for (const [scenario, options] of [
       mcp.state.openPrFailWith = { code: "conflict", message: "Branch conflict" };
     } else if (options.conflict) {
       mcp.state.openPrHook = () => mcp.state.prs.push(pr);
+    } else if (options.invalidState) {
+      // Another process opens the PR first: open_pr rejects the ticket state
+      // before it checks for an existing PR on the branch.
+      mcp.state.openPrHook = () => {
+        mcp.state.tickets.get(ticket_id).status = "in_review";
+        if (!options.absent) mcp.state.prs.push(pr);
+      };
     } else if (!options.absent) {
       mcp.state.tickets.get(ticket_id).status = "in_review";
       mcp.state.prs.push(pr);
@@ -87,10 +102,11 @@ for (const [scenario, options] of [
       code, signal, releases, run: mcp.state.runs[0].status,
       leased: mcp.state.leases.has(ticket_id), jobSaved: saved !== null,
     };
-    const expectedLists = "head" in options ? 0 : options.conflict ? 2 : 1;
+    const recheck = options.conflict || options.invalidState;
+    const expectedLists = "head" in options ? 0 : recheck ? 2 : 1;
     assert.equal(mcp.calls("list_prs").length, expectedLists, worker.stderr);
     assert.equal(model.requests.length, 0);
-    assert.equal(mcp.calls("open_pr").length, options.conflict || options.publish ? 1 : 0);
+    assert.equal(mcp.calls("open_pr").length, recheck || options.publish ? 1 : 0);
     if (options.publish) assert.equal(mcp.state.prs[0].head_sha, "unknown");
     if (!options.accept) {
       assert.deepEqual(outcome, {
@@ -98,6 +114,7 @@ for (const [scenario, options] of [
       });
       assert.match(worker.stderr, /reconciliation required/i);
       assert.equal(saved.run_id, run.run_id);
+      assert.equal(saved.attempt, job.attempt);
       assert.deepEqual(saved.delivery, job.delivery);
       assert.equal(saved.pr_id, job.pr_id);
     } else {

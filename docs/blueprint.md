@@ -147,12 +147,16 @@ or credentials of other containers.
   persisted `delivery.commitHead` (40 lowercase hexadecimal digits, nonzero).
   Missing or invalid heads, including legacy checkpoints, stop delivery before
   any PR call. A listed or newly opened PR must be open and match the project,
-  ticket, branch, author, commit and any recorded PR ID. A partial match,
-  multiple candidates or a missing known PR requires operator reconciliation;
-  the supervisor keeps the job and does not release the lease on that path.
-  Inspect the saved delivery and server PR before retrying. A mismatched
-  `open_pr` response can arrive after creation; the supervisor cannot undo
-  that effect. The PR fields do not prove which run created it. These checks
+  ticket, branch, author, commit and any recorded PR ID. If `open_pr` returns
+  `conflict` or `invalid_state` (another process opened the PR and moved the
+  ticket to `in_review`), the supervisor lists the PRs again and validates the
+  full receipt. A partial match, multiple candidates, no unique matching PR or
+  a missing known PR requires operator reconciliation; the supervisor keeps
+  the job, checkpoint and running attempt and does not release the lease on
+  that path. Inspect the saved delivery and server PR before retrying. A
+  mismatched `open_pr` response can arrive after creation; the supervisor
+  cannot undo that effect. The PR fields do not prove which run created it.
+  These checks
   cover automatic finalization only. For an already opened explicit PR the
   supervisor saves the server's `q_opened_head` with its PR ID and verifies
   that pair instead: the child commits again after the tool call, even on a
