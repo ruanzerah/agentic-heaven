@@ -26,4 +26,6 @@ node_modules/
 # Local tooling
 .DS_Store
 *.swp
-validator/node_modules/
+
+# Host CLI project state (non-secret TOML plus 0600 .env files)
+deploy/projects/

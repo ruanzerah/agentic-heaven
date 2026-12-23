@@ -9,9 +9,13 @@ control plane.
 
 ## Discovery
 
-Discovery runs when a project is registered and only on an explicit
+Discovery runs when a project is registered, when `update_project` changes
+`repo_path` (rejected with conflict if tickets or PRs exist) and on an explicit
 `update_project` call with `refresh_stack: true`; ordinary project updates keep
-the stored descriptor.
+the stored descriptor. The host CLI declares optional repository stack files in
+`[setup]` of `project.toml` (`dockerfile`, `compose_file`, `manifest`) and
+validates they are regular files without symlinks inside `repo_path` before
+bootstrap; the orchestrator still performs its own read-only discovery.
 
 - **Dockerfile:** an optional regular file named `Dockerfile` at the repository
   root (maximum 256 KiB).
@@ -250,8 +254,12 @@ idempotent replay/resume), and in reviewer `claim_review` and validator
 call with no eligible ticket returns the existing HTTP 404 `no_ready_ticket`
 error. The PM reads the same project-scoped `stack` through project responses.
 `register_project` performs discovery once; `update_project` accepts
-`refresh_stack: true` to rescan the repository explicitly. A failed refresh
-returns `validation_error` and leaves the previously stored descriptor unchanged.
+`repo_path` (re-discovers when it changes, blocked once tickets or PRs exist)
+and `refresh_stack: true` to rescan the repository explicitly. A failed refresh
+returns `validation_error` and leaves the previously stored descriptor
+unchanged. OpenBot workspace mode exposes the same `repo_path` and
+`refresh_stack` project edit fields without requiring host Docker or secret
+access.
 
 ## Runtime consumption
 
@@ -266,12 +274,11 @@ returns `validation_error` and leaves the previously stored descriptor unchanged
   variable names are added only when they pass the same safe-key checks and have
   a non-empty string value in the worker process environment. Secrets,
   platform-reserved names and undeclared variables are excluded.
-- **Validator phase environment:** validator claims carry `stack`; both the Node
-  validator (`validator/src/phases.js`) and the native validator binary
-  (`native/src/bin/validator.rs`) copy only declared, safe endpoint
-  `host_env`/`port_env` values from their own process environment into phase
-  environments. They never forward credentials, platform-reserved variables or
-  undeclared variables.
+- **Validator phase environment:** validator claims carry `stack`; the native
+  validator binary (`native/src/bin/validator.rs`) copies only declared, safe
+  endpoint `host_env`/`port_env` values from its own process environment into
+  phase environments. It never forwards credentials, platform-reserved
+  variables or undeclared variables.
 - **Platform ownership:** the platform still defines and runs the deterministic
   validator phases, agents, profiles and control plane. The manifest contains
   no secrets and never supplies credentials or service values.

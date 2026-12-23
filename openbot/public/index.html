@@ -254,6 +254,9 @@
       <form id="project-edit-form" aria-labelledby="edit-project-title">
         <h2 id="edit-project-title">Edit project <span id="edit-project-id" class="mono"></span></h2>
         <div id="project-edit-error" class="inline-error" role="alert"></div>
+        <label for="edit-repo-path">Repo path (required)</label>
+        <input id="edit-repo-path" name="repo_path" type="text"
+          autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
         <div class="field-row">
           <div>
             <label for="edit-smoke-test-cmd">Smoke test command (optional)</label>
@@ -296,6 +299,8 @@
           <label for="edit-human-approval" class="checkbox-label">Human approval required</label>
           <input id="edit-auto-merge" name="auto_merge" type="checkbox">
           <label for="edit-auto-merge" class="checkbox-label">Auto merge</label>
+          <input id="edit-refresh-stack" name="refresh_stack" type="checkbox">
+          <label for="edit-refresh-stack" class="checkbox-label">Refresh stack from repo</label>
         </div>
         <div class="row" style="margin-top:12px">
           <button id="project-edit-submit" type="submit" class="primary">Save changes</button>
@@ -946,6 +951,7 @@
           el("span", { class: "muted art", text: p.repo_path || "" }),
         ]),
         el("div", { class: "muted", style: "margin-top:6px", text: `approvals: ${p.required_approvals ?? 1} · smoke: ${p.smoke_test_cmd || "(none)"} · github: ${p.github_repo || "(none)"}` }),
+        el("div", { class: "muted", text: `stack: ${p.stack?.mode || "generic"} · services: ${Array.isArray(p.stack?.services) ? p.stack.services.length : 0}` }),
         el("div", { class: "project-actions" }, actions),
       ]));
     }
@@ -1051,6 +1057,8 @@
     if (!workspaceMode || (project.status || "active") !== "active") return;
     editingProjectId = project.project_id;
     $("edit-project-id").textContent = project.project_id;
+    $("edit-repo-path").value = project.repo_path || "";
+    $("edit-refresh-stack").checked = false;
     $("edit-smoke-test-cmd").value = project.smoke_test_cmd || "";
     $("edit-required-approvals").value = String(project.required_approvals ?? 1);
     $("edit-ci-config").value = JSON.stringify(project.ci_config ?? {}, null, 2);
@@ -1194,6 +1202,7 @@
     submit.disabled = true;
     try {
       const body = {
+        repo_path: $("edit-repo-path").value.trim(),
         smoke_test_cmd: $("edit-smoke-test-cmd").value,
         required_approvals: Number($("edit-required-approvals").value),
         ci_config: parseJsonObject($("edit-ci-config").value, "CI config", "edit-ci-config", errorBox),
@@ -1204,6 +1213,7 @@
         human_approval_required: $("edit-human-approval").checked,
         auto_merge: $("edit-auto-merge").checked,
       };
+      if ($("edit-refresh-stack").checked) body.refresh_stack = true;
       const editingId = editingProjectId;
       const confirmed = await confirmAction({
         title: `Save changes to ${editingId}`,

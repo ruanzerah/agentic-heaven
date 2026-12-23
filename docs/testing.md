@@ -9,23 +9,32 @@ Local verification is split by component and by end-to-end flow:
   project stacks (`phase_u4f*.rs`), workspace CI/security and artifacts.
   The sandbox tests require Bubblewrap and a delegated cgroup v2; they fail
   closed if unavailable.
-- **Native and Node suites:** `cargo test --locked --manifest-path
-  native/Cargo.toml`, model-proxy tests and the reviewer, PM, OpenBot,
-  validator and worker suites; see [Quick start](../README.md#quick-start) for
-  the main commands.
-  Worker tests include `worker.recovery.test.js` (re-claim,
-  `lease_expired`, transferred lease, stale state, replay and renewal),
-  `worker.q-delivery.test.js` (PR receipt validation and re-listing on
-  conflicts/`invalid_state`) and `worker.e2e.test.js` (claim replay, delivery
-  reconciliation, Q recovery and Bolt recovery/fencing tests when `BOLT_DIR`
-  is provided).
+- **Native Rust suites:** `cargo test --locked --manifest-path
+  native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
+  TOML/env handling (with a fake `docker` in `PATH`), model-proxy (`proxy`,
+  `proxy_config`, `proxy_limits`), the worker supervisor (`worker`), validator,
+  reviewer, PM and OpenBot. These suites spawn the real Rust binaries against
+  temporary repositories, local mock MCP/HTTP servers and synthetic scripts;
+  no network or real credentials are used.
+- **Mandatory worker JavaScript suites:** `worker` keeps only the Pi Durable
+  child chain (`worker/src/`) and Pi-Bolt extensions (`worker/bolt/`). With
+  `WORKER_BIN`, `WORKER_NODE` and `PROXY_BIN` set, `node --test
+  worker/test/*.test.js` runs the unit/codemode/job-context and Bolt tests plus
+  `worker.recovery.test.js` (re-claim, `lease_expired`, transferred lease, stale
+  state, replay and renewal), `worker.q-delivery.test.js` (PR receipt
+  validation and re-listing on conflicts/`invalid_state`) and
+  `worker.e2e.test.js` (claim replay, delivery reconciliation, Q recovery and
+  Bolt recovery/fencing tests when `BOLT_DIR` is provided). Older Node service
+  implementations and their compatibility suites were removed after their
+  coverage moved to Rust.
 - **Compose composition:** `node --test e2e/proxy-compose.test.mjs` renders
   Compose with `docker compose --env-file /dev/null ... config --format json`
   for the single-worker baseline and override combinations. It also asserts
   that the declared memory limits sum below 4 GiB. It does not exercise
   Docker Engine log rotation or network routing.
 - **Compose end-to-end:** `bash e2e/run.sh` (Linux, Compose >= 2.24.4,
-  delegated cgroup v2) builds the production images and uses a temporary
+  delegated cgroup v2) builds the production images with the core Compose
+  file plus the database and visual feature overlays, and uses a temporary
   project `agentic-heaven-e2e-$$-$RANDOM`, `--env-file /dev/null` (ignoring
   `deploy/.env`), a synthetic Git repo and local model responses. It creates
   a temporary sub-cgroup, removes its volumes and sub-cgroup on exit, and
@@ -47,17 +56,22 @@ Local verification is split by component and by end-to-end flow:
   hosts, `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
   deployment setting.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
-  it is not part of `npm test` and does not replace the OpenBot unit/HTTP or
-  Rust tests.
+  it is separate from the Rust integration suite and does not replace the
+  OpenBot HTTP/MCP or Rust tests.
 
 ## CI workflow
 
 This repository's `.github/workflows/ci.yml` runs `CI` on ready PRs to
 `main` and pushes to `main`: there are nine functional jobs (`native`,
 `integration`, `orchestrator`, `model-proxy`, `worker`, `validator`,
-`reviewer`, `pm`, `openbot`) plus the `security` check. Draft PRs skip the functional
-jobs. Pi-Bolt is resolved dynamically in CI, and a weekly `main` run checks
-the latest signed release and security audit. The Dependabot review workflow is
+`reviewer`, `pm`, `openbot`) plus the `security` check. The per-service jobs
+run the corresponding Rust integration suites (`native/tests/proxy*.rs`,
+`worker.rs`, `validator.rs`, `reviewer.rs`, `pm.rs`, `openbot.rs`); the
+`worker` job also installs the Pi manifest and runs the mandatory JavaScript
+Pi Durable/Pi-Bolt suites. Node is no longer used for legacy service
+implementations. Draft PRs skip the functional jobs. Pi-Bolt is resolved
+dynamically in CI, and a weekly `main` run checks the latest signed release and
+security audit. The Dependabot review workflow is
 separate and runs in the `dependency-review` environment, splitting model
 analysis and App publication across distinct jobs/runners so neither receives
 both sets of secrets. See [CI](ci.md) and

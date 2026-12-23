@@ -10,8 +10,6 @@ import {
   validateAgentId,
   validateProjectId,
 } from "../src/config.js";
-import { McpClient } from "../src/mcp.js";
-import { WorkerState } from "../src/state.js";
 import {
   branchBundlePath,
   buildBranchName,
@@ -25,7 +23,6 @@ import {
   worktreePath,
 } from "../src/git.js";
 import { buildSystemPrompt, extractAnswerText, truncateText } from "../src/prompt.js";
-import { buildChildEnv } from "../src/agent-process.js";
 import { buildPrPayload, releaseLease } from "../src/pr.js";
 import { McpToolError } from "../src/errors.js";
 import {
@@ -33,7 +30,6 @@ import {
   git,
   makeTempDir,
   makeTicket,
-  startMcpServer,
 } from "./helpers.js";
 
 const BASE_ENV = {
@@ -91,75 +87,6 @@ test("prompt: uses approved profile prompt/commands and generic defaults without
     { mode: "generic", services: [], endpoints: [] },
   );
   assert.doesNotMatch(generic, /Project worker stack/);
-});
-
-test("agent process: child env forwards only safe declared stack endpoints", () => {
-  const saved = new Map();
-  const setEnv = (key, value) => {
-    if (!saved.has(key)) {
-      saved.set(key, Object.hasOwn(process.env, key) ? process.env[key] : undefined);
-    }
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  };
-  try {
-    setEnv("PROJECT_DB_HOST", "db.internal");
-    setEnv("PROJECT_DB_PORT", "5432");
-    setEnv("PROJECT_DB_EMPTY", "");
-    setEnv("PROJECT_DB_BLANK", "   ");
-    setEnv("PROJECT_DB_PASSWORD", "db-secret");
-    setEnv("GITHUB_APP_ID", "12345");
-    setEnv("PROJECT_UNDECLARED", "undeclared-value");
-    setEnv("HOME", "/tmp/evil-home");
-    setEnv("NODE_OPTIONS", "--require /tmp/evil.js");
-    setEnv("WORKER_DB_HOST", "worker-db.internal");
-    setEnv("WORKER_DB_PASSWORD", "worker-db-secret");
-
-    const cfg = loadConfig({ ...BASE_ENV });
-    const project = {
-      stack: {
-        mode: "compose",
-        endpoints: [
-          { service: "db", host_env: "PROJECT_DB_HOST", port_env: "PROJECT_DB_PORT" },
-          { service: "db", host_env: "PROJECT_DB_PASSWORD", port_env: "GITHUB_APP_ID" },
-          { service: "db", host_env: "PATH", port_env: "HOME" },
-          { service: "db", host_env: "NODE_OPTIONS", port_env: "bad-name" },
-          { service: "db", host_env: "lower_case", port_env: "PROJECT_DB_EMPTY" },
-          { service: "db", host_env: "PROJECT_DB_BLANK" },
-        ],
-      },
-    };
-    const paths = [
-      "NODE_PATH", "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX", "NPM_CONFIG_USERCONFIG",
-      "NPM_CONFIG_GLOBALCONFIG", "PI_CODING_AGENT_DIR", "XDG_CACHE_HOME",
-      "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-    ];
-    for (const key of paths) {
-      setEnv(key, "/fixture/operator");
-      project.stack.endpoints.push({ service: "db", host_env: key });
-    }
-    const env = buildChildEnv(cfg, project);
-    for (const key of paths) assert.equal(Object.hasOwn(env, key), false, key);
-    assert.equal(env.PROJECT_DB_HOST, "db.internal");
-    assert.equal(env.PROJECT_DB_PORT, "5432");
-    assert.equal(env.WORKER_DB_HOST, "worker-db.internal");
-    assert.equal(env.WORKER_DB_PASSWORD, "worker-db-secret");
-    assert.equal(env.HOME, path.join(cfg.dataDir, "agent", "home"));
-    assert.equal(env.PATH, process.env.PATH || "/usr/local/bin:/usr/bin:/bin");
-    assert.equal("PROJECT_DB_PASSWORD" in env, false);
-    assert.equal("GITHUB_APP_ID" in env, false);
-    assert.equal("PROJECT_UNDECLARED" in env, false);
-    assert.equal("NODE_OPTIONS" in env, false);
-    assert.equal("PROJECT_DB_EMPTY" in env, false);
-    assert.equal("PROJECT_DB_BLANK" in env, false);
-    assert.equal("bad-name" in env, false);
-    assert.equal("lower_case" in env, false);
-  } finally {
-    for (const [key, value] of saved) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
 });
 
 test("config: loads defaults and normalizes proxy URL", () => {
@@ -315,50 +242,6 @@ test("git: validates branches, prepares checkout and commits", async () => {
   }
 });
 
-test("state: persists atomically and reloads job", () => {
-  const dir = makeTempDir("state-unit-");
-  try {
-    const state = new WorkerState(dir);
-    assert.equal(state.load(), null);
-    const job = { project_id: "default", ticket_id: "T-1", branch: "feat/T-1-attempt-1" };
-    state.setJob(job);
-    const file = path.join(dir, "state.json");
-    const mode = fs.statSync(file).mode & 0o777;
-    assert.equal(mode, 0o600);
-    const reloaded = new WorkerState(dir);
-    assert.deepEqual(reloaded.load(), job);
-    const updated = reloaded.updateJob({ conversation_id: 2 });
-    assert.equal(updated.conversation_id, 2);
-    const pending = {
-      key: "claim-worker-1-abcdef0123456789",
-      project_id: "default",
-      ticket_id: null,
-      created_at: new Date().toISOString(),
-    };
-    reloaded.clearJob();
-    assert.equal(new WorkerState(dir).load(), null);
-    reloaded.setPendingClaim(pending);
-    const withPending = new WorkerState(dir);
-    assert.equal(withPending.load(), null);
-    assert.deepEqual(withPending.getPendingClaim(), pending);
-    withPending.completeClaim(job);
-    const completed = new WorkerState(dir);
-    assert.deepEqual(completed.load(), job);
-    assert.equal(completed.getPendingClaim(), null);
-    assert.throws(
-      () => completed.setPendingClaim({ ...pending, key: "short" }),
-      /invalid pending_claim/,
-    );
-
-    fs.writeFileSync(file, "{broken", "utf8");
-    assert.throws(() => new WorkerState(dir).load(), /corrupted state\.json/);
-    fs.writeFileSync(file, JSON.stringify({ version: 99, job: null }), "utf8");
-    assert.throws(() => new WorkerState(dir).load(), /invalid format/);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("prompt: extracts assistant answer and truncates text", () => {
   const page = {
     items: [
@@ -399,76 +282,48 @@ test("pr: payload, truncation and idempotent release by status", async () => {
   assert.equal(fallback.title, "Ticket implementation");
   assert.equal(fallback.description, "No description");
 
-  const tmp = makeTempDir("pr-unit-");
-  const mcp = await startMcpServer({
-    tickets: [makeTicket({ ticket_id: "T-9", status: "in_review" })],
-    workspaceRoot: tmp,
+  let ticket = makeTicket({ ticket_id: "T-9", status: "in_review" });
+  const calls = [];
+  const mcp = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === "release_lease") {
+        throw new McpToolError("not_found", "lease missing");
+      }
+      if (name === "get_tickets") return [ticket];
+      throw new Error(`unexpected tool ${name}`);
+    },
+  };
+  const job = {
+    project_id: "default",
+    ticket_id: "T-9",
+    branch: "feat/T-9-attempt-1",
+    pr_id: "PR-0001",
+  };
+  const result = await releaseLease({
+    mcp,
+    job,
+    finalStatus: "completed",
+    note: "ok",
   });
-  try {
-    const job = {
-      project_id: "default",
-      ticket_id: "T-9",
-      branch: "feat/T-9-attempt-1",
-      pr_id: "PR-0001",
-    };
-    const result = await releaseLease({
-      mcp: new McpClient({ url: mcp.url, token: "wrk_test" }),
-      job,
-      finalStatus: "completed",
-      note: "ok",
-    });
-    assert.equal(result.released, true);
-    assert.equal(result.already, true);
-    assert.equal(result.ticket_status, "in_review");
+  assert.equal(result.released, true);
+  assert.equal(result.already, true);
+  assert.equal(result.ticket_status, "in_review");
+  assert.deepEqual(calls[1].args, {
+    project_id: "default",
+    filter: { id: "T-9" },
+  });
 
-    // Ticket in an incompatible state cannot be masked as released.
-    mcp.state.tickets.set("T-9", makeTicket({ ticket_id: "T-9", status: "ready" }));
-    await assert.rejects(
-      () =>
-        releaseLease({
-          mcp: new McpClient({ url: mcp.url, token: "wrk_test" }),
-          job,
-          finalStatus: "completed",
-          note: "ok",
-        }),
-      (error) => error instanceof McpToolError && error.code === "not_found",
-    );
-  } finally {
-    await mcp.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("mcp: initialize, tool call, tool error and auth", async () => {
-  const mcp = await startMcpServer({ tickets: [makeTicket()] });
-  try {
-    const client = new McpClient({ url: mcp.url, token: "wrk_test" });
-    await client.initialize();
-    const projects = await client.callTool("list_projects", {});
-    assert.equal(projects[0].project_id, "default");
-
-    const claim = await client.callTool("claim_ticket", {
-      project_id: "default",
-      lease_seconds: 30,
-    });
-    assert.equal(claim.ticket.ticket_id, "T-1");
-    assert.equal(claim.ticket.status, "in_progress");
-    assert.equal(claim.model_decision.model_alias, "worker-fast");
-
-    await assert.rejects(
-      () => client.callTool("claim_ticket", { project_id: "default" }),
-      (error) =>
-        error instanceof McpToolError &&
-        error.code === "no_ready_ticket" &&
-        /no eligible ticket/.test(error.message),
-    );
-
-    const bad = new McpClient({ url: mcp.url, token: "wrong" });
-    await assert.rejects(
-      () => bad.initialize(),
-      (error) => error.code === "unauthorized" && error.rpcCode === -32001,
-    );
-  } finally {
-    await mcp.close();
-  }
+  // Ticket in an incompatible state cannot be masked as released.
+  ticket = makeTicket({ ticket_id: "T-9", status: "ready" });
+  await assert.rejects(
+    () =>
+      releaseLease({
+        mcp,
+        job,
+        finalStatus: "completed",
+        note: "ok",
+      }),
+    (error) => error instanceof McpToolError && error.code === "not_found",
+  );
 });

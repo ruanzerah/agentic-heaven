@@ -7,7 +7,7 @@ OpenBot executable:
 OPENBOT_BIN="$PWD/native/target/debug/openbot" sh openbot/test/rendered/run.sh
 ```
 
-This is separate from `npm test`. It requires a Linux host with unprivileged
+This is separate from the Rust integration tests (`native/tests/openbot.rs`). It requires a Linux host with unprivileged
 user and network namespaces, Bubblewrap, `timeout`, `xvfb-run`, Xvfb, xauth,
 Mesa and `electron44` on the Arch Linux `/usr` layout. Run as a regular user.
 The script does not download dependencies. If namespaces or the renderer

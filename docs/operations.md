@@ -3,6 +3,76 @@
 Bootstrap, tokens, project registration, administrative CLI and Docker Compose.
 Build and quick-start commands are in the [README](../README.md#quick-start).
 
+## Project configuration and host CLI
+
+`deploy/ah` (a POSIX launcher for the Rust `native/src/bin/ah.rs` binary)
+manages one active project stack at a time. Non-secret project configuration
+lives in `deploy/projects/<id>/project.toml`; the referenced `env_file`
+(default `.env`, `0600`, ignored by git) holds the secrets. `deploy/projects/`
+is local runtime state and is ignored by git. See
+[`deploy/project.example.toml`](../deploy/project.example.toml) for every
+supported key and default.
+
+```bash
+./deploy/ah add sample --repo /path/to/repository --profile sample
+./deploy/ah up sample --build
+./deploy/ah status
+./deploy/ah switch other-project
+./deploy/ah down sample [--volumes]
+./deploy/ah list [--json]
+./deploy/ah config sample [--json|--toml]
+```
+
+`add` options include `--repo <local-path|github-url>`, `--github owner/repo`,
+`--profile core|sample`, `--database`/`--no-database`,
+`--visual`/`--no-visual`, `--memory SERVICE=MiB`,
+`--cpus SERVICE=DECIMAL`, `--pids SERVICE=N`, `--dockerfile PATH`,
+`--compose-file PATH`, `--manifest PATH`, `--env-file NAME` and `--force`.
+Generated `.env` files keep existing non-empty values; provider keys and GitHub
+App credentials are operator-supplied and can be filled later. Explicit
+configuration uses a strict TOML subset with unknown keys rejected fail-closed:
+`core` starts `orchestrator`, `model-proxy`, `worker`, `validator`, `reviewer`,
+`pm` and `openbot`; `sample` requires `[features] database = true` and
+`visual = true` and adds `worker-db`. Resource limits are validated per
+service (memory, CPU, PIDs; MariaDB floor 128 MiB; tmpfs covered by memory;
+total memory at most 4095 MiB) and rendered into Compose through non-secret
+`AH_*` variables. Secrets are passed to Compose only through the `0600`
+`--env-file` and are never copied into the child environment or printed.
+
+`up` checks the delegated cgroup root (`CI_CGROUP_ROOT`, default
+`/sys/fs/cgroup/agentic-heaven-ci`) delegates `cpu`, `memory` and `pids`
+before touching containers; opt out only for controlled diagnostics with
+`--skip-cgroup-check`. It then bootstraps the project inside the orchestrator
+container: verifies or issues the admin token (`--reissue-tokens` replaces a
+rejected token after a database reset), registers or updates the project
+(including `repo_path` when safe), registers/approves/selects the configured
+profile preset, optionally syncs the repository and issues missing
+worker/validator/reviewer/PM/owner/workspace tokens. Existing tokens are not
+rotated unless reissued. Compose runs with project name `ah-<id>` and the core
+file plus `deploy/features/database.yml` / `deploy/features/visual.yml` as
+needed. Starting a second project while one is active fails closed; use
+`switch`, which stops the previous stack without removing its volumes before
+starting the new one. `down` preserves volumes unless `--volumes` is passed.
+`status` reports the active project and container state.
+
+Repository sync on first `up` (disable with `--no-sync`, force with `--sync`)
+either pulls a GitHub repository using the GitHub App credentials from the
+project `.env` (fails closed when absent) or bind-mounts a local Git repository
+read-only at `/source` for `sync-repo pull` (paths containing `:` or `,` are
+rejected). A missing or non-Git local path only warns when sync was not
+explicitly requested, and stack discovery is refreshed after a successful
+sync. The CLI never executes repository files.
+
+### Host configuration versus web configuration
+
+OpenBot workspace mode can create/edit project metadata through the
+orchestrator (including `repo_path` and `refresh_stack`). A `repo_path` change
+is rejected with conflict once tickets or PRs exist, and `refresh_stack` only
+re-discovers stack files read-only inside the repository. The web UI cannot
+edit `project.toml`/`.env`, resource limits, features or Compose lifecycle and
+never receives secrets; those remain host operations through `deploy/ah`.
+OpenBot runs in a container without a Docker socket or host access.
+
 ## Database bootstrap and tokens
 
 ```bash
@@ -104,26 +174,33 @@ $BIN --db "$DB" cleanup --apply --workspace-root /data/workspace \
 
 ## Docker Compose
 
-Copy `deploy/.env.example` to `deploy/.env` if needed, run
-`chmod 600 deploy/.env`, and set distinct random values for
-`WORKER_DB_PASSWORD`, `OPENBOT_ACCESS_TOKEN`, `MODEL_PROXY_ADMIN_TOKEN`,
-role tokens and the provider/GitHub credentials as needed. In existing
-volumes, also update the MariaDB password. `.env` is ignored by git and must
-not be committed.
+The recommended path is `deploy/ah` above. For manual Compose usage, copy
+`deploy/.env.example` to `deploy/.env`, run `chmod 600 deploy/.env`, and set
+distinct random values for `WORKER_DB_PASSWORD`, `OPENBOT_ACCESS_TOKEN`,
+`MODEL_PROXY_ADMIN_TOKEN`, role tokens and the provider/GitHub credentials as
+needed. In existing volumes, also update the MariaDB password. `.env` is
+ignored by git and must not be committed.
 
 Create the delegated cgroup once per host boot (or via a systemd unit):
 
 ```bash
 sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
+# core baseline (7 containers, 2880 MiB default limits)
 docker compose -f deploy/docker-compose.yml up --build -d
+# add optional project features when needed
+docker compose -f deploy/docker-compose.yml \
+  -f deploy/features/database.yml -f deploy/features/visual.yml up --build -d
 docker compose -f deploy/docker-compose.yml logs -f orchestrator
 ```
 
-The baseline runs one stack of eight containers: `orchestrator` (loopback
-`127.0.0.1:8765`), `model-proxy` (loopback `127.0.0.1:4000`), `worker` with
-its MariaDB `worker-db`, `validator`, `reviewer`, `pm` and `openbot`
-(loopback `127.0.0.1:8089:8080` by default). The single worker drains the
-ticket queue sequentially; there is no second worker or `second` profile.
+The core baseline runs seven containers: `orchestrator` (loopback
+`127.0.0.1:8765`), `model-proxy` (loopback `127.0.0.1:4000`), `worker`,
+`validator`, `reviewer`, `pm` and `openbot` (loopback
+`127.0.0.1:8089:8080` by default). The optional `database` feature adds the
+project-scoped MariaDB `worker-db` service on an internal network and wires
+`WORKER_DB_*` into the worker; the `visual` feature exposes `DISPLAY` to the
+worker agent process. The single worker drains the ticket queue sequentially;
+there is no second worker or `second` profile.
 Each agent service has its own token and mounts only what its role needs;
 agent containers are read-only, drop all capabilities except
 `SETUID`/`SETGID` (workers also keep `KILL` to cancel an agent under another
@@ -161,12 +238,13 @@ name for every subsequent operation:
 ### Small-host budget and container layout
 
 The baseline is sized for a trusted Linux host with less than 4 GiB of memory.
-Declared limits sum to 3136 MiB: orchestrator 512, model-proxy 192, worker-db
-256, worker 1024, validator 768, and reviewer/pm/openbot 128 each. Each service
-also sets `memswap_limit` to its memory limit so a container cannot spill into
-swap, and `/tmp` tmpfs sizes count against those limits. The worker service
-uses tuned single-buffer-pool MariaDB settings and all Cargo images build
-without persistent BuildKit cache mounts.
+Core declared limits sum to 2880 MiB: orchestrator 512, model-proxy 192, worker
+1024, validator 768, and reviewer/pm/openbot 128 each. The optional database
+feature adds worker-db 256 MiB for a 3136 MiB sample total; the CLI enforces a
+4095 MiB ceiling. Each service also sets `memswap_limit` to its memory limit
+so a container cannot spill into swap, and `/tmp` tmpfs sizes count against
+those limits. The worker-db service uses tuned single-buffer-pool MariaDB
+settings and all Cargo images build without persistent BuildKit cache mounts.
 
 A single monolithic container is intentionally not provided. The service
 boundary is the security boundary: the orchestrator holds the GitHub App

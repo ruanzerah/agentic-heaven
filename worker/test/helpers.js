@@ -908,7 +908,10 @@ export async function startModelServer({ handler }) {
 
 export function spawnWorker(env, { cwd = WORKER_ROOT } = {}) {
   const native = process.env.WORKER_BIN;
-  const child = spawn(native || process.execPath, native ? [] : ["src/main.js"], {
+  if (!native) {
+    throw new Error("WORKER_BIN is required to run worker tests (set it to the Rust worker binary)");
+  }
+  const child = spawn(native, [], {
     cwd,
     env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "pipe"],

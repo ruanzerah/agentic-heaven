@@ -18,10 +18,14 @@ domain state; stopping it does not affect the control plane, tickets or git.
   chat/editor drafts and unsent selections; pending or failed responses for
   the previous selection cannot render old data. Project creation
   auto-selects the new project, while a manual selection made during a
-  post-create list refresh is preserved. The browser stores only the selected
-  `project_id` in `localStorage`; the access token stays in memory and is sent
-  only in the `Authorization` header (the server also accepts
-  `x-openbot-token` for existing clients), never in query strings.
+  post-create list refresh is preserved. Project editing can update
+  `repo_path` (rejected with 409 once tickets or PRs exist) and request
+  `refresh_stack` for read-only stack rediscovery; host config, `.env`,
+  resource limits and Docker lifecycle remain in `deploy/ah` on the host.
+  The browser stores only the selected `project_id` in `localStorage`; the
+  access token stays in memory and is sent only in the `Authorization` header
+  (the server also accepts `x-openbot-token` for existing clients), never in
+  query strings.
 - **API:** `GET /health`; `GET /api/status`; `GET/POST /api/chat`;
   `GET /api/approvals`; `POST /api/approvals/decide`;
   `GET /api/tickets`; `POST /api/tickets/:id/ready`; `GET /api/prs`;
@@ -34,7 +38,8 @@ domain state; stopping it does not affect the control plane, tickets or git.
   without taking OpenBot down; `/health` and the UI still serve when the
   control plane is down at boot.
 - **Rendered UI test:** [openbot/test/rendered/README.md](../openbot/test/rendered/README.md)
-  documents the optional test, run separately from `npm test`:
+  documents the optional test, run separately from the Rust integration suite
+  (`cargo test --locked --manifest-path native/Cargo.toml --test openbot`):
   `OPENBOT_BIN="$PWD/native/target/debug/openbot" sh openbot/test/rendered/run.sh`.
   It needs Bubblewrap, Xvfb, xauth, Mesa, `electron44` and unprivileged user
   and network namespaces; the renderer is sandboxed with loopback-only access

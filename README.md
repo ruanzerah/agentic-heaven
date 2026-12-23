@@ -32,25 +32,29 @@ opt-in. See [SECURITY.md](SECURITY.md) and the [roadmap](docs/blueprint.md).
 
 ```text
 orchestrator/        Rust crate: MCP server, SQLite, service, admin CLI, GitHub, CI sandbox
-native/              Rust binaries: model-proxy, worker supervisor, validator, reviewer, pm, openbot
-worker/              Node >= 22.19 agent child on Pi Durable (Q) with private checkout
-model-proxy/         Provider/alias seed configuration and HTTP tests
-validator/           Validator image, visual harness and phase tests
-reviewer/            Reviewer compatibility tests
-pm/                  PM/Brainstormer compatibility tests
-openbot/             Operator UI (openbot/public/) container and tests
+native/              Rust binaries: ah host CLI, model-proxy, worker supervisor, validator, reviewer, pm, openbot
+worker/              Rust supervisor plus Node >= 22.19 Pi Durable child chain, checkout and Pi-Bolt extensions
+model-proxy/         Provider/alias seed configuration
+validator/           Validator image and visual harness
+openbot/             Operator UI (openbot/public/) served by the Rust OpenBot backend
 profiles/            Versioned core and sample profile presets
-deploy/              Compose baseline, optional overrides and sandbox config
+deploy/              Host CLI, TOML project configs, Compose core baseline, features and overrides
 e2e/                 Compose end-to-end test, CI verifiers and Pi-Bolt helper
 docs/                Architecture, runbooks and specialized documentation
+
+JavaScript remains only where it is mandatory: the OpenBot browser UI, the Pi
+Durable child modules inside the worker image (`worker/src/`), the Pi-Bolt
+extensions (`worker/bolt/`) and JavaScript test/e2e harnesses. New platform
+code is Rust.
 ```
 
 ## Requirements
 
 - Linux (containers, sandbox and CI are Linux-only).
 - Rust stable toolchain.
-- Node.js >= 22.19 and npm (each suite has its own manifest; there is no root
-  `package.json`).
+- Node.js >= 22.19 and npm for the worker Pi image, worker runtime tests and
+  JavaScript test/e2e harnesses (`worker/` has its own manifest; there is no
+  root `package.json`).
 - Docker Engine with Compose >= 2.24.4 and unprivileged user namespaces.
 - A delegated cgroup v2 root (`deploy/setup-ci-cgroup.sh`) for CI sandbox runs.
 - `bash`, `jq` and `openssl` for Compose helpers and verification scripts.
@@ -66,9 +70,12 @@ Optional rendered UI and Pi-Bolt dependencies are covered in
 # Orchestrator
 (cd orchestrator && cargo test --locked && cargo build --release --locked)
 
-# Native binaries and worker supervisor tests
+# Native Rust binaries (host CLI, proxy, worker supervisor, validator, reviewer, PM, OpenBot)
+# and their integration suites
 cargo build --locked --manifest-path native/Cargo.toml
 cargo test --locked --manifest-path native/Cargo.toml
+
+# Mandatory JS runtime tests (Pi Durable child and Pi-Bolt extensions)
 npm --prefix worker ci --ignore-scripts --no-audit --no-fund
 PROXY_BIN="$PWD/native/target/debug/model-proxy" \
 WORKER_NODE="$(command -v node)" \
@@ -76,8 +83,8 @@ WORKER_BIN="$PWD/native/target/debug/worker" \
   node --test worker/test/*.test.js
 ```
 
-Other language suites and end-to-end options are described in
-[docs/testing.md](docs/testing.md).
+Compose composition tests (`node --test e2e/proxy-compose.test.mjs`) and
+end-to-end options are described in [docs/testing.md](docs/testing.md).
 
 ### Run the orchestrator
 
@@ -96,21 +103,34 @@ MCP clients use `POST http://127.0.0.1:8765/mcp` with
 administrative CLI usage are documented in
 [docs/operations.md](docs/operations.md).
 
-### Docker Compose
+### Project config and host CLI
+
+One project is active at a time. Its non-secret configuration is
+`deploy/projects/<id>/project.toml` (see
+[`deploy/project.example.toml`](deploy/project.example.toml)); secrets live in
+the referenced `0600` `.env` next to it and are never printed.
 
 ```bash
-cp deploy/.env.example deploy/.env   # fill secrets and chmod 600 deploy/.env
 sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
-docker compose -f deploy/docker-compose.yml up --build -d
+./deploy/ah add sample --repo /path/to/repository --profile sample
+./deploy/ah up sample --build
+./deploy/ah status
+./deploy/ah switch other-project     # stops the active stack first, keeping volumes
+./deploy/ah down sample              # volumes are preserved unless --volumes is passed
 ```
 
-The baseline starts the orchestrator, model proxy, worker with MariaDB,
-validator, reviewer, PM and OpenBot as eight containers sized within 3136 MiB
-of declared memory limits for a trusted Linux host with less than 4 GiB RAM. A
-single monolithic container is not provided because the service boundary is
+`deploy/ah` launches the Rust `ah` binary (`AH_ROOT` overrides the repository
+root). Supported commands are `init`, `add`, `up`, `switch`, `down`, `status`,
+`list`, `config` and `help`; `deploy/ah help` lists the options. The `core`
+profile starts seven containers within 2880 MiB of declared memory limits; the
+`sample` profile enables the database and visual features (eight containers
+within 3136 MiB) for a trusted Linux host with less than 4 GiB RAM. See
+[docs/operations.md](docs/operations.md) and [docs/stacks.md](docs/stacks.md).
+
+A single monolithic container is not provided because the service boundary is
 also the credential and sandbox isolation boundary; see the
 [small-host budget](docs/operations.md#small-host-budget-and-container-layout).
-Optional overrides and operational details are in
+Optional overrides and manual Compose usage are in
 [docs/operations.md](docs/operations.md).
 
 ## Documentation

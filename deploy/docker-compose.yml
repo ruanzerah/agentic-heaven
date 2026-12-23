@@ -1,8 +1,9 @@
-# Single-worker baseline for a trusted Linux operator. The total declared
-# memory limits stay below 4 GiB (3136 MiB): orchestrator 512, model-proxy 192,
-# worker-db 256, worker 1024, validator 768, reviewer/pm/openbot 128 each.
-# Keep that budget when changing services or tmpfs sizes; tmpfs counts against
-# the container memory limit.
+# Lean single-worker core baseline for a trusted Linux operator (7 services,
+# 2880 MiB declared by default): orchestrator 512, model-proxy 192, worker 1024,
+# validator 768, reviewer/pm/openbot 128 each. Optional features add
+# deploy/features/database.yml (worker-db, +256 MiB) and visual.yml. Resource
+# limits can be overridden per project via deploy/ah (AH_* variables); keep
+# the total below 4 GiB and remember tmpfs counts against the memory limit.
 name: agentic-heaven
 
 services:
@@ -11,10 +12,10 @@ services:
       context: ../orchestrator
     image: agentic-heaven/orchestrator:local
     restart: unless-stopped
-    mem_limit: 512m
-    memswap_limit: 512m
-    cpus: 1.0
-    pids_limit: 256
+    mem_limit: ${AH_ORCHESTRATOR_MEM:-512m}
+    memswap_limit: ${AH_ORCHESTRATOR_MEM:-512m}
+    cpus: ${AH_ORCHESTRATOR_CPUS:-1.0}
+    pids_limit: ${AH_ORCHESTRATOR_PIDS:-256}
     # The host's delegated cgroup v2 is controlled by root inside the container;
     # the CI process (bubblewrap) is always dropped to uid 10001. Read-only rootfs
     # and cap_drop ALL leave only SETUID/SETGID for that drop.
@@ -90,10 +91,10 @@ services:
       target: proxy
     image: agentic-heaven/model-proxy:local
     read_only: true
-    mem_limit: 192m
-    memswap_limit: 192m
-    cpus: 0.5
-    pids_limit: 128
+    mem_limit: ${AH_MODEL_PROXY_MEM:-192m}
+    memswap_limit: ${AH_MODEL_PROXY_MEM:-192m}
+    cpus: ${AH_MODEL_PROXY_CPUS:-0.5}
+    pids_limit: ${AH_MODEL_PROXY_PIDS:-128}
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     restart: unless-stopped
@@ -137,39 +138,6 @@ services:
       retries: 5
       start_period: 5s
 
-  worker-db:
-    image: mariadb:10.11
-    restart: unless-stopped
-    mem_limit: 256m
-    memswap_limit: 256m
-    cpus: 0.5
-    pids_limit: 128
-    # Small-host tuning: one buffer pool instance keeps MariaDB well below the
-    # 256 MiB cap while retaining transactional correctness.
-    command:
-      - --innodb-buffer-pool-size=64M
-      - --innodb-buffer-pool-instances=1
-      - --innodb-log-file-size=32M
-      - --aria-pagecache-buffer-size=8M
-      - --key-buffer-size=8M
-      - --max-connections=32
-      - --table-open-cache=64
-      - --tmp-table-size=16M
-      - --max-heap-table-size=16M
-      - --performance-schema=OFF
-    networks: [db1]
-    environment:
-      MARIADB_RANDOM_ROOT_PASSWORD: "1"
-      MARIADB_DATABASE: default
-      MARIADB_USER: default
-      MARIADB_PASSWORD: ${WORKER_DB_PASSWORD:?configure WORKER_DB_PASSWORD}
-    volumes: [worker-db:/var/lib/mysql]
-    healthcheck:
-      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
-      interval: 3s
-      timeout: 5s
-      retries: 30
-
   # Project-scoped own token (WORKER_TOKEN, issued by `orchestrator
   # issue-worker-token`); no provider keys, admin token, GitHub App token or
   # socket. The worker supervisor runs as read-only root with only
@@ -182,7 +150,6 @@ services:
   # worker-data (/data 0750 root:infra with state.json root 0600; /data/agent
   # belongs to uid/gid 10001, 0700, with durable.sqlite/agent home).
   worker:
-    networks: [default, db1]
     build:
       context: ../worker
       additional_contexts:
@@ -192,10 +159,10 @@ services:
     init: true
     user: "0:0"
     read_only: true
-    mem_limit: 1024m
-    memswap_limit: 1024m
-    cpus: 2.0
-    pids_limit: 512
+    mem_limit: ${AH_WORKER_MEM:-1024m}
+    memswap_limit: ${AH_WORKER_MEM:-1024m}
+    cpus: ${AH_WORKER_CPUS:-2.0}
+    pids_limit: ${AH_WORKER_PIDS:-512}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -214,12 +181,6 @@ services:
       MODEL_PROXY_TOKEN: ${WORKER_MODEL_PROXY_TOKEN:-}
       WORKER_WORKSPACE_ROOT: /workspace
       WORKER_SHARED_ROOT: /workspace-shared
-      DISPLAY: ":91"
-      WORKER_DB_HOST: worker-db
-      WORKER_DB_PORT: "3306"
-      WORKER_DB_NAME: default
-      WORKER_DB_USER: default
-      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?configure WORKER_DB_PASSWORD}
       WORKER_DATA_DIR: /data
       # Optional: source repo path when the workspace cache does not exist.
       WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER_PROJECT_ID:-default}}
@@ -227,8 +188,6 @@ services:
       WORKER_CHILD_UID: "10001"
       WORKER_CHILD_GID: "10001"
     depends_on:
-      worker-db:
-        condition: service_healthy
       orchestrator:
         condition: service_healthy
       model-proxy:
@@ -259,10 +218,10 @@ services:
     init: true
     user: "0:0"
     read_only: true
-    mem_limit: 768m
-    memswap_limit: 768m
-    cpus: 1.5
-    pids_limit: 512
+    mem_limit: ${AH_VALIDATOR_MEM:-768m}
+    memswap_limit: ${AH_VALIDATOR_MEM:-768m}
+    cpus: ${AH_VALIDATOR_CPUS:-1.5}
+    pids_limit: ${AH_VALIDATOR_PIDS:-512}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -312,10 +271,10 @@ services:
     init: true
     user: "0:0"
     read_only: true
-    mem_limit: 128m
-    memswap_limit: 128m
-    cpus: 0.5
-    pids_limit: 64
+    mem_limit: ${AH_REVIEWER_MEM:-128m}
+    memswap_limit: ${AH_REVIEWER_MEM:-128m}
+    cpus: ${AH_REVIEWER_CPUS:-0.5}
+    pids_limit: ${AH_REVIEWER_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -361,10 +320,10 @@ services:
     init: true
     user: "0:0"
     read_only: true
-    mem_limit: 128m
-    memswap_limit: 128m
-    cpus: 0.5
-    pids_limit: 64
+    mem_limit: ${AH_PM_MEM:-128m}
+    memswap_limit: ${AH_PM_MEM:-128m}
+    cpus: ${AH_PM_CPUS:-0.5}
+    pids_limit: ${AH_PM_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -411,10 +370,10 @@ services:
     init: true
     user: "10001:10001"
     read_only: true
-    mem_limit: 128m
-    memswap_limit: 128m
-    cpus: 0.5
-    pids_limit: 64
+    mem_limit: ${AH_OPENBOT_MEM:-128m}
+    memswap_limit: ${AH_OPENBOT_MEM:-128m}
+    cpus: ${AH_OPENBOT_CPUS:-0.5}
+    pids_limit: ${AH_OPENBOT_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -448,16 +407,11 @@ services:
       retries: 5
       start_period: 5s
 
-networks:
-  db1:
-    internal: true
-
 volumes:
   orchestrator-data:
   orchestrator-workspace:
   model-proxy-data:
   worker-data:
-  worker-db:
   worker-inbox:
   worker-workspace:
   validator-work:

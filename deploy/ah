@@ -1,0 +1,16 @@
+#!/bin/sh
+# Host-side launcher for the Rust `deploy/ah` CLI.
+set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+AH_ROOT="$root"
+export AH_ROOT
+debug_bin="$root/native/target/debug/ah"
+release_bin="$root/native/target/release/ah"
+if [ -x "$debug_bin" ]; then
+  exec "$debug_bin" "$@"
+fi
+if [ -x "$release_bin" ]; then
+  exec "$release_bin" "$@"
+fi
+exec cargo run --quiet --locked --manifest-path "$root/native/Cargo.toml" --bin ah -- "$@"

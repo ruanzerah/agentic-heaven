@@ -16,6 +16,66 @@ mod bolt;
 mod ci_wait;
 
 const ALLOWED_CHILD_TOOLS: &[&str] = &["open_pr", "list_prs", "post_chat"];
+const STACK_ENV_RESERVED_PREFIXES: [&str; 6] = [
+    "ORCHESTRATOR_",
+    "MODEL_PROXY_",
+    "GITHUB_",
+    "VALIDATOR_",
+    "OPENBOT_",
+    "REVIEWER_",
+];
+const STACK_ENV_SECRET_MARKERS: [&str; 7] = [
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "TOKEN",
+    "CREDENTIAL",
+    "API_KEY",
+    "PRIVATE_KEY",
+];
+const STACK_ENV_RESERVED: &[&str] = &[
+    "NODE_PATH",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "PI_CODING_AGENT_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "PATH",
+    "HOME",
+    "DISPLAY",
+    "PROJECT_ID",
+    "WORKER_ID",
+    "AGENT_ID",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+];
+
+fn valid_stack_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    key.len() <= 64
+        && first.is_ascii_uppercase()
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn stack_env_key_allowed(key: &str) -> bool {
+    valid_stack_env_key(key)
+        && !STACK_ENV_RESERVED.contains(&key)
+        && !STACK_ENV_RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        && !STACK_ENV_SECRET_MARKERS
+            .iter()
+            .any(|marker| key.contains(marker))
+}
 
 // The worker runs one attempt on a current-thread runtime. Reparent double
 // forks and setsid() descendants here, preserving entrypoint services (Xvfb).
@@ -577,7 +637,7 @@ impl Worker {
             j.get("executor").is_none() || j["executor"] == "q",
             "invalid executor"
         );
-        let mut cmd = agent_command(&node);
+        let mut cmd = agent_command(&node, &project["stack"]);
         cmd.arg("src/agent-child.js")
             .env(
                 "HOME",
@@ -594,7 +654,7 @@ impl Worker {
             process.stdout.take().unwrap(),
             LinesCodec::new_with_max_length(4 << 20),
         );
-        send(&mut input,json!({"type":"open","config":self.config,"job":j,"fresh":fresh,"project":{"project_id":m.project,"repo_path":project["repo_path"],"effective_profile":project["effective_profile"]}})).await?;
+        send(&mut input,json!({"type":"open","config":self.config,"job":j,"fresh":fresh,"project":{"project_id":m.project,"repo_path":project["repo_path"],"effective_profile":project["effective_profile"],"stack":project["stack"]}})).await?;
         let mut running = false;
         let renewal = self.renewal_args(j);
         let opened = tokio::sync::Notify::new();
@@ -690,7 +750,7 @@ impl Worker {
         result
     }
 }
-fn agent_command(exe: &str) -> tokio::process::Command {
+fn agent_command(exe: &str, stack: &Value) -> tokio::process::Command {
     let mut cmd = child("WORKER", exe);
     for key in [
         "MODEL_PROXY_TOKEN",
@@ -704,6 +764,24 @@ fn agent_command(exe: &str) -> tokio::process::Command {
     ] {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
+        }
+    }
+    if let Some(endpoints) = stack["endpoints"].as_array() {
+        let mut seen = std::collections::HashSet::new();
+        for endpoint in endpoints {
+            for key in [&endpoint["host_env"], &endpoint["port_env"]] {
+                let Some(key) = key.as_str() else {
+                    continue;
+                };
+                if !stack_env_key_allowed(key) || !seen.insert(key) {
+                    continue;
+                }
+                if let Ok(v) = std::env::var(key) {
+                    if !v.trim().is_empty() {
+                        cmd.env(key, v);
+                    }
+                }
+            }
         }
     }
     cmd

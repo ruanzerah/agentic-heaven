@@ -18,3 +18,6 @@ networks:
   validator-api: { internal: true }
   reviewer-api: { internal: true }
   pm-api: { internal: true }
+  # Present even when the optional database feature is disabled so this
+  # overlay validates on its own; features/database.yml reuses the network.
+  db1: { internal: true }

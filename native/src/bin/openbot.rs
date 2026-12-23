@@ -180,7 +180,8 @@ const PROJECT_FIELDS: [&str; 9] = [
     "validation_config",
     "auto_merge",
 ];
-const PROJECT_UPDATE_FIELDS: [&str; 10] = [
+const PROJECT_UPDATE_FIELDS: [&str; 11] = [
+    "repo_path",
     "ci_config",
     "smoke_test_cmd",
     "required_approvals",
@@ -195,6 +196,9 @@ const PROJECT_UPDATE_FIELDS: [&str; 10] = [
 fn validate_project_field(key: &str, value: &Value) -> Result<()> {
     let ok = match key {
         "ci_config" | "model_policy" | "validation_config" => value.is_object(),
+        "repo_path" => value.as_str().is_some_and(|s| {
+            !s.trim().is_empty() && s.encode_utf16().count() <= 4096
+        }),
         "smoke_test_cmd" => value
             .as_str()
             .is_some_and(|s| s.encode_utf16().count() <= 4096),
@@ -271,7 +275,11 @@ fn update_project_args(id: &str, body: &Value) -> Result<Value> {
     for key in PROJECT_UPDATE_FIELDS {
         if let Some(v) = body.get(key) {
             validate_project_field(key, v)?;
-            args[key] = v.clone();
+            args[key] = if key == "repo_path" {
+                json!(v.as_str().unwrap_or("").trim())
+            } else {
+                v.clone()
+            };
             count += 1;
         }
     }
@@ -654,6 +662,11 @@ mod tests {
             update_project_args("proj-a", &json!({"smoke_test_cmd":"cargo test"})).unwrap();
         assert_eq!(update["project_id"], "proj-a");
         assert_eq!(update["smoke_test_cmd"], "cargo test");
+        let moved =
+            update_project_args("proj-a", &json!({"repo_path":" /repos/b "})).unwrap();
+        assert_eq!(moved["repo_path"], "/repos/b");
+        assert!(update_project_args("proj-a", &json!({"repo_path":"   "})).is_err());
+        assert!(update_project_args("proj-a", &json!({"repo_path":null})).is_err());
         let refresh = update_project_args("proj-a", &json!({"refresh_stack":true})).unwrap();
         assert_eq!(refresh["refresh_stack"], true);
         assert!(update_project_args("proj-a", &json!({"project_id":"proj-a"})).is_err());

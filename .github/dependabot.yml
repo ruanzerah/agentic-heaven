@@ -17,7 +17,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: npm
-    directories: ["/model-proxy", "/openbot", "/pm", "/reviewer", "/validator", "/worker"]
+    directories: ["/worker"]
     schedule:
       interval: weekly
       day: monday

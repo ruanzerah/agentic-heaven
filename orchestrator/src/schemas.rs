@@ -363,6 +363,7 @@ pub fn schema_for(name: &str) -> Option<Value> {
             "additionalProperties": false,
             "properties": {
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "repo_path": {"type": "string", "minLength": 1, "maxLength": 4096},
                 "ci_config": {"type": "object"},
                 "smoke_test_cmd": {"type": "string", "maxLength": 4096},
                 "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},

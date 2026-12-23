@@ -156,6 +156,12 @@ Profiles are immutable per version; publish changes as a new version and
 select it after approval. This keeps a rollback to the previous approved
 version explicit and auditable.
 
+The host CLI `deploy/ah up` automates this flow for the profile named in the
+project TOML (`core` or `sample`): bootstrap registers version 1, approves it
+and selects it for the project without echoing tokens or overwriting secret
+values. Selecting a profile in the CLI does not bypass the orchestrator's
+approval rules; the operator-owned admin token performs each step explicitly.
+
 ## Profiles versus project stacks
 
 Approved operator profiles define prompts, commands, validation phases,

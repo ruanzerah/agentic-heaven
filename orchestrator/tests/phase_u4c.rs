@@ -181,6 +181,66 @@ fn github_repo_is_validated_before_registration_and_update() {
 }
 
 #[test]
+fn repo_path_can_be_updated_before_work_starts() {
+    let f = Fixture::new();
+    let repo_a = f.tmp.join("repo-a");
+    let repo_b = f.tmp.join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    f.service
+        .register_project(
+            &json!({
+                "project_id": "sample",
+                "repo_path": repo_a.to_string_lossy(),
+                "ci_config": {"cmd": "true"},
+                "smoke_test_cmd": "true",
+                "required_approvals": 1
+            }),
+            &f.admin,
+        )
+        .unwrap();
+    let updated = f
+        .service
+        .update_project(
+            &json!({"project_id": "sample", "repo_path": repo_b.to_string_lossy()}),
+            &f.admin,
+        )
+        .unwrap();
+    assert_eq!(updated["repo_path"], repo_b.to_string_lossy().as_ref());
+    assert_eq!(
+        f.service
+            .update_project(
+                &json!({"project_id": "sample", "repo_path": "   "}),
+                &f.admin
+            )
+            .unwrap_err()
+            .code,
+        "validation_error"
+    );
+    f.ticket("sample", "ready");
+    assert_eq!(
+        f.service
+            .update_project(
+                &json!({"project_id": "sample", "repo_path": repo_a.to_string_lossy()}),
+                &f.admin
+            )
+            .unwrap_err()
+            .code,
+        "invalid_state"
+    );
+    // Repeating the current path is a no-op metadata update, not a move.
+    let same = f
+        .service
+        .update_project(
+            &json!({"project_id": "sample", "repo_path": repo_b.to_string_lossy(), "smoke_test_cmd": "false"}),
+            &f.admin,
+        )
+        .unwrap();
+    assert_eq!(same["repo_path"], repo_b.to_string_lossy().as_ref());
+    assert_eq!(same["smoke_test_cmd"], "false");
+}
+
+#[test]
 fn linked_pr_keeps_its_project_repository() {
     let f = Fixture::new();
     f.register_project("alpha");

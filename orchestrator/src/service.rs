@@ -2966,6 +2966,7 @@ impl OrchestratorService {
             .unwrap_or(false);
         let mut changed: Vec<&str> = Vec::new();
         for key in [
+            "repo_path",
             "ci_config",
             "smoke_test_cmd",
             "required_approvals",
@@ -2998,6 +2999,49 @@ impl OrchestratorService {
                     "archived project is read-only; restore or register a new project_id",
                     409,
                 ));
+            }
+            let current_repo_path = current["repo_path"].as_str().unwrap_or("").to_string();
+            let repo_path = match args.get("repo_path") {
+                Some(value) => value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        OrchestratorError::new(
+                            "validation_error",
+                            "repo_path must be a non-empty string",
+                            400,
+                        )
+                    })?,
+                None => current_repo_path.clone(),
+            };
+            let repo_path_changed = repo_path != current_repo_path;
+            if repo_path_changed {
+                let has_work: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tickets WHERE project_id = ?1) \
+                         OR EXISTS(SELECT 1 FROM prs WHERE project_id = ?1)",
+                        [project_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                if has_work {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        "cannot change repo_path while tickets or PRs exist",
+                        409,
+                    ));
+                }
+                if let Some(root) = self.workspace_root() {
+                    if root.join("repos").join(project_id).join(".git").is_dir() {
+                        return Err(OrchestratorError::new(
+                            "invalid_state",
+                            "cannot change repo_path while a repository cache exists; register a new project_id",
+                            409,
+                        ));
+                    }
+                }
             }
             let ci_config = args
                 .get("ci_config")
@@ -3051,19 +3095,19 @@ impl OrchestratorService {
                 .get("auto_merge")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| current["auto_merge"].as_bool().unwrap_or(false));
-            let stack_json = if refresh_stack {
-                let raw_repo = current["repo_path"].as_str().unwrap_or("");
-                let effective_repo = self.effective_repo_path(project_id, raw_repo);
+            let stack_json = if refresh_stack || repo_path_changed {
+                let effective_repo = self.effective_repo_path(project_id, &repo_path);
                 dumps(&stack::discover(Path::new(&effective_repo))?)
             } else {
                 dumps(&current["stack"])
             };
             conn.execute(
-                "UPDATE projects SET ci_config_json = ?1, smoke_test_cmd = ?2, required_approvals = ?3, \
-                 ticket_ready_mode = ?4, human_approval_required = ?5, github_repo = ?6, \
-                 model_policy_json = ?7, validation_config_json = ?8, auto_merge = ?9, stack_json = ?10, \
-                 updated_at = ?11 WHERE project_id = ?12",
+                "UPDATE projects SET repo_path = ?1, ci_config_json = ?2, smoke_test_cmd = ?3, required_approvals = ?4, \
+                 ticket_ready_mode = ?5, human_approval_required = ?6, github_repo = ?7, \
+                 model_policy_json = ?8, validation_config_json = ?9, auto_merge = ?10, stack_json = ?11, \
+                 updated_at = ?12 WHERE project_id = ?13",
                 params![
+                    repo_path,
                     dumps(&ci_config),
                     smoke_test_cmd,
                     required_approvals,

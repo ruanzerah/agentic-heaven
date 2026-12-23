@@ -11,6 +11,6 @@ exec bwrap --unshare-all --die-with-parent --clearenv \
   --setenv __EGL_VENDOR_LIBRARY_FILENAMES /usr/share/glvnd/egl_vendor.d/50_mesa.json \
   --ro-bind "$OPENBOT_BIN" /openbot --setenv OPENBOT_BIN /openbot \
   --ro-bind "$PWD/public" /app/public --ro-bind "$PWD/test" /app/test \
-  --ro-bind "$PWD/package.json" /app/package.json --chdir /app \
+  --chdir /app \
   timeout 45s xvfb-run -e /dev/stderr -a electron44 --enable-sandbox --disable-gpu \
   --user-data-dir=/tmp/profile test/rendered/main.cjs

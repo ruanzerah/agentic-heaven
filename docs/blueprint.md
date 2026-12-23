@@ -310,7 +310,7 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   (default `false`: explicit enqueueing/processing).
 - **Compose/CI**: isolated `reviewer` service (read-only rootfs, without
   provider/GitHub/admin keys, `SETUID`/`SETGID`, `/work` volume uid/gid `10001`);
-  Rust tests `phase_f` and `reviewer` (`npm test`) in CI.
+  Rust tests `phase_f` and `reviewer` (`native/tests/reviewer.rs`) in CI.
 
 ## PM/Brainstormer and OpenBot (Phase G)
 

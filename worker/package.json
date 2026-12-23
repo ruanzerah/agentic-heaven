@@ -8,7 +8,6 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "start": "node src/main.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {

@@ -272,7 +272,7 @@ impl Worker {
         let alias = text(j, "model_alias").to_owned();
         // Command::current_dir runs before setpriv. Only the agent can
         // traverse its private checkout with the Compose capability set.
-        let mut process = agent_command("/usr/bin/env")
+        let mut process = agent_command("/usr/bin/env", &project["stack"])
             .arg("-C").arg(cwd).arg("--").arg(&exe)
             .env("HOME",home).env("PI_CODING_AGENT_DIR",format!("{home}/pi"))
             .env("TERM","dumb").env("GIT_TERMINAL_PROMPT","0").env("GIT_CONFIG_NOSYSTEM","1")
