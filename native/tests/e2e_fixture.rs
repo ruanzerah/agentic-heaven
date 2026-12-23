@@ -638,4 +638,406 @@ mod check_subcommands {
             "{err:#}"
         );
     }
+
+    type ScriptedHandler = Arc<dyn Fn(&str, &Value) -> Json<Value> + Send + Sync>;
+
+    #[derive(Clone)]
+    struct ScriptedState {
+        handler: ScriptedHandler,
+    }
+
+    async fn scripted_mcp(
+        State(state): State<ScriptedState>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let name = body["params"]["name"].as_str().unwrap_or("");
+        let args = &body["params"]["arguments"];
+        (state.handler)(name, args)
+    }
+
+    async fn start_scripted_mcp<F>(handler: F) -> String
+    where
+        F: Fn(&str, &Value) -> Json<Value> + Send + Sync + 'static,
+    {
+        let state = ScriptedState {
+            handler: Arc::new(handler),
+        };
+        let app = Router::new()
+            .route("/mcp", post(scripted_mcp))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}/mcp")
+    }
+
+    #[tokio::test]
+    async fn start_step_registers_project_with_phases_and_first_ticket() {
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let mcp = start_scripted_mcp(move |name, args| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((name.to_string(), args.clone()));
+            match name {
+                "register_project" => text_result(json!({"project_id": "default"})),
+                "create_ticket" => text_result(json!({"ticket_id": "T-1"})),
+                other => tool_error(&format!("unexpected tool {other}")),
+            }
+        })
+        .await;
+        run_check_with_urls(
+            "start",
+            "admin-token\n",
+            &mcp,
+            "http://127.0.0.1:1/api/chat",
+        )
+        .await
+        .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "register_project");
+        assert_eq!(calls[1].0, "create_ticket");
+        let register = &calls[0].1;
+        assert_eq!(register["project_id"], "default");
+        assert_eq!(register["repo_path"], "/data/workspace/repos/default");
+        assert_eq!(register["ticket_ready_mode"], "auto");
+        assert_eq!(register["human_approval_required"], true);
+        assert_eq!(register["required_approvals"], 1);
+        assert_eq!(register["smoke_test_cmd"], "");
+        assert_eq!(
+            register["ci_config"],
+            json!({"cmd": "grep -qx :91 T-*-attempt-*.txt"})
+        );
+        let validation = &register["validation_config"];
+        assert_eq!(validation["required"], true);
+        let phases = validation["phases"].as_array().unwrap();
+        let names: Vec<&str> = phases.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        let kinds: Vec<&str> = phases.iter().map(|p| p["kind"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["build", "lua", "server", "visual", "smoke"]);
+        assert_eq!(kinds, vec!["build", "lua", "server", "visual", "smoke"]);
+        assert!(phases[0]["cmd"].as_str().unwrap().contains("c++"));
+        assert!(phases[1]["cmd"].as_str().unwrap().contains("lua5.1"));
+        assert!(phases[2]["cmd"].as_str().unwrap().contains("socket"));
+        assert!(phases[3]["cmd"]
+            .as_str()
+            .unwrap()
+            .contains("VALIDATOR_SCREENSHOT_HELPER"));
+        assert!(phases[4]["cmd"].as_str().unwrap().contains("./check"));
+
+        let ticket = &calls[1].1;
+        assert_eq!(ticket["project_id"], "default");
+        assert_eq!(ticket["payload"]["type"], "feature");
+        assert_eq!(ticket["payload"]["title"], "First");
+        assert_eq!(ticket["payload"]["description"], "Isolation test");
+        assert_eq!(
+            ticket["payload"]["acceptance_criteria"],
+            json!(["Prove access to the display and the private database"])
+        );
+        assert_eq!(ticket["payload"]["depends_on"], json!([]));
+        assert_eq!(ticket["payload"]["status"], "ready");
+    }
+
+    #[tokio::test]
+    async fn start_step_propagates_register_failure() {
+        let mcp = start_scripted_mcp(|name, _| match name {
+            "register_project" => tool_error("register rejected"),
+            other => tool_error(&format!("unexpected tool {other}")),
+        })
+        .await;
+        let err = run_check_with_urls(
+            "start",
+            "admin-token\n",
+            &mcp,
+            "http://127.0.0.1:1/api/chat",
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("register rejected"), "{err:#}");
+    }
+
+    fn queue_prs() -> Value {
+        json!([
+            {
+                "pr_id": "PR-1",
+                "head_sha": "a".repeat(40),
+                "branch": "feat/one",
+                "ticket_id": "T-1",
+                "author_agent_id": "worker"
+            },
+            {
+                "pr_id": "PR-2",
+                "head_sha": "b".repeat(40),
+                "branch": "feat/two",
+                "ticket_id": "T-2",
+                "author_agent_id": "worker"
+            }
+        ])
+    }
+
+    async fn run_queue(prs: Value) -> anyhow::Result<()> {
+        let mcp = start_scripted_mcp(move |name, args| match name {
+            "list_prs" => {
+                if args["status"] == "open" {
+                    text_result(prs.clone())
+                } else {
+                    tool_error("unexpected list_prs status")
+                }
+            }
+            "get_pr_diff" => {
+                let pr_id = args["pr_id"].as_str().unwrap_or("");
+                if matches!(pr_id, "PR-1" | "PR-2") && args.get("project_id").is_some() {
+                    text_result(json!({"diff": "diff --git a/x b/x\n+:91\n"}))
+                } else {
+                    tool_error("unexpected get_pr_diff arguments")
+                }
+            }
+            other => tool_error(&format!("unexpected tool {other}")),
+        })
+        .await;
+        run_check_with_urls(
+            "queue",
+            "admin-token\n",
+            &mcp,
+            "http://127.0.0.1:1/api/chat",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn queue_step_accepts_two_open_prs_with_unique_values_and_marker() {
+        run_queue(queue_prs()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_step_rejects_duplicate_heads_invalid_shas_and_wrong_counts() {
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                {
+                    let mut prs = queue_prs();
+                    prs[1]["head_sha"] = prs[0]["head_sha"].clone();
+                    prs
+                },
+                "duplicate head_sha",
+            ),
+            (
+                {
+                    let mut prs = queue_prs();
+                    prs[1]["branch"] = prs[0]["branch"].clone();
+                    prs
+                },
+                "duplicate branch",
+            ),
+            (
+                {
+                    let mut prs = queue_prs();
+                    prs[1]["ticket_id"] = prs[0]["ticket_id"].clone();
+                    prs
+                },
+                "duplicate ticket_id",
+            ),
+            (
+                {
+                    let mut prs = queue_prs();
+                    prs[0]["head_sha"] = json!("A".repeat(40));
+                    prs
+                },
+                "invalid head_sha",
+            ),
+            (
+                {
+                    let mut prs = queue_prs();
+                    prs[0]["author_agent_id"] = json!("pm");
+                    prs
+                },
+                "unexpected queue authors",
+            ),
+            (
+                Value::Array(vec![queue_prs()[0].clone()]),
+                "expected two open PRs",
+            ),
+        ];
+        for (prs, expected) in cases {
+            let err = run_queue(prs).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected),
+                "expected {expected:?}, got {err:#}"
+            );
+        }
+    }
+
+    fn bolt_tickets() -> Value {
+        json!([
+            {"ticket_id": "T-A", "title": "Bolt RPC A", "attempts": 1},
+            {"ticket_id": "T-B", "title": "Bolt RPC B", "attempts": 1}
+        ])
+    }
+
+    fn bolt_prs() -> Value {
+        json!([
+            {
+                "pr_id": "PR-A",
+                "title": "Immediate Bolt A",
+                "ticket_id": "T-A",
+                "head_sha": "a".repeat(40),
+                "branch": "feat/a",
+                "author_agent_id": "worker"
+            },
+            {
+                "pr_id": "PR-B",
+                "title": "Immediate Bolt B",
+                "ticket_id": "T-B",
+                "head_sha": "b".repeat(40),
+                "branch": "feat/b",
+                "author_agent_id": "worker"
+            }
+        ])
+    }
+
+    fn bolt_diffs() -> Value {
+        json!({
+            "PR-A": {"diff": "diff --git a/bolt.txt b/bolt.txt\n+BOLT_RPC_OK_A\n"},
+            "PR-B": {"diff": "diff --git a/bolt.txt b/bolt.txt\n+BOLT_RPC_OK_B\n"}
+        })
+    }
+
+    fn bolt_messages() -> Value {
+        json!([
+            {"sender": "worker", "message": "BOLT_CHAT_OK_A"},
+            {"sender": "pm", "message": "unrelated"},
+            {"sender": "worker", "message": "BOLT_CHAT_OK_B"}
+        ])
+    }
+
+    async fn run_bolt_check(
+        tickets: Value,
+        prs: Value,
+        diffs: Value,
+        messages: Value,
+    ) -> anyhow::Result<()> {
+        let mcp = start_scripted_mcp(move |name, args| match name {
+            "get_tickets" => text_result(tickets.clone()),
+            "list_prs" => {
+                if args["status"] == "open" {
+                    text_result(prs.clone())
+                } else {
+                    tool_error("unexpected list_prs status")
+                }
+            }
+            "read_chat" => text_result(messages.clone()),
+            "get_pr_diff" => {
+                let pr_id = args["pr_id"].as_str().unwrap_or("");
+                match diffs.get(pr_id) {
+                    Some(diff) => text_result(diff.clone()),
+                    None => tool_error("missing diff"),
+                }
+            }
+            other => tool_error(&format!("unexpected tool {other}")),
+        })
+        .await;
+        run_check_with_urls(
+            "bolt-check",
+            "admin-token\n",
+            &mcp,
+            "http://127.0.0.1:1/api/chat",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn bolt_check_step_accepts_matching_tickets_prs_diffs_and_markers() {
+        run_bolt_check(bolt_tickets(), bolt_prs(), bolt_diffs(), bolt_messages())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bolt_check_step_rejects_mismatched_bolt_state() {
+        let cases: Vec<(Value, Value, Value, Value, &str)> = vec![
+            (
+                json!([{"ticket_id": "T-B", "title": "Bolt RPC B", "attempts": 1}]),
+                bolt_prs(),
+                bolt_diffs(),
+                bolt_messages(),
+                "missing ticket Bolt RPC A",
+            ),
+            (
+                {
+                    let mut tickets = bolt_tickets();
+                    tickets[0]["attempts"] = json!(2);
+                    tickets
+                },
+                bolt_prs(),
+                bolt_diffs(),
+                bolt_messages(),
+                "unexpected attempts",
+            ),
+            (
+                bolt_tickets(),
+                {
+                    let mut prs = bolt_prs();
+                    prs[0]["title"] = json!("Wrong title");
+                    prs
+                },
+                bolt_diffs(),
+                bolt_messages(),
+                "unexpected PR title",
+            ),
+            (
+                bolt_tickets(),
+                bolt_prs(),
+                {
+                    let mut diffs = bolt_diffs();
+                    diffs["PR-A"] = json!({"diff": "+BOLT_RPC_OK_A\n+BOLT_RPC_OK_A\n"});
+                    diffs
+                },
+                bolt_messages(),
+                "unexpected Bolt diff",
+            ),
+            (
+                bolt_tickets(),
+                bolt_prs(),
+                bolt_diffs(),
+                {
+                    let mut messages = bolt_messages();
+                    messages[0]["sender"] = json!("pm");
+                    messages
+                },
+                "unexpected Bolt chat marker",
+            ),
+            (
+                bolt_tickets(),
+                {
+                    let mut prs = bolt_prs();
+                    prs[1]["head_sha"] = prs[0]["head_sha"].clone();
+                    prs
+                },
+                bolt_diffs(),
+                bolt_messages(),
+                "duplicate Bolt head_sha",
+            ),
+            (
+                bolt_tickets(),
+                {
+                    let mut prs = bolt_prs();
+                    prs[1]["branch"] = prs[0]["branch"].clone();
+                    prs
+                },
+                bolt_diffs(),
+                bolt_messages(),
+                "duplicate Bolt branch",
+            ),
+        ];
+        for (tickets, prs, diffs, messages, expected) in cases {
+            let err = run_bolt_check(tickets, prs, diffs, messages)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected),
+                "expected {expected:?}, got {err:#}"
+            );
+        }
+    }
 }
