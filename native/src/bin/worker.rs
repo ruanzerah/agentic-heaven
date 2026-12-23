@@ -279,13 +279,18 @@ impl Worker {
         self.persist(&j)?;
         Ok(j)
     }
+    fn renewal_args(&self, j: &Value) -> Value {
+        // Q keeps the original conversation and branch across explicit reclaims.
+        let attempt = if j["executor"] == "bolt" {
+            &j["attempt"]
+        } else {
+            &j["lease"]["attempt"]
+        };
+        json!({"ticket_id":j["ticket_id"],"lease_seconds":self.lease,
+            "expected_attempt":attempt,"expected_run_id":j["run_id"]})
+    }
     async fn renew(&self, m: &Mcp, j: &Value) -> Result<Value, Failure> {
-        let mut args = json!({"ticket_id":j["ticket_id"],"lease_seconds":self.lease});
-        if j["executor"] == "bolt" {
-            args["expected_attempt"] = j["attempt"].clone();
-            args["expected_run_id"] = j["run_id"].clone();
-        }
-        m.call("renew_lease", args).await
+        m.call("renew_lease", self.renewal_args(j)).await
     }
     async fn recover(&self, m: &Mcp, j: &mut Value) -> Result<bool> {
         // A committed release removes the lease. Replay its receipt before renewal.
@@ -297,6 +302,9 @@ impl Worker {
             Ok(v) => {
                 if j["executor"] == "bolt" {
                     bolt::verify_lease(j, &v)?;
+                } else {
+                    ensure!(v["attempt"] == j["lease"]["attempt"], Reconciliation);
+                    verify_q_identity(j, &v)?;
                 }
                 j["lease"] = v;
             }
@@ -306,8 +314,12 @@ impl Worker {
                 log("lease transferred; discarding only the local job");
                 return Ok(false);
             }
+            Err(e) if e.0 == "checkpoint_mismatch" => return Err(Reconciliation.into()),
             Err(e) if matches!(e.0.as_str(), "lease_expired" | "not_found") => {
-                if j["executor"] == "bolt" {
+                // An inactive run on a live lease also returns lease_expired.
+                if j["executor"] == "bolt"
+                    || (e.0 == "lease_expired" && e.1 != "lease expired; claim again")
+                {
                     return Err(Reconciliation.into());
                 }
                 let tickets = m
@@ -321,9 +333,14 @@ impl Worker {
                 else {
                     return Ok(false);
                 };
+                ensure!(
+                    ticket["project_id"] == j["project_id"]
+                        && ticket["attempts"] == j["lease"]["attempt"],
+                    Reconciliation
+                );
                 match text(ticket, "status") {
                     "in_review" | "changes_requested" | "done" | "blocked" => {
-                        release(m, j, "completed", "resumed after delivery").await?;
+                        release(m, j, "completed", "resumed after delivery", false).await?;
                         return Ok(false);
                     }
                     "ready" | "in_progress" => {}
@@ -333,9 +350,18 @@ impl Worker {
                 Err(e) if matches!(e.0.as_str(),"invalid_state"|"not_found")=>return Ok(false),
                 r=>r?
             };
+                verify_q_identity(j, &c["lease"])?;
+                verify_q_identity(j, &c["run"])?;
                 ensure!(
-                    c["ticket"]["ticket_id"] == j["ticket_id"],
-                    "ticket mismatch"
+                    c["ticket"]["ticket_id"] == j["ticket_id"]
+                        && c["ticket"]["project_id"] == j["project_id"]
+                        && c["run"]["attempt"] == c["lease"]["attempt"]
+                        && c["ticket"]["attempts"] == c["lease"]["attempt"]
+                        && c["lease"]["attempt"]
+                            .as_u64()
+                            .is_some_and(|a| a.checked_sub(1) == ticket["attempts"].as_u64())
+                        && !text(&c["run"], "run_id").is_empty(),
+                    Reconciliation
                 );
                 j["lease"] = c["lease"].clone();
                 j["run_id"] = c["run"]["run_id"].clone();
@@ -429,7 +455,7 @@ impl Worker {
             self.persist(&j)?;
             release_bolt(m, &j).await?;
         } else {
-            release(m, &j, status, &clip(&note, 4000)).await?;
+            release(m, &j, status, &clip(&note, 4000), true).await?;
         }
         self.persist(&Value::Null)?;
         Ok(true)
@@ -469,7 +495,7 @@ impl Worker {
         );
         send(&mut input,json!({"type":"open","config":self.config,"job":j,"fresh":fresh,"project":{"project_id":m.project,"repo_path":project["repo_path"],"effective_profile":project["effective_profile"]}})).await?;
         let mut running = false;
-        let ticket = j["ticket_id"].clone();
+        let renewal = self.renewal_args(j);
         let opened = tokio::sync::Notify::new();
         let work = async {
             while let Some(line) = lines.next().await {
@@ -538,13 +564,7 @@ impl Worker {
             let _ = time::timeout(Duration::from_secs(self.lease / 3), opened.notified()).await;
             loop {
                 time::sleep(self.interval.min(Duration::from_secs(self.lease / 3))).await;
-                if let Err(e) = m
-                    .call(
-                        "renew_lease",
-                        json!({"ticket_id":ticket,"lease_seconds":self.lease}),
-                    )
-                    .await
-                {
+                if let Err(e) = m.call("renew_lease", renewal.clone()).await {
                     log("lease lost");
                     return e;
                 }
@@ -787,14 +807,26 @@ async fn release_bolt(m: &Mcp, j: &Value) -> Result<()> {
     );
     Ok(())
 }
-async fn release(m: &Mcp, j: &Value, status: &str, note: &str) -> Result<()> {
-    match m
-        .call(
-            "release_lease",
-            json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note}),
-        )
-        .await
-    {
+fn verify_q_identity(job: &Value, record: &Value) -> Result<()> {
+    for key in [
+        "project_id",
+        "ticket_id",
+        "agent_id",
+        "worker_id",
+        "durable_task_id",
+    ] {
+        ensure!(record[key] == job[key], Reconciliation);
+    }
+    Ok(())
+}
+async fn release(m: &Mcp, j: &Value, status: &str, note: &str, live: bool) -> Result<()> {
+    let mut args = json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note,
+        "expected_attempt":j["lease"]["attempt"]});
+    // The orchestrator only accepts expected_run_id on an unexpired lease.
+    if live {
+        args["expected_run_id"] = j["run_id"].clone();
+    }
+    match m.call("release_lease", args).await {
         Err(e) if e.0 == "not_found" => {
             let tickets = m
                 .call("get_tickets", json!({"filter":{"id":j["ticket_id"]}}))
@@ -820,7 +852,7 @@ async fn release(m: &Mcp, j: &Value, status: &str, note: &str) -> Result<()> {
 struct Reconciliation;
 impl std::fmt::Display for Reconciliation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Bolt interrupted: reconciliation required")
+        write!(f, "Worker interrupted: reconciliation required")
     }
 }
 impl std::error::Error for Reconciliation {}
