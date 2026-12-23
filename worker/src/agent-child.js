@@ -203,6 +203,7 @@ async function handleOpen(message) {
     const systemPrompt = buildSystemPrompt(
       currentJob,
       message.project?.effective_profile ?? null,
+      message.project?.stack ?? null,
     );
     const extension = createWorkerToolsExtension({
       mcp: childMcp,

@@ -39,6 +39,7 @@ async function setup(options = {}) {
     ...(options.claimValidationConfig
       ? { claimValidationConfig: options.claimValidationConfig }
       : {}),
+    ...(options.claimStack ? { claimStack: options.claimStack } : {}),
     ...(options.mcpOptions ?? {}),
   });
   const env = {
@@ -179,6 +180,56 @@ test("validator executes the effective validation_config returned by the claim",
     );
     const log = fs.readFileSync(ctx.mcp.state.artifacts[0].path, "utf8");
     assert.match(log, /effective-profile-phase/);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("validator exposes only declared stack endpoint env to phases", async () => {
+  const ctx = await setup({
+    validationConfig: {
+      phases: [
+        {
+          name: "stack",
+          kind: "smoke",
+          cmd: 'test "$PROJECT_DB_HOST" = db && test "$PROJECT_DB_PORT" = 3306 && test -z "${PROJECT_DB_PASSWORD:-}" && test -z "${WORKER_DB_PASSWORD:-}"',
+        },
+      ],
+    },
+    claimStack: {
+      mode: "compose",
+      services: [{ name: "db", role: "database" }],
+      endpoints: [
+        {
+          service: "db",
+          host_env: "PROJECT_DB_HOST",
+          port_env: "PROJECT_DB_PORT",
+          port: 3306,
+        },
+        {
+          service: "db",
+          host_env: "WORKER_DB_PASSWORD",
+          port_env: "PROJECT_EXTRA_PORT",
+          port: 3307,
+        },
+      ],
+    },
+    env: {
+      PROJECT_DB_HOST: "db",
+      PROJECT_DB_PORT: "3306",
+      PROJECT_DB_PASSWORD: "secret-marker",
+      WORKER_DB_PASSWORD: "secret-marker",
+    },
+  });
+  try {
+    const run = spawnValidator(ctx.env);
+    const exit = await run.exited;
+    assert.equal(exit.code, 0, run.stderr);
+    assert.equal(ctx.mcp.state.validations.get("VAL-0001").status, "pass");
+    for (const artifact of ctx.mcp.state.artifacts) {
+      const content = fs.readFileSync(artifact.path, "utf8");
+      assert.ok(!content.includes("secret-marker"), "secret leaked into artifact");
+    }
   } finally {
     await ctx.cleanup();
   }

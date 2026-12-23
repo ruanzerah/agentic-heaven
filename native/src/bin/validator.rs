@@ -11,6 +11,84 @@ use std::{
 };
 use tokio::{process::Command, time};
 
+const STACK_ENV_RESERVED_PREFIXES: [&str; 6] = [
+    "ORCHESTRATOR_",
+    "MODEL_PROXY_",
+    "GITHUB_",
+    "VALIDATOR_",
+    "OPENBOT_",
+    "REVIEWER_",
+];
+const STACK_ENV_SECRET_MARKERS: [&str; 7] = [
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "TOKEN",
+    "CREDENTIAL",
+    "API_KEY",
+    "PRIVATE_KEY",
+];
+const STACK_ENV_RESERVED: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "DISPLAY",
+    "PROJECT_ID",
+    "WORKER_ID",
+    "AGENT_ID",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+];
+
+fn valid_stack_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    key.len() <= 64
+        && first.is_ascii_uppercase()
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn stack_env_key_allowed(key: &str) -> bool {
+    valid_stack_env_key(key)
+        && !STACK_ENV_RESERVED.contains(&key)
+        && !STACK_ENV_RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        && !STACK_ENV_SECRET_MARKERS
+            .iter()
+            .any(|marker| key.contains(marker))
+}
+
+/// Reads only the host/port environment variables declared by the claim's
+/// validated stack descriptor. Values come from the validator process
+/// environment; credentials, platform-reserved names and undeclared
+/// variables are never passed to phase commands.
+fn stack_endpoint_env(stack: &Value) -> serde_json::Map<String, Value> {
+    let mut env = serde_json::Map::new();
+    let Some(endpoints) = stack["endpoints"].as_array() else {
+        return env;
+    };
+    for endpoint in endpoints {
+        for key in [&endpoint["host_env"], &endpoint["port_env"]] {
+            let Some(key) = key.as_str() else {
+                continue;
+            };
+            if !stack_env_key_allowed(key) || env.contains_key(key) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    env.insert(key.to_string(), Value::String(value));
+                }
+            }
+        }
+    }
+    env
+}
+
 fn relative(s: &str) -> bool {
     !s.is_empty()
         && !Path::new(s).is_absolute()
@@ -34,6 +112,44 @@ fn validate_every_phase_before_checkout() {
         assert!(phases(&json!([ok, next])).is_err());
     }
 }
+#[test]
+fn stack_endpoint_env_only_exposes_declared_safe_host_and_port() {
+    std::env::set_var("AH_TEST_STACK_HOST", "db");
+    std::env::set_var("AH_TEST_STACK_PORT", "3306");
+    std::env::set_var("AH_TEST_STACK_SECRET", "do-not-leak");
+    std::env::set_var("GITHUB_STACK_HOST", "do-not-leak");
+    std::env::set_var("AH_TEST_STACK_UNDECLARED", "do-not-leak");
+    let stack = json!({
+        "endpoints": [
+            {"host_env": "AH_TEST_STACK_HOST", "port_env": "AH_TEST_STACK_PORT"},
+            {"host_env": "AH_TEST_STACK_SECRET", "port_env": "GITHUB_STACK_HOST"},
+            {"host_env": "bad-key", "port_env": "PATH"}
+        ]
+    });
+    let env = stack_endpoint_env(&stack);
+    assert_eq!(
+        env.get("AH_TEST_STACK_HOST").and_then(Value::as_str),
+        Some("db")
+    );
+    assert_eq!(
+        env.get("AH_TEST_STACK_PORT").and_then(Value::as_str),
+        Some("3306")
+    );
+    assert_eq!(env.len(), 2);
+    assert!(!env.contains_key("AH_TEST_STACK_UNDECLARED"));
+    assert!(stack_endpoint_env(&json!(null)).is_empty());
+    assert!(stack_endpoint_env(&json!({"endpoints": "nope"})).is_empty());
+    for key in [
+        "AH_TEST_STACK_HOST",
+        "AH_TEST_STACK_PORT",
+        "AH_TEST_STACK_SECRET",
+        "GITHUB_STACK_HOST",
+        "AH_TEST_STACK_UNDECLARED",
+    ] {
+        std::env::remove_var(key);
+    }
+}
+
 fn phases(raw: &Value) -> Result<Vec<Value>> {
     let items = raw.as_array().context("missing phases")?;
     ensure!((1..=20).contains(&items.len()), "invalid number of phases");
@@ -249,6 +365,7 @@ struct Validation<'a> {
     root: String,
     work: String,
     sha: String,
+    stack_env: serde_json::Map<String, Value>,
 }
 impl Validation<'_> {
     async fn artifact(&self, path: &str, kind: &str, mime: &str, meta: Value) -> Result<Value> {
@@ -350,9 +467,14 @@ impl Validation<'_> {
             .as_u64()
             .unwrap_or_else(|| num("VALIDATOR_DEFAULT_PHASE_TIMEOUT_SECS", 900, 1, 7200));
         let dir = format!("{}/{:02}", self.root, index + 1);
-        let base = json!({"HOME":format!("{}/home",self.work),"TMPDIR":format!("{}/tmp",self.work),"LANG":"C","LC_ALL":"C","TERM":"dumb","USER":"validator","LOGNAME":"validator",
+        let mut base = json!({"HOME":format!("{}/home",self.work),"TMPDIR":format!("{}/tmp",self.work),"LANG":"C","LC_ALL":"C","TERM":"dumb","USER":"validator","LOGNAME":"validator",
         "PATH":var("VALIDATOR_PHASE_PATH","/usr/local/bin:/usr/bin:/bin"),"XDG_CACHE_HOME":format!("{}/xdg-cache",self.work),
         "XDG_CONFIG_HOME":format!("{}/xdg-config",self.work),"XDG_RUNTIME_DIR":format!("{}/xdg-runtime",self.work)});
+        if let Some(map) = base.as_object_mut() {
+            for (key, value) in self.stack_env.iter() {
+                map.insert(key.clone(), value.clone());
+            }
+        }
         let extra = if p["kind"] == "visual" {
             json!({"VALIDATOR_GROUP_MANAGED":"1","VALIDATOR_SCREENSHOT_DIR":format!("{dir}/screenshots"),"VALIDATOR_SCREENSHOT_HELPER":var("VALIDATOR_SCREENSHOT_HELPER","/app/bin/validator-screenshot"),
         "VALIDATOR_SCREENSHOTS":if p["screenshots"]==false{"0"}else{"1"},"VALIDATOR_WM_CMD":var("VALIDATOR_WM_CMD",""),
@@ -495,6 +617,7 @@ async fn main() -> Result<()> {
                     m.project
                 ),
                 sha: c["head_sha"].as_str().unwrap_or(text(v, "head_sha")).into(),
+                stack_env: stack_endpoint_env(&c["stack"]),
             };
             let result = job.validate(&c).await;
             command("/bin/rm", &["-rf", "--", &job.work], &[]).await?;

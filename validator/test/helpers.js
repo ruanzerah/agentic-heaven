@@ -111,6 +111,7 @@ export async function startMockMcp(options = {}) {
             options.validationConfig ??
             {},
         ),
+        ...(options.claimStack ? { stack: clone(options.claimStack) } : {}),
       };
     }
     if (name === "record_validation") {
