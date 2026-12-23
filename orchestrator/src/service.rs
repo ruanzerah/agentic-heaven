@@ -1273,6 +1273,18 @@ fn normalized_project_repo(raw: &str) -> Result<String, OrchestratorError> {
     })
 }
 
+// Recheck inside the transaction that stores a link after GitHub I/O.
+fn ensure_link_repo(project: &Value, expected: &str) -> Result<(), OrchestratorError> {
+    if !normalized_project_repo(s(project, "github_repo"))?.eq_ignore_ascii_case(expected) {
+        return Err(OrchestratorError::new(
+            "invalid_state",
+            "project repository changed during GitHub synchronization",
+            409,
+        ));
+    }
+    Ok(())
+}
+
 fn workspace_err(err: crate::workspace::WorkspaceError) -> OrchestratorError {
     OrchestratorError::new("workspace_error", format!("workspace git: {err}"), 500)
 }
@@ -3009,11 +3021,24 @@ impl OrchestratorService {
                 .get("human_approval_required")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| current["human_approval_required"].as_bool().unwrap_or(false));
-            let github_repo = normalized_project_repo(
+            let mut github_repo = normalized_project_repo(
                 args.get("github_repo")
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| s(&current, "github_repo")),
             )?;
+            let previous = normalized_project_repo(s(&current, "github_repo")).ok();
+            if let Some(same) = previous.filter(|repo| repo.eq_ignore_ascii_case(&github_repo)) {
+                // Keep the exact URL used by the existing Git cache.
+                github_repo = same;
+            } else {
+                let linked: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prs WHERE project_id = ?1 AND github_pr_number IS NOT NULL)",
+                    [project_id], |row| row.get(0),
+                ).map_err(db_err)?;
+                if linked {
+                    return Err(OrchestratorError::new("invalid_state", "cannot change github_repo while GitHub PRs are linked", 409));
+                }
+            }
             let model_policy = args
                 .get("model_policy")
                 .cloned()
@@ -4241,6 +4266,9 @@ impl OrchestratorService {
         let (result, ci_id) = self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
+            if let Some((repo, _)) = github_context.as_ref() {
+                ensure_link_repo(&project, repo)?;
+            }
             if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
                 return Err(mismatch());
             }
@@ -9718,6 +9746,7 @@ impl OrchestratorService {
         let now = now_utc();
         self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
+            ensure_link_repo(&self.project(conn, project_id)?, repo)?;
             conn.execute(
                 "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                  WHERE project_id = ?4 AND pr_id = ?5",
@@ -9826,6 +9855,7 @@ impl OrchestratorService {
         if remote_head == local_head {
             self.db.with_tx(|conn| {
                 Self::ensure_project_active_conn(conn, project_id)?;
+                ensure_link_repo(&self.project(conn, project_id)?, repo)?;
                 conn.execute(
                     "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                      WHERE project_id = ?4 AND pr_id = ?5",
@@ -9848,6 +9878,7 @@ impl OrchestratorService {
         let observed = self.push_observed(ctx, project_id, pr_id, &remote_head, &diff, conflict)?;
         self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
+            ensure_link_repo(&self.project(conn, project_id)?, repo)?;
             conn.execute(
                 "UPDATE prs SET github_pr_number = ?1, github_pr_url = ?2, updated_at = ?3 \
                  WHERE project_id = ?4 AND pr_id = ?5",

@@ -209,7 +209,10 @@ uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
     requires an active project whose registered `github_repo` matches the
     requested repository (case-insensitive). Registration and updates normalize
     a trailing `.git` and reject invalid names. Correct invalid legacy values
-    before updating other settings. Use `--source DIR` for local remotes;
+    before updating other settings. Projects with linked GitHub PRs (including
+    closed PRs) cannot switch or clear repositories. Case-only updates keep the
+    original spelling so the cache URL stays stable. Use `--source DIR` for
+    local caches; local pulls cannot replace refs in a GitHub cache;
   - `github-sync-pr --token ADMIN --project-id ID --pr-id PR`: publishes branch,
     opens/updates PR and applies `push_observed` if the head changed;
   - `github-sync-pr ... --from-remote`: reads the remote head, brings the branch to the

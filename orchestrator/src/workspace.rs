@@ -777,6 +777,16 @@ impl WorkspaceManager {
                 )));
             }
             self.reject_worker_writable_source(&source, "source repo")?;
+            // A local fetch must never replace refs under an HTTP origin.
+            if dest.join(".git").is_dir() {
+                let (ok, origin, _) =
+                    git_output(&dest, &["remote", "get-url", "--all", "origin"], &dest)?;
+                if !ok || origin.lines().count() != 1 || !Path::new(&origin).is_absolute() {
+                    return Err(WorkspaceError(
+                        "local sync requires a local cache origin".into(),
+                    ));
+                }
+            }
             if !(source.join(".git").exists() || source.join("HEAD").exists()) {
                 return Err(WorkspaceError(format!(
                     "source repo is not git: {}",

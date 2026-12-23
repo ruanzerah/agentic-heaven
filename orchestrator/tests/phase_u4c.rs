@@ -145,6 +145,37 @@ fn github_repo_is_validated_before_registration_and_update() {
 }
 
 #[test]
+fn linked_pr_keeps_its_project_repository() {
+    let f = Fixture::new();
+    f.register_project("alpha");
+    let update = |repo: &str| {
+        f.service
+            .update_project(&json!({"project_id":"alpha", "github_repo":repo}), &f.admin)
+    };
+    update("org/demo").unwrap();
+    let ticket = f.ticket("alpha", "backlog");
+    f.service.db.with_tx(|conn| {
+        conn.execute(
+            "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, title, description, head_sha, diff_text, status, ci_status, merge_conflict, github_pr_number, created_at, updated_at) \
+             VALUES('alpha','PR-1',?1,'worker','feat/test','main','title','desc','sha','diff','closed','pending',0,42,'now','now')",
+            [ticket],
+        ).map_err(orchestrator::db::db_err)?;
+        Ok(())
+    }).unwrap();
+    update("ORG/demo.git").unwrap();
+    for repo in ["other/demo", ""] {
+        assert_eq!(update(repo).unwrap_err().code, "invalid_state");
+    }
+    assert_eq!(
+        f.service
+            .github_repo_for_sync("alpha", "org/demo")
+            .unwrap()
+            .to_lowercase(),
+        "org/demo"
+    );
+}
+
+#[test]
 fn sync_repo_checks_active_project_binding_before_loading_the_app() {
     let f = Fixture::new();
     let sync = |repo: &str, direction: &str| {

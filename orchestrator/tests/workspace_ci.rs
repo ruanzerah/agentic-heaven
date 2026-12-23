@@ -848,6 +848,15 @@ fn fetch_remote_branch_fetches_branch_over_http() {
     assert_eq!(clone.unwrap()["cloned"], true);
     assert_eq!(pull.unwrap()["cloned"], false);
     assert_eq!(branch.unwrap(), remote_sha);
+    let bound = wm.repo_cache_path("project-b").unwrap();
+    let refs = git(&bound, &["show-ref"]);
+    let checkout = fs::read(bound.join("app.txt")).unwrap();
+    git(&fx.repo, &["branch", "-f", "main", "HEAD"]);
+    assert!(wm
+        .sync_repo_pull("project-b", &fx.repo.to_string_lossy(), "main")
+        .is_err());
+    assert_eq!(git(&bound, &["show-ref"]), refs);
+    assert_eq!(fs::read(bound.join("app.txt")).unwrap(), checkout);
     let pushed = push.unwrap();
     assert_eq!(pushed["branch"], "main");
     assert!(!pushed.to_string().contains(&url));
