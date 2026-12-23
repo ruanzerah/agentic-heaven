@@ -1101,6 +1101,36 @@ test("project switch scopes data by explicit project_id without cross-project le
   }
 });
 
+test("workspace project switch selects distinct tickets with the same ID", async () => {
+  const shared = { ticket_id: "T-0001", status: "backlog", priority: "medium", depends_on: [], attempts: 0 };
+  const atlas = { ...shared, project_id: "atlas", title: "Draw map", description: "Add contour lines" };
+  const ledger = { ...shared, project_id: "ledger", title: "Export sales", description: "Generate CSV" };
+  const mcp = await startMockMcp({
+    token: WORKSPACE_TOKEN,
+    projects: [atlas, ledger].map(({ project_id }) => ({
+      project_id,
+      repo_path: `/repos/${project_id}`,
+      status: "active",
+    })),
+    tickets: [atlas, ledger],
+  });
+  const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
+  try {
+    for (const ticket of [atlas, ledger, atlas]) {
+      const query = new URLSearchParams({ project_id: ticket.project_id, id: ticket.ticket_id });
+      const response = await getJson(openbot.baseUrl, `/api/tickets?${query}`);
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.data, [ticket]);
+      const { args } = mcp.calls("get_tickets").at(-1);
+      assert.equal(args.project_id, ticket.project_id);
+      assert.equal(args.filter.id, ticket.ticket_id);
+    }
+  } finally {
+    await openbot.close();
+    await mcp.close();
+  }
+});
+
 test("workspace token is used for MCP auth and never leaked in responses", async () => {
   const mcp = await startMockMcp({ token: WORKSPACE_TOKEN });
   const openbot = await startOpenBot({ mcpUrl: mcp.url, workspaceToken: WORKSPACE_TOKEN });
