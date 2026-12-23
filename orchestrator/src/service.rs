@@ -2371,6 +2371,11 @@ impl OrchestratorService {
         let mut clean = args.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("request_id");
+            if tool == "post_chat" {
+                // Lease-fence fields are injected by the supervisor and change
+                // when a lost-response call is replayed after lease recovery.
+                obj.remove("expected_run_id");
+            }
         }
         sha256_hex(&format!("{tool}\n{}", dumps(&clean)))
     }
