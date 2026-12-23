@@ -1,3 +1,21 @@
-node_modules
-test
-*.log
+# Allowlist: only the files copied into the worker image.
+*
+!package.json
+!package-lock.json
+!entrypoint.sh
+!bolt
+!bolt/**
+!src
+!src/agent-child.js
+!src/checkout.js
+!src/codemode.js
+!src/config.js
+!src/durable.js
+!src/errors.js
+!src/git.js
+!src/job-context.js
+!src/log.js
+!src/models.js
+!src/pr.js
+!src/prompt.js
+!src/tools.js

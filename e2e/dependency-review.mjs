@@ -136,7 +136,7 @@ export function protectedMain(rules) {
     pr.dismiss_stale_reviews_on_push && pr.required_review_thread_resolution &&
     (pr.allowed_merge_methods ?? []).includes("merge") &&
     ci?.strict_required_status_checks_policy &&
-    ["native", "phase-h", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot", "security"]
+    ["native", "integration", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot", "security"]
       .every(name => ci.required_status_checks.some(s => s.context === name && s.integration_id === 15368)));
 }
 

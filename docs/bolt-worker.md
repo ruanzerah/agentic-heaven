@@ -1,9 +1,9 @@
 # Phase S — experimental candidate for the Linux worker
 
 > **Owner's current target (2026-12-21):** a single worker with the full Pi-Bolt
-> harness + Pi Durable and a ticket queue; Linux-only target. The pair
-> `WORKER_EXECUTOR=q`/`bolt`, profile `worker-2` and the fallback described
-> below are the validated/temporary runtime until phase T. See
+> harness + Pi Durable and a ticket queue; Linux-only target. The
+> `WORKER_EXECUTOR=q`/`bolt` fallback described below is the validated
+> temporary runtime until phase T. See
 > [`desired-architecture.md`](desired-architecture.md).
 
 The supervisor reads `WORKER_EXECUTOR=q` (default) or `bolt` only in the worker

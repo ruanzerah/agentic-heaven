@@ -353,10 +353,10 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - Container design lets the same compose run on a VPS later, changing
   only bindings/secrets/domain.
 - The target deployment has one worker pulling from the ticket queue; `bash
-  e2e/run.sh` validates through local merge with a simulated model. Profile
-  `second` (worker 2 and its MariaDB) and the two-worker flow are kept only as
-  historical test evidence, not as the target architecture; `/workspace`,
-  `/data`, database and Xvfb remain private.
+  e2e/run.sh` validates through local merge with a simulated model. The former
+  second worker and its MariaDB/profile were removed; the single-worker queue
+  is the deployed layout. `/workspace`, `/data`, database and Xvfb remain
+  private.
 
 ## Implementation order
 
@@ -423,7 +423,7 @@ revalidate and publish only the approved tree.
 | N | Validator; 10 tests, including visual timeout and checkout cleanup after SIGKILL | `8bdd728` |
 | O | Rust proxy with administration, catalog, traffic, SSE, limits and charging; 26 compatibility and rollback tests | `e90f001` |
 | P | Compose switches to the Rust proxy; one and two worker E2E with simulated provider | `0c0b53f` |
-| Q | E2E: `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK`; `/admin/status` measurement in README | Consolidation commit `phase-q` |
+| Q | E2E: `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` (formerly two-worker markers); `/admin/status` measurement in README | Consolidation commit `phase-q` |
 
 Joint validation: 15 tests of the `native` crate and 107 compatibility tests
 in six suites, with binaries selected by environment variables. Part

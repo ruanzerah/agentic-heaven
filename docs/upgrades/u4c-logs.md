@@ -1,16 +1,14 @@
 # U.4c: rotating container logs by project
 
 Append `-f deploy/project-logs.yml` to the operator's existing Compose file
-list. Keep the same stack name, profiles and other overrides. Without this
-file the stack keeps its existing logging settings. Check first whether
-switching to `json-file` would interrupt a required host logging pipeline.
+list. Keep the same stack name and other overrides. Without this file the
+stack keeps its existing logging settings. Check first whether switching to
+`json-file` would interrupt a required host logging pipeline.
 
-Set `WORKER1_PROJECT_ID`, `WORKER2_PROJECT_ID`, `VALIDATOR_PROJECT_ID`,
-`REVIEWER_PROJECT_ID` and `PM_PROJECT_ID` from trusted deployment configuration.
-Verify each assignment against the registered project and scoped credentials;
-empty or unset values select `exodus`. Each worker's database follows that
-worker. The `second` profile enables the second pair. Workers assigned the
-same project still have separate container logs.
+Set `WORKER_PROJECT_ID`, `VALIDATOR_PROJECT_ID`, `REVIEWER_PROJECT_ID` and
+`PM_PROJECT_ID` from trusted deployment configuration. Verify each assignment
+against the registered project and scoped credentials; empty or unset values
+select `exodus`. The worker database follows that worker.
 
 From the repository root, verify the rendered model with synthetic fixtures:
 
@@ -19,8 +17,9 @@ node --test e2e/proxy-compose.test.mjs
 ```
 
 The tests use `docker compose --env-file /dev/null ... config --format json`.
-They check both profiles and combinations with cache, network, volume and
-proxy overrides. They do not exercise Docker Engine rotation or delivery.
+They check the single-worker baseline and combinations with cache, network,
+volume and proxy overrides. They do not exercise Docker Engine rotation or
+delivery.
 
 ## Access and routing
 

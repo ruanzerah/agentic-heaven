@@ -18,7 +18,7 @@ function fixture(t, scenario, args = replace) {
     symlinkSync(`/usr/bin/${tool}`, join(cwd, tool));
   }
   const volumes = { 'orchestrator-data': { name: 'lab_orchestrator-data' },
-    'worker-1-data': { name: 'lab_worker-1-data' } };
+    'worker-data': { name: 'lab_worker-data' } };
   const mount = { type: 'volume', source: 'orchestrator-data', target: '/data' };
   const workspace = { type: 'volume', source: 'orchestrator-workspace', target: '/data/workspace' };
   const mounts = [mount];
@@ -35,20 +35,20 @@ function fixture(t, scenario, args = replace) {
   if (scenario === 'duplicate-root') mounts.push(mount);
   if (scenario === 'duplicate-workspace') mounts.push(workspace);
   if (scenario === 'undefined-workspace') delete volumes['orchestrator-workspace'];
-  if (scenario === 'wrong-workspace') workspace.source = 'worker-1-data';
+  if (scenario === 'wrong-workspace') workspace.source = 'worker-data';
   if (scenario === 'bind-workspace') workspace.type = 'bind';
   if (scenario.startsWith('/')) mounts.push({ type: 'bind', source: '/fixture', target: scenario });
-  if (scenario === 'custom') volumes['worker-1-data'].name = 'lab.worker-1-data.alpha';
-  if (scenario === 'external') volumes['worker-1-data'].external = true;
-  if (scenario === 'remapped') mount.source = 'worker-1-data';
+  if (scenario === 'custom') volumes['worker-data'].name = 'lab.worker-data.alpha';
+  if (scenario === 'external') volumes['worker-data'].external = true;
+  if (scenario === 'remapped') mount.source = 'worker-data';
   const bind = { type: 'none', o: 'bind', device: '/fixture/shared' };
   if (scenario === 'compose-alias') {
     volumes['orchestrator-data'].driver_opts = bind;
-    volumes['worker-1-data'].driver_opts = bind;
+    volumes['worker-data'].driver_opts = bind;
   }
   if (scenario === 'compose-driver') volumes['orchestrator-workspace'].driver = 'remote';
-  if (scenario === 'compose-invalid-options') volumes['worker-1-data'].driver_opts = false;
-  if (scenario === 'nested') Object.assign(volumes['worker-1-data'], { driver: 'local', driver_opts: {} });
+  if (scenario === 'compose-invalid-options') volumes['worker-data'].driver_opts = false;
+  if (scenario === 'nested') Object.assign(volumes['worker-data'], { driver: 'local', driver_opts: {} });
   const metadata = {};
   for (const [key, { name }] of Object.entries(volumes)) {
     metadata[name] = [{ Name: name, Driver: 'local', Options: null,
@@ -56,7 +56,7 @@ function fixture(t, scenario, args = replace) {
       Labels: { 'com.docker.compose.project': 'lab', 'com.docker.compose.volume': key } }];
   }
   const db = metadata['lab_orchestrator-data'][0];
-  const worker = metadata[volumes['worker-1-data'].name][0];
+  const worker = metadata[volumes['worker-data'].name][0];
   if (scenario === 'nested') worker.Options = {};
   if (scenario === 'inspect-db-options') db.Options = bind;
   if (scenario === 'inspect-worker-options') worker.Options = bind;
@@ -68,9 +68,9 @@ function fixture(t, scenario, args = replace) {
   if (scenario === 'inspect-missing') metadata[worker.Name] = [];
   if (scenario === 'inspect-duplicate') metadata[worker.Name].push(worker);
   for (const file of ['copy.db', 'copy.db.manifest.json', 'calls', 'orchestrator-data.tar',
-    'orchestrator-workspace.tar', 'worker-1-data.tar']) {
+    'orchestrator-workspace.tar', 'worker-data.tar']) {
     if (scenario === 'no-workspace-tar' && file === 'orchestrator-workspace.tar') continue;
-    if (scenario === 'no-archive' && file === 'worker-1-data.tar') continue;
+    if (scenario === 'no-archive' && file === 'worker-data.tar') continue;
     if (scenario === 'no-db-tar' && file === 'orchestrator-data.tar') continue;
     writeFileSync(join(cwd, file), '');
   }
@@ -81,19 +81,19 @@ case "$*" in
     [[ $SCENARIO != ps-error ]] || exit 2
     if [[ $SCENARIO == running ]]; then echo orchestrator; fi ;;
   'compose config --format json') echo "$CONFIG"; [[ $SCENARIO != config-error ]] || exit 2 ;;
-  'compose config --volumes') printf 'orchestrator-data\\norchestrator-workspace\\nworker-1-data\\n' ;;
+  'compose config --volumes') printf 'orchestrator-data\\norchestrator-workspace\\nworker-data\\n' ;;
   'volume ls '*)
     [[ $* == *label=com.docker.compose.project=lab* ]] || exit 3
     case "$*" in
       *volume=orchestrator-data*) echo lab_orchestrator-data ;;
       *volume=orchestrator-workspace*) echo lab_orchestrator-workspace ;;
-      *volume=worker-1-data*)
+      *volume=worker-data*)
         case "$SCENARIO" in
           missing) ;;
-          wrong) echo lab.worker-1-data.alpha ;;
-          ambiguous) printf 'lab_worker-1-data\\nlab.worker-1-data.alpha\\n' ;;
-          list-error) echo lab_worker-1-data; exit 2 ;;
-          *) echo lab_worker-1-data ;;
+          wrong) echo lab.worker-data.alpha ;;
+          ambiguous) printf 'lab_worker-data\\nlab.worker-data.alpha\\n' ;;
+          list-error) echo lab_worker-data; exit 2 ;;
+          *) echo lab_worker-data ;;
         esac ;;
       *) exit 3 ;;
     esac ;;
@@ -142,10 +142,10 @@ for (const scenario of ['legacy', 'nested', 'no-db-tar']) {
     assert.equal(status, 0, stderr);
     const preflight = calls.split('compose run ')[0];
     assert.match(preflight, /^volume inspect lab_orchestrator-data$/m);
-    assert.match(preflight, /^volume inspect lab_worker-1-data$/m);
+    assert.match(preflight, /^volume inspect lab_worker-data$/m);
     if (scenario !== 'legacy') assert.match(preflight, /^volume inspect lab_orchestrator-workspace$/m);
     assert.match(calls, /restore-backup .*--replace\nrun /);
-    assert.match(calls, /^run .*lab_worker-1-data:\/restore/m);
+    assert.match(calls, /^run .*lab_worker-data:\/restore/m);
     if (scenario !== 'legacy') {
       assert.match(calls, /^run .*lab_orchestrator-workspace:\/restore .*\/orchestrator-workspace.tar:\/archive.tar:ro/m);
     }

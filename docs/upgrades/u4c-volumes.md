@@ -6,33 +6,30 @@ existing data. Applying it to a running stack could leave the orchestrator
 with active leases while workers start with empty recovery state.
 
 1. Choose a unique, stable Compose project name (`-p`) on the Docker host.
-   Set `WORKER1_PROJECT_ID`, `WORKER2_PROJECT_ID`, `VALIDATOR_PROJECT_ID`,
-   `REVIEWER_PROJECT_ID` and `PM_PROJECT_ID` from trusted operator configuration.
-   Use registered IDs and matching scoped credentials. Empty or unset IDs
-   resolve to `exodus`. Use distinct worker agent IDs even for the same project.
+   Set `WORKER_PROJECT_ID`, `VALIDATOR_PROJECT_ID`, `REVIEWER_PROJECT_ID` and
+   `PM_PROJECT_ID` from trusted operator configuration. Use registered IDs and
+   matching scoped credentials. Empty or unset IDs resolve to `exodus`.
 2. Example from the repository root (replace `my-stack` throughout):
 
    ```sh
    dc() { docker compose -p my-stack -f deploy/docker-compose.yml -f deploy/project-volumes.yml "$@"; }
-   dc --profile second config --quiet
-   dc --profile second config --format json | jq -r '.volumes[].name'
+   dc config --quiet
+   dc config --format json | jq -r '.volumes[].name'
    ```
 
    Compare names against `docker volume ls -q`. Stop if any already exist
    before initial provisioning. Compose can reuse an existing named volume.
-   Check both worker assignments even in single-worker mode: the orchestrator
-   always mounts both inboxes. Omit `--profile second` for single-worker use.
    Preserve the same namespace and file list for every operation, including
    backups. Inventory actual Docker names instead of assuming legacy names.
-3. Verify the mounts before accepting work. For example, worker 1 assigned
-   to `alpha` uses `my-stack.worker-1-data.alpha` for `/data` (including
+3. Verify the mounts before accepting work. For example, the worker assigned
+   to `alpha` uses `my-stack.worker-data.alpha` for `/data` (including
    Durable sessions), plus separate `db`, `workspace` and `inbox` volumes.
-   Worker 2 has its own set even for `alpha`. Validator work and artifacts,
-   reviewer work, and PM work and state follow their respective assignments.
-   The orchestrator retains both inboxes and read-only access to the current
-   validator artifacts. Its database, source cache and proxy storage retain
-   their original names. Add the [cache](u4c-cache.md) and [network](u4c-networks.md)
-   overrides separately and follow their prerequisites for multi-project use.
+   Validator work and artifacts, reviewer work, and PM work and state follow
+   their respective assignments. The orchestrator mounts the worker inbox and
+   read-only access to the current validator artifacts. Its database, source
+   cache and proxy storage retain their original names. Add the
+   [cache](u4c-cache.md) and [network](u4c-networks.md) overrides separately
+   and follow their prerequisites for multi-project use.
 
 ## Reassignment and rollback
 

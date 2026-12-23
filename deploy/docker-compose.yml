@@ -1,11 +1,20 @@
-name: exodus-infra
+# Single-worker baseline for a trusted Linux operator. The total declared
+# memory limits stay below 4 GiB (3136 MiB): orchestrator 512, model-proxy 192,
+# worker-db 256, worker 1024, validator 768, reviewer/pm/openbot 128 each.
+# Keep that budget when changing services or tmpfs sizes; tmpfs counts against
+# the container memory limit.
+name: agentic-heaven
 
 services:
   orchestrator:
     build:
       context: ../orchestrator
-    image: exodus-infra/orchestrator:local
+    image: agentic-heaven/orchestrator:local
     restart: unless-stopped
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     # The host's delegated cgroup v2 is controlled by root inside the container;
     # the CI process (bubblewrap) is always dropped to uid 10001. Read-only rootfs
     # and cap_drop ALL leave only SETUID/SETGID for that drop.
@@ -59,16 +68,15 @@ services:
       - "127.0.0.1:8765:8765"
     volumes:
       - orchestrator-data:/data
-      # Read-only cache in the workers. Each author delivers to its own volume.
+      # Read-only cache in the worker. The worker delivers to its own volume.
       - orchestrator-workspace:/data/workspace
-      - worker-1-inbox:/inboxes/${WORKER1_AGENT_ID:-worker-1}
-      - worker-2-inbox:/inboxes/${WORKER2_AGENT_ID:-worker-2}
+      - worker-inbox:/inboxes/${WORKER_AGENT_ID:-worker}
       # Created by deploy/setup-ci-cgroup.sh on the host (root, cgroup v2 with
       # cpu/memory/pids enabled in subtree_control).
-      - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/exodus-infra-ci}:/ci-cgroup:rw
+      - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}:/ci-cgroup:rw
       - validator-artifacts:/artifacts:ro
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=32m,mode=1777
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/health"]
       interval: 10s
@@ -80,8 +88,12 @@ services:
     build:
       context: ../native
       target: proxy
-    image: exodus-infra/model-proxy:local
+    image: agentic-heaven/model-proxy:local
     read_only: true
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.5
+    pids_limit: 128
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     restart: unless-stopped
@@ -125,54 +137,65 @@ services:
       retries: 5
       start_period: 5s
 
-  worker-1-db: &db
+  worker-db:
     image: mariadb:10.11
     restart: unless-stopped
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    # Small-host tuning: one buffer pool instance keeps MariaDB well below the
+    # 256 MiB cap while retaining transactional correctness.
+    command:
+      - --innodb-buffer-pool-size=64M
+      - --innodb-buffer-pool-instances=1
+      - --innodb-log-file-size=32M
+      - --aria-pagecache-buffer-size=8M
+      - --key-buffer-size=8M
+      - --max-connections=32
+      - --table-open-cache=64
+      - --tmp-table-size=16M
+      - --max-heap-table-size=16M
+      - --performance-schema=OFF
     networks: [db1]
-    environment: &db-env
+    environment:
       MARIADB_RANDOM_ROOT_PASSWORD: "1"
       MARIADB_DATABASE: exodus
       MARIADB_USER: exodus
-      MARIADB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
-    volumes: [worker-1-db:/var/lib/mysql]
+      MARIADB_PASSWORD: ${WORKER_DB_PASSWORD:?configure WORKER_DB_PASSWORD}
+    volumes: [worker-db:/var/lib/mysql]
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 3s
       timeout: 5s
       retries: 30
 
-  worker-2-db:
-    <<: *db
-    profiles: [second]
-    networks: [db2]
-    environment:
-      <<: *db-env
-      MARIADB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
-    volumes: [worker-2-db:/var/lib/mysql]
-
-  # Project-scoped own token (WORKER1_TOKEN,
-  # issued by `orchestrator issue-worker-token`); no provider keys,
-  # admin token, GitHub App token or socket. The worker supervisor runs
-  # as read-only root with only SETUID/SETGID (and KILL to cancel an agent
-  # running under another UID): it holds the token and speaks MCP, but
-  # does not execute model commands; the agent process (Pi Durable/tools)
-  # runs as uid/gid 10001 (infra) via setpriv --clear-groups, without the token
-  # in the environment, and can only request open_pr/list_prs/post_chat through the
-  # supervisor pipe. The checkout lives in the worker's private volume;
-  # durable state lives in worker-1-data (/data 0750 root:infra with
-  # state.json root 0600; /data/agent belongs to uid/gid 10001, 0700, with
-  # durable.sqlite/agent home).
-  worker-1: &worker
+  # Project-scoped own token (WORKER_TOKEN, issued by `orchestrator
+  # issue-worker-token`); no provider keys, admin token, GitHub App token or
+  # socket. The worker supervisor runs as read-only root with only
+  # SETUID/SETGID (and KILL to cancel an agent running under another UID): it
+  # holds the token and speaks MCP, but does not execute model commands; the
+  # agent process (Pi Durable/tools) runs as uid/gid 10001 (infra) via
+  # setpriv --clear-groups, without the token in the environment, and can only
+  # request open_pr/list_prs/post_chat through the supervisor pipe. The
+  # checkout lives in the worker's private volume; durable state lives in
+  # worker-data (/data 0750 root:infra with state.json root 0600; /data/agent
+  # belongs to uid/gid 10001, 0700, with durable.sqlite/agent home).
+  worker:
     networks: [default, db1]
     build:
       context: ../worker
       additional_contexts:
         native: ../native
-    image: exodus-infra/worker:local
+    image: agentic-heaven/worker:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: 1024m
+    memswap_limit: 1024m
+    cpus: 2.0
+    pids_limit: 512
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -181,30 +204,30 @@ services:
       - SETUID
       - SETGID
       - KILL
-    environment: &worker-env
-      PROJECT_ID: ${WORKER1_PROJECT_ID:-exodus}
-      WORKER_ID: ${WORKER1_ID:-worker-1}
-      AGENT_ID: ${WORKER1_AGENT_ID:-worker-1}
+    environment:
+      PROJECT_ID: ${WORKER_PROJECT_ID:-exodus}
+      WORKER_ID: ${WORKER_ID:-worker}
+      AGENT_ID: ${WORKER_AGENT_ID:-worker}
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
-      ORCHESTRATOR_TOKEN: ${WORKER1_TOKEN:-}
+      ORCHESTRATOR_TOKEN: ${WORKER_TOKEN:-}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
-      MODEL_PROXY_TOKEN: ${WORKER1_MODEL_PROXY_TOKEN:-}
+      MODEL_PROXY_TOKEN: ${WORKER_MODEL_PROXY_TOKEN:-}
       WORKER_WORKSPACE_ROOT: /workspace
       WORKER_SHARED_ROOT: /workspace-shared
       DISPLAY: ":91"
-      WORKER_DB_HOST: worker-1-db
+      WORKER_DB_HOST: worker-db
       WORKER_DB_PORT: "3306"
       WORKER_DB_NAME: exodus
       WORKER_DB_USER: exodus
-      WORKER_DB_PASSWORD: ${WORKER1_DB_PASSWORD:?configure WORKER1_DB_PASSWORD}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?configure WORKER_DB_PASSWORD}
       WORKER_DATA_DIR: /data
       # Optional: source repo path when the workspace cache does not exist.
-      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}}
+      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER_PROJECT_ID:-exodus}}
       WORKER_LOG_LEVEL: ${WORKER_LOG_LEVEL:-info}
       WORKER_CHILD_UID: "10001"
       WORKER_CHILD_GID: "10001"
     depends_on:
-      worker-1-db:
+      worker-db:
         condition: service_healthy
       orchestrator:
         condition: service_healthy
@@ -212,39 +235,11 @@ services:
         condition: service_healthy
     volumes:
       - orchestrator-workspace:/workspace-src:ro
-      - worker-1-inbox:/workspace-shared
-      - worker-1-workspace:/workspace
-      - worker-1-data:/data
+      - worker-inbox:/workspace-shared
+      - worker-workspace:/workspace
+      - worker-data:/data
     tmpfs:
-      - /tmp:size=256m,mode=1777
-
-  worker-2:
-    <<: *worker
-    profiles: [second]
-    networks: [default, db2]
-    environment:
-      <<: *worker-env
-      PROJECT_ID: ${WORKER2_PROJECT_ID:-exodus}
-      MODEL_PROXY_TOKEN: ${WORKER2_MODEL_PROXY_TOKEN:-}
-      WORKER_ID: ${WORKER2_ID:-worker-2}
-      AGENT_ID: ${WORKER2_AGENT_ID:-worker-2}
-      ORCHESTRATOR_TOKEN: ${WORKER2_TOKEN:-}
-      WORKER_SOURCE_REPO: ${WORKER_SOURCE_REPO:-/workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}}
-      DISPLAY: ":92"
-      WORKER_DB_HOST: worker-2-db
-      WORKER_DB_PASSWORD: ${WORKER2_DB_PASSWORD:?configure WORKER2_DB_PASSWORD}
-    depends_on:
-      orchestrator:
-        condition: service_healthy
-      model-proxy:
-        condition: service_healthy
-      worker-2-db:
-        condition: service_healthy
-    volumes:
-      - orchestrator-workspace:/workspace-src:ro
-      - worker-2-inbox:/workspace-shared
-      - worker-2-workspace:/workspace
-      - worker-2-data:/data
+      - /tmp:size=128m,mode=1777
 
   # Deterministic validator (Phase E). Project-scoped own token
   # (VALIDATOR_TOKEN, validator role); no provider keys, admin token
@@ -259,11 +254,15 @@ services:
       context: ../validator
       additional_contexts:
         native: ../native
-    image: exodus-infra/validator:local
+    image: agentic-heaven/validator:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.5
+    pids_limit: 512
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -293,7 +292,7 @@ services:
       - validator-work:/work
       - validator-artifacts:/artifacts
     tmpfs:
-      - /tmp:size=512m,mode=1777
+      - /tmp:size=256m,mode=1777
 
   # Independent reviewer (Phase F). Project-scoped own token
   # (REVIEWER_TOKEN, reviewer role); no provider keys, admin token or
@@ -308,11 +307,15 @@ services:
     build:
       context: ../native
       target: reviewer
-    image: exodus-infra/reviewer:local
+    image: agentic-heaven/reviewer:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -339,7 +342,7 @@ services:
     volumes:
       - reviewer-work:/work
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=32m,mode=1777
 
   # PM/Brainstormer (Phase G). Project-scoped own token (PM_TOKEN,
   # pm role); no provider keys, admin token or GitHub App token.
@@ -353,11 +356,15 @@ services:
     build:
       context: ../native
       target: pm
-    image: exodus-infra/pm:local
+    image: agentic-heaven/pm:local
     restart: unless-stopped
     init: true
     user: "0:0"
     read_only: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -387,7 +394,7 @@ services:
       - pm-work:/work
       - pm-state:/state
     tmpfs:
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=32m,mode=1777
 
   # OpenBot (Phase G): own container, operator UI/mobile. Scoped owner
   # token (OWNER_TOKEN, owner role): chat as owner, approvals, manual
@@ -399,11 +406,15 @@ services:
       target: openbot
       additional_contexts:
         ui: ../openbot/public
-    image: exodus-infra/openbot:local
+    image: agentic-heaven/openbot:local
     restart: unless-stopped
     init: true
     user: "10001:10001"
     read_only: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -429,7 +440,7 @@ services:
     ports:
       - "127.0.0.1:${OPENBOT_HOST_PORT:-8089}:8080"
     tmpfs:
-      - /tmp:size=32m,mode=1777
+      - /tmp:size=16m,mode=1777
     healthcheck:
       test: ["CMD", "openbot", "health"]
       interval: 10s
@@ -440,21 +451,15 @@ services:
 networks:
   db1:
     internal: true
-  db2:
-    internal: true
 
 volumes:
   orchestrator-data:
   orchestrator-workspace:
   model-proxy-data:
-  worker-1-data:
-  worker-1-db:
-  worker-1-inbox:
-  worker-1-workspace:
-  worker-2-data:
-  worker-2-db:
-  worker-2-inbox:
-  worker-2-workspace:
+  worker-data:
+  worker-db:
+  worker-inbox:
+  worker-workspace:
   validator-work:
   validator-artifacts:
   reviewer-work:

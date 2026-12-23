@@ -100,13 +100,18 @@ administrative CLI usage are documented in
 
 ```bash
 cp deploy/.env.example deploy/.env   # fill secrets and chmod 600 deploy/.env
-sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-infra-ci
+sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
 docker compose -f deploy/docker-compose.yml up --build -d
 ```
 
 The baseline starts the orchestrator, model proxy, worker with MariaDB,
-validator, reviewer, PM and OpenBot. Optional overrides and operational details
-are in [docs/operations.md](docs/operations.md).
+validator, reviewer, PM and OpenBot as eight containers sized within 3136 MiB
+of declared memory limits for a trusted Linux host with less than 4 GiB RAM. A
+single monolithic container is not provided because the service boundary is
+also the credential and sandbox isolation boundary; see the
+[small-host budget](docs/operations.md#small-host-budget-and-container-layout).
+Optional overrides and operational details are in
+[docs/operations.md](docs/operations.md).
 
 ## Documentation
 

@@ -49,13 +49,13 @@ if (step === "start") {
   } else {
     const chat = await (await fetch(url, {headers})).json();
     assert.ok(chat.some(m => m.sender === "pm" && m.message === "PM_OK"), JSON.stringify(chat));
-    console.log("PHASE_Q_CHAT_OK");
+    console.log("E2E_CHAT_OK");
   }
 } else if (step === "validate") {
   const prs = await call("list_prs");
   assert.equal(prs.length, 1);
   const [pr] = prs;
-  assert.equal(pr.author_agent_id, "worker-1");
+  assert.equal(pr.author_agent_id, "worker");
   const ci = await call("wait_for_ci", { pr_id: pr.pr_id });
   assert.equal(ci.head_sha, pr.head_sha);
   if (ci.status !== "pass") {
@@ -85,21 +85,22 @@ if (step === "start") {
   const { actions } = await call("process_merge_queue");
   assert.equal(actions[0].status, "merged", JSON.stringify(actions));
   assert.equal((await call("get_tickets"))[0].status, "done");
-  console.log("PHASE_H_ONE_OK", head_sha);
+  console.log("E2E_ONE_OK", head_sha);
   await ticket("Second");
   await ticket("Third");
-} else if (step === "pair") {
+} else if (step === "queue") {
   const prs = await call("list_prs", { status: "open" });
-  assert.deepEqual(prs.map(p => p.author_agent_id).sort(), ["worker-1", "worker-2"]);
+  assert.equal(prs.length, 2);
+  assert.deepEqual(prs.map(p => p.author_agent_id), ["worker", "worker"]);
   for (const key of ["head_sha", "branch", "ticket_id"]) {
     assert.equal(new Set(prs.map(p => p[key])).size, 2);
   }
   for (const pr of prs) {
     assert.match(pr.head_sha, /^[a-f0-9]{40}$/);
     const { diff } = await call("get_pr_diff", { pr_id: pr.pr_id });
-    assert.ok(diff.includes(`+:9${pr.author_agent_id.at(-1)}`), diff);
+    assert.ok(diff.includes("+:91"), diff);
   }
-  console.log("PHASE_H_TWO_OK");
+  console.log("E2E_QUEUE_OK");
 } else if (step === "bolt-start") {
   await ticket("Bolt RPC A");
   await ticket("Bolt RPC B");
@@ -120,8 +121,8 @@ if (step === "start") {
     assert.deepEqual(diff.match(/^\+BOLT_RPC_OK_.*$/gm), [`+BOLT_RPC_OK_${id}`]);
     assert.deepEqual(messages.filter(m => m.message === `BOLT_CHAT_OK_${id}`).map(m => m.sender), [pr.author_agent_id]);
   }
-  assert.deepEqual(deliveries.map(p => p.author_agent_id).sort(), ["worker-1", "worker-2"]);
+  assert.deepEqual(deliveries.map(p => p.author_agent_id), ["worker", "worker"]);
   assert.notEqual(deliveries[0].head_sha, deliveries[1].head_sha);
   assert.notEqual(deliveries[0].branch, deliveries[1].branch);
-  console.log("PHASE_S_BOLT_OK");
+  console.log("E2E_BOLT_OK");
 } else throw Error("unknown step");

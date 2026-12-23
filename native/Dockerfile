@@ -1,18 +1,21 @@
 # syntax=docker/dockerfile:1
+# One builder for every native service. No BuildKit cache mounts: they keep
+# large Cargo target/registry layers outside the image and grow without bound
+# on small hosts. The release profile strips symbols (see Cargo.toml).
 FROM rust:1.100-bookworm AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN --mount=type=cache,id=infra-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=infra-cargo-target,sharing=locked,target=/build/target \
-    cargo build --bins --locked --release && mkdir /out && \
-    find target/release -maxdepth 1 -type f -executable -exec cp {} /out/ \;
+RUN cargo build --bins --locked --release \
+    && mkdir /out \
+    && find target/release -maxdepth 1 -type f -executable -exec cp {} /out/ \;
 
 FROM debian:bookworm-slim AS base
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 infra && useradd --uid 10001 --gid infra infra \
     && install -d -o 10001 -g 10001 -m 0750 /work
+
 FROM base AS reviewer
 COPY --from=builder /out/reviewer /usr/local/bin/
 ENTRYPOINT ["reviewer"]
@@ -22,6 +25,8 @@ RUN install -d -m 0700 /state
 COPY --from=builder /out/pm /usr/local/bin/
 ENTRYPOINT ["pm"]
 
+# The UI is supplied by Compose as the named build context `ui`
+# (openbot/public) so this image context stays small.
 FROM base AS openbot
 COPY --from=builder /out/openbot /usr/local/bin/
 COPY --from=ui / /app/public/

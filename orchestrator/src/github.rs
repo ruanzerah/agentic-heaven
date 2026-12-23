@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_API_URL: &str = "https://api.github.com";
 pub const DEFAULT_WEB_URL: &str = "https://github.com";
-const USER_AGENT: &str = "exodus-infra-orchestrator";
+const USER_AGENT: &str = "agentic-heaven-orchestrator";
 const TOKEN_SAFETY_SECS: u64 = 120;
 
 #[derive(Debug, Clone)]

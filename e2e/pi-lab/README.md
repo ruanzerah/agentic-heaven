@@ -171,7 +171,8 @@ Bolt JIT workers, a simulated provider and a synthetic repository:
 `BOLT_ARCHIVE=/path/to/pi-bolt-linux-x64-jit.tar.xz BOLT_VARIANT=jit bash e2e/run.sh`.
 It returned 0 in 64.371 s, including image builds and all Q phases.
 The markers `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK` and
-`PHASE_S_BOLT_OK` were confirmed.
+`PHASE_S_BOLT_OK` were confirmed at the time (the single-worker E2E now emits
+`E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`).
 
 Cgroup memory peak (`memory.peak`), CPU (`cpu.stat`) and container lifetime for
 each worker run during the trial:

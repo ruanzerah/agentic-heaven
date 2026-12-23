@@ -19,7 +19,7 @@ export COMPOSE_FILE
 
 ORCHESTRATOR_SERVICE="${ORCHESTRATOR_SERVICE:-orchestrator}"
 ORCHESTRATOR_DB="${ORCHESTRATOR_DB:-/data/orchestrator.db}"
-ORCHESTRATOR_IMAGE="${ORCHESTRATOR_IMAGE:-exodus-infra/orchestrator:local}"
+ORCHESTRATOR_IMAGE="${ORCHESTRATOR_IMAGE:-agentic-heaven/orchestrator:local}"
 BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups/u4b}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 

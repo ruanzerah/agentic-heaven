@@ -69,7 +69,7 @@ The script defaults to `backups/u4b/<UTC-timestamp>` (override with
 `COMPOSE_FILE` defaults to `deploy/docker-compose.yml`; set
 `COMPOSE_PROJECT_NAME` to select a non-default compose project.
 For [project volumes](u4c-volumes.md), preserve the original project name,
-file list (including overrides), profiles and assignments for every operation.
+file list (including overrides) and assignments for every operation.
 SQLite backup, verification, simulation and database-only restore remain
 available. They do not verify or recover worker state or volume archives.
 
@@ -97,8 +97,8 @@ mkdir -p backups/u4b/<stamp>/volumes
 docker run --rm --user 0:0 \
   -v "<actual_volume_name>:/from:ro" \
   -v "$PWD/backups/u4b/<stamp>/volumes:/to" \
-  --entrypoint bash exodus-infra/orchestrator:local \
-  -c 'tar -C /from -cf /to/worker-1-data.tar .'
+  --entrypoint bash agentic-heaven/orchestrator:local \
+  -c 'tar -C /from -cf /to/worker-data.tar .'
 ```
 
 Quiesce writers (stop dependent services) before archiving database/data

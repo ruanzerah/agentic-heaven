@@ -6,26 +6,16 @@ x-cache: &cache
   read_only: true
 
 services:
-  worker-1:
+  worker:
     environment:
-      WORKER_SOURCE_REPO: /workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}
+      WORKER_SOURCE_REPO: /workspace-src/repos/${WORKER_PROJECT_ID:-exodus}
     volumes: !override
       - <<: *cache
-        target: /workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}
-        volume: { nocopy: true, subpath: 'repos/${WORKER1_PROJECT_ID:-exodus}' }
-      - worker-1-inbox:/workspace-shared
-      - worker-1-workspace:/workspace
-      - worker-1-data:/data
-  worker-2:
-    environment:
-      WORKER_SOURCE_REPO: /workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}
-    volumes: !override
-      - <<: *cache
-        target: /workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}
-        volume: { nocopy: true, subpath: 'repos/${WORKER2_PROJECT_ID:-exodus}' }
-      - worker-2-inbox:/workspace-shared
-      - worker-2-workspace:/workspace
-      - worker-2-data:/data
+        target: /workspace-src/repos/${WORKER_PROJECT_ID:-exodus}
+        volume: { nocopy: true, subpath: 'repos/${WORKER_PROJECT_ID:-exodus}' }
+      - worker-inbox:/workspace-shared
+      - worker-workspace:/workspace
+      - worker-data:/data
   validator:
     volumes: !override
       - <<: *cache

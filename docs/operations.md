@@ -15,7 +15,7 @@ ADMIN=$($BIN --db "$DB" issue-admin-token | jq -r .token)
 
 # Role tokens (project-scoped)
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id pm-1 --agent-id pm-exodus --role pm
-$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id w-1 --agent-id worker-1 --role worker
+$BIN --db "$DB" issue-worker-token --project-id exodus --worker-id worker --agent-id worker --role worker
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id r-1 --agent-id reviewer-1 --role reviewer
 $BIN --db "$DB" issue-worker-token --project-id exodus --worker-id val-1 --agent-id validator-1 --role validator
 
@@ -106,27 +106,26 @@ $BIN --db "$DB" cleanup --apply --workspace-root /data/workspace \
 
 Copy `deploy/.env.example` to `deploy/.env` if needed, run
 `chmod 600 deploy/.env`, and set distinct random values for
-`WORKER1_DB_PASSWORD`, `WORKER2_DB_PASSWORD` (both profiles are
-interpolated), `OPENBOT_ACCESS_TOKEN`, `MODEL_PROXY_ADMIN_TOKEN`, role
-tokens and the provider/GitHub credentials as needed. In existing volumes,
-also update the MariaDB password. `.env` is ignored by git and must not be
-committed.
+`WORKER_DB_PASSWORD`, `OPENBOT_ACCESS_TOKEN`, `MODEL_PROXY_ADMIN_TOKEN`,
+role tokens and the provider/GitHub credentials as needed. In existing
+volumes, also update the MariaDB password. `.env` is ignored by git and must
+not be committed.
 
 Create the delegated cgroup once per host boot (or via a systemd unit):
 
 ```bash
-sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/exodus-infra-ci
+sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
 docker compose -f deploy/docker-compose.yml up --build -d
 docker compose -f deploy/docker-compose.yml logs -f orchestrator
 ```
 
-The baseline runs `orchestrator` (loopback `127.0.0.1:8765`), `model-proxy`
-(loopback `127.0.0.1:4000`), `worker-1` with its MariaDB, `validator`,
-`reviewer`, `pm` and `openbot` (loopback `127.0.0.1:8089:8080` by default).
-`worker-2` and `worker-2-db` are behind the `second` profile and remain for
-compatibility and two-worker tests; the intended single-worker deployment uses
-the ticket queue. Each agent service has its own token and mounts only what
-its role needs; agent containers are read-only, drop all capabilities except
+The baseline runs one stack of eight containers: `orchestrator` (loopback
+`127.0.0.1:8765`), `model-proxy` (loopback `127.0.0.1:4000`), `worker` with
+its MariaDB `worker-db`, `validator`, `reviewer`, `pm` and `openbot`
+(loopback `127.0.0.1:8089:8080` by default). The single worker drains the
+ticket queue sequentially; there is no second worker or `second` profile.
+Each agent service has its own token and mounts only what its role needs;
+agent containers are read-only, drop all capabilities except
 `SETUID`/`SETGID` (workers also keep `KILL` to cancel an agent under another
 UID), and have no published ports.
 
@@ -139,8 +138,8 @@ artifacts are named volumes; see the service comments and
 [U.4b upgrade and backup runbook](upgrades/u4b.md).
 
 Optional overrides are documented separately. Apply them in addition to
-`deploy/docker-compose.yml` and keep the same Compose file list, project name
-and profiles for every subsequent operation:
+`deploy/docker-compose.yml` and keep the same Compose file list and project
+name for every subsequent operation:
 
 - [Project cache](upgrades/u4c-cache.md): `deploy/project-cache.yml`
   mounts only each worker/validator's own `repos/<project_id>` read-only;
@@ -158,3 +157,31 @@ and profiles for every subsequent operation:
   must not be rotated live.
 - [Authenticated proxy](../deploy/project-proxy.yml): requires project bearer
   tokens on all `/v1/*` routes; see [Model proxy](model-proxy.md).
+
+### Small-host budget and container layout
+
+The baseline is sized for a trusted Linux host with less than 4 GiB of memory.
+Declared limits sum to 3136 MiB: orchestrator 512, model-proxy 192, worker-db
+256, worker 1024, validator 768, and reviewer/pm/openbot 128 each. Each service
+also sets `memswap_limit` to its memory limit so a container cannot spill into
+swap, and `/tmp` tmpfs sizes count against those limits. The worker service
+uses tuned single-buffer-pool MariaDB settings and all Cargo images build
+without persistent BuildKit cache mounts.
+
+A single monolithic container is intentionally not provided. The service
+boundary is the security boundary: the orchestrator holds the GitHub App
+credentials and control-plane database, the model proxy holds provider keys,
+and each agent receives only its scoped MCP token and a read-only root
+filesystem with restricted capabilities. Merging them into one container would
+put admin/provider/agent credentials in shared memory and environment,
+require a shared cgroup and process namespace, and lose the per-service
+`read_only`, `cap_drop`, seccomp, tmpfs and memory limits that this deployment
+relies on. If a future deployment needs fewer processes, any merged profile
+must be a separate explicitly documented opt-in with its own credential and
+isolation review, not a replacement for this baseline.
+
+Do not let BuildKit retain unbounded cache mounts: the Dockerfiles deliberately
+do not declare them. To reclaim unused local Docker build layers after a
+verified build, an operator can use `docker builder prune` (dropping `--all`
+keeps recently used layers); the repository's `orchestrator cleanup` command
+covers repository build caches and CI leftovers inside managed workspaces.

@@ -4,7 +4,7 @@
 # directory at /ci-cgroup and the orchestrator creates sub-cgroups per run.
 set -euo pipefail
 
-ROOT="${1:-/sys/fs/cgroup/exodus-infra-ci}"
+ROOT="${1:-/sys/fs/cgroup/agentic-heaven-ci}"
 CGROUP_FS="${CGROUP_FS:-/sys/fs/cgroup}"
 
 if [[ "$(id -u)" -ne 0 ]]; then

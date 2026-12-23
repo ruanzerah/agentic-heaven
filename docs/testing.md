@@ -21,28 +21,30 @@ Local verification is split by component and by end-to-end flow:
   is provided).
 - **Compose composition:** `node --test e2e/proxy-compose.test.mjs` renders
   Compose with `docker compose --env-file /dev/null ... config --format json`
-  for both profiles and override combinations. It does not exercise Docker
-  Engine log rotation or network routing.
+  for the single-worker baseline and override combinations. It also asserts
+  that the declared memory limits sum below 4 GiB. It does not exercise
+  Docker Engine log rotation or network routing.
 - **Compose end-to-end:** `bash e2e/run.sh` (Linux, Compose >= 2.24.4,
   delegated cgroup v2) builds the production images and uses a temporary
-  project `phase-h-$$-$RANDOM`, `--env-file /dev/null` (ignoring
+  project `agentic-heaven-e2e-$$-$RANDOM`, `--env-file /dev/null` (ignoring
   `deploy/.env`), a synthetic Git repo and local model responses. It creates
   a temporary sub-cgroup, removes its volumes and sub-cgroup on exit, and
-  checks `PHASE_Q_CHAT_OK` (PM response via OpenBot), `PHASE_H_ONE_OK`
-  (claim, commit, PR, CI with Bubblewrap, five validator phases, PNG reading,
-  reviewer, owner approval and local merge) and `PHASE_H_TWO_OK` (two authors
-  with distinct tickets/branches/commits and isolated volumes/display/db).
-  It does not access GitHub or compile the Exodus product.
+  checks `E2E_CHAT_OK` (PM response via OpenBot), `E2E_ONE_OK` (claim,
+  commit, PR, CI with Bubblewrap, five validator phases, PNG reading,
+  reviewer, owner approval and local merge) and `E2E_QUEUE_OK` (the single
+  worker drains queued tickets sequentially with distinct
+  tickets/branches/commits, isolated volume/display/db checks). It does not
+  access GitHub or compile the Exodus product.
 - **Optional Bolt E2E:** set `BOLT_ARCHIVE` to the path printed by
   `bash e2e/bolt-runtime.sh --archive` and optionally
   `BOLT_VARIANT=jit` (default) or `default`. The helper resolves the latest
   stable official signed Pi-Bolt release dynamically, verifies the release
   key fingerprint and Ed25519 signature over `SHA256SUMS`, and checks the
   signed archive SHA-256; no version or hash is pinned. The test mounts the
-  archive read-only in temporary workers and expects `PHASE_S_BOLT_OK` with
-  two overlapping sessions. Production Compose remains Q by default; Bolt
-  requires a local project (no GitHub remote). On Ubuntu AppArmor hosts,
-  `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
+  archive read-only in temporary workers and expects `E2E_BOLT_OK` after two
+  sequential Bolt RPC sessions. Production Compose remains Q by default;
+  Bolt requires a local project (no GitHub remote). On Ubuntu AppArmor
+  hosts, `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
   deployment setting.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
   it is not part of `npm test` and does not replace the OpenBot unit/HTTP or
@@ -50,10 +52,10 @@ Local verification is split by component and by end-to-end flow:
 
 ## CI workflow
 
-This repository's `.github/workflows/ci.yml` runs `infra-ci` on ready PRs to
+This repository's `.github/workflows/ci.yml` runs `CI` on ready PRs to
 `main` and pushes to `main`: there are nine functional jobs (`native`,
-`phase-h`, `orchestrator`, `model-proxy`, `worker`, `validator`, `reviewer`,
-`pm`, `openbot`) plus the `security` check. Draft PRs skip the functional
+`integration`, `orchestrator`, `model-proxy`, `worker`, `validator`,
+`reviewer`, `pm`, `openbot`) plus the `security` check. Draft PRs skip the functional
 jobs. Pi-Bolt is resolved dynamically in CI, and a weekly `main` run checks
 the latest signed release and security audit. The Dependabot review workflow is
 separate and runs in the `dependency-review` environment, splitting model

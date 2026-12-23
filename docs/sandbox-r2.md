@@ -4,7 +4,7 @@
 
 Linux with native Docker Engine, `runc` 1.6.1, seccomp and cgroup v2.
 The local daemon has no `runsc` registered. The inspection used `docker info`
-and `docker compose -f deploy/docker-compose.yml --profile second config`
+and `docker compose -f deploy/docker-compose.yml config`
 without starting services or changing the daemon.
 
 - Compose declares read-only root, `no-new-privileges` and `cap_drop: ALL`.

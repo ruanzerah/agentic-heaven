@@ -6,8 +6,7 @@ project. The worker database networks remain internal and separate.
 
 | Service | Direct Compose peers |
 | --- | --- |
-| worker-1 | orchestrator, model-proxy, worker-1-db |
-| worker-2 (second profile) | orchestrator, model-proxy, worker-2-db |
+| worker | orchestrator, model-proxy, worker-db |
 | validator | orchestrator |
 | reviewer, pm (separate networks) | orchestrator, model-proxy |
 
@@ -30,11 +29,10 @@ volume assignments; this override does not move or clear data.
    [project cache mounts](u4c-cache.md), keep that file before the network
    override and follow its provisioning instructions.
 2. From the repository root, check the merged configuration. Use the same file
-   order and active profiles for every command; omit `--profile second` for a
-   single worker.
+   order for every command.
 
    ```sh
-   dc() { docker compose -f deploy/docker-compose.yml -f deploy/project-networks.yml --profile second "$@"; }
+   dc() { docker compose -f deploy/docker-compose.yml -f deploy/project-networks.yml "$@"; }
    dc config --quiet
    ```
 
@@ -45,14 +43,14 @@ volume assignments; this override does not move or clear data.
    dc ps -q | xargs -r docker inspect --format '{{.Name}} {{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'
    ```
 
-   Confirm each worker can process a fixture ticket with its own database,
+   Confirm the worker can process a fixture ticket with its own database,
    the proxy and MCP, and that validator, PM and reviewer can complete their
-   offline tasks. Check both profiles before rollout. Stop on a mismatch.
+   offline tasks. Stop on a mismatch.
 
 ## Rollback
 
 Drain and stop the affected services. Removing the network override and
 recreating services restores the shared default network and outbound access.
-Only do this where that access is acceptable. Keep the other files, profiles,
-project name and volumes unchanged. Otherwise leave services stopped while
-correcting the configuration.
+Only do this where that access is acceptable. Keep the other files, project
+name and volumes unchanged. Otherwise leave services stopped while correcting
+the configuration.

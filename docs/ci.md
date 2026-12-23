@@ -6,8 +6,8 @@
    in draft until the previous phase is integrated and the base changes to `main`.
 2. After local tests and independent review, mark the PR as
    ready for review. This triggers the full suite. Each new push
-   on this ready PR cancels the previous `infra-ci` run and tests the new
-   commit. Returning to draft cancels the in-progress `infra-ci` run;
+   on this ready PR cancels the previous `CI` run and tests the new
+   commit. Returning to draft cancels the in-progress `CI` run;
    `security` has no `converted_to_draft` trigger and no concurrency
    cancellation. To test a new base without a new commit, return to draft
    and mark the PR as ready.
@@ -29,8 +29,8 @@ depend on the protection rules configured on the server.
 ## GitHub Actions
 
 The target uses exclusively GitHub-hosted `ubuntu-24.04`. The nine
-jobs of `infra-ci` run on ready PRs to `main`, on pushes to `main` and
-weekly on `main` (Mondays at 03:37 UTC); `infra-ci` can also be dispatched
+jobs of `CI` run on ready PRs to `main`, on pushes to `main` and
+weekly on `main` (Mondays at 03:37 UTC); `CI` can also be dispatched
 manually through **Actions → Run workflow**. The `security` check runs on
 non-draft PRs opened, reopened, synchronized or marked ready for review, on
 pushes to `main`, and weekly on `main` (Mondays at 06:16 UTC), but only when
@@ -38,7 +38,7 @@ the repository is public; it has no manual dispatch. In the public target,
 both checks are required for ready PRs to `main`.
 
 The helper resolves the latest signed stable Pi-Bolt release
-dynamically without a pinned version or hash, so the scheduled `infra-ci`
+dynamically without a pinned version or hash, so the scheduled `CI`
 run detects upstream Pi-Bolt releases that break the worker or E2E tests even
 without a new commit. No local runner, API registration or administration
 token is required. The local verifier checks the nine functional jobs; also
@@ -83,7 +83,7 @@ Every Dependabot PR runs the same required CI and audit checks before review;
 workflow-file updates from the `github-actions` ecosystem are outside the
 automatic workflow allowlist and still require manual review. Pi-Bolt has no
 package manifest in this repository: `e2e/bolt-runtime.sh`
-resolves the latest signed release dynamically and the scheduled `infra-ci` run
+resolves the latest signed release dynamically and the scheduled `CI` run
 validates it on `main`.
 
 GitHub checks versions on Mondays (08:00–10:00 UTC-3) and handles

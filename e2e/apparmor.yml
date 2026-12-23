@@ -3,4 +3,4 @@ services:
     security_opt: !override
       - no-new-privileges:true
       - seccomp=./seccomp-bubblewrap.json
-      - apparmor=exodus-e2e-bwrap
+      - apparmor=agentic-heaven-e2e-bwrap

@@ -13,12 +13,12 @@ worker source setting even if the legacy `WORKER_SOURCE_REPO` is set.
    and validator assigned to its original project. Private data, database,
    inbox, checkout and artifact volumes still follow service names. Never
    repurpose them for another project. Network isolation is separate.
-2. Use trusted operator configuration only. Set `WORKER1_PROJECT_ID`,
-   `WORKER2_PROJECT_ID` (when using the second worker) and `VALIDATOR_PROJECT_ID`
-   to the exact registered IDs matching their scoped tokens. Unset or empty
-   values default to `exodus`. Never interpolate paths or values supplied by
-   project code. Use Docker Engine and Compose versions supporting volume
-   subpaths and `!override` (tested with Engine 29.10.2 and Compose 5.8.1).
+2. Use trusted operator configuration only. Set `WORKER_PROJECT_ID` and
+   `VALIDATOR_PROJECT_ID` to the exact registered IDs matching their scoped
+   tokens. Unset or empty values default to `exodus`. Never interpolate paths
+   or values supplied by project code. Use Docker Engine and Compose versions
+   supporting volume subpaths and `!override` (tested with Engine 29.10.2 and
+   Compose 5.8.1).
 3. With consumers stopped, seed each repository in the control plane using
    [sync-repo](../../README.md) with `--direction pull` and workspace root
    `/data/workspace`. Check that `repos/<project_id>` is an existing, real Git
@@ -31,14 +31,14 @@ worker source setting even if the legacy `WORKER_SOURCE_REPO` is set.
 
    ```bash
    dc() { docker compose -f deploy/docker-compose.yml -f deploy/project-cache.yml "$@"; }
-   dc --profile second config --quiet
+   dc config --quiet
    ```
 
 5. Before processing tickets, check the mount as the agent UID. For example,
-   with worker 1 assigned to `alpha` and another cache named `beta`:
+   with the worker assigned to `alpha` and another cache named `beta`:
 
    ```bash
-   dc run --rm --no-deps --user 10001:10001 --entrypoint /bin/sh worker-1 -ec '
+   dc run --rm --no-deps --user 10001:10001 --entrypoint /bin/sh worker -ec '
      test "$PROJECT_ID" = alpha
      test "$WORKER_SOURCE_REPO" = /workspace-src/repos/alpha
      git -c safe.directory=/workspace-src/repos/alpha -C "$WORKER_SOURCE_REPO" rev-parse --git-dir >/dev/null
@@ -51,7 +51,7 @@ worker source setting even if the legacy `WORKER_SOURCE_REPO` is set.
    `VALIDATOR_PROJECT_ID`, `VALIDATOR_SOURCE_ROOT=/workspace-src`, and the
    mounted `/workspace-src/repos/<id>` subpath. Confirm Docker reports the
    selected subpath and a read-only mount. Stop if any check fails. Once
-   confirmed, use `dc up -d` or `dc --profile second up -d` as applicable.
+   confirmed, use `dc up -d`.
 
 ## Rollback
 

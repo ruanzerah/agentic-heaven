@@ -1,18 +1,14 @@
 import http from "node:http";
 
-// Executed by CodingTools inside each worker, including during the dual round.
+// Executed by CodingTools inside the worker.
 const command = `set -eu
 test "$(id -u)" = 10001
 test -z "\${ORCHESTRATOR_TOKEN:-}"
 test ! -w /workspace-src/repos/exodus/.git
 test ! -r /data/state.json
-case "$DISPLAY:$WORKER_DB_HOST" in
-  :91:worker-1-db) other=2 ;;
-  :92:worker-2-db) other=1 ;;
-  *) exit 2 ;;
-esac
-! getent hosts worker-$other-db || exit 3
-! xdpyinfo -display :9$other 2>/dev/null || exit 4
+test "$DISPLAY" = ":91"
+test "$WORKER_DB_HOST" = "worker-db"
+getent hosts worker-db >/dev/null
 xdpyinfo >/dev/null
 scrot /tmp/check.png
 test -s /tmp/check.png
@@ -26,9 +22,6 @@ test "$(db 'SELECT display_id FROM marker')" = "$DISPLAY"
 echo "$DISPLAY" > "$(git branch --show-current | cut -d/ -f2).txt"
 echo CHECK_OK`;
 
-// The first session only receives a response when the other one is active too.
-const arrivals = new Set();
-const pair = Promise.withResolvers();
 http.createServer(async (req, res) => {
   if (req.url === "/health") return res.end("ok");
   if (req.headers.authorization !== "Bearer provider-test") return res.writeHead(401).end();
@@ -53,14 +46,6 @@ http.createServer(async (req, res) => {
     return res.writeHead(400).end("worker check failed");
   }
   const results = messages.filter(m => m.role === "tool");
-  if (bolt && !results.length) {
-    arrivals.add(bolt);
-    if (arrivals.size === 2) pair.resolve(true);
-    const timeout = setTimeout(() => pair.resolve(false), 20000);
-    const concurrent = await pair.promise;
-    clearTimeout(timeout);
-    if (!concurrent) return res.writeHead(400).end("missing concurrent Bolt session");
-  }
   const steps = [
     ["post_chat", { message: `BOLT_CHAT_OK_${bolt}` }, "message_id"],
     ["write", { path: "bolt.txt", content: "BOLT_PENDING\n" }, "bolt.txt"],

@@ -74,5 +74,5 @@ updates:
         update-types: [minor, patch]
 
     # Pi-Bolt is not an npm or Cargo package. e2e/bolt-runtime.sh resolves
-    # the latest signed release dynamically and the scheduled infra-ci run
+    # the latest signed release dynamically and the scheduled CI run
     # validates it on main without a pinned version.
