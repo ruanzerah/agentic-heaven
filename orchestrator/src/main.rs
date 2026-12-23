@@ -849,10 +849,9 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
                 OrchestratorError::new("internal_error", format!("workspace: {e}"), 500)
             })?;
             if let Some(raw_repo) = opts.get("github-repo") {
+                let repo = service.github_repo_for_sync(&project_id, raw_repo)?;
                 let app = GitHubApp::from_env()
                     .map_err(|e| OrchestratorError::new("github_config", e.to_string(), 500))?;
-                let repo = github::validate_repo(raw_repo)
-                    .map_err(|e| OrchestratorError::new("validation_error", e.to_string(), 400))?;
                 let url = app
                     .clone_url(&repo)
                     .map_err(|e| OrchestratorError::new("github_error", e.to_string(), 502))?;

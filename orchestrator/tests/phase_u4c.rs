@@ -108,6 +108,90 @@ impl Fixture {
     }
 }
 
+#[test]
+fn github_repo_is_validated_before_registration_and_update() {
+    let f = Fixture::new();
+    let mut args = json!({
+        "project_id": "demo", "repo_path": f.tmp, "ci_config": {"cmd": "true"},
+        "smoke_test_cmd": "true", "required_approvals": 1, "github_repo": "org/repo/issues"
+    });
+    let err = f.service.register_project(&args, &f.admin).unwrap_err();
+    assert_eq!(err.code, "validation_error");
+    args["github_repo"] = json!("org/demo.git");
+    let created = f.service.register_project(&args, &f.admin).unwrap();
+    assert_eq!(created["github_repo"], "org/demo");
+
+    let update = |repo: &str| {
+        f.service.update_project(
+            &json!({"project_id": "demo", "github_repo": repo}),
+            &f.admin,
+        )
+    };
+    assert_eq!(
+        update("other/demo.git").unwrap()["github_repo"],
+        "other/demo"
+    );
+    assert_eq!(update("invalid").unwrap_err().code, "validation_error");
+    assert_eq!(
+        update("org/demo.git.git").unwrap_err().code,
+        "validation_error"
+    );
+    let saved = f
+        .service
+        .get_project(&json!({"project_id": "demo"}), &f.admin)
+        .unwrap();
+    assert_eq!(saved["github_repo"], "other/demo");
+    assert_eq!(update("").unwrap()["github_repo"], "");
+}
+
+#[test]
+fn sync_repo_checks_active_project_binding_before_loading_the_app() {
+    let f = Fixture::new();
+    let sync = |repo: &str, direction: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_orchestrator"))
+            .env_clear()
+            .arg("--db")
+            .arg(f.tmp.join("orchestrator.db"))
+            .args(["sync-repo", "--workspace-root"])
+            .arg(f.tmp.join("workspace"))
+            .args([
+                "--project-id",
+                "demo",
+                "--github-repo",
+                repo,
+                "--direction",
+                direction,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let err: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        err["code"].clone()
+    };
+    assert_eq!(sync("org/demo", "pull"), "not_found");
+    f.register_project("demo");
+    assert_eq!(sync("org/demo", "pull"), "forbidden");
+    f.service
+        .update_project(
+            &json!({"project_id": "demo", "github_repo": "org/demo"}),
+            &f.admin,
+        )
+        .unwrap();
+    for direction in ["pull", "push"] {
+        assert_eq!(sync("other/demo", direction), "forbidden");
+        assert_eq!(sync("org/other", direction), "forbidden");
+        assert_eq!(sync("invalid", direction), "validation_error");
+        assert_eq!(sync("Org/Demo.git", direction), "github_config");
+    }
+    f.service
+        .archive_project(
+            &json!({"project_id": "demo", "confirm_project_id": "demo"}),
+            &f.admin,
+        )
+        .unwrap();
+    assert_eq!(sync("org/demo", "push"), "invalid_state");
+}
+
 struct EnvGuard {
     key: &'static str,
     old: Option<String>,

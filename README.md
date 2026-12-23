@@ -170,11 +170,13 @@ The adapter (`orchestrator/src/github.rs` + integration in `service.rs`/`workspa
 uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
 
 - **Credentials only in the control plane**: `GITHUB_APP_ID`,
-  `GITHUB_APP_INSTALLATION_ID` (optional; resolves per repo if absent) and
+  `GITHUB_APP_INSTALLATION_ID` (optional installation pin) and
   `GITHUB_APP_PRIVATE_KEY_B64` (recommended) or `GITHUB_APP_PRIVATE_KEY`.
   The orchestrator signs a short RS256 JWT and exchanges it for a short-lived
-  **installation token** (in-memory cache, scoped to the repo when possible). Workers
-  never receive the key or token.
+  **installation token**. Before issuance it queries the installation for the
+  full `owner/repo` and checks any configured pin. A mismatch stops issuance.
+  Tokens are restricted to one repository and cached in memory by full name
+  within the App client. Workers never receive the key or token.
 - **Authenticated Git without persisted secret**: clone/fetch/push use HTTPS with
   `http.<https://host/>.extraheader` passed only in the child git process
   environment (`RemoteAuth`); the token never enters URL, `remote`, persisted config,
@@ -203,8 +205,11 @@ uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
   (`head_mismatch`) if the branch advanced without `push_observed`/re-review.
   Without `github_repo`, keeps the local git merge with rollback on failure.
 - **Admin commands**:
-  - `sync-repo --workspace-root DIR --project-id ID --github-repo owner/repo --direction pull|push`
-    (or `--source DIR` for local remotes);
+  - `orchestrator --db PATH sync-repo --workspace-root DIR --project-id ID --github-repo owner/repo --direction pull|push`
+    requires an active project whose registered `github_repo` matches the
+    requested repository (case-insensitive). Registration and updates normalize
+    a trailing `.git` and reject invalid names. Correct invalid legacy values
+    before updating other settings. Use `--source DIR` for local remotes;
   - `github-sync-pr --token ADMIN --project-id ID --pr-id PR`: publishes branch,
     opens/updates PR and applies `push_observed` if the head changed;
   - `github-sync-pr ... --from-remote`: reads the remote head, brings the branch to the

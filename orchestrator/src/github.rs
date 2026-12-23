@@ -36,7 +36,15 @@ impl std::error::Error for GitHubError {}
 #[derive(Clone)]
 struct CachedToken {
     token: String,
+    installation_id: u64,
     expires_at: u64,
+}
+
+impl CachedToken {
+    fn valid_at(&self, now: u64) -> Option<(String, u64)> {
+        (self.expires_at > now.saturating_add(TOKEN_SAFETY_SECS))
+            .then(|| (self.token.clone(), self.installation_id))
+    }
 }
 
 pub struct GitHubApp {
@@ -76,12 +84,12 @@ pub fn validate_repo(repo: &str) -> Result<String, GitHubError> {
         )));
     };
     let valid_part = |part: &str| {
-        !part.is_empty()
+        !matches!(part, "" | "." | "..")
             && part
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
-    if !valid_part(owner) || !valid_part(name) || name == "." || name == ".." {
+    if !valid_part(owner) || !valid_part(name) {
         return Err(GitHubError(format!(
             "invalid repository: {repo} (use owner/repo)"
         )));
@@ -295,46 +303,41 @@ impl GitHubApp {
         )))
     }
 
-    fn installation_token(&self, repo: Option<&str>) -> Result<(String, u64), GitHubError> {
-        let repo = repo.map(validate_repo).transpose()?;
-        let cache_key = repo.clone().unwrap_or_else(|| "*".to_string());
+    fn installation_token(&self, repo: &str) -> Result<(String, u64), GitHubError> {
+        let repo = validate_repo(repo)?;
+        let (_, name) = repo
+            .split_once('/')
+            .ok_or_else(|| GitHubError("expected owner/repo".into()))?;
         {
             let cache = self
                 .tokens
                 .lock()
                 .map_err(|_| GitHubError("corrupted token cache".into()))?;
-            if let Some(cached) = cache.get(&cache_key) {
-                if cached.expires_at > now_secs().saturating_add(TOKEN_SAFETY_SECS) {
-                    let id = self.installation_id.unwrap_or(0);
-                    return Ok((cached.token.clone(), id));
-                }
+            if let Some(token) = cache
+                .get(&repo)
+                .and_then(|cached| cached.valid_at(now_secs()))
+            {
+                return Ok(token);
             }
         }
+        // GitHub scopes issuance by name alone. Verify the owner too, even when
+        // configuration pins the App to a single installation.
         let jwt = self.create_jwt()?;
-        let installation_id = match self.installation_id {
-            Some(id) => id,
-            None => {
-                let repo = repo.as_deref().ok_or_else(|| {
-                    GitHubError("GITHUB_APP_INSTALLATION_ID missing and repo not provided".into())
-                })?;
-                let path = format!("/repos/{repo}/installation");
-                let (status, value) = self.execute(Method::GET, &path, Some(&jwt), None)?;
-                let value = Self::ensure_ok("resolve installation", status, value)?;
-                value
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| GitHubError("installation response without id".into()))?
-            }
-        };
-        let path = format!("/app/installations/{installation_id}/access_tokens");
-        let mut body = Map::new();
-        if let Some(repo) = repo.as_deref() {
-            if let Some((_, name)) = repo.split_once('/') {
-                body.insert("repositories".into(), json!([name]));
-            }
+        let path = format!("/repos/{repo}/installation");
+        let (status, value) = self.execute(Method::GET, &path, Some(&jwt), None)?;
+        let installation_id = Self::ensure_ok("resolve installation", status, value)?
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| GitHubError("installation response without valid id".into()))?;
+        if self.installation_id.is_some_and(|id| id != installation_id) {
+            return Err(GitHubError(format!(
+                "GitHub installation mismatch for {repo}"
+            )));
         }
-        let (status, value) =
-            self.execute(Method::POST, &path, Some(&jwt), Some(&Value::Object(body)))?;
+        let path = format!("/app/installations/{installation_id}/access_tokens");
+        let body = json!({"repositories": [name]});
+        let (status, value) = self.execute(Method::POST, &path, Some(&jwt), Some(&body))?;
         let value = Self::ensure_ok("generate installation token", status, value)?;
         let token = value
             .get("token")
@@ -349,9 +352,10 @@ impl GitHubApp {
                 .lock()
                 .map_err(|_| GitHubError("corrupted token cache".into()))?;
             cache.insert(
-                cache_key,
+                repo,
                 CachedToken {
                     token: token.clone(),
+                    installation_id,
                     expires_at,
                 },
             );
@@ -359,10 +363,10 @@ impl GitHubApp {
         Ok((token, installation_id))
     }
 
-    /// Installation token (scoped to the repo when provided). Internal to the
+    /// Installation token scoped to a verified repository. Internal to the
     /// adapter; must not be exposed to workers or written to disk/logs.
     pub fn installation_token_for_repo(&self, repo: &str) -> Result<String, GitHubError> {
-        Ok(self.installation_token(Some(repo))?.0)
+        Ok(self.installation_token(repo)?.0)
     }
 
     fn api(
@@ -372,7 +376,7 @@ impl GitHubApp {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, GitHubError> {
-        let token = self.installation_token(Some(repo))?.0;
+        let token = self.installation_token_for_repo(repo)?;
         let (status, value) = self.execute(method, path, Some(&token), body)?;
         Ok(value).and_then(|v| Self::ensure_ok("GitHub API", status, v))
     }
@@ -384,7 +388,7 @@ impl GitHubApp {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value), GitHubError> {
-        let token = self.installation_token(Some(repo))?.0;
+        let token = self.installation_token_for_repo(repo)?;
         self.execute(method, path, Some(&token), body)
     }
 
@@ -721,6 +725,18 @@ pub fn git_authorization_header(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_token_preserves_resolved_id_until_safety_window() {
+        let cached = CachedToken {
+            token: "scoped".into(),
+            installation_id: 87,
+            expires_at: 1000,
+        };
+        assert_eq!(cached.valid_at(879), Some(("scoped".into(), 87)));
+        assert_eq!(cached.valid_at(880), None);
+        assert_eq!(cached.valid_at(1000), None);
+    }
 
     #[test]
     fn validate_repo_rejects_traversal_and_accepts_owner_name() {

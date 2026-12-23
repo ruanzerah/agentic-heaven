@@ -36,6 +36,7 @@ struct Recorded {
 }
 
 struct MockServer {
+    expected: usize,
     addr: String,
     recorded: Arc<Mutex<Vec<Recorded>>>,
     handle: Option<thread::JoinHandle<()>>,
@@ -115,6 +116,7 @@ impl MockServer {
             }
         });
         Self {
+            expected,
             addr,
             recorded,
             handle: Some(handle),
@@ -122,6 +124,8 @@ impl MockServer {
     }
 
     fn finish(mut self) -> Vec<Recorded> {
+        // All requests are synchronous. Fail instead of waiting for a missing call.
+        assert_eq!(self.recorded.lock().unwrap().len(), self.expected);
         self.handle.take().unwrap().join().unwrap();
         self.recorded.lock().unwrap().clone()
     }
@@ -139,8 +143,75 @@ fn test_app(server: &MockServer) -> GitHubApp {
 }
 
 #[test]
+fn fixed_installation_requires_repository_proof_before_issuance() {
+    let server = MockServer::start(6, |method, path, _| match (method, path) {
+        ("GET", "/repos/allowed/lib/installation") => (200, json!({"id":42})),
+        ("GET", "/repos/other/lib/installation") => (200, json!({"id":87})),
+        ("GET", "/repos/denied/lib/installation") => (403, json!({})),
+        ("GET", "/repos/missing/lib/installation") => (404, json!({})),
+        ("GET", "/repos/invalid/lib/installation") => (200, json!({"id":0})),
+        ("POST", "/app/installations/42/access_tokens") => (201, json!({"token":"allowed"})),
+        _ => panic!("unexpected request: {method} {path}"),
+    });
+    let app = test_app(&server);
+    for invalid in ["", "lib", "./lib", "../lib", "owner/"] {
+        assert!(app.installation_token_for_repo(invalid).is_err());
+    }
+    assert_eq!(
+        app.installation_token_for_repo("allowed/lib").unwrap(),
+        "allowed"
+    );
+    for (repo, reason) in [
+        ("other/lib", "mismatch"),
+        ("denied/lib", "HTTP 403"),
+        ("missing/lib", "HTTP 404"),
+        ("invalid/lib", "id"),
+    ] {
+        let error = app.installation_token_for_repo(repo).unwrap_err();
+        assert!(error.0.contains(reason), "{repo}: {error}");
+    }
+    assert_eq!(
+        app.installation_token_for_repo("allowed/lib.git").unwrap(),
+        "allowed"
+    );
+    let requests = server.finish();
+    assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 1);
+    assert_eq!(requests[0].path, "/repos/allowed/lib/installation");
+    assert_eq!(requests[1].method, "POST");
+}
+
+#[test]
+fn discovered_installations_cache_by_owner_and_repository() {
+    let server = MockServer::start(4, |method, path, _| match (method, path) {
+        ("GET", "/repos/one/lib/installation") => (200, json!({"id":42})),
+        ("GET", "/repos/two/lib/installation") => (200, json!({"id":87})),
+        ("POST", "/app/installations/42/access_tokens") => (201, json!({"token":"one"})),
+        ("POST", "/app/installations/87/access_tokens") => (201, json!({"token":"two"})),
+        _ => panic!("unexpected request: {method} {path}"),
+    });
+    let app = GitHubApp::from_config_for_tests(12345, test_key(), None, &server.addr, &server.addr)
+        .unwrap();
+    for owner in ["one", "two", "one", "two"] {
+        assert_eq!(
+            app.installation_token_for_repo(&format!("{owner}/lib"))
+                .unwrap(),
+            owner
+        );
+    }
+    for request in server.finish().iter().filter(|r| r.method == "POST") {
+        assert_eq!(
+            serde_json::from_str::<Value>(&request.body).unwrap(),
+            json!({"repositories":["lib"]})
+        );
+    }
+}
+
+#[test]
 fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
-    let server = MockServer::start(13, |method, path, _body| {
+    let server = MockServer::start(14, |method, path, _body| {
+        if method == "GET" && path == "/repos/o/r/installation" {
+            return (200, json!({"id":42}));
+        }
         if method == "POST" && path == "/app/installations/42/access_tokens" {
             return (201, json!({"token": "inst-token-1"}));
         }
@@ -237,9 +308,12 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
     app.close_pr("o/r", 7).expect("close");
 
     let recorded = server.finish();
-    assert_eq!(recorded.len(), 13);
+    assert_eq!(recorded.len(), 14);
 
-    // 1st call: App RS256 JWT exchanged for an installation token.
+    // The App JWT authenticates both installation lookup and token issuance.
+    assert_eq!(recorded[0].path, "/repos/o/r/installation");
+    assert!(recorded[0].headers["authorization"] == recorded[1].headers["authorization"]);
+    let recorded = &recorded[1..];
     let first = &recorded[0];
     assert_eq!(first.method, "POST");
     assert_eq!(first.path, "/app/installations/42/access_tokens");
@@ -254,8 +328,10 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
         .expect("decode jwt payload");
     let claims: Value = serde_json::from_slice(&decoded).expect("jwt claims json");
     assert_eq!(claims["iss"], "12345");
-    assert!(first.body.contains("\"repositories\":[\"r\"]"));
-    assert!(!first.body.contains("inst-token-1"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&first.body).unwrap(),
+        json!({"repositories":["r"]})
+    );
 
     // Remaining calls use the short-lived installation token.
     for req in &recorded[1..] {
@@ -300,7 +376,10 @@ fn github_app_flow_uses_short_lived_tokens_and_scoped_requests() {
 
 #[test]
 fn updates_existing_pr_and_rejects_unmerged_merge_response() {
-    let server = MockServer::start(4, |method, path, _body| {
+    let server = MockServer::start(5, |method, path, _body| {
+        if method == "GET" && path == "/repos/o/r/installation" {
+            return (200, json!({"id":42}));
+        }
         if method == "POST" && path == "/app/installations/42/access_tokens" {
             return (201, json!({"token": "inst-token-2"}));
         }

@@ -1260,6 +1260,23 @@ fn github_config_err(err: GitHubAppError) -> OrchestratorError {
     OrchestratorError::new("github_config", err.to_string(), 500)
 }
 
+fn normalized_project_repo(raw: &str) -> Result<String, OrchestratorError> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    // GitHub clients validate again. A second pass must keep the same target.
+    if let Ok(repo) = github::validate_repo(raw) {
+        if !repo.ends_with(".git") {
+            return Ok(repo);
+        }
+    }
+    Err(OrchestratorError::new(
+        "validation_error",
+        "invalid github_repo (use owner/repo)",
+        400,
+    ))
+}
+
 fn workspace_err(err: crate::workspace::WorkspaceError) -> OrchestratorError {
     OrchestratorError::new("workspace_error", format!("workspace git: {err}"), 500)
 }
@@ -1300,6 +1317,31 @@ impl OrchestratorService {
         GitHubApp::from_env_optional().map_err(github_config_err)
     }
 
+    /// The CLI may confirm the project's repository, but cannot override it.
+    pub fn github_repo_for_sync(
+        &self,
+        project_id: &str,
+        requested: &str,
+    ) -> Result<String, OrchestratorError> {
+        let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
+        if s(&project, "status") != "active" {
+            return Err(OrchestratorError::new(
+                "invalid_state",
+                "project is not active",
+                409,
+            ));
+        }
+        let repo = normalized_project_repo(s(&project, "github_repo"))?;
+        if repo.is_empty() || !repo.eq_ignore_ascii_case(&normalized_project_repo(requested)?) {
+            return Err(OrchestratorError::new(
+                "forbidden",
+                "--github-repo must match the project's configured github_repo",
+                403,
+            ));
+        }
+        Ok(repo)
+    }
+
     /// Resolves the project's GitHub context. A project without `github_repo` is
     /// local-only (`Ok(None)`); with `github_repo`, requires valid App
     /// credentials (fails closed instead of silently publishing local only).
@@ -1308,16 +1350,10 @@ impl OrchestratorService {
         project_id: &str,
     ) -> Result<Option<(String, GitHubApp)>, OrchestratorError> {
         let project = self.db.with_conn(|conn| self.project(conn, project_id))?;
-        let raw = project["github_repo"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if raw.is_empty() {
+        let repo = normalized_project_repo(s(&project, "github_repo"))?;
+        if repo.is_empty() {
             return Ok(None);
         }
-        let repo = github::validate_repo(&raw)
-            .map_err(|e| OrchestratorError::new("validation_error", e.to_string(), 400))?;
         let app = self.github_app_optional()?.ok_or_else(|| {
             OrchestratorError::new(
                 "github_not_configured",
@@ -2837,7 +2873,7 @@ impl OrchestratorService {
             .get("human_approval_required")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let github_repo = s(args, "github_repo").to_string();
+        let github_repo = normalized_project_repo(s(args, "github_repo"))?;
         let model_policy = args
             .get("model_policy")
             .cloned()
@@ -2977,11 +3013,11 @@ impl OrchestratorService {
                 .get("human_approval_required")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| current["human_approval_required"].as_bool().unwrap_or(false));
-            let github_repo = args
-                .get("github_repo")
-                .and_then(Value::as_str)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| current["github_repo"].as_str().unwrap_or("").to_string());
+            let github_repo = normalized_project_repo(
+                args.get("github_repo")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| s(&current, "github_repo")),
+            )?;
             let model_policy = args
                 .get("model_policy")
                 .cloned()
