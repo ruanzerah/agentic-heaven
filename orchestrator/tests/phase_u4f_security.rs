@@ -840,6 +840,16 @@ fn manifest_endpoint_environment_security_is_enforced() {
         ));
     }
     let reserved_keys = [
+        "NODE_PATH",
+        "NPM_CONFIG_CACHE",
+        "NPM_CONFIG_PREFIX",
+        "NPM_CONFIG_USERCONFIG",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "PI_CODING_AGENT_DIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
         "PATH",
         "HOME",
         "DISPLAY",

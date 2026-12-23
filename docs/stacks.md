@@ -78,6 +78,18 @@ Manifest endpoints must not use sensitive or platform-reserved names:
   `VALIDATOR_`, `OPENBOT_`, `REVIEWER_`.
 - Reserved keys rejected: `PATH`, `HOME`, `DISPLAY`, `PROJECT_ID`, `WORKER_ID`,
   `AGENT_ID`, `NODE_ENV`, `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`.
+- Package and agent paths are also reserved: `NODE_PATH`, `NPM_CONFIG_CACHE`,
+  `NPM_CONFIG_PREFIX`, `NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG`,
+  `PI_CODING_AGENT_DIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+  `XDG_STATE_HOME`. A host or port declaration must not import the operator's
+  package search paths, cache or Pi configuration into the child environment.
+
+Before upgrading, check stored descriptors as well as repository manifests.
+Rename any endpoint using these keys to a project-specific name such as
+`PROJECT_DB_HOST` and update the corresponding service environment. Refresh
+the descriptor before upgrading: stored endpoints are validated on read.
+These rules apply to endpoint forwarding. Project code can still set its own
+environment and read mounted paths. Use private volumes and restrict mounts.
 
 Minimal valid manifest:
 

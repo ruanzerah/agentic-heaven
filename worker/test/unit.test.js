@@ -129,7 +129,17 @@ test("agent process: child env forwards only safe declared stack endpoints", () 
         ],
       },
     };
+    const paths = [
+      "NODE_PATH", "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX", "NPM_CONFIG_USERCONFIG",
+      "NPM_CONFIG_GLOBALCONFIG", "PI_CODING_AGENT_DIR", "XDG_CACHE_HOME",
+      "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+    ];
+    for (const key of paths) {
+      setEnv(key, "/fixture/operator");
+      project.stack.endpoints.push({ service: "db", host_env: key });
+    }
     const env = buildChildEnv(cfg, project);
+    for (const key of paths) assert.equal(Object.hasOwn(env, key), false, key);
     assert.equal(env.PROJECT_DB_HOST, "db.internal");
     assert.equal(env.PROJECT_DB_PORT, "5432");
     assert.equal(env.WORKER_DB_HOST, "worker-db.internal");

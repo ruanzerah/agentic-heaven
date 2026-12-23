@@ -53,7 +53,17 @@ const RESERVED_ENV_PREFIXES: [&str; 6] = [
     "OPENBOT_",
     "REVIEWER_",
 ];
-const RESERVED_ENV_KEYS: [&str; 10] = [
+const RESERVED_ENV_KEYS: &[&str] = &[
+    "NODE_PATH",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "PI_CODING_AGENT_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
     "PATH",
     "HOME",
     "DISPLAY",

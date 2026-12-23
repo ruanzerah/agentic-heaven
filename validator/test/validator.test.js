@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { stackEndpointEnv } from "../src/phases.js";
 import {
   createGitRepo,
   makeValidation,
@@ -183,6 +184,18 @@ test("validator executes the effective validation_config returned by the claim",
   } finally {
     await ctx.cleanup();
   }
+});
+
+test("validator excludes agent and package paths from stack endpoints", () => {
+  const keys = [
+    "NODE_PATH", "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX", "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG", "PI_CODING_AGENT_DIR", "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+  ];
+  const endpoints = keys.map(port_env => ({ host_env: "PROJECT_DB_HOST", port_env }));
+  const env = Object.fromEntries(keys.map(key => [key, "/fixture/operator"]));
+  env.PROJECT_DB_HOST = "db";
+  assert.deepEqual(stackEndpointEnv({ endpoints }, env), { PROJECT_DB_HOST: "db" });
 });
 
 test("validator exposes only declared stack endpoint env to phases", async () => {
