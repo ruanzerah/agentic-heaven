@@ -18,6 +18,37 @@ import {
 
 const PHASE_KINDS = new Set(["build", "lua", "server", "visual", "smoke"]);
 const SAFE_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const STACK_ENV_KEY = /^[A-Z][A-Z0-9_]{0,63}$/;
+const STACK_ENV_RESERVED_PREFIX = /^(ORCHESTRATOR_|MODEL_PROXY_|GITHUB_|VALIDATOR_|OPENBOT_|REVIEWER_)/;
+const STACK_ENV_SECRET_MARKER = /(PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIAL|API_KEY|PRIVATE_KEY)/;
+const STACK_ENV_RESERVED = new Set([
+  "PATH",
+  "HOME",
+  "DISPLAY",
+  "PROJECT_ID",
+  "WORKER_ID",
+  "AGENT_ID",
+  "NODE_ENV",
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+]);
+
+export function stackEndpointEnv(stack, env = process.env) {
+  const endpoints = stack?.endpoints;
+  if (!Array.isArray(endpoints)) return {};
+  const out = {};
+  for (const endpoint of endpoints) {
+    for (const key of [endpoint?.host_env, endpoint?.port_env]) {
+      if (typeof key !== "string" || !STACK_ENV_KEY.test(key)) continue;
+      if (STACK_ENV_RESERVED.has(key)) continue;
+      if (STACK_ENV_RESERVED_PREFIX.test(key) || STACK_ENV_SECRET_MARKER.test(key)) continue;
+      const value = env?.[key];
+      if (typeof value === "string" && value.trim() !== "") out[key] = value;
+    }
+  }
+  return out;
+}
 
 export function slugifyPhase(name, index) {
   let slug = String(name)
@@ -161,7 +192,7 @@ function truncateToBytes(text, maxBytes) {
   return { text: `${buffer.toString("utf8")}${marker}`, truncated: true };
 }
 
-function buildPhaseEnv(config, checkout, phase, extra = {}) {
+function buildPhaseEnv(config, checkout, phase, extra = {}, stackEnv = {}) {
   const base = {
     PATH: config.phasePath,
     HOME: checkout.homeDir,
@@ -174,6 +205,7 @@ function buildPhaseEnv(config, checkout, phase, extra = {}) {
     XDG_CACHE_HOME: checkout.xdgCache,
     XDG_CONFIG_HOME: checkout.xdgConfig,
     XDG_RUNTIME_DIR: checkout.xdgRuntime,
+    ...stackEnv,
   };
   return { ...base, ...phase.env, ...extra };
 }
@@ -198,6 +230,7 @@ async function runPhase({
   artifactsRoot,
   mcp,
   base,
+  stackEnv,
   logger,
 }) {
   const visual = phaseDef.kind === "visual";
@@ -220,7 +253,7 @@ async function runPhase({
         VALIDATOR_VISUAL_SCREEN: config.visualScreen,
       }
     : {};
-  const env = buildPhaseEnv(config, checkout, phaseDef, extraEnv);
+  const env = buildPhaseEnv(config, checkout, phaseDef, extraEnv, stackEnv);
   let argv;
   if (visual) {
     const scenario =
@@ -472,6 +505,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
     name: phase.name,
     status: "pending",
   }));
+  const stackEnv = stackEndpointEnv(claim?.stack);
 
   let checkout = null;
   let failureSummary = "";
@@ -551,6 +585,7 @@ export async function runValidation({ config, claim, mcp, logger }) {
           artifactsRoot,
           mcp,
           base,
+          stackEnv,
           logger,
         });
         entries[index] = outcome.entry;

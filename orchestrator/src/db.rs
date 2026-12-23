@@ -118,6 +118,12 @@ impl Database {
         )?;
         add_column_if_missing(
             &conn,
+            "projects",
+            "stack_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &conn,
             "validations",
             "claimed_by",
             "TEXT NOT NULL DEFAULT ''",

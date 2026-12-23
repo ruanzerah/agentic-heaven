@@ -30,6 +30,36 @@ const ALLOWED_JOB_PATCH = new Set([
   "last_submission_id",
   "pr_id",
 ]);
+const STACK_ENV_KEY = /^[A-Z][A-Z0-9_]{0,63}$/;
+const STACK_ENV_RESERVED_PREFIX = /^(ORCHESTRATOR_|MODEL_PROXY_|GITHUB_|VALIDATOR_|OPENBOT_|REVIEWER_)/;
+const STACK_ENV_SECRET_MARKER = /(PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIAL|API_KEY|PRIVATE_KEY)/;
+const STACK_ENV_RESERVED = new Set([
+  "PATH",
+  "HOME",
+  "DISPLAY",
+  "PROJECT_ID",
+  "WORKER_ID",
+  "AGENT_ID",
+  "NODE_ENV",
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+]);
+
+function stackEndpointEnvKeys(project) {
+  const endpoints = project?.stack?.endpoints;
+  if (!Array.isArray(endpoints)) return [];
+  const keys = new Set();
+  for (const endpoint of endpoints) {
+    for (const key of [endpoint?.host_env, endpoint?.port_env]) {
+      if (typeof key !== "string" || !STACK_ENV_KEY.test(key)) continue;
+      if (STACK_ENV_RESERVED.has(key)) continue;
+      if (STACK_ENV_RESERVED_PREFIX.test(key) || STACK_ENV_SECRET_MARKER.test(key)) continue;
+      keys.add(key);
+    }
+  }
+  return [...keys];
+}
 
 function buildChildConfig(config) {
   return {
@@ -48,7 +78,7 @@ function buildChildConfig(config) {
   };
 }
 
-function buildChildEnv(config) {
+export function buildChildEnv(config, project) {
   const env = {
     PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
     HOME: path.join(config.dataDir, "agent", "home"),
@@ -62,7 +92,8 @@ function buildChildEnv(config) {
   if (process.env.WORKER_LOG_LEVEL) {
     env.WORKER_LOG_LEVEL = process.env.WORKER_LOG_LEVEL;
   }
-  for (const key of AGENT_ENV_PASSTHROUGH) {
+  const keys = new Set([...AGENT_ENV_PASSTHROUGH, ...stackEndpointEnvKeys(project)]);
+  for (const key of keys) {
     const value = process.env[key];
     if (typeof value === "string" && value.trim() !== "") {
       env[key] = value;
@@ -140,7 +171,7 @@ export class AgentProcess {
   #spawn() {
     const options = {
       stdio: ["pipe", "pipe", "inherit"],
-      env: buildChildEnv(this.config),
+      env: buildChildEnv(this.config, this.project),
       cwd: process.cwd(),
     };
     let command = process.execPath;
@@ -410,6 +441,7 @@ export class AgentProcess {
             project_id: this.project?.project_id ?? this.config.projectId,
             repo_path: this.project?.repo_path ?? "",
             effective_profile: this.project?.effective_profile ?? null,
+            stack: this.project?.stack ?? null,
           },
           fresh: this.fresh === true,
         });

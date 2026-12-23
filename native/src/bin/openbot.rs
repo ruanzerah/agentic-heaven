@@ -180,6 +180,18 @@ const PROJECT_FIELDS: [&str; 9] = [
     "validation_config",
     "auto_merge",
 ];
+const PROJECT_UPDATE_FIELDS: [&str; 10] = [
+    "ci_config",
+    "smoke_test_cmd",
+    "required_approvals",
+    "ticket_ready_mode",
+    "human_approval_required",
+    "github_repo",
+    "model_policy",
+    "validation_config",
+    "auto_merge",
+    "refresh_stack",
+];
 fn validate_project_field(key: &str, value: &Value) -> Result<()> {
     let ok = match key {
         "ci_config" | "model_policy" | "validation_config" => value.is_object(),
@@ -188,7 +200,7 @@ fn validate_project_field(key: &str, value: &Value) -> Result<()> {
             .is_some_and(|s| s.encode_utf16().count() <= 4096),
         "required_approvals" => value.as_i64().is_some_and(|n| (1..=5).contains(&n)),
         "ticket_ready_mode" => matches!(value.as_str(), Some("auto" | "manual")),
-        "human_approval_required" | "auto_merge" => value.is_boolean(),
+        "human_approval_required" | "auto_merge" | "refresh_stack" => value.is_boolean(),
         "github_repo" => value
             .as_str()
             .is_some_and(|s| s.encode_utf16().count() <= 200),
@@ -253,10 +265,10 @@ fn create_project_args(body: &Value) -> Result<(String, Value)> {
 }
 fn update_project_args(id: &str, body: &Value) -> Result<Value> {
     let id = project_id(id)?;
-    ensure_keys(body, &PROJECT_FIELDS)?;
+    ensure_keys(body, &PROJECT_UPDATE_FIELDS)?;
     let mut args = json!({"project_id": id});
     let mut count = 0;
-    for key in PROJECT_FIELDS {
+    for key in PROJECT_UPDATE_FIELDS {
         if let Some(v) = body.get(key) {
             validate_project_field(key, v)?;
             args[key] = v.clone();
@@ -634,14 +646,21 @@ mod tests {
             &json!({"project_id":"proj-a","repo_path":"/r","auto_merge":null})
         )
         .is_err());
+        assert!(create_project_args(
+            &json!({"project_id":"proj-a","repo_path":"/r","refresh_stack":true})
+        )
+        .is_err());
         let update =
             update_project_args("proj-a", &json!({"smoke_test_cmd":"cargo test"})).unwrap();
         assert_eq!(update["project_id"], "proj-a");
         assert_eq!(update["smoke_test_cmd"], "cargo test");
+        let refresh = update_project_args("proj-a", &json!({"refresh_stack":true})).unwrap();
+        assert_eq!(refresh["refresh_stack"], true);
         assert!(update_project_args("proj-a", &json!({"project_id":"proj-a"})).is_err());
         assert!(update_project_args("proj-a", &json!({})).is_err());
         assert!(update_project_args("proj-a", &json!({"required_approvals":6})).is_err());
         assert!(update_project_args("proj-a", &json!({"ci_config":"nope"})).is_err());
+        assert!(update_project_args("proj-a", &json!({"refresh_stack":"yes"})).is_err());
         let archive =
             archive_project_args("proj-a", &json!({"confirm_project_id":"proj-a"})).unwrap();
         assert_eq!(archive["confirm_project_id"], "proj-a");

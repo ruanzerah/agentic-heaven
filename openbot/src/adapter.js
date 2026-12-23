@@ -71,6 +71,7 @@ const PROJECT_UPDATE_FIELDS = new Set([
   "model_policy",
   "validation_config",
   "auto_merge",
+  "refresh_stack",
 ]);
 
 function validateProjectField(key, value) {
@@ -97,6 +98,7 @@ function validateProjectField(key, value) {
       return value;
     case "human_approval_required":
     case "auto_merge":
+    case "refresh_stack":
       if (typeof value !== "boolean") throw validationError(`${key} must be a boolean`);
       return value;
     case "github_repo":

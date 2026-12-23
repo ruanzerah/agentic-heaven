@@ -25,6 +25,7 @@ import {
   worktreePath,
 } from "../src/git.js";
 import { buildSystemPrompt, extractAnswerText, truncateText } from "../src/prompt.js";
+import { buildChildEnv } from "../src/agent-process.js";
 import { buildPrPayload, releaseLease } from "../src/pr.js";
 import { McpToolError } from "../src/errors.js";
 import {
@@ -64,6 +65,91 @@ test("prompt: uses approved profile prompt/commands and generic defaults without
   assert.match(text, /- lint: npm run lint/);
   assert.match(text, /- ci: make ci/);
   assert.doesNotMatch(text, /Exodus/);
+
+  const stack = {
+    mode: "compose",
+    services: [
+      { name: "db", role: "database" },
+      { name: "web", role: "server" },
+    ],
+    endpoints: [
+      {
+        service: "db",
+        host_env: "PROJECT_DB_HOST",
+        port_env: "PROJECT_DB_PORT",
+        port: 3306,
+      },
+    ],
+  };
+  const withStack = buildSystemPrompt(job, profile, stack);
+  assert.match(withStack, /Project worker stack \(compose\): db \(database\), web \(server\)\./);
+  assert.match(withStack, /PROJECT_DB_HOST provides its host name and PROJECT_DB_PORT provides port 3306/);
+  assert.match(withStack, /platform owns the validator, agents and control plane/);
+  const generic = buildSystemPrompt(
+    job,
+    profile,
+    { mode: "generic", services: [], endpoints: [] },
+  );
+  assert.doesNotMatch(generic, /Project worker stack/);
+});
+
+test("agent process: child env forwards only safe declared stack endpoints", () => {
+  const saved = new Map();
+  const setEnv = (key, value) => {
+    if (!saved.has(key)) {
+      saved.set(key, Object.hasOwn(process.env, key) ? process.env[key] : undefined);
+    }
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+  try {
+    setEnv("PROJECT_DB_HOST", "db.internal");
+    setEnv("PROJECT_DB_PORT", "5432");
+    setEnv("PROJECT_DB_EMPTY", "");
+    setEnv("PROJECT_DB_BLANK", "   ");
+    setEnv("PROJECT_DB_PASSWORD", "db-secret");
+    setEnv("GITHUB_APP_ID", "12345");
+    setEnv("PROJECT_UNDECLARED", "undeclared-value");
+    setEnv("HOME", "/tmp/evil-home");
+    setEnv("NODE_OPTIONS", "--require /tmp/evil.js");
+    setEnv("WORKER_DB_HOST", "worker-db.internal");
+    setEnv("WORKER_DB_PASSWORD", "worker-db-secret");
+
+    const cfg = loadConfig({ ...BASE_ENV });
+    const project = {
+      stack: {
+        mode: "compose",
+        endpoints: [
+          { service: "db", host_env: "PROJECT_DB_HOST", port_env: "PROJECT_DB_PORT" },
+          { service: "db", host_env: "PROJECT_DB_PASSWORD", port_env: "GITHUB_APP_ID" },
+          { service: "db", host_env: "PATH", port_env: "HOME" },
+          { service: "db", host_env: "NODE_OPTIONS", port_env: "bad-name" },
+          { service: "db", host_env: "lower_case", port_env: "PROJECT_DB_EMPTY" },
+          { service: "db", host_env: "PROJECT_DB_BLANK" },
+        ],
+      },
+    };
+    const env = buildChildEnv(cfg, project);
+    assert.equal(env.PROJECT_DB_HOST, "db.internal");
+    assert.equal(env.PROJECT_DB_PORT, "5432");
+    assert.equal(env.WORKER_DB_HOST, "worker-db.internal");
+    assert.equal(env.WORKER_DB_PASSWORD, "worker-db-secret");
+    assert.equal(env.HOME, path.join(cfg.dataDir, "agent", "home"));
+    assert.equal(env.PATH, process.env.PATH || "/usr/local/bin:/usr/bin:/bin");
+    assert.equal("PROJECT_DB_PASSWORD" in env, false);
+    assert.equal("GITHUB_APP_ID" in env, false);
+    assert.equal("PROJECT_UNDECLARED" in env, false);
+    assert.equal("NODE_OPTIONS" in env, false);
+    assert.equal("PROJECT_DB_EMPTY" in env, false);
+    assert.equal("PROJECT_DB_BLANK" in env, false);
+    assert.equal("bad-name" in env, false);
+    assert.equal("lower_case" in env, false);
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test("config: loads defaults and normalizes proxy URL", () => {

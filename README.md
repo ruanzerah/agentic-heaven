@@ -7,7 +7,8 @@ generalization and multi-project support are planned in
 [phase U.4](docs/blueprint.md#phase-u4--generalization-and-multiple-projects).
 
 [Architecture](docs/desired-architecture.md) · [Roadmap](docs/blueprint.md) ·
-[Profiles](docs/profiles.md) · [U.4b upgrade and backup](docs/upgrades/u4b.md) ·
+[Profiles](docs/profiles.md) · [Project stacks](docs/stacks.md) ·
+[U.4b upgrade and backup](docs/upgrades/u4b.md) ·
 [CI](docs/ci.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
 
 The starting point of this `main` is phase R with security fixes.
@@ -99,6 +100,11 @@ deploy/              local compose, sandbox seccomp and container configuration
 - **No credentials in agents.** Workers do not receive provider keys or GitHub App
   tokens. The model-proxy (Phase C) and GitHub adapter (Phase B) stay out of
   their reach.
+- **Project-owned stacks, platform-owned safety.** Each project repository may
+  declare a root `Dockerfile` and/or compose stack plus an optional
+  `.agentic-heaven/stack.json`. The platform validates it fail-closed, keeps the
+  validator, agents and control plane generic, and propagates only declared
+  endpoint env names; see [`docs/stacks.md`](docs/stacks.md).
 - **Human approval does not block execution.** The queue of PRs awaiting the operator
   does not prevent workers from moving on to the next tickets; merge is sequential.
 

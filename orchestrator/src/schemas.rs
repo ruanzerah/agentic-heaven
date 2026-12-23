@@ -66,7 +66,7 @@ pub fn tool_description(name: &str) -> &'static str {
             "Lists projects visible to the token (admin/workspace operator: all, optionally filtered by status; worker: its own)."
         }
         "get_project" => "Returns one project by project_id (admin/workspace operator, or its own project token).",
-        "update_project" => "Updates active project configuration (admin/workspace operator): ready mode, human approval, CI, GitHub repo.",
+        "update_project" => "Updates active project configuration (admin/workspace operator): ready mode, human approval, CI, GitHub repo; refresh_stack rescans the repository stack manifest.",
         "archive_project" => "Archives an active project by project_id after confirming project_id (admin/workspace operator). Archived projects are read-only.",
         "register_profile" => "Registers a versioned project profile as pending approval (admin).",
         "list_profiles" => "Lists versioned project profiles with status/profile filters (admin).",
@@ -371,7 +371,8 @@ pub fn schema_for(name: &str) -> Option<Value> {
                 "github_repo": {"type": "string", "maxLength": 200},
                 "model_policy": model_policy_schema(),
                 "validation_config": validation_config_schema(),
-                "auto_merge": {"type": "boolean"}
+                "auto_merge": {"type": "boolean"},
+                "refresh_stack": {"type": "boolean"}
             }
         }),
         "register_profile" => json!({

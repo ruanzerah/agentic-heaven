@@ -175,6 +175,12 @@ exist as a parallel path.
 - CI runs without network, with cgroup v2, rlimits, quota tmpfs and group kill.
 - Containers with read-only rootfs, `cap_drop: ALL` and minimal capabilities.
 - Everything scoped by `project_id` and role; cross-project operation is rejected.
+- Project repositories supply their own worker stack via a root `Dockerfile`
+  and/or compose file plus optional `.agentic-heaven/stack.json`; the platform
+  owns the validator, agents and control plane, validates the declaration
+  fail-closed and keeps the Docker socket and host privilege out of the control
+  plane. Per-project networks, volumes, healthchecks and container lifecycle are
+  deployment-layer responsibilities; see [`stacks.md`](stacks.md).
 - Local-first operation, without nested virtualization; VPS is optional.
 
 ## 7. What changes compared with the previous design
@@ -200,7 +206,10 @@ exist as a parallel path.
   commands, hooks, context, sessions, models and reasoning) — Linux-only
   target.
 - **U.4**: generalization and multiple projects. Configurable profiles, explicit
-  selection, data isolation and a shared queue with one worker.
+  selection, data isolation and a shared queue with one worker. Project-owned
+  stacks declare the project's worker services and endpoints without taking over
+  the platform validator, agents or control plane; see
+  [`stacks.md`](stacks.md).
   [Acceptance criteria](blueprint.md#phase-u4--generalization-and-multiple-projects).
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal

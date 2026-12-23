@@ -26,10 +26,41 @@ function profileCommandLines(profile) {
     : [];
 }
 
-export function buildSystemPrompt(job, profile) {
+function stackLines(stack) {
+  if (!stack || typeof stack !== "object" || stack.mode === "generic") return [];
+  const services = Array.isArray(stack.services)
+    ? stack.services
+        .filter((item) => item && typeof item.name === "string" && typeof item.role === "string")
+        .map((item) => `${item.name} (${item.role})`)
+    : [];
+  const endpoints = Array.isArray(stack.endpoints)
+    ? stack.endpoints.filter(
+        (item) =>
+          item &&
+          typeof item.service === "string" &&
+          typeof item.host_env === "string" &&
+          typeof item.port_env === "string" &&
+          Number.isInteger(item.port),
+      )
+    : [];
+  if (services.length === 0) return [];
+  const lines = [`Project worker stack (${stack.mode}): ${services.join(", ")}.`];
+  for (const endpoint of endpoints) {
+    lines.push(
+      `- Service ${endpoint.service}: ${endpoint.host_env} provides its host name and ${endpoint.port_env} provides port ${endpoint.port}.`,
+    );
+  }
+  lines.push(
+    "The project repository supplies this stack; the platform owns the validator, agents and control plane. Never invent or embed stack credentials or secrets.",
+  );
+  return lines;
+}
+
+export function buildSystemPrompt(job, profile, stack) {
   return [
     profileWorkerPrompt(profile) || DEFAULT_WORKER_PROMPT,
     ...profileCommandLines(profile),
+    ...stackLines(stack),
     "Work exclusively inside the git checkout given in cwd.",
     "Implement the ticket with small, verifiable changes aligned with the repository.",
     "Read AGENTS.md and relevant files before editing; run tests proportional to the change.",
