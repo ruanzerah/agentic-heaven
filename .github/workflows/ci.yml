@@ -48,8 +48,7 @@ jobs:
             grep -E "^ok [0-9]+ - Bolt: $scenario .*" "$RUNNER_TEMP/worker.tap" | grep -Ev '# (SKIP|TODO)'
           done
 
-  # Keep the historical check context required by the live main ruleset.
-  phase-h:
+  integration:
     if: *ready
     # Use the same kernel environment as the orchestrator sandbox tests.
     runs-on: *runner
