@@ -4,7 +4,7 @@
 /*
  * model-proxy: single models/providers gateway for agents.
  *
- * - Agents receive only MODEL_PROXY_URL (e.g. http://model-proxy:4000/v1)
+ * - Agents receive MODEL_PROXY_URL and optionally their MODEL_PROXY_TOKEN
  *   and never provider keys.
  * - Providers (including those added by the operator via admin API) live in this
  *   container, with keys only in the proxy environment/0600 state.
@@ -253,7 +253,8 @@ function normalizeProvider(raw, { allowInsecure, partial = null, existing = null
         : normalizePricing(merged.pricing, 'provider.pricing'),
     enabled: merged.enabled !== false,
   };
-  if (provider.api_key_env && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(provider.api_key_env)) {
+  if (provider.api_key_env.startsWith('MODEL_PROXY_') ||
+      (provider.api_key_env && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(provider.api_key_env))) {
     throw new Error('invalid api_key_env');
   }
   // If api_key is explicitly sent in the update, use it; if '' clears it.
@@ -746,10 +747,14 @@ function createSseUsageParser() {
 }
 
 class UsageTracker {
-  constructor({ dataDir, env, catalog, budgetUsd }) {
-    this.file = path.join(dataDir, 'usage.json');
+  constructor({ dataDir, env, catalog, budgetUsd, project }) {
+    this.file = path.join(dataDir, project ? `usage-${project}.json` : 'usage.json');
     this.catalog = catalog;
     const loaded = readJsonFile(this.file, null);
+    if (project && fs.existsSync(this.file) &&
+        (!Number.isFinite(loaded?.cost_usd) || loaded.cost_usd < 0)) {
+      throw new Error('invalid project usage');
+    }
     this.data = isPlainObject(loaded)
       ? loaded
       : {
@@ -900,8 +905,9 @@ class UsageTracker {
     };
     this.data.updated_at = new Date().toISOString();
     try {
-      writeJsonFile(this.file, this.data, 0o644);
+      writeJsonFile(this.file, this.data);
     } catch (error) {
+      this.failed = true;
       log(`warning: failed to persist usage: ${error.message || error}`);
     }
   }
@@ -909,7 +915,7 @@ class UsageTracker {
   budget() {
     const spent = Number(this.data.cost_usd) || 0;
     const reserved = this.reservedUsd();
-    const exhausted = this.limitUsd > 0 && spent >= this.limitUsd;
+    const exhausted = this.limitUsd > 0 && spent + reserved >= this.limitUsd;
     return {
       limit_usd: this.limitUsd,
       spent_usd: spent,
@@ -1158,6 +1164,36 @@ function resolveTargets(store, catalog, requestedModel) {
   return { alias: null, targets: [] };
 }
 
+function projectPolicies(env, adminToken) {
+  const invalid = new Error('invalid model proxy project configuration');
+  function parse(raw) {
+    try {
+      const obj = JSON.parse(raw || '{}');
+      if (isPlainObject(obj)) return obj;
+    } catch { /* JSON errors may include credentials. */ }
+    throw invalid;
+  }
+  const tokens = parse(env.MODEL_PROXY_PROJECT_TOKENS);
+  const policies = parse(env.MODEL_PROXY_PROJECTS);
+  const seen = new Set([adminToken, 'local']);
+  const result = new Map();
+  for (const id of new Set([...Object.keys(tokens), ...Object.keys(policies)])) {
+    const policy = Object.hasOwn(policies, id) ? policies[id] : {};
+    if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(id) || !isPlainObject(policy) ||
+        Object.keys(policy).some(k => !['token', 'budget_usd', 'max_concurrent', 'rate_limit_rpm'].includes(k))) throw invalid;
+    if (Object.hasOwn(tokens, id) && Object.hasOwn(policy, 'token')) throw invalid;
+    const token = Object.hasOwn(tokens, id) ? tokens[id] : policy.token;
+    const {budget_usd: budget, rate_limit_rpm: rpm, max_concurrent: slots} = policy;
+    if (typeof token !== 'string' || !/^[!-~]{1,1024}$/.test(token) || seen.has(token) ||
+        (budget !== undefined && (!Number.isFinite(budget) || budget < 0)) ||
+        (rpm !== undefined && (!Number.isFinite(rpm) || rpm < 0.001 || rpm > 1e9)) ||
+        (slots !== undefined && (!Number.isInteger(slots) || slots < 1 || slots > 1e6))) throw invalid;
+    seen.add(token);
+    result.set(id, {token, budget, rpm, slots});
+  }
+  return result;
+}
+
 function createModelProxy(options = {}) {
   const env = options.env || process.env;
   const dataDir = options.dataDir || env.MODEL_PROXY_DATA_DIR || DEFAULT_DATA_DIR;
@@ -1201,28 +1237,35 @@ function createModelProxy(options = {}) {
   });
   const catalog = new Catalog({ store, dataDir, env, fetchImpl: options.fetchImpl });
   const usage = new UsageTracker({ dataDir, env, catalog, budgetUsd });
+  const legacy = {usage, id: ''};
+  const projects = projectPolicies(env, adminToken);
+  for (const [id, scope] of projects) {
+    scope.id = id;
+    scope.usage = new UsageTracker({dataDir, env, catalog, budgetUsd: scope.budget ?? budgetUsd, project: id});
+  }
 
   let limiterCache = { version: -1, map: new Map() };
-  const limiterFor = (provider) => {
+  const limiterFor = (provider, scope) => {
     if (limiterCache.version !== store.version) {
       limiterCache = { version: store.version, map: new Map() };
     }
-    let entry = limiterCache.map.get(provider.id);
+    const key = `${scope.id}:${provider.id}`;
+    let entry = limiterCache.map.get(key);
     if (!entry) {
       entry = {
         rpm: provider.rate_limit_rpm,
         fn: createRateLimiter(
-          provider.rate_limit_rpm,
-          provider.max_concurrent || Infinity,
+          Math.min(provider.rate_limit_rpm || Infinity, scope.rpm ?? Infinity),
+          Math.min(provider.max_concurrent || Infinity, scope.slots ?? Infinity),
           queueLimits,
         ),
       };
-      limiterCache.map.set(provider.id, entry);
+      limiterCache.map.set(key, entry);
     }
     return entry.fn;
   };
 
-  const status = () => {
+  const status = ({usage} = legacy) => {
     const budgetActive = usage.budget().limit_usd > 0;
     const aliases = {};
     const unavailable = [];
@@ -1270,13 +1313,27 @@ function createModelProxy(options = {}) {
       return;
     }
     const presented = req.headers.authorization || '';
-    if (!safeEqual(presented, `Bearer ${adminToken}`)) {
+    if (req.headersDistinct.authorization?.length !== 1 || !safeEqual(presented, `Bearer ${adminToken}`)) {
       apiError(res, 401, 'invalid admin token');
       return;
     }
     const method = req.method || 'GET';
-    if (pathname === '/admin/status' && method === 'GET') {
-      sendJson(res, 200, status());
+    if (['/admin/status', '/admin/usage'].includes(pathname) && method === 'GET') {
+      const view = scope => pathname === '/admin/status' ? status(scope) : scope.usage.snapshot();
+      const id = req.headers['x-model-project'];
+      if (projects.size && id !== undefined) {
+        if (!projects.has(id)) return apiError(res, 404, 'unknown project');
+        return sendJson(res, 200, view(projects.get(id)));
+      }
+      const result = view(legacy);
+      if (projects.size) {
+        result.projects = Object.fromEntries([...projects].map(([key, {usage}]) => [key,
+          pathname === '/admin/usage' ? usage.snapshot() : {
+            budget: { ...usage.budget(), alias: budgetAlias }, usage: usage.snapshot(),
+          },
+        ]));
+      }
+      sendJson(res, 200, result);
       return;
     }
     if (pathname === '/admin/providers' && method === 'GET') {
@@ -1359,14 +1416,12 @@ function createModelProxy(options = {}) {
       sendJson(res, 200, catalog.snapshot());
       return;
     }
-    if (pathname === '/admin/usage' && method === 'GET') {
-      sendJson(res, 200, usage.snapshot());
-      return;
-    }
     apiError(res, 404, `admin endpoint not found: ${method} ${pathname}`);
   };
 
-  const handleProxy = async (req, res, pathname, rawBody) => {
+  const handleProxy = async (req, res, pathname, rawBody, scope) => {
+    const {usage} = scope;
+    if (usage.failed) return apiError(res, 503, 'usage unavailable', 'usage_unavailable');
     let body;
     try {
       body = JSON.parse(rawBody.toString('utf8') || '{}');
@@ -1519,7 +1574,7 @@ function createModelProxy(options = {}) {
         }
         let slot;
         try {
-          slot = await limiterFor(provider).acquire({
+          slot = await limiterFor(provider, scope).acquire({
             bytes: bodyBuffer.length,
             signal: clientAbort.signal,
           });
@@ -1546,6 +1601,7 @@ function createModelProxy(options = {}) {
           // Revalidates the budget after the rate limiter queue: reservations from
           // concurrent/previous calls may have exhausted the limit
           // while this call was waiting.
+          if (usage.failed) return apiError(res, 503, 'usage unavailable', 'usage_unavailable');
           if (enforceBudget && !usage.canSendWithinBudget()) {
             usage.release(reservationId);
             apiError(
@@ -1821,6 +1877,7 @@ function createModelProxy(options = {}) {
           }
           return;
         } finally {
+          usage.release(reservationId);
           if (slot) slot.release();
         }
       }
@@ -1829,7 +1886,7 @@ function createModelProxy(options = {}) {
       }
     }
     const budget = usage.budget();
-    if (budget.exhausted) {
+    if (enforceBudget && budget.exhausted) {
       apiError(
         res,
         402,
@@ -1859,6 +1916,15 @@ function createModelProxy(options = {}) {
       return;
     }
     const pathname = parsed.pathname;
+    let scope = legacy;
+    if (pathname.startsWith('/v1/') && req.headers.authorization !== undefined) {
+      const auth = req.headers.authorization;
+      if (req.headersDistinct.authorization.length !== 1) return apiError(res, 401, 'ambiguous credentials');
+      if (projects.size || auth !== 'Bearer local' || adminToken === 'local') {
+        scope = [...projects.values()].find(p => safeEqual(auth, `Bearer ${p.token}`));
+        if (!scope) return apiError(res, 401, 'invalid project token', 'unauthorized');
+      }
+    }
     if (pathname === '/health' && method === 'GET') {
       const catalogStatus = catalog.snapshot();
       sendJson(res, 200, {
@@ -1871,6 +1937,7 @@ function createModelProxy(options = {}) {
       return;
     }
     if (pathname === '/v1/models' && (method === 'GET' || method === 'HEAD')) {
+      const {usage} = scope;
       const budgetActive = usage.budget().limit_usd > 0;
       const aliases = Object.entries(store.listAliases()).map(([name, alias]) => {
         const targets = alias.targets.map((target) => {
@@ -1927,7 +1994,7 @@ function createModelProxy(options = {}) {
         apiError(res, 413, error.message || 'body too large');
         return;
       }
-      await handleProxy(req, res, pathname, raw);
+      await handleProxy(req, res, pathname, raw, scope);
       return;
     }
     apiError(res, 404, `endpoint not found: ${method} ${pathname}`);

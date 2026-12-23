@@ -181,6 +181,86 @@ function parseSse(text) {
     .filter(Boolean);
 }
 
+test('project tokens isolate reservations, queue, usage and persisted budgets', async () => {
+  let notify, unblock;
+  const started = new Promise(resolve => { notify = resolve; });
+  const release = new Promise(resolve => { unblock = resolve; });
+  let firstCall = true;
+  const upstream = await startServer(async (req, res) => {
+    if (req.method === 'GET') return res.end('{"data":[]}');
+    if (firstCall) {
+      firstCall = false;
+      notify();
+      await release;
+    }
+    sendChatOk(res);
+  });
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-projects-'));
+  const options = {
+    dataDir, adminToken: 'operator', maxQueue: 0,
+    env: {
+      MODEL_PROXY_PROJECT_TOKENS: JSON.stringify({alpha: 'alpha-key'}),
+      MODEL_PROXY_PROJECTS: JSON.stringify({
+        alpha: {budget_usd: 15, max_concurrent: 1, rate_limit_rpm: 1},
+        beta: {token: 'beta-key', budget_usd: 50},
+      }),
+    },
+    config: {providers: [{id: 'p', base_url: upstream.url, api_key: 'provider-key',
+      max_concurrent: 1, pricing: {input_per_million: 1e6, output_per_million: 1e6}}],
+      aliases: {worker: ['p/m'], budget: ['p/m']}},
+  };
+  let proxy = await startProxy(options);
+  const post = (token, model = 'worker') => jsonRequest(`${proxy.base}/v1/chat/completions`, {
+    method: 'POST', token, body: {model, max_tokens: 1},
+  });
+  const status = () => jsonRequest(`${proxy.base}/admin/status`, {token: 'operator'});
+  try {
+    for (const token of ['wrong', 'operator', 'local']) {
+      assert.equal((await jsonRequest(`${proxy.base}/v1/models`, {token})).status, 401);
+    }
+    assert.equal((await jsonRequest(`${proxy.base}/admin/status`, {token: 'alpha-key'})).status, 401);
+    const first = post('alpha-key');
+    await Promise.race([started, first.then(() => assert.fail('first request never reached provider'))]);
+    const pending = await status();
+    assert.doesNotMatch(pending.text, /alpha-key|beta-key|provider-key|operator/);
+    assert.ok(pending.json.projects.alpha.budget.reserved_usd > 0);
+    assert.equal(pending.json.projects.beta.budget.reserved_usd, 0);
+    assert.equal((await post('alpha-key')).status, 429);
+    assert.equal((await post('beta-key')).status, 200);
+    unblock();
+    assert.equal((await first).status, 200);
+    assert.equal((await post('alpha-key', 'budget')).status, 429);
+    assert.equal((await post()).status, 200);
+    assert.ok(upstream.calls.every(c => c.headers.authorization === 'Bearer provider-key'));
+    await proxy.close();
+    proxy = await startProxy(options);
+    assert.equal((await post('alpha-key')).status, 402);
+    assert.equal((await post('beta-key')).status, 200);
+    const info = (await status()).json;
+    assert.equal(info.usage.requests, 1);
+    assert.equal(info.projects.alpha.usage.requests, 1);
+    assert.equal(info.projects.beta.usage.requests, 2);
+    const scoped = await fetch(`${proxy.base}/admin/status`, {headers: {
+      authorization: 'Bearer operator', 'x-model-project': 'alpha',
+    }});
+    const view = await scoped.json();
+    assert.equal(view.budget.exhausted, true);
+    assert.equal(view.projects, undefined);
+    const usage = await jsonRequest(`${proxy.base}/admin/usage`, {token: 'operator'});
+    assert.equal(usage.json.projects.beta.requests, 2);
+    assert.doesNotMatch(usage.text, /alpha-key|beta-key/);
+    const unknown = await fetch(`${proxy.base}/admin/status`, {headers: {
+      authorization: 'Bearer operator', 'x-model-project': 'unknown',
+    }});
+    assert.equal(unknown.status, 404);
+  } finally {
+    unblock();
+    await proxy.close();
+    await upstream.close();
+    fs.rmSync(dataDir, {recursive: true, force: true});
+  }
+});
+
 test('provider/alias validation and secrets never exposed', async () => {
   assert.throws(() => validateBaseUrl('http://insecure.example/v1', false));
   assert.throws(() => validateBaseUrl('ftp://example.com/v1', false));

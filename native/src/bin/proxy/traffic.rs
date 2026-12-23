@@ -6,10 +6,13 @@ use tokio::time::{sleep, sleep_until, Instant};
 mod translate;
 
 impl Gate {
-    fn new(p: &Value) -> Self {
+    fn new(p: &Value, policy: &Policy) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(
-                p["max_concurrent"].as_u64().unwrap_or(1_000_000) as usize,
+                p["max_concurrent"]
+                    .as_u64()
+                    .unwrap_or(1_000_000)
+                    .min(policy.slots.unwrap_or(1_000_000)) as usize,
             )),
             queue: Arc::new(Semaphore::new(
                 num("MODEL_PROXY_MAX_QUEUE", 32, 0, 1000000) as usize
@@ -122,6 +125,7 @@ fn add(v: &mut Value, tokens: (u64, u64), amount: f64, unpriced: bool) {
 // request may have reached the provider, so settle its estimate by default.
 struct Charge {
     app: App,
+    project: String,
     alias: String,
     provider: String,
     price: Value,
@@ -160,7 +164,8 @@ impl Charge {
 }
 impl Drop for Charge {
     fn drop(&mut self) {
-        let mut s = self.app.state.lock().unwrap();
+        let mut store = self.app.state.lock().unwrap();
+        let s = store.accounts.get_mut(&self.project).unwrap();
         s.reserved = (s.reserved - self.reserved).max(0.);
         if !self.bill {
             return;
@@ -177,7 +182,7 @@ impl Drop for Charge {
         );
         add(&mut u["by_alias"][&self.alias], self.tokens, amount, free);
         u["updated_at"] = json!(chrono::Utc::now());
-        if save(&self.app.dir.join("usage.json"), u).is_err() {
+        if save(&s.file, u).is_err() {
             s.failed = true;
             log("failed to persist usage")
         }
@@ -285,7 +290,9 @@ fn targets(s: &Store, model: &str) -> Vec<Value> {
     }
     vec![]
 }
-pub async fn forward(app: App, responses: bool, body: Value) -> Response {
+pub async fn forward(app: App, project: &str, responses: bool, body: Value) -> Response {
+    let policy = app.policy(project);
+    let limit = policy.limit;
     let model = text(&body, "model").trim();
     if model.is_empty() {
         return error(400, "missing_model");
@@ -297,7 +304,7 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
     if targets.is_empty() {
         return error(404, "unknown_model");
     }
-    let budget = app.limit > 0. && alias != Some(app.downgrade.as_str());
+    let budget = limit > 0. && alias != Some(app.downgrade.as_str());
     let stream = body["stream"] == true;
     let mut last = (503, "provider_unavailable");
     let attempts = num("MODEL_PROXY_MAX_ATTEMPTS", 2, 1, 10);
@@ -319,9 +326,12 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
                 continue;
             }
             let gate = s
+                .accounts
+                .get_mut(project)
+                .unwrap()
                 .gates
                 .entry(name.to_owned())
-                .or_insert_with(|| Arc::new(Gate::new(&p)))
+                .or_insert_with(|| Arc::new(Gate::new(&p, policy)))
                 .clone();
             (p, price, gate)
         };
@@ -347,16 +357,16 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
             }
             {
                 let mut s = app.state.lock().unwrap();
-                if s.failed {
-                    return error(503, "usage_unavailable");
-                }
                 if s.providers.get(name) != Some(&p) {
                     continue 'target;
                 }
+                let s = s.accounts.get_mut(project).unwrap();
+                if s.failed {
+                    return error(503, "usage_unavailable");
+                }
                 let spent = s.usage["cost_usd"].as_f64().unwrap_or(0.);
                 if budget
-                    && (spent + s.reserved >= app.limit
-                        || spent + s.reserved + reserved > app.limit + 1e-9)
+                    && (spent + s.reserved >= limit || spent + s.reserved + reserved > limit + 1e-9)
                 {
                     return error(402, "budget_exhausted");
                 }
@@ -364,6 +374,7 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
             }
             let mut charge = Charge {
                 app: app.clone(),
+                project: project.to_owned(),
                 alias: alias.unwrap_or("direct").to_owned(),
                 provider: name.to_owned(),
                 price: price.clone(),
@@ -374,24 +385,27 @@ pub async fn forward(app: App, responses: bool, body: Value) -> Response {
                 bill: false,
                 slot: None,
             };
-            let Some(slot) = gate
-                .acquire(p["rate_limit_rpm"].as_f64().unwrap_or(0.), buf.len())
-                .await
-            else {
+            let rpm = p["rate_limit_rpm"]
+                .as_f64()
+                .filter(|n| *n > 0.)
+                .unwrap_or(f64::INFINITY)
+                .min(policy.rpm.unwrap_or(f64::INFINITY));
+            let Some(slot) = gate.acquire(rpm, buf.len()).await else {
                 last = (429, "queue_full");
                 continue 'target;
             };
             charge.slot = Some(slot);
             {
                 let s = app.state.lock().unwrap();
-                if s.failed {
+                if s.accounts[project].failed {
                     return error(503, "usage_unavailable");
                 }
                 if s.providers.get(name) != Some(&p) || pricing(&s, &t, &p) != price {
                     continue 'target;
                 }
+                let s = &s.accounts[project];
                 let spent = s.usage["cost_usd"].as_f64().unwrap_or(0.);
-                if budget && (spent >= app.limit || spent + s.reserved > app.limit + 1e-9) {
+                if budget && (spent >= limit || spent + s.reserved > limit + 1e-9) {
                     return error(402, "budget_exhausted");
                 }
             }
