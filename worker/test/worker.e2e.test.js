@@ -185,12 +185,15 @@ NODE` }),
         // The mock serves one project at a time. Keep the same worker roots and agent.
         state.projectId = project;
         state.repoPath = repo;
-        const ticket = makeTicket({ project_id: project, ticket_id: `T-${homes.size + 1}` });
-        state.tickets.set(ticket.ticket_id, ticket);
+        // Replace the mock's ticket so both projects start T-1 at attempt 1.
+        state.tickets.set("T-1", makeTicket({ project_id: project, ticket_id: "T-1" }));
         const worker = spawnWorker({ ...env, PROJECT_ID: project });
         assert.equal((await worker.exited).code, 0, worker.stderr);
-        assert.equal(state.runs.at(-1).project_id, project);
-        assert.equal(state.runs.at(-1).status, "completed", worker.stderr);
+        const run = state.runs.at(-1);
+        assert.equal(run.project_id, project);
+        assert.equal(run.ticket_id, "T-1");
+        assert.equal(run.attempt, 1);
+        assert.equal(run.status, "completed", worker.stderr);
         const lines = fs.readFileSync(path.join(ctx.tmp, "observations"), "utf8").trim().split("\n");
         assert.equal(lines.length, homes.size + 1);
         const { home, pi, inherited, args, cwd, mcp } = JSON.parse(lines.at(-1));
