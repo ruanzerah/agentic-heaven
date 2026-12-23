@@ -5595,6 +5595,10 @@ impl OrchestratorService {
             .get("claim_key")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
+        let previous = args.get("expected_previous_attempt");
+        let fingerprint = previous.map(|_| Self::mutation_args_hash("claim_ticket", args));
+        let mismatch =
+            || OrchestratorError::new("checkpoint_mismatch", "claim checkpoint diverged", 409);
         // Ensures the only worker-writable directories for the project
         // (worktrees/<project> and incoming/<project>, root:infra 2770) before
         // granting the lease that will lead the agent to prepare checkout/export.
@@ -5607,43 +5611,6 @@ impl OrchestratorService {
             Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             let now = now_utc();
-
-            // Expired leases are abandoned and released before choosing the next ticket.
-            let expired = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT ticket_id, durable_task_id FROM leases \
-                         WHERE project_id = ?1 AND expires_at <= ?2 ORDER BY expires_at, length(ticket_id), ticket_id",
-                    )
-                    .map_err(db_err)?;
-                let rows = stmt
-                    .query_map(params![project_id, now], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(db_err)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
-            };
-            for (ticket_id, durable_task_id) in expired {
-                conn.execute(
-                    "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
-                     WHERE project_id = ?2 AND ticket_id = ?3 AND durable_task_id = ?4 AND status = 'running'",
-                    params![now, project_id, ticket_id, durable_task_id],
-                )
-                .map_err(db_err)?;
-                conn.execute(
-                    "DELETE FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
-                    params![project_id, ticket_id],
-                )
-                .map_err(db_err)?;
-                self.audit(
-                    conn,
-                    project_id,
-                    &ctx.agent_id,
-                    "lease_expired",
-                    Some(&ticket_id),
-                    &json!({"durable_task_id": durable_task_id}),
-                )?;
-            }
 
             // Idempotent claim replay: if the original response was lost,
             // retrying with the same claim_key returns the same ticket/lease/run
@@ -5680,8 +5647,8 @@ impl OrchestratorService {
                     }
                     let lease = conn
                         .query_row(
-                            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
-                            params![project_id, ticket_id],
+                            "SELECT * FROM leases WHERE project_id = ?1 AND ticket_id = ?2 AND expires_at > ?3",
+                            params![project_id, ticket_id, now],
                             row_to_lease,
                         )
                         .optional()
@@ -5705,17 +5672,23 @@ impl OrchestratorService {
                     if let (Some(lease), Some(run), Some(ticket)) = (lease, run, ticket) {
                         let lease_matches = lease["worker_id"].as_str() == Some(worker_id.as_str())
                             && lease["agent_id"].as_str() == Some(ctx.agent_id.as_str())
+                            && lease["attempt"] == run["attempt"]
+                            && lease["attempt"] == ticket["attempts"]
                             && lease["ticket_id"].as_str() == run["ticket_id"].as_str()
                             && lease["durable_task_id"].as_str()
                                 == run["durable_task_id"].as_str();
                         if lease_matches && run["status"].as_str() == Some("running") {
-                            let model_decision = loads(&decision_json, Value::Null);
-                            if !model_decision.is_object() {
-                                return Err(OrchestratorError::new(
+                            let mut model_decision = loads(&decision_json, Value::Null);
+                            let fields = model_decision.as_object_mut().ok_or_else(|| {
+                                OrchestratorError::new(
                                     "internal_error",
                                     "invalid model_decision_json in claim_requests",
                                     500,
-                                ));
+                                )
+                            })?;
+                            // Legacy claims have no fingerprint and retain their key-only replay.
+                            if fields.remove("_reclaim_hash") != fingerprint.clone().map(Value::String) {
+                                return Err(mismatch());
                             }
                             return Ok(json!({
                                 "ticket": ticket,
@@ -5727,12 +5700,54 @@ impl OrchestratorService {
                             }));
                         }
                     }
-                    conn.execute(
-                        "DELETE FROM claim_requests WHERE project_id = ?1 AND claim_key = ?2",
-                        params![project_id, key],
+                    // The upsert below replaces an inactive receipt on success.
+                }
+            }
+
+            // A successful replay already advanced the counter. Check new claims
+            // under BEGIN IMMEDIATE before even sweeping expired leases.
+            let requested = requested_ticket.map(|id| self.ticket(conn, project_id, id)).transpose()?;
+            if let Some(expected) = previous {
+                if requested.as_ref().and_then(|ticket| ticket.get("attempts")) != Some(expected) {
+                    return Err(mismatch());
+                }
+            }
+
+            // Expired leases are abandoned and released before choosing the next ticket.
+            let expired = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT ticket_id, durable_task_id FROM leases \
+                         WHERE project_id = ?1 AND expires_at <= ?2 ORDER BY expires_at, length(ticket_id), ticket_id",
                     )
                     .map_err(db_err)?;
-                }
+                let rows = stmt
+                    .query_map(params![project_id, now], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+            };
+            for (ticket_id, durable_task_id) in expired {
+                conn.execute(
+                    "UPDATE agent_runs SET status = 'abandoned', updated_at = ?1, finished_at = ?1 \
+                     WHERE project_id = ?2 AND ticket_id = ?3 AND durable_task_id = ?4 AND status = 'running'",
+                    params![now, project_id, ticket_id, durable_task_id],
+                )
+                .map_err(db_err)?;
+                conn.execute(
+                    "DELETE FROM leases WHERE project_id = ?1 AND ticket_id = ?2",
+                    params![project_id, ticket_id],
+                )
+                .map_err(db_err)?;
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "lease_expired",
+                    Some(&ticket_id),
+                    &json!({"durable_task_id": durable_task_id}),
+                )?;
             }
 
             // BEGIN IMMEDIATE serializes this check with the grant. A replay above
@@ -5779,11 +5794,10 @@ impl OrchestratorService {
                 Ok(true)
             };
 
-            let selected = if let Some(ticket_id) = requested_ticket {
+            let selected = if let Some((ticket_id, ticket)) = requested_ticket.zip(requested) {
                 if bolt_generation(conn, project_id, ticket_id)?.is_some() {
                     return Err(reconcile_bolt());
                 }
-                let ticket = self.ticket(conn, project_id, ticket_id)?;
                 let status = ticket["status"].as_str().unwrap_or("");
                 if !matches!(status, "ready" | "in_progress" | "changes_requested") {
                     return Err(OrchestratorError::new(
@@ -5975,6 +5989,12 @@ impl OrchestratorService {
                 }),
             )?;
             if let Some(key) = claim_key {
+                // Keep private replay metadata in the cached copy only. The
+                // decision table and the public response retain their shape.
+                let mut cached = model_decision.clone();
+                if let Some(hash) = fingerprint {
+                    cached["_reclaim_hash"] = Value::String(hash);
+                }
                 conn.execute(
                     "DELETE FROM claim_requests WHERE project_id = ?1 AND ticket_id = ?2 AND claim_key <> ?3",
                     params![project_id, ticket_id, key],
@@ -5994,7 +6014,7 @@ impl OrchestratorService {
                         ctx.agent_id,
                         ticket_id,
                         run_id,
-                        dumps(&model_decision),
+                        dumps(&cached),
                         now
                     ],
                 )

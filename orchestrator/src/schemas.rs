@@ -672,8 +672,10 @@ pub fn schema_for(name: &str) -> Option<Value> {
         "claim_ticket" => json!({
             "type": "object",
             "required": ["project_id"],
+            "dependentRequired": {"expected_previous_attempt": ["ticket_id", "claim_key"]},
             "additionalProperties": false,
             "properties": {
+                "expected_previous_attempt": {"type": "integer", "minimum": 1},
                 "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
                 "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
@@ -1164,7 +1166,20 @@ pub fn validate(schema: &Value, value: &Value, path: &str) -> Result<(), Validat
             }
         }
         let props = schema_obj.get("properties").and_then(Value::as_object);
-        if let Some(Value::Array(required)) = schema_obj.get("required") {
+        let dependencies = schema_obj
+            .get("dependentRequired")
+            .and_then(Value::as_object);
+        let active = dependencies
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| map.contains_key(*key))
+            .map(|(_, fields)| fields);
+        for required in schema_obj
+            .get("required")
+            .into_iter()
+            .chain(active)
+            .filter_map(Value::as_array)
+        {
             for req in required {
                 if let Some(key) = req.as_str() {
                     if !map.contains_key(key) {

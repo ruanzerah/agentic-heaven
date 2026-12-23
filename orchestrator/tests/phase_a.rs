@@ -1394,6 +1394,143 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
 }
 
 #[test]
+fn claim_ticket_reclaim_checks_checkpoint_and_replays_only_exact_requests() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (worker, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "reclaim", "ready", json!({}));
+    let call = |tool, args: &Value| f.service.call_tool(&worker, tool, args);
+    let args = json!({"project_id":"proj", "ticket_id":ticket["ticket_id"],
+        "claim_key":"reclaim-001", "expected_previous_attempt":1});
+    for field in ["ticket_id", "claim_key"] {
+        let mut invalid = args.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            call("claim_ticket", &invalid).unwrap_err().code,
+            "validation_error"
+        );
+    }
+    for value in [json!(0), json!(1.5), json!("1")] {
+        let mut invalid = args.clone();
+        invalid["expected_previous_attempt"] = value;
+        assert_eq!(
+            call("claim_ticket", &invalid).unwrap_err().code,
+            "validation_error"
+        );
+    }
+    let legacy = json!({"project_id":"proj", "claim_key":"legacy-001"});
+    call("claim_ticket", &legacy).unwrap();
+    f.raw_conn()
+        .execute("UPDATE leases SET expires_at = '2000-01-01T00:00:00Z'", [])
+        .unwrap();
+    let second = call("claim_ticket", &args).unwrap();
+    assert_eq!(second["lease"]["attempt"], 2);
+    for (field, value) in [
+        ("ticket_id", json!("another")),
+        ("expected_previous_attempt", json!(2)),
+        ("durable_task_id", json!("different")),
+        ("lease_seconds", json!(60)),
+    ] {
+        let mut changed = args.clone();
+        changed[field] = value;
+        assert_eq!(
+            call("claim_ticket", &changed).unwrap_err().code,
+            "checkpoint_mismatch"
+        );
+    }
+    let mut unguarded = args.clone();
+    unguarded
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_previous_attempt");
+    assert_eq!(
+        call("claim_ticket", &unguarded).unwrap_err().code,
+        "checkpoint_mismatch"
+    );
+    assert_eq!(call("claim_ticket", &args).unwrap(), second);
+    let db = f.raw_conn();
+    db.execute("UPDATE leases SET expires_at = '2000-01-01T00:00:00Z'", [])
+        .unwrap();
+    let err = call("claim_ticket", &args).unwrap_err();
+    assert_eq!(err.code, "checkpoint_mismatch");
+    assert_eq!(err.status, 409);
+    let runs: i64 = db
+        .query_row("SELECT count(*) FROM agent_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(runs, 2);
+}
+
+#[test]
+fn claim_ticket_reclaim_after_intervening_release_has_no_effect() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (worker, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "intervention", "ready", json!({}));
+    let call = |tool, args: &Value| f.service.call_tool(&worker, tool, args);
+    let args = json!({"project_id":"proj", "ticket_id":ticket["ticket_id"],
+        "claim_key":"stale-001", "expected_previous_attempt":1});
+    for attempt in 1..=2 {
+        let claim = call(
+            "claim_ticket",
+            &json!({"project_id":"proj", "claim_key":"legacy-001"}),
+        )
+        .unwrap();
+        assert_eq!(claim["lease"]["attempt"], attempt);
+        call(
+            "release_lease",
+            &json!({"project_id":"proj", "ticket_id":ticket["ticket_id"], "final_status":"failed"}),
+        )
+        .unwrap();
+    }
+    let db = f.raw_conn();
+    let counts = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM agent_runs),
+        (SELECT count(*) FROM leases), (SELECT count(*) FROM claim_requests),
+        (SELECT count(*) FROM decisions), (SELECT count(*) FROM audit_log)",
+            [],
+            |r| {
+                Ok([
+                    r.get::<_, i64>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ])
+            },
+        )
+        .unwrap()
+    };
+    let before = counts();
+    assert_eq!(&before[..3], &[2, 0, 0]);
+    assert_eq!(
+        call("claim_ticket", &args).unwrap_err().code,
+        "checkpoint_mismatch"
+    );
+    assert_eq!(counts(), before);
+    let row = db
+        .query_row("SELECT status, attempts FROM tickets", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("ready".into(), 2));
+
+    // A legacy claim for the next attempt cannot stand in for a guarded claim.
+    call(
+        "claim_ticket",
+        &json!({"project_id":"proj", "claim_key":"legacy-001"}),
+    )
+    .unwrap();
+    let mut collision = args;
+    collision["claim_key"] = json!("legacy-001");
+    collision["expected_previous_attempt"] = json!(2);
+    assert_eq!(
+        call("claim_ticket", &collision).unwrap_err().code,
+        "checkpoint_mismatch"
+    );
+}
+
+#[test]
 fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));

@@ -148,6 +148,18 @@ or credentials of other containers.
   `claim_requests` to return the same ticket/lease/run/decision while the
   lease is active (conflict for another worker/agent; key removed when
   releasing the lease or changing that ticket's key).
+  For a targeted recovery, `claim_ticket` accepts `expected_previous_attempt`
+  (integer ≥ 1) together with `ticket_id` and `claim_key`. Persist a fresh key
+  and all arguments before sending the request. Retry with exactly those
+  arguments, including any explicit lease duration and Durable task ID.
+  The server checks for an active replay first: the successful claim has
+  already advanced the attempt counter. A new claim must match the ticket's
+  previous attempt in the same SQLite transaction that grants the lease.
+  A stale counter or different arguments for an active guarded key return
+  `checkpoint_mismatch` (409) without committing changes. Stop recovery on
+  this conflict. Legacy claims retain key-only replay and cannot replay a
+  guarded claim or vice versa. Upgrade the server first; older schemas reject
+  the new field. Never retry a guarded claim without the precondition.
 - **Compose**: workers without provider/GitHub credentials in the agent process,
   own scoped token only in the supervisor, read-only rootfs,
   `cap_drop: ALL` + `SETUID`/`SETGID`; shared volume
