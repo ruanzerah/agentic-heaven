@@ -22,6 +22,7 @@ struct Gateway {
     dir: PathBuf,
     admin: String,
     projects: HashMap<String, Policy>,
+    require_project_token: bool,
     legacy: Policy,
     downgrade: String,
     http: reqwest::Client,
@@ -639,7 +640,7 @@ async fn route(
             return error(401, "unauthorized");
         }
     } else if path.starts_with("/v1/")
-        && headers.contains_key("authorization")
+        && (app.require_project_token || headers.contains_key("authorization"))
         && !(app.projects.is_empty() && app.admin != "local" && matches_token(&headers, "local"))
     {
         let Some((project, _)) = app
@@ -782,6 +783,12 @@ fn load_gateway() -> Result<App> {
     ensure!(limit.is_finite() && limit >= 0., "invalid budget");
     let admin = var("MODEL_PROXY_ADMIN_TOKEN", "");
     let projects = projects(&admin, limit)?;
+    let require_project_token = match std::env::var("MODEL_PROXY_REQUIRE_PROJECT_TOKEN").as_deref()
+    {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") if !projects.is_empty() => true,
+        _ => anyhow::bail!("invalid project policy"),
+    };
     let mut accounts = HashMap::new();
     for id in projects.keys().map(String::as_str).chain([""]) {
         let file = if id.is_empty() {
@@ -812,6 +819,7 @@ fn load_gateway() -> Result<App> {
         dir,
         admin,
         projects,
+        require_project_token,
         legacy: Policy {
             limit,
             ..Policy::default()

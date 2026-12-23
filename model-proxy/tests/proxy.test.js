@@ -181,6 +181,36 @@ function parseSse(text) {
     .filter(Boolean);
 }
 
+test('required project authentication gates models and inference before provider use', async () => {
+  const upstream = await startServer((req, res) => sendChatOk(res));
+  const proxy = await startProxy({
+    adminToken: 'operator',
+    env: {MODEL_PROXY_REQUIRE_PROJECT_TOKEN: '1', MODEL_PROXY_PROJECT_TOKENS: '{"alpha":"alpha-key"}'},
+    config: {providers: [{id: 'p', base_url: upstream.url, api_key: 'fixture'}], aliases: {worker: ['p/m']}},
+  });
+  try {
+    const request = (path, opts) => jsonRequest(`${proxy.base}${path}`, opts);
+    const chat = {method: 'POST', body: {model: 'worker', max_tokens: 1}};
+    assert.equal((await request('/health')).status, 200);
+    for (const token of [undefined, 'local', 'operator', 'unknown']) {
+      assert.equal((await request('/v1/models', {token})).status, 401);
+      assert.equal((await request('/v1/models', {token, method: 'HEAD'})).status, 401);
+      for (const path of ['/v1/chat/completions', '/v1/responses']) {
+        assert.equal((await request(path, {...chat, token})).status, 401);
+      }
+    }
+    assert.equal(upstream.calls.filter(c => c.method === 'POST').length, 0);
+    assert.equal((await request('/v1/models', {token: 'alpha-key'})).status, 200);
+    assert.equal((await request('/v1/chat/completions', {...chat, token: 'alpha-key'})).status, 200);
+    const status = await request('/admin/status', {token: 'operator'});
+    assert.equal(status.json.usage.requests, 0);
+    assert.equal(status.json.projects.alpha.usage.requests, 1);
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
 test('project tokens isolate reservations, queue, usage and persisted budgets', async () => {
   let notify, unblock;
   const started = new Promise(resolve => { notify = resolve; });

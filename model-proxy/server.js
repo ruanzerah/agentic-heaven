@@ -1249,6 +1249,10 @@ function createModelProxy(options = {}) {
   const usage = new UsageTracker({ dataDir, env, catalog, budgetUsd });
   const legacy = {usage, id: ''};
   const projects = projectPolicies(env, adminToken);
+  const authMode = env.MODEL_PROXY_REQUIRE_PROJECT_TOKEN ?? '0';
+  if (authMode !== '0' && (authMode !== '1' || !projects.size)) {
+    throw new Error('invalid model proxy project configuration');
+  }
   for (const [id, scope] of projects) {
     scope.id = id;
     scope.usage = new UsageTracker({dataDir, env, catalog, budgetUsd: scope.budget ?? budgetUsd, project: id});
@@ -1920,6 +1924,9 @@ function createModelProxy(options = {}) {
     }
     const pathname = parsed.pathname;
     let scope = legacy;
+    if (pathname.startsWith('/v1/') && authMode === '1' && req.headers.authorization === undefined) {
+      return apiError(res, 401, 'missing project token', 'unauthorized');
+    }
     if (pathname.startsWith('/v1/') && req.headers.authorization !== undefined) {
       const auth = req.headers.authorization;
       if (req.headersDistinct.authorization.length !== 1) return apiError(res, 401, 'ambiguous credentials');

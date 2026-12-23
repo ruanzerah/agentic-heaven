@@ -522,7 +522,8 @@ and existing PR references. Deliver in verifiable steps:
   checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
   sessions. Restrict each GitHub installation to the authorized repo. The proxy
   now separates authenticated project budgets, usage and provider queues;
-  anonymous traffic retains its legacy scope.
+  [authenticated mode](../README.md#phase-c-model-proxy-and-rule-engine)
+  rejects anonymous traffic. Legacy mode retains its separate anonymous scope.
 - [ ] **U.4d — Single queue.** One worker processes one ticket at a time, with
   priority, FIFO tie-breaking and protection against indefinite waiting. Terminate
   processes and clean context before switching projects. When recovering a

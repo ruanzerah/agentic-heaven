@@ -250,7 +250,19 @@ uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
   `usage-<project_id>.json` alongside legacy `usage.json`; rotating a token
   preserves accounting. Admin status and usage include a `projects` map; the
   project header selects one view (unknown project: 404 with maps configured).
-- **Legacy access:** requests without Authorization still use the separate
+- **Authenticated installations:** add `-f deploy/project-proxy.yml` after
+  `-f deploy/docker-compose.yml` for all Compose operations, or set
+  `MODEL_PROXY_REQUIRE_PROJECT_TOKEN=1` directly on the proxy process.
+  Configure the maps and agent tokens above first. The proxy refuses to start
+  in this mode without a project and rejects mode values other than `0` or `1`.
+  All `/v1/` routes including model discovery require a project bearer token.
+  Health checks stay public; admin routes still require the admin credential.
+  Verify anonymous model discovery returns 401 and each agent receives 200
+  with its own token. Check usage against the intended project: presenting
+  another valid token selects its account. Keep the proxy private and limit
+  distribution of each token. Removing the override and recreating the proxy
+  restores anonymous access; restrict ingress before rollback.
+- **Legacy access (unset or `0`):** requests without Authorization use the separate
   default budget. Invalid credentials return 401; the SDK placeholder `Bearer local`
   works only without projects. Restrict proxy access to trusted clients and
   require credentials at ingress where anonymous spending must be prevented.

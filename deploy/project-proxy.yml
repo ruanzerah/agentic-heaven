@@ -1,0 +1,5 @@
+# Requires configured project tokens. See README.md, Phase C.
+services:
+  model-proxy:
+    environment:
+      MODEL_PROXY_REQUIRE_PROJECT_TOKEN: "1"

@@ -12,7 +12,7 @@ const admin = 'fixture-admin';
 
 // Run the same rejection matrix against both CLIs. A regression that starts
 // serving must fail promptly instead of hanging the suite.
-function reject(tokens = {}, policies = {}) {
+function reject(tokens = {}, policies = {}, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-config-'));
   try {
     const seed = path.join(dir, 'seed.json');
@@ -25,6 +25,7 @@ function reject(tokens = {}, policies = {}) {
         MODEL_PROXY_BIND: '127.0.0.1', MODEL_PROXY_ADMIN_TOKEN: admin,
         MODEL_PROXY_PROJECT_TOKENS: typeof tokens === 'string' ? tokens : JSON.stringify(tokens),
         MODEL_PROXY_PROJECTS: typeof policies === 'string' ? policies : JSON.stringify(policies),
+        ...extra,
       },
     });
     assert.ifError(result.error);
@@ -36,6 +37,13 @@ function reject(tokens = {}, policies = {}) {
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
+
+test('required project authentication rejects missing projects and invalid modes', () => {
+  reject({}, {}, {MODEL_PROXY_REQUIRE_PROJECT_TOKEN: '1'});
+  for (const mode of ['', 'true', 'fixture-secret']) {
+    reject({alpha: token}, {}, {MODEL_PROXY_REQUIRE_PROJECT_TOKEN: mode});
+  }
+});
 
 test('malformed maps fail startup without disclosing their contents', () => {
   for (const raw of ['{"alpha":"fixture-secret"', '["fixture-secret"]', '"fixture-secret"', 'null']) {

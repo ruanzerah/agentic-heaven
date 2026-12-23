@@ -151,6 +151,14 @@ test('project cache mounts expose only the selected repository and preserve priv
   assert.deepEqual(isolated.orchestrator.volumes, services.orchestrator.volumes);
 });
 
+test('the authenticated proxy override only changes proxy enforcement', () => {
+  const files = ['-f', 'project-cache.yml', '-f', 'project-networks.yml', '-f', 'project-volumes.yml'];
+  const baseline = render(files, assignments);
+  assert.equal(baseline.services['model-proxy'].environment.MODEL_PROXY_REQUIRE_PROJECT_TOKEN, undefined);
+  baseline.services['model-proxy'].environment.MODEL_PROXY_REQUIRE_PROJECT_TOKEN = '1';
+  assert.deepEqual(render([...files, '-f', 'project-proxy.yml'], assignments), baseline);
+});
+
 test('only intended services receive each proxy credential', () => {
   for (const [key, expected] of Object.entries(owners)) {
     const actual = Object.keys(services).filter(name => JSON.stringify(services[name]).includes(fixtures[key]));
