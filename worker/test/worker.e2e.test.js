@@ -896,36 +896,76 @@ wait
     });
   }
 
+  async function startProjectProxy(t, ctx, token, required = false) {
+    const dir = path.join(ctx.tmp, "proxy");
+    fs.mkdirSync(dir);
+    const seed = path.join(dir, "seed.json");
+    fs.writeFileSync(seed, JSON.stringify({
+      providers: [{ id: "fixture", base_url: ctx.model.url, api_key: "fixture",
+        pricing: { input_per_million: 1, output_per_million: 1 } }],
+      aliases: { "worker-fast": ["fixture/worker-fast"] },
+    }));
+    const proxy = spawn(process.env.PROXY_BIN, [], {
+      env: { MODEL_PROXY_CONFIG_FILE: seed, MODEL_PROXY_DATA_DIR: dir,
+        MODEL_PROXY_PROJECT_TOKENS: JSON.stringify({ exodus: token }),
+        ...(required && { MODEL_PROXY_REQUIRE_PROJECT_TOKEN: "1" }),
+        MODEL_PROXY_BIND: "127.0.0.1", MODEL_PROXY_PORT: "0",
+        MODEL_PROXY_ALLOW_INSECURE_HTTP: "1", MODEL_PROXY_CATALOG_SYNC_SECS: "0" },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const exited = once(proxy, "exit");
+    t.after(async () => { proxy.kill(); await exited; });
+    const base = await Promise.race([once(proxy.stdout, "data").then(([line]) => line.toString().trim()),
+      exited.then(() => { throw Error("proxy exited before startup"); })]);
+    ctx.env.MODEL_PROXY_URL = `${base}/v1`;
+    ctx.env.MODEL_PROXY_TOKEN = token;
+    return () => JSON.parse(fs.readFileSync(path.join(dir, "usage-exodus.json")));
+  }
+
+  if (process.env.PROXY_BIN) {
+    test("Q: required project token bills both turns to exodus", async t => {
+      const ctx = await setup({ handler: body => messagesHaveToolResult(body)
+        ? { text: "done" }
+        : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Q" } }] } });
+      try {
+        const usage = await startProjectProxy(t, ctx, "q-fixture", true);
+        const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "q" });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        assert.equal(ctx.mcp.state.prs.length, 1);
+        assert.deepEqual(ctx.model.requests.map(r => r.auth), ["Bearer fixture", "Bearer fixture"]);
+        const billed = usage();
+        assert.equal(billed.requests, 2);
+        assert.ok(billed.cost_usd > 0);
+      } finally { await ctx.cleanup(); }
+    });
+
+    test("Q: required project token rejects an invalid token before inference", async t => {
+      const ctx = await setup({ handler: () => ({ text: "unexpected" }) });
+      try {
+        await startProjectProxy(t, ctx, "q-fixture", true);
+        const token = "wrong-fixture";
+        const response = await fetch(`${ctx.env.MODEL_PROXY_URL}/models`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        assert.equal(response.status, 401);
+        const worker = spawnWorker({ ...ctx.env, WORKER_EXECUTOR: "q", MODEL_PROXY_TOKEN: token });
+        assert.equal((await worker.exited).code, 0, worker.stderr);
+        assert.deepEqual(ctx.mcp.state.runs.map(run => run.status), ["failed"]);
+        const releases = ctx.mcp.calls("release_lease");
+        assert.equal(releases.length, 1);
+        assert.match(releases[0].args.note, /result=model_error/);
+        assert.equal(ctx.model.requests.length, 0);
+        assert.equal(ctx.mcp.state.prs.length, 0);
+      } finally { await ctx.cleanup(); }
+    });
+  }
+
   if (process.env.BOLT_DIR) test("Bolt: recover the bundle by SHA without repeating the commit, inference or PR", async t => {
     const ctx = await setup({ handler: body => messagesHaveToolResult(body)
       ? { text: "done" }
       : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "done" } }] } });
     try {
-      let usage;
-      if (process.env.PROXY_BIN) {
-        const dir = path.join(ctx.tmp, "proxy");
-        fs.mkdirSync(dir);
-        const seed = path.join(dir, "seed.json");
-        fs.writeFileSync(seed, JSON.stringify({
-          providers: [{ id: "fixture", base_url: ctx.model.url, api_key: "fixture",
-            pricing: { input_per_million: 1, output_per_million: 1 } }],
-          aliases: { "worker-fast": ["fixture/worker-fast"] },
-        }));
-        const proxy = spawn(process.env.PROXY_BIN, [], {
-          env: { MODEL_PROXY_CONFIG_FILE: seed, MODEL_PROXY_DATA_DIR: dir,
-            MODEL_PROXY_PROJECT_TOKENS: JSON.stringify({ exodus: "bolt-fixture" }),
-            MODEL_PROXY_BIND: "127.0.0.1", MODEL_PROXY_PORT: "0",
-            MODEL_PROXY_ALLOW_INSECURE_HTTP: "1", MODEL_PROXY_CATALOG_SYNC_SECS: "0" },
-          stdio: ["ignore", "pipe", "inherit"],
-        });
-        const exited = once(proxy, "exit");
-        t.after(async () => { proxy.kill(); await exited; });
-        const base = await Promise.race([once(proxy.stdout, "data").then(([line]) => line.toString().trim()),
-          exited.then(() => { throw Error("proxy exited before startup"); })]);
-        ctx.env.MODEL_PROXY_URL = `${base}/v1`;
-        ctx.env.MODEL_PROXY_TOKEN = "bolt-fixture";
-        usage = () => JSON.parse(fs.readFileSync(path.join(dir, "usage-exodus.json")));
-      }
+      const usage = process.env.PROXY_BIN ? await startProjectProxy(t, ctx, "bolt-fixture") : undefined;
       fs.mkdirSync(ctx.sharedRoot, { recursive: true });
       const blocker = path.join(ctx.sharedRoot, "incoming");
       fs.writeFileSync(blocker, "unavailable");
