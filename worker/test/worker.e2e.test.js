@@ -78,6 +78,56 @@ test("Code Mode combines tools inside the durable conversation", async () => {
 });
 
 if (process.env.WORKER_BIN && process.getuid() !== 0) {
+  const savedJob = {
+    project_id: "exodus", worker_id: "worker-1", agent_id: "agent-1",
+    ticket_id: "T-1", durable_task_id: "exodus/T-1/attempt-1",
+  };
+  const pending = { project_id: "exodus", key: "claim-startup" };
+  for (const [label, state, reason] of [
+    ["foreign project", { job: { ...savedJob, project_id: "other" } }, /out-of-scope job/],
+    ["foreign worker", { job: { ...savedJob, worker_id: "other" } }, /out-of-scope job/],
+    ["foreign agent", { job: { ...savedJob, agent_id: "other" } }, /out-of-scope job/],
+    ["foreign claim", { job: null, pending_claim: { ...pending, project_id: "other" } }, /invalid claim/],
+    ["missing claim key", { job: null, pending_claim: { project_id: "exodus" } }, /invalid claim/],
+    ["ambiguous state", { job: savedJob, pending_claim: pending }, /invalid state/],
+    ["unknown version", { job: null, version: 2 }, /invalid state/],
+  ]) {
+    test(`startup rejects ${label} before CI cleanup`, async () => {
+      const ctx = await setup();
+      try {
+        const dir = path.join(ctx.dataDir, "agent");
+        fs.mkdirSync(dir, { recursive: true });
+        const db = path.join(dir, "ci-11111111-2222-4333-8444-555555555555.sqlite");
+        fs.writeFileSync(db, "preserve");
+        const file = path.join(ctx.dataDir, "state.json");
+        const saved = JSON.stringify({ version: 1, ...state });
+        fs.writeFileSync(file, saved);
+        const worker = spawnWorker(ctx.env);
+        assert.equal((await worker.exited).code, 1, worker.stderr);
+        assert.equal(fs.readFileSync(db, "utf8"), "preserve");
+        assert.equal(fs.readFileSync(file, "utf8"), saved);
+        assert.match(worker.stderr, reason);
+        assert.equal(ctx.mcp.calls().length, 0);
+      } finally { await ctx.cleanup(); }
+    });
+  }
+
+  test("startup sweeps orphan CI files and replays a matching pending claim", async () => {
+    const ctx = await setup({ tickets: [] });
+    try {
+      const dir = path.join(ctx.dataDir, "agent");
+      fs.mkdirSync(dir, { recursive: true });
+      const db = path.join(dir, "ci-11111111-2222-4333-8444-555555555555.sqlite");
+      fs.writeFileSync(db, "orphan");
+      fs.writeFileSync(path.join(ctx.dataDir, "state.json"),
+        JSON.stringify({ version: 1, job: null, pending_claim: pending }));
+      const worker = spawnWorker(ctx.env);
+      assert.equal((await worker.exited).code, 0, worker.stderr);
+      assert.equal(fs.existsSync(db), false);
+      assert.equal(ctx.mcp.calls("claim_ticket")[0].args.claim_key, pending.key);
+    } finally { await ctx.cleanup(); }
+  });
+
   function fakePi(ctx, { startup = "", work = "" } = {}) {
     const exe = path.join(ctx.tmp, "fake-pi");
     fs.writeFileSync(exe, `#!/bin/sh
@@ -98,6 +148,31 @@ read -r shutdown || :
 `, { mode: 0o700 });
     return { ...ctx.env, WORKER_EXECUTOR: "bolt", WORKER_BOLT_BIN: exe };
   }
+
+  test("startup skips the sweep while resuming a parked CI wait", async () => {
+    const ctx = await setup();
+    try {
+      const env = { ...fakePi(ctx), WORKER_BOLT_WAIT_CI_SECONDS: "60" };
+      ctx.mcp.state.dropNextWaitCiResponse = true;
+      const first = spawnWorker(env);
+      assert.equal((await first.exited).code, 1, first.stderr);
+      const read = () => JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json")));
+      const wait = read().job.ci_wait;
+      assert.equal(wait.parked, true);
+      const dir = path.join(ctx.dataDir, "agent");
+      const active = path.join(dir, `ci-${wait.id}.sqlite`);
+      assert.ok(fs.existsSync(active));
+      const orphan = path.join(dir, "ci-11111111-2222-4333-8444-555555555555.sqlite");
+      fs.writeFileSync(orphan, "preserve");
+      ctx.mcp.state.ciStatus = "pass";
+      const restart = spawnWorker(env);
+      assert.equal((await restart.exited).code, 0, restart.stderr);
+      assert.equal(fs.readFileSync(orphan, "utf8"), "preserve");
+      assert.equal(fs.existsSync(active), false);
+      assert.equal(read().job, null);
+      assert.equal(ctx.mcp.calls("release_lease").length, 1);
+    } finally { await ctx.cleanup(); }
+  });
 
   const openExplicitly = `
 echo '{"type":"extension_ui_request","id":"p","method":"input","title":"exodus:open_pr","placeholder":"{}"}'

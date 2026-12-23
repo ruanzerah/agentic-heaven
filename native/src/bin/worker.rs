@@ -187,6 +187,32 @@ fn branch(ticket: &str, attempt: u64) -> String {
     format!("feat/{slug}-attempt-{attempt}")
 }
 impl Worker {
+    fn validate_state(&self, state: &Value) -> Result<()> {
+        let j = &state["job"];
+        let p = &state["pending_claim"];
+        ensure!(
+            state["version"] == 1 && state.get("job").is_some() && (j.is_null() || p.is_null()),
+            "invalid state"
+        );
+        if !j.is_null() {
+            ensure!(
+                j["project_id"] == self.config["projectId"]
+                    && j["agent_id"] == self.config["agentId"]
+                    && j["worker_id"] == self.config["workerId"]
+                    && !text(j, "ticket_id").is_empty()
+                    && !text(j, "durable_task_id").is_empty(),
+                "out-of-scope job"
+            );
+        }
+        if !p.is_null() {
+            ensure!(
+                p["project_id"] == self.config["projectId"] && !text(p, "key").is_empty(),
+                "invalid claim"
+            );
+        }
+        Ok(())
+    }
+
     fn persist(&self, job: &Value) -> Result<()> {
         save(
             &self.file,
@@ -204,10 +230,6 @@ impl Worker {
         } else {
             log("resuming pending claim")
         }
-        ensure!(
-            p["project_id"] == m.project && p["key"].is_string(),
-            "invalid claim"
-        );
         let mut args = json!({"lease_seconds":self.lease,"claim_key":p["key"]});
         if p["ticket_id"].is_string() {
             args["ticket_id"] = p["ticket_id"].clone()
@@ -266,14 +288,6 @@ impl Worker {
         m.call("renew_lease", args).await
     }
     async fn recover(&self, m: &Mcp, j: &mut Value) -> Result<bool> {
-        ensure!(
-            j["project_id"] == m.project
-                && j["agent_id"] == self.config["agentId"]
-                && j["worker_id"] == self.config["workerId"]
-                && j["ticket_id"].is_string()
-                && j["durable_task_id"].is_string(),
-            "out-of-scope job"
-        );
         // A committed release removes the lease. Replay its receipt before renewal.
         if j["executor"] == "bolt" && j.get("release_intent").is_some() {
             release_bolt(m, j).await?;
@@ -339,10 +353,7 @@ impl Worker {
     }
     async fn cycle(&self, m: &Mcp) -> Result<bool> {
         let state = load(&self.file, json!({"version":1,"job":null}))?;
-        ensure!(
-            state["version"] == 1 && state.get("job").is_some(),
-            "invalid state"
-        );
+        self.validate_state(&state)?;
         let mut j = state["job"].clone();
         if j.get("ci_wait").is_some() {
             return self.wait_ci(m, &mut j).await;
@@ -836,8 +847,12 @@ async fn run(w: Worker) -> Result<()> {
         fs::create_dir_all(data)?;
     }
     match load(&w.file, json!({"version":1,"job":null})) {
-        Ok(state) if state["job"].get("ci_wait").is_none() => w.sweep_ci_dbs().await?,
-        Ok(_) => {}
+        Ok(state) => {
+            w.validate_state(&state)?;
+            if state["job"].get("ci_wait").is_none() {
+                w.sweep_ci_dbs().await?;
+            }
+        }
         Err(e) => log(&format!("state unreadable; skipping CI sweep: {e}")),
     }
     let m = Mcp::new("WORKER", "ORCHESTRATOR_TOKEN").await?;
