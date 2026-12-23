@@ -1207,6 +1207,31 @@ test("e2e: a fresh Q job ignores another project's context with the same Durable
   } finally { await ctx.cleanup(); }
 });
 
+test("e2e: a fresh Q job starts a new conversation even when the entire scope matches", async t => {
+  const handler = () => ({ text: "No edits needed." });
+  const first = await setup({ handler });
+  t.after(() => first.cleanup());
+  const second = await setup({ handler });
+  t.after(() => second.cleanup());
+  const file = path.join(first.dataDir, "agent", "job-context.json");
+  // Both MCP fixtures issue a fresh T-1 attempt 1. Keep the real SQLite database.
+  async function run(ctx) {
+    const worker = spawnWorker({ ...ctx.env, WORKER_DATA_DIR: first.dataDir });
+    assert.equal((await worker.exited).code, 0, worker.stderr);
+    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.ok(saved.conversation_id != null);
+    return saved;
+  }
+  const before = await run(first);
+  const after = await run(second);
+  for (const key of ["project_id", "worker_id", "agent_id", "ticket_id", "attempt", "durable_task_id"]) {
+    assert.ok(before[key] != null, key);
+    assert.equal(after[key], before[key], key);
+  }
+  assert.notEqual(after.conversation_id, before.conversation_id);
+  assert.ok(second.model.requests.length > 0);
+});
+
 test("e2e: implements with write, opens PR automatically and releases completed", async () => {
   const ctx = await setup({
     handler(body) {
