@@ -27,7 +27,7 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           { "context": "native", "integration_id": 15368 },
-          { "context": "integration", "integration_id": 15368 },
+          { "context": "phase-h", "integration_id": 15368 },
           { "context": "orchestrator", "integration_id": 15368 },
           { "context": "model-proxy", "integration_id": 15368 },
           { "context": "worker", "integration_id": 15368 },

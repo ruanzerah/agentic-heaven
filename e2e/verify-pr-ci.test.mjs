@@ -31,7 +31,7 @@ test("uses the current repository or an explicit target without an arbitrary pat
 const pr = { number: 2, state: "open", draft: false, merge_commit_sha: "merge", head: { sha: "new" }, base: { ref: "main", sha: "base" } };
 const run = { event: "pull_request", head_sha: "new", conclusion: "success",
   pull_requests: [{ number: 2, base: pr.base, head: pr.head }] };
-const jobs = ["native", "integration", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot"]
+const jobs = ["native", "phase-h", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot"]
   .map(name => ({ name, conclusion: "success", steps: [{ name: "Checkout merge", conclusion: "success" }] }));
 
 test("requires the nine jobs run on the current PR review for main", () => {
