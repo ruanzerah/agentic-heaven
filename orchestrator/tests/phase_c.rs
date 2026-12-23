@@ -594,6 +594,13 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
     // Project policy override also applies on claim.
     f.service
         .call_tool(
+            &worker,
+            "release_lease",
+            &json!({"project_id": "proj", "ticket_id": ticket_id}),
+        )
+        .unwrap();
+    f.service
+        .call_tool(
             &f.admin,
             "update_project",
             &json!({

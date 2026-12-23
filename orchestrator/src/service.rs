@@ -5735,6 +5735,24 @@ impl OrchestratorService {
                 }
             }
 
+            // BEGIN IMMEDIATE serializes this check with the grant. A replay above
+            // returns an existing lease and never consumes another worker slot.
+            let busy: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM leases \
+                     WHERE project_id = ?1 AND worker_id = ?2 AND expires_at > ?3)",
+                    params![project_id, worker_id, now],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if busy {
+                return Err(OrchestratorError::new(
+                    "lease_active",
+                    "worker already has an active lease in this project",
+                    409,
+                ));
+            }
+
             let deps_done = |ticket: &Value| -> Result<bool, OrchestratorError> {
                 let deps: Vec<String> = ticket["depends_on"]
                     .as_array()

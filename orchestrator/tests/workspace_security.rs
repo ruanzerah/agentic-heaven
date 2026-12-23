@@ -322,6 +322,13 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .unwrap_err();
     assert_eq!(merge_err.code, "branch_not_found");
     f.assert_no_markers("merge_pr_git worktree-only");
+    f.service
+        .call_tool(
+            &worker,
+            "release_lease",
+            &json!({"project_id":"exodus", "ticket_id":ticket_a}),
+        )
+        .unwrap();
 
     // Scenario B: the worker exports a bundle into incoming/; the control plane
     // imports it into the root-owned cache and does diff/merge-tree/tick only in the cache.
@@ -403,6 +410,13 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .unwrap();
     let reviewer_b = f.reviewer("agent-rev-b");
     f.approve(&reviewer_b, "agent-rev-b", pr_b_id);
+    f.service
+        .call_tool(
+            &worker2,
+            "release_lease",
+            &json!({"project_id":"exodus", "ticket_id":ticket_b}),
+        )
+        .unwrap();
     // Migration: the old author no longer has an inbox, but the approved head exists.
     let (ticket_c, _) = f.ready_ticket();
     let inboxes = f.tmp.join("inboxes");

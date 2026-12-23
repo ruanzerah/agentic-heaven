@@ -276,14 +276,24 @@ fn release_receipt_is_bound_to_the_exact_run() {
     f.register_project("proj", json!({"ticket_ready_mode":"auto"}));
     let (worker, _) = f.token("proj", "w-1", "a-1", "worker");
     let claim =
-        |title| {
+        |owner: &AuthContext, title| {
             let ticket = f.ticket(&f.admin, "proj", title, "ready", json!({}));
-            f.service.call_tool(&worker, "claim_ticket", &json!({
+            f.service.call_tool(owner, "claim_ticket", &json!({
             "project_id":"proj","ticket_id":ticket["ticket_id"],"durable_task_id":"shared"
         })).unwrap()
         };
-    let first = claim("first");
-    let second = claim("second");
+    let first = claim(&worker, "first");
+    let (other, _) = f.token("proj", "w-2", "a-1", "worker");
+    let second = claim(&other, "second");
+    // Recreate a legacy overlap: both live runs have the same worker, agent,
+    // attempt and durable ID. Only the ticket and run IDs distinguish them.
+    let db = f.raw_conn();
+    for sql in [
+        "UPDATE leases SET worker_id='w-1' WHERE worker_id='w-2'",
+        "UPDATE agent_runs SET worker_id='w-1' WHERE worker_id='w-2'",
+    ] {
+        assert_eq!(db.execute(sql, []).unwrap(), 1);
+    }
     let mut args = json!({"project_id":"proj","ticket_id":first["ticket"]["ticket_id"],
         "expected_attempt":1,"expected_run_id":second["run"]["run_id"]});
     for tool in ["renew_lease", "release_lease"] {
@@ -303,15 +313,29 @@ fn release_receipt_is_bound_to_the_exact_run() {
     let receipt = release();
     assert_eq!(receipt["run_id"], first["run"]["run_id"]);
     assert_eq!(receipt["attempt"], 1);
-    let next = f
+    let retry = json!({"project_id":"proj","ticket_id":args["ticket_id"]});
+    assert_eq!(
+        f.service
+            .call_tool(&worker, "claim_ticket", &retry)
+            .unwrap_err()
+            .code,
+        "lease_active"
+    );
+    let second_receipt = f
         .service
         .call_tool(
             &worker,
-            "claim_ticket",
+            "release_lease",
             &json!({
-                "project_id":"proj","ticket_id":args["ticket_id"]
+                "project_id":"proj", "ticket_id":second["ticket"]["ticket_id"],
+                "expected_attempt":1, "expected_run_id":second["run"]["run_id"]
             }),
         )
+        .unwrap();
+    assert_eq!(second_receipt["run_id"], second["run"]["run_id"]);
+    let next = f
+        .service
+        .call_tool(&worker, "claim_ticket", &retry)
         .unwrap();
     assert_eq!(release(), receipt);
     args["request_id"] = json!("release:stale");
@@ -666,6 +690,18 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(err.code, "approval_pending");
 
     // Queue does not block: while AP1 waits, T2/T3/T4 continue to be worked on.
+    let release = |ticket: &Value| {
+        f.service
+            .call_tool(
+                &worker,
+                "release_lease",
+                &json!({
+                    "project_id":"proj", "ticket_id":ticket["ticket_id"]
+                }),
+            )
+            .unwrap();
+    };
+    release(&t1);
     let claim2 = f
         .service
         .call_tool(
@@ -715,6 +751,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         .unwrap();
     let ap2_id = ap2["approval_id"].as_str().unwrap().to_string();
 
+    release(&t2);
     let claim3 = f
         .service
         .call_tool(
@@ -868,6 +905,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(err.code, "approval_rejected");
 
     // T4 remains ready for work even with PRs awaiting a decision.
+    release(&t3);
     let claim4 = f
         .service
         .call_tool(
