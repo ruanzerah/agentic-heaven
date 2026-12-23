@@ -776,6 +776,7 @@ wait
         }));
         const proxy = spawn(process.env.PROXY_BIN, [], {
           env: { MODEL_PROXY_CONFIG_FILE: seed, MODEL_PROXY_DATA_DIR: dir,
+            MODEL_PROXY_PROJECT_TOKENS: JSON.stringify({ exodus: "bolt-fixture" }),
             MODEL_PROXY_BIND: "127.0.0.1", MODEL_PROXY_PORT: "0",
             MODEL_PROXY_ALLOW_INSECURE_HTTP: "1", MODEL_PROXY_CATALOG_SYNC_SECS: "0" },
           stdio: ["ignore", "pipe", "inherit"],
@@ -785,7 +786,8 @@ wait
         const base = await Promise.race([once(proxy.stdout, "data").then(([line]) => line.toString().trim()),
           exited.then(() => { throw Error("proxy exited before startup"); })]);
         ctx.env.MODEL_PROXY_URL = `${base}/v1`;
-        usage = () => JSON.parse(fs.readFileSync(path.join(dir, "usage.json")));
+        ctx.env.MODEL_PROXY_TOKEN = "bolt-fixture";
+        usage = () => JSON.parse(fs.readFileSync(path.join(dir, "usage-exodus.json")));
       }
       fs.mkdirSync(ctx.sharedRoot, { recursive: true });
       const blocker = path.join(ctx.sharedRoot, "incoming");
@@ -1619,6 +1621,7 @@ test("e2e: model commands do not inherit orchestrator token or supervisor secret
   });
   try {
     ctx.env.MODEL_PROXY_ADMIN_TOKEN = "admin_secret";
+    ctx.env.MODEL_PROXY_TOKEN = "worker-project-fixture";
     ctx.env.GITHUB_APP_PRIVATE_KEY = "gh_secret";
     ctx.env.DISPLAY = ":97";
     ctx.env.WORKER_DB_HOST = "worker-1-db";
@@ -1631,6 +1634,8 @@ test("e2e: model commands do not inherit orchestrator token or supervisor secret
     assert.equal(exit.code, 0, worker.stderr);
     assert.equal(ctx.model.requests.length, 2);
     const toolOutput = toolResultContents(ctx.model.requests[1].body).join("\n");
+    assert.ok(ctx.model.requests.every(r => r.auth === "Bearer worker-project-fixture"));
+    assert.doesNotMatch(worker.stderr + toolOutput, /worker-project-fixture/);
     assert.doesNotMatch(toolOutput, /wrk_test/);
     assert.doesNotMatch(toolOutput, /admin_secret/);
     assert.doesNotMatch(toolOutput, /gh_secret/);

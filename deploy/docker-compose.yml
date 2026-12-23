@@ -44,7 +44,7 @@ services:
       GITHUB_WEB_URL: ${GITHUB_WEB_URL:-https://github.com}
       # Model-proxy (Phase C). The orchestrator only needs the admin endpoint
       # to query availability/budget in the rule engine; agents receive
-      # only MODEL_PROXY_URL (no admin token or provider keys).
+      # MODEL_PROXY_URL and their optional project token.
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_ADMIN_URL: http://model-proxy:4000/admin/status
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
@@ -93,6 +93,8 @@ services:
       MODEL_PROXY_PORT: "4000"
       MODEL_PROXY_BIND: 0.0.0.0
       MODEL_PROXY_DATA_DIR: /data
+      MODEL_PROXY_PROJECT_TOKENS: ${MODEL_PROXY_PROJECT_TOKENS:-}
+      MODEL_PROXY_PROJECTS: ${MODEL_PROXY_PROJECTS:-}
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
       MODEL_PROXY_CONFIG_FILE: /config/config.json
       MODEL_PROXY_BUDGET_USD: ${MODEL_PROXY_BUDGET_USD:-0}
@@ -185,6 +187,7 @@ services:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
       ORCHESTRATOR_TOKEN: ${WORKER1_TOKEN:-}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_TOKEN: ${WORKER1_MODEL_PROXY_TOKEN:-}
       WORKER_WORKSPACE_ROOT: /workspace
       WORKER_SHARED_ROOT: /workspace-shared
       DISPLAY: ":91"
@@ -221,6 +224,7 @@ services:
     environment:
       <<: *worker-env
       PROJECT_ID: ${WORKER2_PROJECT_ID:-exodus}
+      MODEL_PROXY_TOKEN: ${WORKER2_MODEL_PROXY_TOKEN:-}
       WORKER_ID: ${WORKER2_ID:-worker-2}
       AGENT_ID: ${WORKER2_AGENT_ID:-worker-2}
       ORCHESTRATOR_TOKEN: ${WORKER2_TOKEN:-}
@@ -321,6 +325,7 @@ services:
       REVIEWER_PROJECT_ID: ${REVIEWER_PROJECT_ID:-exodus}
       REVIEWER_AGENT_ID: ${REVIEWER_AGENT_ID:-reviewer-1}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_TOKEN: ${REVIEWER_MODEL_PROXY_TOKEN:-}
       REVIEWER_WORK_DIR: /work
       REVIEWER_LOG_LEVEL: ${REVIEWER_LOG_LEVEL:-info}
       REVIEWER_CHILD_UID: "10001"
@@ -365,6 +370,7 @@ services:
       PM_PROJECT_ID: ${PM_PROJECT_ID:-exodus}
       PM_AGENT_ID: ${PM_AGENT_ID:-pm-exodus}
       MODEL_PROXY_URL: http://model-proxy:4000/v1
+      MODEL_PROXY_TOKEN: ${PM_MODEL_PROXY_TOKEN:-}
       PM_WORK_DIR: /work
       PM_STATE_DIR: /state
       PM_POLL_MS: ${PM_POLL_MS:-2000}

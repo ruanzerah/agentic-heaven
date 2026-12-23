@@ -11,10 +11,10 @@ import {
 
 const CHILD_ENTRY = fileURLToPath(new URL("./agent-child.js", import.meta.url));
 const ALLOWED_CHILD_TOOLS = new Set(["open_pr", "list_prs", "post_chat"]);
-// Variables explicitly useful to the agent (worker private display and
-// worker dedicated development database). Never includes infra tokens/
-// credentials; the child environment remains closed (does not inherit process.env).
+// Only the project's inference credential, display and development database.
+// The child never inherits MCP, proxy admin or provider credentials.
 const AGENT_ENV_PASSTHROUGH = [
+  "MODEL_PROXY_TOKEN",
   "DISPLAY",
   "WORKER_DB_HOST",
   "WORKER_DB_PORT",

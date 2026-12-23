@@ -1,6 +1,10 @@
 import { createModels, createProvider } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 
+// Resolve auth separately from serializable model metadata and tool environments.
+const proxyKey = process.env.MODEL_PROXY_TOKEN || "local";
+delete process.env.MODEL_PROXY_TOKEN;
+
 export function createProxyModels({
   proxyUrl,
   alias,
@@ -28,7 +32,7 @@ export function createProxyModels({
     auth: {
       apiKey: {
         name: "Model proxy",
-        resolve: async () => ({ auth: { apiKey: "local" } }),
+        resolve: async () => ({ auth: { apiKey: proxyKey } }),
       },
     },
     models: [model],

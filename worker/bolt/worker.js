@@ -13,8 +13,10 @@ const AFTER_SUBMISSION = new Set([
 export default function worker(pi) {
   let submitted = false;
   const { proxy, alias, contextWindow, maxTokens } = JSON.parse(process.env.EXODUS_MODEL);
+  const apiKey = process.env.MODEL_PROXY_TOKEN || "local";
+  delete process.env.MODEL_PROXY_TOKEN;
   pi.registerProvider("exodus", {
-    baseUrl: proxy, apiKey: "local", api: "openai-completions",
+    baseUrl: proxy, apiKey, api: "openai-completions",
     models: [{ id: alias, name: alias, reasoning: true, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow, maxTokens }],

@@ -558,6 +558,7 @@ impl Worker {
 fn agent_command(exe: &str) -> tokio::process::Command {
     let mut cmd = child("WORKER", exe);
     for key in [
+        "MODEL_PROXY_TOKEN",
         "DISPLAY",
         "WORKER_DB_HOST",
         "WORKER_DB_PORT",

@@ -650,7 +650,8 @@ impl MockProxy {
                         let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                         let lower = request.to_ascii_lowercase();
                         let authorized =
-                            lower.contains(&format!("authorization: bearer {}", expected_auth));
+                            lower.contains(&format!("authorization: bearer {}", expected_auth))
+                                && lower.lines().any(|line| line == "x-model-project: prox");
                         let body = if authorized {
                             response_thread.lock().unwrap().clone()
                         } else {

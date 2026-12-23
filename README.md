@@ -222,8 +222,30 @@ uses the `app-exodus-bot` App to talk to GitHub on behalf of the installation:
 
 **Model-proxy** (`native/src/bin/model-proxy.rs`, separate Rust container):
 
-- Agents know only `MODEL_PROXY_URL` (e.g. `http://model-proxy:4000/v1`);
-  provider keys and admin token stay only in the proxy container.
+- Agents receive `MODEL_PROXY_URL` and optionally one `MODEL_PROXY_TOKEN`.
+  Only the proxy receives provider keys and the project maps. The orchestrator
+  uses the admin token to read status with `X-Model-Project: <project_id>`.
+- Configure the proxy with JSON maps, for example
+  `MODEL_PROXY_PROJECT_TOKENS='{"alpha":"<random-alpha>","beta":"<random-beta>"}'`
+  and `MODEL_PROXY_PROJECTS='{"alpha":{"budget_usd":25,"rate_limit_rpm":10,"max_concurrent":2}}'`.
+  Each policy needs a token from the first map or its own `token` field. Generate
+  unique values with `openssl rand -hex 32`; the admin token and `local` are reserved.
+  In Compose set `WORKER1_MODEL_PROXY_TOKEN`, `WORKER2_MODEL_PROXY_TOKEN`,
+  `REVIEWER_MODEL_PROXY_TOKEN` and `PM_MODEL_PROXY_TOKEN` to match each agent's
+  project. Only the bearer credential identifies the project for `/v1/*`.
+- Each project inherits the global budget unless overridden (zero disables it).
+  Each project/provider pair has its own queue and RPM/concurrency limits;
+  project caps can tighten provider defaults. Aggregate provider traffic can grow
+  with the project count. Keep one proxy writer per data volume. Back up
+  `usage-<project_id>.json` alongside legacy `usage.json`; rotating a token
+  preserves accounting. Admin status and usage include a `projects` map; the
+  project header selects one view (unknown project: 404 with maps configured).
+- **Legacy access:** requests without Authorization still use the separate
+  default budget. Invalid credentials return 401; the SDK placeholder `Bearer local`
+  works only without projects. Restrict proxy access to trusted clients and
+  require credentials at ingress where anonymous spending must be prevented.
+  A project token is available to its inference process; isolate it from other
+  projects and keep secrets out of logs and rendered Compose output.
 - OpenAI-compatible routes `/v1/chat/completions` and `/v1/responses`, `/v1/models`
   and `/health`. Providers configured by `wire` (`chat`, `responses`, `auto`)
   are adapted in both directions (including SSE streaming and tools); `responses-only`
@@ -501,7 +523,7 @@ limits in [docs/bolt-worker.md](docs/bolt-worker.md) and
   speaks only `claim_review`/`review_pr`/`release_review`; for each attempt
   it creates a new child (no history) via `reviewer infer` dropped to
   uid/gid `10001` with `setpriv --clear-groups` and a closed explicit environment
-  (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`),
+  (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`, optional `MODEL_PROXY_TOKEN`),
   without inheriting token/credentials. The child receives context/diff via stdin (with
   configurable truncation), builds the review prompt and calls
   `/v1/chat/completions` on model-proxy with `model`/`reasoning_effort` from
@@ -571,7 +593,7 @@ limits in [docs/bolt-worker.md](docs/bolt-worker.md) and
   tools (tickets, read-only repo `list_files`/`read_file`/`search_code`,
   chat, status, artifacts, `select_model`). Each model round creates a new child
   via `setpriv --clear-groups` uid/gid `10001` with a closed environment
-  (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`),
+  (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `NODE_ENV`, `MODEL_PROXY_URL`, optional `MODEL_PROXY_TOKEN`),
   without token/credentials; the child only calls `/chat/completions` on model-proxy.
 - **Turns and clean context**: `read_chat` from the cursor persisted in
   `/state/pm-state.json` (root 0600, atomic write); owner message

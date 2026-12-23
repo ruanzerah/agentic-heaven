@@ -796,7 +796,7 @@ export async function startModelServer({ handler }) {
       }
       seq += 1;
       const requestIndex = seq;
-      requests.push({ index: requestIndex, body, at: Date.now() });
+      requests.push({ index: requestIndex, body, at: Date.now(), auth: req.headers.authorization });
       let spec;
       try {
         spec = await handler(body, requestIndex);

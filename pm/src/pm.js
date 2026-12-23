@@ -38,6 +38,7 @@ export function buildChildEnv(config) {
     LC_ALL: "C",
     NODE_ENV: "production",
     MODEL_PROXY_URL: config.modelProxyUrl,
+    ...(process.env.MODEL_PROXY_TOKEN && { MODEL_PROXY_TOKEN: process.env.MODEL_PROXY_TOKEN }),
   };
 }
 

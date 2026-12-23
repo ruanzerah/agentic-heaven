@@ -202,10 +202,12 @@ test("owner message triggers turn with context, read_file, and final reply", asy
     },
   });
   try {
-    const run = spawnPm(baseEnv(ctx));
+    const run = spawnPm({ ...baseEnv(ctx), MODEL_PROXY_TOKEN: "project-fixture" });
     const { code } = await run.exited;
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.unauthorized, false);
+    assert.deepEqual(ctx.proxy.state.authHeaders, ["Bearer project-fixture", "Bearer project-fixture"]);
+    assert.doesNotMatch(run.stderr + JSON.stringify(ctx.proxy.state.requests), /project-fixture/);
 
     const select = ctx.mcp.state.selectModelArgs;
     assert.equal(select.length, 1);

@@ -163,7 +163,7 @@ or credentials of other containers.
 
 ## Model proxy and rule engine (Phase C)
 
-- Single gateway in a separate container; agents only receive `MODEL_PROXY_URL`.
+- Single gateway in a separate container; agents receive `MODEL_PROXY_URL` and optionally their project token.
 - Implemented in `native/src/bin/model-proxy.rs` and `native/src/bin/proxy/`: routes
   `/v1/chat/completions` and `/v1/responses`, aliases with fallback/effort,
   chat<->responses adapters (SSE streaming + tools), headers/UA per provider,
@@ -514,8 +514,9 @@ and existing PR references. Deliver in verifiable steps:
 - [ ] **U.4c — Isolation.** Validate in Rust every combination of project,
   identity, role and resource. Separate tokens, networks, source cache,
   checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
-  sessions. Restrict each GitHub installation to the authorized repo. Apply
-  budget and limits per project in the proxy.
+  sessions. Restrict each GitHub installation to the authorized repo. The proxy
+  now separates authenticated project budgets, usage and provider queues;
+  anonymous traffic retains its legacy scope.
 - [ ] **U.4d — Single queue.** One worker processes one ticket at a time, with
   priority, FIFO tie-breaking and protection against indefinite waiting. Terminate
   processes and clean context before switching projects. When recovering a

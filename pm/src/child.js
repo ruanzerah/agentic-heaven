@@ -59,15 +59,20 @@ async function main() {
   try {
     response = await fetch(endpoint, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
+      headers: {
+        "content-type": "application/json", accept: "application/json",
+        ...(process.env.MODEL_PROXY_TOKEN && { authorization: `Bearer ${process.env.MODEL_PROXY_TOKEN}` }),
+      },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(Number(request.timeout_ms) || 180_000),
     });
   } catch (error) {
+    if (process.env.MODEL_PROXY_TOKEN) fail("network failure at model-proxy");
     fail(`network failure at model-proxy: ${error?.message ?? error}`);
   }
   const text = await response.text();
   if (!response.ok) {
+    if (process.env.MODEL_PROXY_TOKEN) fail(`model-proxy responded HTTP ${response.status}`);
     const snippet = text.replace(/\s+/g, " ").trim().slice(0, 500);
     fail(`model-proxy responded HTTP ${response.status}: ${snippet}`);
   }

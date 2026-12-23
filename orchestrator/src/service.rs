@@ -1356,7 +1356,7 @@ impl OrchestratorService {
     /// with deterministic rules only. When the snapshot is obtained, the
     /// engine respects budget and alias availability (fails closed if
     /// no alias is available).
-    fn model_proxy_availability(&self) -> (Option<Availability>, Value) {
+    fn model_proxy_availability(&self, project_id: &str) -> (Option<Availability>, Value) {
         let Some(url) = Self::model_proxy_status_url() else {
             return (None, json!({"configured": false, "checked": false}));
         };
@@ -1381,7 +1381,10 @@ impl OrchestratorService {
                 );
             }
         };
-        let mut request = client.get(&url).header("accept", "application/json");
+        let mut request = client
+            .get(&url)
+            .header("accept", "application/json")
+            .header("x-model-project", project_id);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -4973,7 +4976,7 @@ impl OrchestratorService {
             Ok(pending.is_some())
         })?;
         let (availability, availability_meta) = if needs_decision {
-            let (availability, meta) = self.model_proxy_availability();
+            let (availability, meta) = self.model_proxy_availability(project_id);
             (availability, Some(meta))
         } else {
             (None, None)
@@ -5538,7 +5541,7 @@ impl OrchestratorService {
         if let Some(wm) = self.agent_workspace(&ctx.agent_id)? {
             wm.ensure_worker_dirs(project_id).map_err(workspace_err)?;
         }
-        let (model_availability, model_meta) = self.model_proxy_availability();
+        let (model_availability, model_meta) = self.model_proxy_availability(project_id);
 
         self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
@@ -7437,7 +7440,7 @@ impl OrchestratorService {
             };
             Ok((input, ticket_id, pr_id))
         })?;
-        let (availability, availability_meta) = self.model_proxy_availability();
+        let (availability, availability_meta) = self.model_proxy_availability(project_id);
         input.availability = availability;
         let decision = rule_engine::select(&input).map_err(rule_error)?;
         let stage = decision.details["inputs"]["stage"]

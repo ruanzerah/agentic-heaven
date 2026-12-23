@@ -203,10 +203,12 @@ test("complete approve review with context, model decision, and no token leak", 
     proxy: { content: approvalContent() },
   });
   try {
-    const run = spawnReviewer(baseEnv(ctx));
+    const run = spawnReviewer({ ...baseEnv(ctx), MODEL_PROXY_TOKEN: "project-fixture" });
     const { code } = await run.exited;
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.unauthorized, false);
+    assert.deepEqual(ctx.proxy.state.authHeaders, ["Bearer project-fixture"]);
+    assert.doesNotMatch(run.stderr + JSON.stringify(ctx.proxy.state.requests), /project-fixture/);
     assert.ok(
       ctx.mcp.state.authHeaders.length > 0 &&
         ctx.mcp.state.authHeaders.every((h) => h === `Bearer ${TOKEN}`),
@@ -308,16 +310,17 @@ test("maximum attempts ends task as failed", async () => {
 test("model-proxy HTTP error releases pending and does not leak token", async () => {
   const ctx = await setup({
     mcp: { claims: [makeClaim({ attempt: 1 })] },
-    proxy: { responses: [{ httpStatus: 502, error: "upstream down" }] },
+    proxy: { responses: [{ httpStatus: 502, error: "upstream down: project-fixture" }] },
   });
   try {
-    const run = spawnReviewer(baseEnv(ctx));
+    const run = spawnReviewer({ ...baseEnv(ctx), MODEL_PROXY_TOKEN: "project-fixture" });
     const { code } = await run.exited;
     assert.equal(code, 0, run.stderr);
     assert.equal(ctx.mcp.state.reviewArgs.length, 0);
     assert.equal(ctx.mcp.state.releaseArgs.length, 1);
     assert.equal(ctx.mcp.state.releaseArgs[0].status, "pending");
     assert.match(ctx.mcp.state.releaseArgs[0].reason, /HTTP 502/);
+    assert.doesNotMatch(run.stderr + JSON.stringify(ctx.mcp.state.releaseArgs), /project-fixture/);
     assert.ok(!run.stderr.includes(TOKEN));
     assert.ok(!run.stdout.includes(TOKEN));
   } finally {
