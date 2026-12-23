@@ -231,9 +231,11 @@ impl Worker {
         )
     }
     async fn claim(&self, m: &Mcp, mut p: Value) -> Result<Value> {
-        if p.is_null() {
+        let replay = !p.is_null();
+        if !replay {
             p = json!({"key":format!("claim-{}",uuid::Uuid::new_v4()),"project_id":m.project,"ticket_id":std::env::var("WORKER_TICKET_ID").ok(),"created_at":chrono::Utc::now()});
             p["executor"] = json!(self.executor);
+            p["lease_seconds"] = json!(self.lease);
             save(
                 &self.file,
                 &json!({"version":1,"job":null,"pending_claim":p}),
@@ -241,7 +243,9 @@ impl Worker {
         } else {
             log("resuming pending claim")
         }
-        let mut args = json!({"lease_seconds":self.lease,"claim_key":p["key"]});
+        // Older pending claims did not record the requested duration.
+        let seconds = p["lease_seconds"].as_u64().unwrap_or(self.lease);
+        let mut args = json!({"lease_seconds":seconds,"claim_key":p["key"]});
         if p["ticket_id"].is_string() {
             args["ticket_id"] = p["ticket_id"].clone()
         }
@@ -280,13 +284,26 @@ impl Worker {
         } else {
             "q"
         };
-        let j = json!({"executor":executor,"project_id":m.project,"worker_id":self.config["workerId"],"agent_id":self.config["agentId"],
+        let mut j = json!({"executor":executor,"project_id":m.project,"worker_id":self.config["workerId"],"agent_id":self.config["agentId"],
         "ticket_id":ticket,"ticket":c["ticket"],"branch":branch(ticket,attempt),"attempt":attempt,"durable_task_id":durable,
         "run_id":c["run"]["run_id"],"lease":c["lease"],"lease_expires_at":c["lease"]["expires_at"],
         "model_alias":alias,"effort":c["model_decision"]["effort"].as_str().unwrap_or("low"),
         "effective_profile":c["effective_profile"],
         "request_id":request,"conversation_id":null,"active_kind":"input","active_request_id":request,
         "continues":0,"pr_id":null,"created_at":now,"updated_at":now});
+        if replay {
+            ensure!(
+                !text(&j, "run_id").is_empty()
+                    && c["run"]["attempt"] == attempt
+                    && c["lease"]["attempt"] == attempt
+                    && (p["ticket_id"].is_null() || p["ticket_id"] == ticket),
+                Reconciliation
+            );
+            verify_q_identity(&j, &c["run"])?;
+            verify_q_identity(&j, &c["lease"])?;
+            // Keep pending_claim until the fresh checkout can start safely.
+            self.refresh_replay(m, &mut j).await?;
+        }
         self.persist(&j)?;
         Ok(j)
     }
@@ -303,6 +320,28 @@ impl Worker {
     async fn renew(&self, m: &Mcp, j: &Value) -> Result<Value, Failure> {
         m.call("renew_lease", self.renewal_args(j)).await
     }
+    fn accept_renewal(&self, j: &mut Value, lease: Value) -> Result<()> {
+        if j["executor"] == "bolt" {
+            bolt::verify_lease(j, &lease)?;
+        } else {
+            ensure!(lease["attempt"] == j["lease"]["attempt"], Reconciliation);
+            verify_q_identity(j, &lease)?;
+        }
+        let expiry = chrono::DateTime::parse_from_rfc3339(text(&lease, "expires_at"))
+            .map_err(|_| Reconciliation)?;
+        ensure!(expiry > chrono::Utc::now() + self.interval, Reconciliation);
+        j["lease_expires_at"] = lease["expires_at"].clone();
+        j["lease"] = lease;
+        Ok(())
+    }
+    async fn refresh_replay(&self, m: &Mcp, j: &mut Value) -> Result<()> {
+        // Replaying a claim returns the existing lease without extending it.
+        match self.renew(m, j).await {
+            Ok(lease) => self.accept_renewal(j, lease),
+            Err(e) if e.0 == "checkpoint_mismatch" => Err(Reconciliation.into()),
+            Err(e) => Err(e.into()),
+        }
+    }
     async fn recover(&self, m: &Mcp, j: &mut Value) -> Result<bool> {
         // A lost claim response may already have replaced the old lease.
         if j.get("reclaim_intent").is_some() {
@@ -314,15 +353,7 @@ impl Worker {
             return Ok(false);
         }
         match self.renew(m, j).await {
-            Ok(v) => {
-                if j["executor"] == "bolt" {
-                    bolt::verify_lease(j, &v)?;
-                } else {
-                    ensure!(v["attempt"] == j["lease"]["attempt"], Reconciliation);
-                    verify_q_identity(j, &v)?;
-                }
-                j["lease"] = v;
-            }
+            Ok(v) => self.accept_renewal(j, v)?,
             // The tool ownership refusal is distinct from HTTP 401/403
             // and JSON-RPC -32001, which the client translates to unauthorized.
             Err(e) if e.0 == "forbidden" && e.1 == "lease belongs to another worker/agent" => {
@@ -365,7 +396,6 @@ impl Worker {
             }
             Err(e) => return Err(e.into()),
         }
-        j["lease_expires_at"] = j["lease"]["expires_at"].clone();
         self.persist(j)?;
         Ok(true)
     }
@@ -378,7 +408,8 @@ impl Worker {
                 && !text(j, "run_id").is_empty(),
             Reconciliation
         );
-        if j.get("reclaim_intent").is_none() {
+        let replay = j.get("reclaim_intent").is_some();
+        if !replay {
             j["reclaim_intent"] = json!({
                 "project_id":j["project_id"], "worker_id":j["worker_id"], "agent_id":j["agent_id"],
                 "previous_run_id":j["run_id"], "expected_previous_attempt":previous,
@@ -423,6 +454,11 @@ impl Worker {
         j.as_object_mut()
             .ok_or(Reconciliation)?
             .remove("reclaim_intent");
+        if replay {
+            // If renewal fails or the lease expires, recover from the confirmed run.
+            self.persist(j)?;
+            self.refresh_replay(m, j).await?;
+        }
         self.persist(j)?;
         log("lease reacquired");
         Ok(true)

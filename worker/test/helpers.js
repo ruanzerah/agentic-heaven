@@ -450,7 +450,7 @@ export async function startMcpServer(options = {}) {
         run.updated_at = now;
       }
     }
-    return clone(lease);
+    return state.renewResponseHook?.(clone(lease)) ?? clone(lease);
   }
 
   function releaseLease(args) {

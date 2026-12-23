@@ -1884,6 +1884,7 @@ test("e2e: model commands do not inherit orchestrator token or supervisor secret
 });
 
 test("e2e: claim with lost response reuses persisted claim_key without duplicating ticket", async () => {
+  let atInference;
   const ctx = await setup({
     tickets: [
       makeTicket({ ticket_id: "T-6" }),
@@ -1891,6 +1892,7 @@ test("e2e: claim with lost response reuses persisted claim_key without duplicati
     ],
     handler(body) {
       if (!messagesHaveToolResult(body)) {
+        atInference = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
         return {
           toolCalls: [
             { name: "write", arguments: { path: "claim.txt", content: "ok\n" } },
@@ -1918,6 +1920,10 @@ test("e2e: claim with lost response reuses persisted claim_key without duplicati
     assert.equal(ctx.mcp.state.tickets.get("T-6").status, "in_progress");
     assert.equal(ctx.mcp.state.tickets.get("T-7").status, "ready");
 
+    if (process.env.WORKER_BIN) {
+      ctx.mcp.state.leases.get("T-6").expires_at = new Date(Date.now() + 3000).toISOString();
+    }
+
     const second = spawnWorker(ctx.env);
     const secondExit = await second.exited;
     assert.equal(secondExit.code, 0, second.stderr);
@@ -1925,6 +1931,13 @@ test("e2e: claim with lost response reuses persisted claim_key without duplicati
     const claims = ctx.mcp.calls("claim_ticket");
     assert.equal(claims.length, 2);
     assert.equal(claims[1].args.claim_key, claimKey);
+    if (process.env.WORKER_BIN) {
+      const [refresh] = ctx.mcp.calls("renew_lease");
+      assert.equal(refresh?.args.expected_attempt, 1);
+      assert.equal(refresh.args.expected_run_id, ctx.mcp.state.runs[0].run_id);
+      assert.equal(atInference.lease_expires_at, atInference.lease.expires_at);
+      assert.ok(Date.parse(atInference.lease.expires_at) > refresh.at + 25000);
+    }
     assert.equal(claims[1].error, null);
     assert.equal(ctx.mcp.state.tickets.get("T-6").attempts, 1);
     assert.equal(ctx.mcp.state.tickets.get("T-6").status, "in_review");
