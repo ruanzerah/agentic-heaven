@@ -89,7 +89,8 @@ pub fn validate_repo(repo: &str) -> Result<String, GitHubError> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
-    if !valid_part(owner) || !valid_part(name) {
+    // Revalidation by the API client and token issuer must keep the same target.
+    if !valid_part(owner) || !valid_part(name) || name.ends_with(".git") {
         return Err(GitHubError(format!(
             "invalid repository: {repo} (use owner/repo)"
         )));
@@ -752,6 +753,7 @@ mod tests {
             true
         );
         assert!(validate_repo("owner/../repo").is_err());
+        assert!(validate_repo("owner/repo.git.git").is_err());
         assert!(validate_repo("no-slash").is_err());
         assert!(validate_repo("a/b/c").is_err());
     }

@@ -1,6 +1,6 @@
 use orchestrator::ci::{run_ci, run_ci_unconfined_for_tests};
 use orchestrator::util::random_hex;
-use orchestrator::workspace::WorkspaceManager;
+use orchestrator::workspace::{RemoteAuth, WorkspaceManager};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -704,6 +704,84 @@ h=$(count_files "$HOME" h); echo HOME_FILES=$h; test "$h" -lt 2000
 }
 
 #[test]
+fn authenticated_git_rejects_unbound_caches_before_contacting_the_remote() {
+    let fx = fixture();
+    let wm = WorkspaceManager::new(fx.base.join("state").to_str().unwrap()).unwrap();
+    let cache = PathBuf::from(cache_repo(&wm, &fx, "project-a"));
+    git(&cache, &["branch", "feat/test"]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "http://{}/owner/allowed.git",
+        listener.local_addr().unwrap()
+    );
+    let other = url.replace("allowed", "other");
+    let auth = RemoteAuth::for_url(&url, "Authorization: Basic fixture").unwrap();
+    git(&cache, &["config", "http.lowSpeedLimit", "1"]);
+    git(&cache, &["config", "http.lowSpeedTime", "1"]);
+    let reject = |auth: &RemoteAuth| {
+        let before = fs::read(cache.join(".git/config")).unwrap();
+        let expected = "authenticated git operation refused";
+        assert_eq!(
+            wm.sync_remote_pull("project-a", &url, "main", Some(auth))
+                .unwrap_err()
+                .0,
+            expected
+        );
+        assert_eq!(
+            wm.fetch_remote_branch("project-a", "feat/test", &url, Some(auth))
+                .unwrap_err()
+                .0,
+            expected
+        );
+        assert_eq!(
+            wm.push_branch_to_remote("project-a", "feat/test", &url, Some(auth))
+                .unwrap_err()
+                .0,
+            expected
+        );
+        assert_eq!(
+            wm.push_base_branch_to_remote("project-a", "main", &url, Some(auth))
+                .unwrap_err()
+                .0,
+            expected
+        );
+        assert_eq!(fs::read(cache.join(".git/config")).unwrap(), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    };
+    git(&cache, &["remote", "set-url", "origin", &other]);
+    reject(&auth);
+    git(&cache, &["config", "--unset", "remote.origin.url"]);
+    reject(&auth);
+    git(&cache, &["config", "remote.origin.url", &url]);
+    reject(&RemoteAuth::for_url(&other, "Authorization: Basic fixture").unwrap());
+    git(&cache, &["config", "remote.origin.pushurl", &other]);
+    reject(&auth);
+    git(&cache, &["config", "--unset", "remote.origin.pushurl"]);
+    git(&cache, &["config", "--add", "remote.origin.url", &other]);
+    reject(&auth);
+    git(
+        &cache,
+        &["config", "--replace-all", "remote.origin.url", &url],
+    );
+    git(&cache, &["config", &format!("url.{other}.insteadOf"), &url]);
+    reject(&auth);
+    git(
+        &cache,
+        &["config", "--unset", &format!("url.{other}.insteadOf")],
+    );
+    git(&cache, &["config", "remote.origin.pushurl", &url]);
+    git(
+        &cache,
+        &["config", &format!("url.{other}.pushInsteadOf"), &url],
+    );
+    reject(&auth);
+}
+
+#[test]
 fn fetch_remote_branch_fetches_branch_over_http() {
     use std::net::{TcpListener, TcpStream};
     use std::process::Stdio;
@@ -757,8 +835,30 @@ fn fetch_remote_branch_fetches_branch_over_http() {
 
     let url = format!("http://127.0.0.1:{port}");
     let fetched = wm.fetch_remote_branch("project-a", "feat/T-0001", &url, None);
+    let auth = RemoteAuth::for_url(&url, "Authorization: Basic fixture").unwrap();
+    let clone = wm.sync_remote_pull("project-b", &url, "main", Some(&auth));
+    let pull = wm.sync_remote_pull("project-b", &url, "main", Some(&auth));
+    let branch = wm.fetch_remote_branch("project-b", "feat/T-0001", &url, Some(&auth));
+    // The static server supports an up-to-date push without writing objects.
+    let push = wm.push_base_branch_to_remote("project-b", "main", &url, Some(&auth));
+    let missing = wm.fetch_remote_branch("project-b", "feat/missing", &url, Some(&auth));
+    let failed_clone = wm.sync_remote_pull("project-c", &url, "missing", Some(&auth));
     let _ = server.kill();
     let _ = server.wait();
+    assert_eq!(clone.unwrap()["cloned"], true);
+    assert_eq!(pull.unwrap()["cloned"], false);
+    assert_eq!(branch.unwrap(), remote_sha);
+    let pushed = push.unwrap();
+    assert_eq!(pushed["branch"], "main");
+    assert!(!pushed.to_string().contains(&url));
+    assert_eq!(
+        failed_clone.unwrap_err().0,
+        "authenticated git operation refused"
+    );
+    assert_eq!(
+        missing.unwrap_err().0,
+        "authenticated git operation refused"
+    );
     let sha = fetched.expect("fetch of remote branch over HTTP");
     assert_eq!(sha, remote_sha);
     assert_eq!(

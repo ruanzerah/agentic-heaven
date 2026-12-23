@@ -1264,17 +1264,13 @@ fn normalized_project_repo(raw: &str) -> Result<String, OrchestratorError> {
     if raw.trim().is_empty() {
         return Ok(String::new());
     }
-    // GitHub clients validate again. A second pass must keep the same target.
-    if let Ok(repo) = github::validate_repo(raw) {
-        if !repo.ends_with(".git") {
-            return Ok(repo);
-        }
-    }
-    Err(OrchestratorError::new(
-        "validation_error",
-        "invalid github_repo (use owner/repo)",
-        400,
-    ))
+    github::validate_repo(raw).map_err(|_| {
+        OrchestratorError::new(
+            "validation_error",
+            "invalid github_repo (use owner/repo)",
+            400,
+        )
+    })
 }
 
 fn workspace_err(err: crate::workspace::WorkspaceError) -> OrchestratorError {

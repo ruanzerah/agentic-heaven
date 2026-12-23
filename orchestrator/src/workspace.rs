@@ -156,31 +156,81 @@ fn branch_file_component(branch: &str) -> Result<String, WorkspaceError> {
 /// installation token). The header only enters the process environment via
 /// `http.<scope>.extraheader`; it never goes into a URL, remote or persisted
 /// config.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteAuth {
-    pub scope: String,
-    pub header: String,
+    scope: String,
+    header: String,
 }
 
 impl RemoteAuth {
     pub fn for_url(url: &str, header: impl Into<String>) -> Option<Self> {
-        let rest = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("http://"))?;
-        let host = rest.split('/').next()?;
-        if host.is_empty() {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if !(url.starts_with("https://") || url.starts_with("http://"))
+            || url.starts_with("https:///")
+            || url.starts_with("http:///")
+            || url.contains(['@', '?', '#', '\\'])
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || parsed.host().is_none()
+        {
             return None;
         }
-        let scheme = if url.starts_with("https://") {
-            "https"
-        } else {
-            "http"
-        };
         Some(Self {
-            scope: format!("{scheme}://{host}/"),
+            scope: url.to_owned(),
             header: header.into(),
         })
     }
+
+    // Never repair a stale origin: doing so would authorize unrelated cached refs.
+    // A pushurl can mask pushInsteadOf in `remote get-url`, while a push by
+    // explicit URL still uses the rewrite. Managed caches need no rewrites.
+    fn check_cache(
+        &self,
+        cache: &Path,
+        url: &str,
+        allow_clone: bool,
+    ) -> Result<(), WorkspaceError> {
+        if self.scope != url {
+            return Err(auth_refused());
+        }
+        if allow_clone
+            && matches!(cache.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        if cache.is_symlink() || cache.join(".git").is_symlink() || !cache.join(".git").is_dir() {
+            return Err(auth_refused());
+        }
+        let output = base_git(cache)
+            .arg("-C")
+            .arg(cache)
+            .args([
+                "--git-dir=.git",
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^(remote\.origin\.(url|pushurl)|url\..*\.(insteadof|pushinsteadof))$",
+            ])
+            .output()
+            .map_err(|_| auth_refused())?;
+        let config = std::str::from_utf8(&output.stdout).map_err(|_| auth_refused())?;
+        let mut origin = None;
+        let mut push = None;
+        for entry in config.split_terminator('\0') {
+            match entry.split_once('\n') {
+                Some(("remote.origin.url", value)) if origin.is_none() => origin = Some(value),
+                Some(("remote.origin.pushurl", value)) if push.is_none() => push = Some(value),
+                _ => return Err(auth_refused()),
+            }
+        }
+        if !output.status.success() || origin != Some(url) || push.unwrap_or(url) != url {
+            return Err(auth_refused());
+        }
+        Ok(())
+    }
+}
+
+fn auth_refused() -> WorkspaceError {
+    WorkspaceError("authenticated git operation refused".into())
 }
 
 fn base_git_auth(_home: &Path, auth: Option<&RemoteAuth>) -> Command {
@@ -205,12 +255,14 @@ fn base_git_auth(_home: &Path, auth: Option<&RemoteAuth>) -> Command {
     cmd.env("GIT_CONFIG_KEY_0", "safe.directory");
     cmd.env("GIT_CONFIG_VALUE_0", "*");
     if let Some(auth) = auth {
-        cmd.env("GIT_CONFIG_COUNT", "2");
+        cmd.env("GIT_CONFIG_COUNT", "3");
         cmd.env(
             "GIT_CONFIG_KEY_1",
             format!("http.{}.extraheader", auth.scope),
         );
         cmd.env("GIT_CONFIG_VALUE_1", &auth.header);
+        cmd.env("GIT_CONFIG_KEY_2", "http.followRedirects");
+        cmd.env("GIT_CONFIG_VALUE_2", "false");
     }
     cmd
 }
@@ -230,6 +282,9 @@ fn git_output_auth(
     let out = cmd
         .output()
         .map_err(|e| WorkspaceError(format!("failed to run git: {e}")))?;
+    if auth.is_some() && !out.status.success() {
+        return Err(auth_refused());
+    }
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -704,7 +759,10 @@ impl WorkspaceManager {
                 "invalid base_branch: {base_branch}"
             )));
         }
-        if remote {
+        let dest = self.repo_cache_path(project_id)?;
+        if let Some(auth) = auth {
+            auth.check_cache(&dest, source_repo, true)?;
+        } else if remote {
             if !(source_repo.starts_with("https://") || source_repo.starts_with("http://")) {
                 return Err(WorkspaceError(format!(
                     "invalid remote (use https://): {source_repo}"
@@ -726,10 +784,9 @@ impl WorkspaceManager {
                 )));
             }
         }
-        let dest = self.repo_cache_path(project_id)?;
         let mut cloned = false;
         if !dest.join(".git").is_dir() {
-            if dest.exists() {
+            if dest.exists() && auth.is_none() {
                 fs::remove_dir_all(&dest)
                     .map_err(|e| WorkspaceError(format!("failed to clean old cache: {e}")))?;
             }
@@ -749,6 +806,9 @@ impl WorkspaceManager {
                 .output()
                 .map_err(|e| WorkspaceError(format!("failed to clone cache: {e}")))?;
             if !out.status.success() {
+                if auth.is_some() {
+                    return Err(auth_refused());
+                }
                 let _ = fs::remove_dir_all(&dest);
                 let err = String::from_utf8_lossy(&out.stderr);
                 return Err(WorkspaceError(format!(
@@ -764,7 +824,7 @@ impl WorkspaceManager {
             }
             cloned = true;
         } else {
-            if remote {
+            if remote && auth.is_none() {
                 let _ = git_output(&dest, &["remote", "set-url", "origin", source_repo], &dest);
             }
             let refspec = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
@@ -852,12 +912,14 @@ impl WorkspaceManager {
         remote_url: &str,
         auth: Option<&RemoteAuth>,
     ) -> Result<Value, WorkspaceError> {
-        if !(remote_url.starts_with("https://") || remote_url.starts_with("http://")) {
+        let dest = self.repo_cache_path(project_id)?;
+        if let Some(auth) = auth {
+            auth.check_cache(&dest, remote_url, false)?;
+        } else if !(remote_url.starts_with("https://") || remote_url.starts_with("http://")) {
             return Err(WorkspaceError(format!(
                 "invalid remote (use https://): {remote_url}"
             )));
         }
-        let dest = self.repo_cache_path(project_id)?;
         if !dest.join(".git").is_dir() {
             return Err(WorkspaceError(format!(
                 "project cache {project_id} does not exist"
@@ -887,13 +949,16 @@ impl WorkspaceManager {
                 stderr.chars().take(1200).collect::<String>()
             )));
         }
-        Ok(json!({
+        let mut result = json!({
             "project_id": project_id,
             "branch": branch,
             "head_sha": sha,
-            "remote": remote_url,
-            "detail": out.chars().take(2000).collect::<String>(),
-        }))
+        });
+        if auth.is_none() {
+            result["remote"] = json!(remote_url);
+            result["detail"] = json!(out.chars().take(2000).collect::<String>());
+        }
+        Ok(result)
     }
 
     /// Updates the cache with the remote branch of a PR (GitHub) and returns
@@ -908,12 +973,14 @@ impl WorkspaceManager {
         if !valid_branch(branch) {
             return Err(WorkspaceError(format!("invalid branch: {branch}")));
         }
-        if !(remote_url.starts_with("https://") || remote_url.starts_with("http://")) {
+        let dest = self.repo_cache_path(project_id)?;
+        if let Some(auth) = auth {
+            auth.check_cache(&dest, remote_url, false)?;
+        } else if !(remote_url.starts_with("https://") || remote_url.starts_with("http://")) {
             return Err(WorkspaceError(format!(
                 "invalid remote (use https://): {remote_url}"
             )));
         }
-        let dest = self.repo_cache_path(project_id)?;
         if !dest.join(".git").is_dir() {
             return Err(WorkspaceError(format!(
                 "project cache {project_id} does not exist"
@@ -1109,13 +1176,15 @@ mod tests {
             "Authorization: Basic c2VjcmV0",
         )
         .expect("https auth");
-        assert_eq!(auth.scope, "https://github.com/");
+        assert_eq!(auth.scope, "https://github.com/ruanzerah/exodus.git");
         let cmd = base_git_auth(Path::new("/tmp"), Some(&auth));
         let env = env_map(&cmd);
-        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "2");
+        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "3");
+        assert_eq!(env.get("GIT_CONFIG_KEY_2").unwrap(), "http.followRedirects");
+        assert_eq!(env.get("GIT_CONFIG_VALUE_2").unwrap(), "false");
         assert_eq!(
             env.get("GIT_CONFIG_KEY_1").unwrap(),
-            "http.https://github.com/.extraheader"
+            "http.https://github.com/ruanzerah/exodus.git.extraheader"
         );
         assert_eq!(
             env.get("GIT_CONFIG_VALUE_1").unwrap(),
@@ -1143,6 +1212,8 @@ mod tests {
         assert!(RemoteAuth::for_url("git@github.com:owner/repo.git", "x").is_none());
         assert!(RemoteAuth::for_url("file:///tmp/repo", "x").is_none());
         assert!(RemoteAuth::for_url("https:///nohost", "x").is_none());
+        assert!(RemoteAuth::for_url("https://user:fixture@localhost/repo", "x").is_none());
+        assert!(RemoteAuth::for_url("https://localhost/repo?token=fixture", "x").is_none());
     }
 
     #[test]
