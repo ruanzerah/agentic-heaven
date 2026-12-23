@@ -16,14 +16,37 @@ const owners = {
   ...Object.fromEntries(Object.entries(agents).map(([service, key]) => [key, [service]])),
 };
 const fixtures = Object.fromEntries(Object.keys(owners).map(key => [key, `fixture-${key}`]));
-const { services } = JSON.parse(execFileSync('docker', [
-  'compose', '--env-file', '/dev/null', '-f', 'docker-compose.yml', '--profile', '*',
-  'config', '--format', 'json',
-], {
-  cwd: new URL('../deploy/', import.meta.url),
-  env: { PATH: process.env.PATH, HOME: process.env.HOME, ...fixtures,
-    WORKER1_DB_PASSWORD: 'fixture', WORKER2_DB_PASSWORD: 'fixture', OPENBOT_ACCESS_TOKEN: 'fixture' },
-}));
+function render(extraFiles = [], projects = {}) {
+  return JSON.parse(execFileSync('docker', [
+    'compose', '--env-file', '/dev/null', '-f', 'docker-compose.yml', ...extraFiles, '--profile', '*',
+    'config', '--format', 'json',
+  ], {
+    cwd: new URL('../deploy/', import.meta.url),
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...fixtures, ...projects,
+      WORKER1_DB_PASSWORD: 'fixture', WORKER2_DB_PASSWORD: 'fixture', OPENBOT_ACCESS_TOKEN: 'fixture' },
+  }));
+}
+const { services } = render();
+
+test('project cache mounts expose only the selected repository and preserve private volumes', () => {
+  const projects = { WORKER1_PROJECT_ID: 'alpha', WORKER2_PROJECT_ID: 'beta', VALIDATOR_PROJECT_ID: 'gamma' };
+  const { services: isolated } = render(['-f', 'project-cache.yml'], {
+    ...projects, WORKER_SOURCE_REPO: '/legacy/source',
+  });
+  for (const [name, id] of [['worker-1', 'alpha'], ['worker-2', 'beta'], ['validator', 'gamma']]) {
+    const cache = v => v.source === 'orchestrator-workspace';
+    const mounts = isolated[name].volumes.filter(cache);
+    assert.equal(mounts.length, 1, name);
+    const [mount] = mounts;
+    assert.equal(mount.volume.subpath, `repos/${id}`, name);
+    assert.equal(mount.target, `/workspace-src/repos/${id}`, name);
+    assert.equal(mount.read_only, true, name);
+    assert.equal(mount.volume.nocopy, true, name);
+    assert.deepEqual(isolated[name].volumes.filter(v => !cache(v)), services[name].volumes.filter(v => !cache(v)));
+    if (name !== 'validator') assert.equal(isolated[name].environment.WORKER_SOURCE_REPO, mount.target);
+  }
+  assert.deepEqual(isolated.orchestrator.volumes, services.orchestrator.volumes);
+});
 
 test('only intended services receive each proxy credential', () => {
   for (const [key, expected] of Object.entries(owners)) {

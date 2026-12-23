@@ -1,0 +1,35 @@
+# Apply after docker-compose.yml. See docs/upgrades/u4c-cache.md before use.
+# Replace the complete list: a merge by target would retain /workspace-src.
+x-cache: &cache
+  type: volume
+  source: orchestrator-workspace
+  read_only: true
+
+services:
+  worker-1:
+    environment:
+      WORKER_SOURCE_REPO: /workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}
+    volumes: !override
+      - <<: *cache
+        target: /workspace-src/repos/${WORKER1_PROJECT_ID:-exodus}
+        volume: { nocopy: true, subpath: 'repos/${WORKER1_PROJECT_ID:-exodus}' }
+      - worker-1-inbox:/workspace-shared
+      - worker-1-workspace:/workspace
+      - worker-1-data:/data
+  worker-2:
+    environment:
+      WORKER_SOURCE_REPO: /workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}
+    volumes: !override
+      - <<: *cache
+        target: /workspace-src/repos/${WORKER2_PROJECT_ID:-exodus}
+        volume: { nocopy: true, subpath: 'repos/${WORKER2_PROJECT_ID:-exodus}' }
+      - worker-2-inbox:/workspace-shared
+      - worker-2-workspace:/workspace
+      - worker-2-data:/data
+  validator:
+    volumes: !override
+      - <<: *cache
+        target: /workspace-src/repos/${VALIDATOR_PROJECT_ID:-exodus}
+        volume: { nocopy: true, subpath: 'repos/${VALIDATOR_PROJECT_ID:-exodus}' }
+      - validator-work:/work
+      - validator-artifacts:/artifacts

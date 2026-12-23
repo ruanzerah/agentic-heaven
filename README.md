@@ -839,6 +839,10 @@ author for subsequent imports. Outside Compose, without
 
 ### 5. Docker Compose (local baseline)
 
+The baseline exposes the entire read-only workspace cache to both workers and
+the validator. For a pre-seeded, project-specific cache, follow the
+[U.4c project cache runbook](docs/upgrades/u4c-cache.md) before starting them.
+
 The CI sandbox requires a delegated cgroup v2 on the host. Create it once (and again
 after reboot, or via a systemd unit) before starting the compose:
 
