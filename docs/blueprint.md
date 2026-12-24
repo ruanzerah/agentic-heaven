@@ -98,9 +98,10 @@ or credentials of other containers.
   (`BEGIN IMMEDIATE`). Changing the agent or rotating a token does not free the
   lease. Legacy overlapping leases remain individually releasable, and identical
   worker IDs in different projects stay independent. This is an orchestrator
-  lease limit, not proof of cross-project scheduling, process cleanup or
-  external-effect reconciliation after lease loss. See
-  [docs/u4d-single-lease.md](u4d-single-lease.md).
+  lease limit, not proof of cross-project scheduling or process cleanup;
+  external-effect intents and reconciliation after lease loss are recorded
+  separately in `external_effects` (see [operations](operations.md#github-external-effects)).
+  See [docs/u4d-single-lease.md](u4d-single-lease.md).
 - **Approvals**: linked to `pr_id + head_sha`; new push -> `stale`. Queue
   does not block dispatch of other tickets. `decide_approval` accepts a batch.
   `human_approval_required` (default `true`; can be turned off per project) makes the merge
@@ -632,12 +633,21 @@ and existing PR references. Deliver in verifiable steps:
     re-verified before delivery.
   - **Merged state:** the U.4d code merged in PR #26 (`f770f35`) with hosted
     CI/audit green and a static independent approval; U.4d remains open.
-  - **Open gaps:** cross-project scheduling, guaranteed process/context
-    cleanup when one physical worker switches projects, and reconciliation
-    of external effects after lease loss remain open. Local queue/lease/worker
-    tests (including a synthetic Q worker kill/resume and project-switch test
-    against a mock orchestrator) do not establish a real Compose two-stack
-    switch, Bolt loss/recovery and charges or external charge reconciliation.
+  - **External effects (implemented locally):** GitHub `open_pr` persists a
+    fence-bound `external_effects` intent before pushing or creating a PR and
+    marks it `applied` only in the transaction that saves the local PR. On
+    lease loss, conflict or ambiguous API response, reconciliation adopts a
+    local PR, closes an orphaned remote PR whose head still matches the intent,
+    or records `superseded`/`failed` anomalies; `reconcile-external-effects`
+    retries pending intents. Local mock GitHub + smart-HTTP git tests cover
+    success, compensation, push failure and anomaly cases; real GitHub
+    behavior remains unvalidated.
+  - **Open gaps:** cross-project scheduling and guaranteed process/context
+    cleanup when one physical worker switches projects remain open. Local
+    queue/lease/worker tests (including a synthetic Q worker kill/resume and
+    project-switch test against a mock orchestrator) do not establish a real
+    Compose two-stack switch, Bolt loss/recovery and charges or external charge
+    reconciliation.
 - [ ] **U.4e — Acceptance.** Run two independent projects, one of them
   without the sample preset, with equal ticket IDs. Test denial of cross access
   in MCP, Git, files, tools, costs and UI. Alternate tickets, kill

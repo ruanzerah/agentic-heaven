@@ -120,9 +120,11 @@ a lease and delivers the next step.
   `ready` and rejoins the queue at the tail; on crash or expired lease, the old
   run is abandoned and the lease removed, keeping the ticket `in_progress`
   claimable by `claim_ticket`.
-- Cross-project scheduling, guaranteed process/context cleanup when one
-  physical worker switches projects, and reconciliation of external effects
-  after lease loss remain open in U.4d.
+- Cross-project scheduling and guaranteed process/context cleanup when one
+  physical worker switches projects remain open in U.4d. External GitHub
+  effects use fence-bound durable intents with orphan-PR compensation and a
+  local reconciler (see [operations](operations.md#github-external-effects));
+  real GitHub acceptance remains open.
 
 ### 4.2 Execution in the worker
 
@@ -239,9 +241,10 @@ exist as a parallel path.
   evidence and off-host real-data restore are not established; the Compose E2E
   and backup/restore remain synthetic evidence. U.4g is only the
   [ZeroClaw evaluation](zeroclaw-evaluation.md), with no runtime. Cross-project
-  scheduling, process/context cleanup on project switch and reconciliation after
-  lease loss remain open in U.4d, and the full two-project acceptance remains
-  open in U.4e.
+  scheduling and process/context cleanup on project switch remain open in U.4d,
+  and the full two-project acceptance remains open in U.4e. External GitHub
+  effect intents and reconciliation are implemented and mock-tested locally,
+  without real GitHub validation.
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
   permissions and rollback.

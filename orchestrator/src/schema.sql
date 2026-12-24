@@ -453,3 +453,33 @@ CREATE TABLE IF NOT EXISTS mutation_requests (
   PRIMARY KEY (project_id, request_id),
   FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
+
+-- Durable intents for external side effects. `open_pr` records a fence-bound
+-- intent before pushing a branch or creating a GitHub PR so a lost lease,
+-- crash, or ambiguous API response can be reconciled without orphaned PRs
+-- or duplicate effects. `applied` means the local PR row committed with the
+-- effect; `reconciled` means a local PR already represents it.
+CREATE TABLE IF NOT EXISTS external_effects (
+  project_id TEXT NOT NULL,
+  effect_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('github_open_pr')),
+  ticket_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  worker_id TEXT NOT NULL DEFAULT '',
+  branch TEXT NOT NULL,
+  base_branch TEXT NOT NULL DEFAULT 'main',
+  expected_attempt INTEGER,
+  expected_run_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('pending','applied','reconciled','compensated','superseded','failed')),
+  github_repo TEXT NOT NULL DEFAULT '',
+  head_sha TEXT NOT NULL DEFAULT '',
+  pr_number INTEGER,
+  pr_url TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, effect_id),
+  FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_effects_status ON external_effects(project_id, status, created_at);

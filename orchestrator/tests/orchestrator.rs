@@ -207,6 +207,7 @@ fn domain_tables_are_project_scoped() {
         "review_tasks",
         "merge_queue",
         "mutation_requests",
+        "external_effects",
     ];
     let mut discovered = {
         let mut stmt = conn

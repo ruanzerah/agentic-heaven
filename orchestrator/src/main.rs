@@ -21,7 +21,7 @@ Commands: init | issue-admin-token | issue-worker-token | issue-workspace-operat
           request-review | claim-review | release-review | list-review-tasks |
           enqueue-merge | list-merge-queue | process-merge-queue |\n\
           smoke-run | standup | next-ready | sync-repo |\n\
-          github-sync-pr | github-pr-status | run-ci |\n\
+          github-sync-pr | github-pr-status | reconcile-external-effects | run-ci |\n\
           list-audit | list-reviews | cleanup [--apply] [--repo-root DIR] ...";
 
 fn usage_err(message: impl Into<String>) -> OrchestratorError {
@@ -914,6 +914,11 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             let project_id = req(&opts, "project-id")?;
             let pr_id = req(&opts, "pr-id")?;
             service.github_pr_status(&ctx, &project_id, &pr_id)
+        }
+        "reconcile-external-effects" => {
+            let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+            let project_id = opts.get("project-id").map(String::as_str);
+            service.reconcile_external_effects(project_id)
         }
         "run-ci" => {
             let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;

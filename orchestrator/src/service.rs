@@ -863,6 +863,120 @@ fn validate_open_pr_fence(
     Ok(())
 }
 
+fn record_effect_reconcile_error(
+    summary: &mut Value,
+    project_id: &str,
+    effect_id: &str,
+    message: &str,
+) {
+    if let Some(obj) = summary.as_object_mut() {
+        obj["pending"] = json!(obj["pending"].as_i64().unwrap_or(0) + 1);
+        if let Some(errors) = obj["errors"].as_array_mut() {
+            errors.push(json!({
+                "project_id": project_id,
+                "effect_id": effect_id,
+                "error": message,
+            }));
+        }
+    }
+}
+
+fn row_to_external_effect(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "project_id": row.get::<_, String>("project_id")?,
+        "effect_id": row.get::<_, String>("effect_id")?,
+        "kind": row.get::<_, String>("kind")?,
+        "ticket_id": row.get::<_, String>("ticket_id")?,
+        "agent_id": row.get::<_, String>("agent_id")?,
+        "worker_id": row.get::<_, String>("worker_id")?,
+        "branch": row.get::<_, String>("branch")?,
+        "base_branch": row.get::<_, String>("base_branch")?,
+        "expected_attempt": row.get::<_, Option<i64>>("expected_attempt")?,
+        "expected_run_id": row.get::<_, String>("expected_run_id")?,
+        "status": row.get::<_, String>("status")?,
+        "github_repo": row.get::<_, String>("github_repo")?,
+        "head_sha": row.get::<_, String>("head_sha")?,
+        "pr_number": row.get::<_, Option<i64>>("pr_number")?,
+        "pr_url": row.get::<_, String>("pr_url")?,
+        "last_error": row.get::<_, String>("last_error")?,
+        "created_at": row.get::<_, String>("created_at")?,
+        "updated_at": row.get::<_, String>("updated_at")?,
+    }))
+}
+
+fn open_pr_effect_id(
+    project_id: &str,
+    ticket_id: &str,
+    branch: &str,
+    attempt: Option<i64>,
+    run_id: Option<&str>,
+    head_sha: &str,
+) -> String {
+    let fence = match (attempt, run_id) {
+        (Some(attempt), Some(run)) if !run.is_empty() => format!("attempt:{attempt}:run:{run}"),
+        _ => format!("head:{head_sha}"),
+    };
+    format!(
+        "gh-open-pr:{}",
+        sha256_hex(&format!("{project_id}\n{ticket_id}\n{branch}\n{fence}"))
+    )
+}
+
+/// A pending external effect is still owned while its original lease/run is
+/// active and the ticket is in a PR-opening state. Reconcilers keep such
+/// intents pending so a retry can finalize instead of closing a live PR.
+fn external_effect_fence_active(
+    conn: &Connection,
+    effect: &Value,
+) -> Result<bool, OrchestratorError> {
+    let project_id = s(effect, "project_id");
+    let ticket_id = s(effect, "ticket_id");
+    let agent_id = s(effect, "agent_id");
+    let worker_id = s(effect, "worker_id");
+    let run_id = s(effect, "expected_run_id");
+    let Some(attempt) = effect.get("expected_attempt").and_then(Value::as_i64) else {
+        return Ok(false);
+    };
+    if run_id.is_empty() || agent_id.is_empty() {
+        return Ok(false);
+    }
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM tickets WHERE project_id = ?1 AND ticket_id = ?2",
+            params![project_id, ticket_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if !matches!(
+        status.as_deref(),
+        Some("in_progress") | Some("changes_requested")
+    ) {
+        return Ok(false);
+    }
+    let ctx = AuthContext {
+        project_id: Some(project_id.to_string()),
+        agent_id: agent_id.to_string(),
+        worker_id: if worker_id.is_empty() {
+            None
+        } else {
+            Some(worker_id.to_string())
+        },
+        role: "worker".to_string(),
+    };
+    Ok(validate_open_pr_fence(
+        conn,
+        project_id,
+        ticket_id,
+        &json!({}),
+        &ctx,
+        Some(attempt),
+        Some(run_id),
+        false,
+    )
+    .is_ok())
+}
+
 fn row_to_lease(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "project_id": row.get::<_, String>("project_id")?,
@@ -4350,11 +4464,13 @@ impl OrchestratorService {
             }
         }
 
-        // Publish to GitHub App before saving the local PR: missing credentials
-        // or push/PR failure abort without leaving inconsistent local state.
-        // Retry is idempotent (find_open_pr per branch).
+        // Publish to GitHub App before saving the local PR. A durable,
+        // fence-bound intent is committed before push/PR so a crash, lost lease
+        // or ambiguous API response can be reconciled without orphan PRs or
+        // duplicate effects.
         let github_context = self.project_github_context(project_id)?;
         let mut github_pr: Option<(i64, String)> = None;
+        let mut effect_id: Option<String> = None;
         if checkpoint.is_some() && github_context.is_some() {
             return Err(mismatch());
         }
@@ -4366,7 +4482,139 @@ impl OrchestratorService {
                     404,
                 ));
             }
-            let pushed = self.push_branch_to_github(
+            let id = open_pr_effect_id(
+                project_id,
+                &ticket_id,
+                &branch,
+                attempt,
+                expected_run,
+                &head_sha,
+            );
+            let worker_id = ctx
+                .worker_id
+                .clone()
+                .unwrap_or_else(|| ctx.agent_id.clone());
+            self.db.with_tx(|conn| {
+                Self::ensure_project_active_conn(conn, project_id)?;
+                let project = self.project(conn, project_id)?;
+                ensure_link_repo(&project, repo)?;
+                if bolt_generation(conn, project_id, &ticket_id)? != expected_generation {
+                    return Err(mismatch());
+                }
+                validate_open_pr_fence(
+                    conn,
+                    project_id,
+                    &ticket_id,
+                    &project,
+                    ctx,
+                    attempt,
+                    expected_run,
+                    checkpoint.is_some(),
+                )?;
+                let ticket = self.ticket(conn, project_id, &ticket_id)?;
+                let status = ticket["status"].as_str().unwrap_or("");
+                if status != "in_progress" && status != "changes_requested" {
+                    return Err(OrchestratorError::new(
+                        "invalid_state",
+                        "PR requires ticket in_progress or changes_requested",
+                        400,
+                    ));
+                }
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM prs WHERE project_id = ?1 AND branch = ?2 AND status = 'open'",
+                        params![project_id, branch],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if exists.is_some() {
+                    return Err(OrchestratorError::new(
+                        "conflict",
+                        "an open PR already exists for this branch",
+                        409,
+                    ));
+                }
+                let now = now_utc();
+                let existing: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM external_effects WHERE project_id = ?1 AND effect_id = ?2",
+                        params![project_id, id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if matches!(existing.as_deref(), Some("applied") | Some("reconciled")) {
+                    return Err(OrchestratorError::new(
+                        "conflict",
+                        "external effect already applied",
+                        409,
+                    ));
+                }
+                if existing.is_some() {
+                    conn.execute(
+                        "UPDATE external_effects SET status = 'pending', agent_id = ?3, worker_id = ?4, \
+                         branch = ?5, base_branch = ?6, expected_attempt = ?7, expected_run_id = ?8, \
+                         github_repo = ?9, head_sha = ?10, last_error = '', updated_at = ?11 \
+                         WHERE project_id = ?1 AND effect_id = ?2",
+                        params![
+                            project_id,
+                            id,
+                            ctx.agent_id,
+                            worker_id,
+                            branch,
+                            base,
+                            attempt,
+                            expected_run.unwrap_or(""),
+                            repo,
+                            head_sha,
+                            now
+                        ],
+                    )
+                    .map_err(db_err)?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO external_effects(project_id, effect_id, kind, ticket_id, agent_id, worker_id, \
+                         branch, base_branch, expected_attempt, expected_run_id, status, github_repo, head_sha, \
+                         created_at, updated_at) \
+                         VALUES(?1, ?2, 'github_open_pr', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12, ?12)",
+                        params![
+                            project_id,
+                            id,
+                            ticket_id,
+                            ctx.agent_id,
+                            worker_id,
+                            branch,
+                            base,
+                            attempt,
+                            expected_run.unwrap_or(""),
+                            repo,
+                            head_sha,
+                            now
+                        ],
+                    )
+                    .map_err(db_err)?;
+                }
+                self.audit(
+                    conn,
+                    project_id,
+                    &ctx.agent_id,
+                    "external_effect_intent",
+                    Some(&id),
+                    &json!({
+                        "kind": "github_open_pr",
+                        "ticket_id": ticket_id,
+                        "branch": branch,
+                        "expected_attempt": attempt,
+                        "expected_run_id": expected_run,
+                        "github_repo": repo,
+                        "head_sha": head_sha,
+                    }),
+                )?;
+                Ok(())
+            })?;
+            effect_id = Some(id.clone());
+            let pushed = match self.push_branch_to_github(
                 &ctx.agent_id,
                 app,
                 repo,
@@ -4374,28 +4622,50 @@ impl OrchestratorService {
                 &branch,
                 &base,
                 &raw_repo_path,
-            )?;
+            ) {
+                Ok(pushed) => pushed,
+                Err(err) => {
+                    self.note_external_effect_pending(project_id, &id, &err.message);
+                    return Err(err);
+                }
+            };
             let pushed_sha = pushed["head_sha"].as_str().unwrap_or("").to_string();
             let body = github_pr_body(&description, &ticket_id, &pushed_sha);
-            let pr = app
-                .create_or_update_pr(repo, &branch, &base, &title, &body)
-                .map_err(github_api_err)?;
-            let number = pr
-                .get("number")
-                .and_then(Value::as_i64)
-                .filter(|n| *n > 0)
-                .ok_or_else(|| {
-                    OrchestratorError::new("github_error", "GitHub response without PR number", 502)
-                })?;
+            let pr = match app.create_or_update_pr(repo, &branch, &base, &title, &body) {
+                Ok(pr) => pr,
+                Err(err) => {
+                    let err = github_api_err(err);
+                    self.note_external_effect_pending(project_id, &id, &err.message);
+                    return Err(err);
+                }
+            };
+            let number = match pr.get("number").and_then(Value::as_i64).filter(|n| *n > 0) {
+                Some(number) => number,
+                None => {
+                    let err = OrchestratorError::new(
+                        "github_error",
+                        "GitHub response without PR number",
+                        502,
+                    );
+                    self.note_external_effect_pending(project_id, &id, &err.message);
+                    return Err(err);
+                }
+            };
             let url = pr
                 .get("html_url")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if let Err(err) =
+                self.record_external_effect_remote(project_id, &id, number, &url, &head_sha)
+            {
+                self.note_external_effect_pending(project_id, &id, &err.message);
+                return Err(err);
+            }
             github_pr = Some((number, url));
         }
 
-        let (result, ci_id) = self.db.with_tx(|conn| {
+        let final_result = self.db.with_tx(|conn| {
             Self::ensure_project_active_conn(conn, project_id)?;
             let project = self.project(conn, project_id)?;
             if let Some((repo, _)) = github_context.as_ref() {
@@ -4485,6 +4755,30 @@ impl OrchestratorService {
                 params![now, project_id, ticket_id],
             )
             .map_err(db_err)?;
+            if let Some(id) = effect_id.as_deref() {
+                let changed = conn
+                    .execute(
+                        "UPDATE external_effects SET status = 'applied', pr_number = ?3, \
+                         pr_url = ?4, head_sha = ?5, last_error = '', updated_at = ?6 \
+                         WHERE project_id = ?1 AND effect_id = ?2 AND status = 'pending'",
+                        params![
+                            project_id,
+                            id,
+                            gh_number,
+                            gh_url.as_deref().unwrap_or(""),
+                            head_sha,
+                            now
+                        ],
+                    )
+                    .map_err(db_err)?;
+                if changed != 1 {
+                    return Err(OrchestratorError::new(
+                        "internal_error",
+                        "external effect intent was not pending",
+                        500,
+                    ));
+                }
+            }
             self.audit(
                 conn,
                 project_id,
@@ -4496,6 +4790,7 @@ impl OrchestratorService {
                     "branch": branch,
                     "github_pr_number": gh_number,
                     "github_pr_url": gh_url,
+                    "external_effect_id": effect_id,
                 }),
             )?;
             let review_task = self.ensure_review_task(conn, project_id, &pr_id, &ctx.agent_id)?;
@@ -4511,7 +4806,48 @@ impl OrchestratorService {
                 if !status.success() { return Err(mismatch()); }
             }
             Ok((result, ci_id))
-        })?;
+        });
+        let (result, ci_id) = match final_result {
+            Ok(value) => value,
+            Err(err) => {
+                if let (Some(id), Some((_, app))) = (effect_id.as_deref(), github_context.as_ref())
+                {
+                    self.note_external_effect_pending(project_id, id, &err.message);
+                    let effect = self.db.with_conn(|conn| {
+                        conn.query_row(
+                            "SELECT * FROM external_effects WHERE project_id = ?1 AND effect_id = ?2",
+                            params![project_id, id],
+                            row_to_external_effect,
+                        )
+                        .optional()
+                        .map_err(db_err)
+                    });
+                    match effect {
+                        Ok(Some(effect)) if s(&effect, "status") == "pending" => {
+                            if let Err(rec_err) =
+                                self.reconcile_open_pr_effect_row(&effect, app, &ctx.agent_id)
+                            {
+                                self.note_external_effect_pending(
+                                    project_id,
+                                    id,
+                                    &format!("{} (reconcile: {})", err.message, rec_err.message),
+                                );
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {}
+                        Err(rec_err) => {
+                            self.note_external_effect_pending(
+                                project_id,
+                                id,
+                                &format!("{} (reconcile: {})", err.message, rec_err.message),
+                            );
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
         let mut result = result;
         if let Some(map) = result.as_object_mut() {
             if github_pr.is_some() {
@@ -4523,6 +4859,482 @@ impl OrchestratorService {
             }
         }
         Ok(result)
+    }
+
+    fn note_external_effect_pending(&self, project_id: &str, effect_id: &str, message: &str) {
+        let _ = self.db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE external_effects SET last_error = ?3, updated_at = ?4 \
+                 WHERE project_id = ?1 AND effect_id = ?2 AND status = 'pending'",
+                params![
+                    project_id,
+                    effect_id,
+                    truncate_chars(message, 1000),
+                    now_utc()
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        });
+    }
+
+    fn record_external_effect_remote(
+        &self,
+        project_id: &str,
+        effect_id: &str,
+        pr_number: i64,
+        pr_url: &str,
+        head_sha: &str,
+    ) -> Result<(), OrchestratorError> {
+        self.db.with_tx(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE external_effects SET pr_number = ?3, pr_url = ?4, head_sha = ?5, \
+                     last_error = '', updated_at = ?6 \
+                     WHERE project_id = ?1 AND effect_id = ?2 AND status = 'pending'",
+                    params![
+                        project_id,
+                        effect_id,
+                        pr_number,
+                        pr_url,
+                        head_sha,
+                        now_utc()
+                    ],
+                )
+                .map_err(db_err)?;
+            if changed != 1 {
+                return Err(OrchestratorError::new(
+                    "internal_error",
+                    "external effect intent could not record remote PR",
+                    500,
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_external_effect(
+        &self,
+        project_id: &str,
+        effect_id: &str,
+        status: &str,
+        pr_number: Option<i64>,
+        pr_url: Option<&str>,
+        last_error: &str,
+        actor: &str,
+        audit_action: Option<&str>,
+    ) -> Result<(), OrchestratorError> {
+        let url = pr_url.unwrap_or("");
+        let err_text = truncate_chars(last_error, 1000);
+        self.db.with_tx(|conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE external_effects SET status = ?3, pr_number = COALESCE(?4, pr_number), \
+                     pr_url = CASE WHEN ?5 = '' THEN pr_url ELSE ?5 END, last_error = ?6, \
+                     updated_at = ?7 WHERE project_id = ?1 AND effect_id = ?2 AND status = 'pending'",
+                    params![
+                        project_id,
+                        effect_id,
+                        status,
+                        pr_number,
+                        url,
+                        err_text,
+                        now_utc()
+                    ],
+                )
+                .map_err(db_err)?;
+            if changed == 1 {
+                if let Some(action) = audit_action {
+                    self.audit(
+                        conn,
+                        project_id,
+                        actor,
+                        action,
+                        Some(effect_id),
+                        &json!({
+                            "status": status,
+                            "pr_number": pr_number,
+                            "pr_url": url,
+                            "error": err_text,
+                        }),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn reconcile_open_pr_effect_row(
+        &self,
+        effect: &Value,
+        app: &GitHubApp,
+        actor: &str,
+    ) -> Result<Value, OrchestratorError> {
+        type LocalPr = (String, Option<i64>, Option<String>);
+        let project_id = s(effect, "project_id").to_string();
+        let effect_id = s(effect, "effect_id").to_string();
+        let branch = s(effect, "branch").to_string();
+        let base = s(effect, "base_branch").to_string();
+        let repo_raw = s(effect, "github_repo").to_string();
+        let head_sha = s(effect, "head_sha").to_string();
+        let existing_error = s(effect, "last_error").to_string();
+        let pr_number = effect.get("pr_number").and_then(Value::as_i64);
+        let outcome = |action: &str, detail: &str| json!({"action": action, "detail": detail, "effect_id": effect_id});
+
+        let repo = match github::validate_repo(&repo_raw) {
+            Ok(repo) => repo,
+            Err(err) => {
+                let msg = format!("invalid stored github_repo: {err}");
+                self.note_external_effect_pending(&project_id, &effect_id, &msg);
+                return Ok(outcome("deferred", &msg));
+            }
+        };
+
+        let (by_number, by_branch, fence_active): (Option<LocalPr>, Option<LocalPr>, bool) =
+            self.db.with_conn(|conn| {
+                let by_number = if let Some(number) = pr_number {
+                    conn.query_row(
+                        "SELECT pr_id, github_pr_number, github_pr_url FROM prs \
+                         WHERE project_id = ?1 AND github_pr_number = ?2 ORDER BY pr_id LIMIT 1",
+                        params![project_id, number],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i64>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                } else {
+                    None
+                };
+                let by_branch = conn
+                    .query_row(
+                        "SELECT pr_id, github_pr_number, github_pr_url FROM prs \
+                         WHERE project_id = ?1 AND branch = ?2 AND status = 'open' \
+                         ORDER BY pr_id LIMIT 1",
+                        params![project_id, branch],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i64>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let fence_active = external_effect_fence_active(conn, effect)?;
+                Ok((by_number, by_branch, fence_active))
+            })?;
+
+        if let Some((_, _, local_url)) = by_number {
+            self.finish_external_effect(
+                &project_id,
+                &effect_id,
+                "reconciled",
+                pr_number,
+                local_url.as_deref(),
+                "",
+                actor,
+                Some("external_effect_reconciled"),
+            )?;
+            return Ok(outcome(
+                "reconciled",
+                "local PR already references remote PR",
+            ));
+        }
+        if let Some((_, local_number, local_url)) = by_branch {
+            let adopt = match (pr_number, local_number) {
+                (None, Some(local_number)) => Some(local_number),
+                (Some(pr_number), Some(local_number)) if pr_number == local_number => {
+                    Some(local_number)
+                }
+                _ => None,
+            };
+            if let Some(local_number) = adopt {
+                self.finish_external_effect(
+                    &project_id,
+                    &effect_id,
+                    "reconciled",
+                    Some(local_number),
+                    local_url.as_deref(),
+                    "",
+                    actor,
+                    Some("external_effect_reconciled"),
+                )?;
+                return Ok(outcome("reconciled", "adopted local PR GitHub number"));
+            }
+            let msg = format!(
+                "local PR already exists for branch without matching GitHub PR ({pr_number:?})"
+            );
+            self.finish_external_effect(
+                &project_id,
+                &effect_id,
+                "superseded",
+                pr_number,
+                None,
+                &msg,
+                actor,
+                Some("external_effect_superseded"),
+            )?;
+            return Ok(outcome("superseded", &msg));
+        }
+
+        let mut number = pr_number;
+        let remote_pr = if let Some(n) = number {
+            match app.get_pr(&repo, n as u64) {
+                Ok(pr) => pr,
+                Err(err) => {
+                    let msg = format!("get remote PR #{n}: {err}");
+                    self.note_external_effect_pending(&project_id, &effect_id, &msg);
+                    return Ok(outcome("deferred", &msg));
+                }
+            }
+        } else {
+            match app.find_open_pr(&repo, &branch, &base) {
+                Ok(Some(pr)) => {
+                    number = pr.get("number").and_then(Value::as_i64).filter(|n| *n > 0);
+                    if number.is_none() {
+                        let msg = "remote PR response without number";
+                        self.note_external_effect_pending(&project_id, &effect_id, msg);
+                        return Ok(outcome("deferred", msg));
+                    }
+                    pr
+                }
+                Ok(None) => {
+                    let msg = format!("no remote PR found for {branch} ({existing_error})");
+                    self.finish_external_effect(
+                        &project_id,
+                        &effect_id,
+                        "failed",
+                        None,
+                        None,
+                        &msg,
+                        actor,
+                        Some("external_effect_failed"),
+                    )?;
+                    return Ok(outcome("failed", &msg));
+                }
+                Err(err) => {
+                    let msg = format!("find remote PR for {branch}: {err}");
+                    self.note_external_effect_pending(&project_id, &effect_id, &msg);
+                    return Ok(outcome("deferred", &msg));
+                }
+            }
+        };
+        let number = number.unwrap_or(0);
+        if number <= 0 {
+            let msg = "remote PR has invalid number";
+            self.note_external_effect_pending(&project_id, &effect_id, msg);
+            return Ok(outcome("deferred", msg));
+        }
+        let remote_url = remote_pr
+            .get("html_url")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        let state = remote_pr.get("state").and_then(Value::as_str).unwrap_or("");
+        let merged = remote_pr
+            .get("merged_at")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+            || remote_pr.get("merged").and_then(Value::as_bool) == Some(true);
+        if state != "open" {
+            if merged {
+                let msg = format!("remote PR #{number} was already merged without a local PR");
+                self.finish_external_effect(
+                    &project_id,
+                    &effect_id,
+                    "failed",
+                    Some(number),
+                    remote_url,
+                    &msg,
+                    actor,
+                    Some("external_effect_failed"),
+                )?;
+                return Ok(outcome("failed", &msg));
+            }
+            let msg = format!("remote PR #{number} was already closed");
+            self.finish_external_effect(
+                &project_id,
+                &effect_id,
+                "compensated",
+                Some(number),
+                remote_url,
+                &msg,
+                actor,
+                Some("external_effect_compensated"),
+            )?;
+            return Ok(outcome("compensated", &msg));
+        }
+        let remote_sha = remote_pr
+            .get("head")
+            .and_then(|v| v.get("sha"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if head_sha.is_empty() || remote_sha.is_empty() {
+            let msg = format!("remote PR #{number} missing head sha; refusing to close blindly");
+            self.note_external_effect_pending(&project_id, &effect_id, &msg);
+            return Ok(outcome("deferred", &msg));
+        }
+        if remote_sha != head_sha {
+            let msg = format!("remote PR #{number} head advanced to {remote_sha}");
+            self.finish_external_effect(
+                &project_id,
+                &effect_id,
+                "superseded",
+                Some(number),
+                remote_url,
+                &msg,
+                actor,
+                Some("external_effect_superseded"),
+            )?;
+            return Ok(outcome("superseded", &msg));
+        }
+        if fence_active {
+            let msg = format!("active fence still owns {effect_id}; awaiting open_pr retry");
+            self.note_external_effect_pending(&project_id, &effect_id, &msg);
+            return Ok(outcome("deferred", &msg));
+        }
+        match app.close_pr(&repo, number as u64) {
+            Ok(_) => {
+                let suffix = if existing_error.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {existing_error}")
+                };
+                let msg = format!("closed orphaned remote PR #{number}{suffix}");
+                self.finish_external_effect(
+                    &project_id,
+                    &effect_id,
+                    "compensated",
+                    Some(number),
+                    remote_url,
+                    &msg,
+                    actor,
+                    Some("external_effect_compensated"),
+                )?;
+                Ok(outcome("compensated", &msg))
+            }
+            Err(err) => {
+                let msg = format!("close orphaned remote PR #{number}: {err}");
+                self.note_external_effect_pending(&project_id, &effect_id, &msg);
+                Ok(outcome("deferred", &msg))
+            }
+        }
+    }
+
+    /// Reconciles pending external effects. Active fences stay pending for a
+    /// retry; abandoned intents adopt an existing local PR, close an orphaned
+    /// remote PR whose head still matches the intent, or report an anomaly.
+    pub fn reconcile_external_effects(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Value, OrchestratorError> {
+        let rows = self.db.with_conn(|conn| {
+            if let Some(pid) = project_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT * FROM external_effects WHERE status = 'pending' \
+                         AND project_id = ?1 ORDER BY created_at, effect_id",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![pid], row_to_external_effect)
+                    .map_err(db_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(db_err)?;
+                Ok(rows)
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT * FROM external_effects WHERE status = 'pending' \
+                         ORDER BY created_at, effect_id",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], row_to_external_effect)
+                    .map_err(db_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(db_err)?;
+                Ok(rows)
+            }
+        })?;
+        let mut summary = json!({
+            "examined": rows.len(),
+            "reconciled": 0,
+            "compensated": 0,
+            "superseded": 0,
+            "failed": 0,
+            "pending": 0,
+            "errors": [],
+        });
+        for effect in rows {
+            let project_id = s(&effect, "project_id").to_string();
+            let effect_id = s(&effect, "effect_id").to_string();
+            let app = match self.github_app_optional() {
+                Ok(Some(app)) => app,
+                Ok(None) => {
+                    let msg = "GitHub App is not configured";
+                    self.note_external_effect_pending(&project_id, &effect_id, msg);
+                    record_effect_reconcile_error(&mut summary, &project_id, &effect_id, msg);
+                    continue;
+                }
+                Err(err) => {
+                    let msg = format!("GitHub App configuration: {err}");
+                    self.note_external_effect_pending(&project_id, &effect_id, &msg);
+                    record_effect_reconcile_error(&mut summary, &project_id, &effect_id, &msg);
+                    continue;
+                }
+            };
+            match self.reconcile_open_pr_effect_row(&effect, &app, "reconciler") {
+                Ok(outcome) => {
+                    if let Some(obj) = summary.as_object_mut() {
+                        let action = outcome["action"].as_str().unwrap_or("");
+                        match action {
+                            "reconciled" => {
+                                obj["reconciled"] =
+                                    json!(obj["reconciled"].as_i64().unwrap_or(0) + 1)
+                            }
+                            "compensated" => {
+                                obj["compensated"] =
+                                    json!(obj["compensated"].as_i64().unwrap_or(0) + 1)
+                            }
+                            "superseded" => {
+                                obj["superseded"] =
+                                    json!(obj["superseded"].as_i64().unwrap_or(0) + 1)
+                            }
+                            "failed" => {
+                                obj["failed"] = json!(obj["failed"].as_i64().unwrap_or(0) + 1)
+                            }
+                            _ => {
+                                obj["pending"] = json!(obj["pending"].as_i64().unwrap_or(0) + 1);
+                                if let Some(errors) = obj["errors"].as_array_mut() {
+                                    errors.push(json!({
+                                        "project_id": project_id,
+                                        "effect_id": effect_id,
+                                        "error": outcome["detail"],
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.note_external_effect_pending(&project_id, &effect_id, &err.message);
+                    record_effect_reconcile_error(
+                        &mut summary,
+                        &project_id,
+                        &effect_id,
+                        &err.message,
+                    );
+                }
+            }
+        }
+        Ok(summary)
     }
 
     pub fn list_prs(&self, args: &Value, ctx: &AuthContext) -> Result<Value, OrchestratorError> {

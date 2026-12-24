@@ -127,6 +127,36 @@ $BIN --db "$DB" serve --host 127.0.0.1 --port 8765
 curl -s http://127.0.0.1:8765/health
 ```
 
+### GitHub external effects
+
+For a project with `github_repo`, `open_pr` commits a fence-bound
+`external_effects` row (`status = pending`) before pushing the branch or
+creating the GitHub PR. The row records the ticket, branch, expected
+lease attempt/run, repository and head SHA. The same local PR transaction that
+marks the ticket `in_review` also marks the effect `applied` and stores the
+GitHub PR number/URL; a failed push or API call leaves the intent pending with
+`last_error`.
+
+If the lease is lost or the final transaction conflicts after a remote PR was
+created, the server immediately tries to reconcile the effect: it adopts an
+existing local PR for the branch (`reconciled`), closes an open remote PR whose
+head still matches the recorded SHA when no fence owns the intent
+(`compensated`), or records `superseded`/`failed` when the remote PR advanced,
+merged or disappeared. Active fences stay pending for retry.
+
+Run reconciliation manually after a crash or ambiguous GitHub response:
+
+```bash
+$BIN --db "$DB" reconcile-external-effects
+$BIN --db "$DB" reconcile-external-effects --project-id default
+```
+
+The command requires the same GitHub App configuration as `github-sync-pr`;
+without credentials it leaves pending rows untouched and reports errors. It
+never force-pushes or closes a PR whose head differs from the intent. This
+reconciliation is implemented and tested locally against mock GitHub and
+smart-HTTP git servers; it does not establish real GitHub acceptance.
+
 MCP clients use `POST http://127.0.0.1:8765/mcp` with
 `Authorization: Bearer <token>`. The server holds an exclusive advisory lock
 on `<db>.lock` while it runs; see [Backup and restore](upgrades/u4b.md).
@@ -142,7 +172,8 @@ Bootstrap and operation commands include:
   `simulate-restore --file FILE [--work-dir DIR]`,
   `restore-backup --file FILE [--target DB] [--replace] [--dry-run]`.
 - `serve`, `call-tool`, `tick`, `merge-pr`, `standup`, `next-ready`,
-  `sync-repo`, `run-ci`, `run-smoke`, `cleanup`.
+  `sync-repo`, `run-ci`, `run-smoke`, `cleanup`, `reconcile-external-effects
+  [--project-id PROJECT]`.
 - GitHub/review/merge helpers: `github-sync-pr`, `github-pr-status`,
   `request-review`, `claim-review`, `release-review`, `list-review-tasks`,
   `enqueue-merge`, `list-merge-queue`, `process-merge-queue`, `list-audit`,

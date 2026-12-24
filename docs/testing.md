@@ -6,9 +6,10 @@ Local verification is split by component and by end-to-end flow:
   MCP/CLI, workspace/CI sandbox, profiles (`phase_u4a.rs`), workspace/backup/
   locking (`phase_u4b*.rs`), proxy/project isolation (`phase_u4c.rs`),
   queue ordering (`phase_u4d.rs`), single lease (`single_lease.rs`),
-  project stacks (`phase_u4f*.rs`), workspace CI/security and artifacts.
-  The sandbox tests require Bubblewrap and a delegated cgroup v2; they fail
-  closed if unavailable.
+  project stacks (`phase_u4f*.rs`), workspace CI/security, artifacts and
+  GitHub external-effect intents/reconciliation (`external_effects.rs`, using
+  a local mock GitHub API and smart-HTTP git server). The sandbox tests require
+  Bubblewrap and a delegated cgroup v2; they fail closed if unavailable.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency
