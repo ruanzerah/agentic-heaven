@@ -598,7 +598,12 @@ fn claim_ticket_logs_worker_decision_and_derives_inputs_from_ticket_and_pr() {
         .call_tool(
             &worker,
             "release_lease",
-            &json!({"project_id": "proj", "ticket_id": ticket_id}),
+            &json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": claimed["lease"]["attempt"],
+                "expected_run_id": claimed["run"]["run_id"]
+            }),
         )
         .unwrap();
     f.service

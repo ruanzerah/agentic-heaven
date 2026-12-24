@@ -63,8 +63,9 @@ limits in [Pi-Bolt worker](bolt-worker.md).
   after a conflict or `invalid_state` (including the `in_review` race), and
   missing, ambiguous, foreign or divergent PRs return `checkpoint_mismatch`
   without releasing the job, checkpoint or attempt. Final release reports
-  `completed`/`failed`; after a committed release with a lost response,
-  `not_found` for the lease is accepted only when the ticket already reached
+  `completed`/`failed` and always identifies run and attempt; after a committed
+  release with a lost response or during terminal recovery of an expired lease,
+  `not_found`/`lease_expired` is accepted only when the ticket already reached
   the matching terminal state. Bolt additionally records `bolt_started`,
   `bolt_commit` and `release_intent`; ambiguous Bolt states stop with
   `Bolt interrupted: reconciliation required` rather than guessing. Neither

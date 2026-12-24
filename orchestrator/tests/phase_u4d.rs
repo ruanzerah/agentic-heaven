@@ -140,15 +140,28 @@ fn failed_expired_and_unblocked_tickets_rejoin_at_the_tail() {
     let blocked = q.create_in("medium", &[], "ready");
     let waiting = q.create_in("medium", &[], "ready");
     assert_eq!(q.claim("worker-1"), expired);
-    assert_eq!(q.claim("worker-2"), failed);
+    let failed_worker = q.worker("worker-2");
+    let failed_claim = q
+        .service
+        .call_tool(
+            &failed_worker,
+            "claim_ticket",
+            &json!({"project_id": "queue"}),
+        )
+        .unwrap();
+    assert_eq!(failed_claim["ticket"]["ticket_id"], failed);
     q.transition(&blocked, "blocked");
     q.ready(&blocked);
     q.service
         .call_tool(
-            &q.worker("worker-2"),
+            &failed_worker,
             "release_lease",
             &json!({
-                "project_id":"queue", "ticket_id":failed, "final_status":"failed"
+                "project_id":"queue",
+                "ticket_id":failed,
+                "final_status":"failed",
+                "expected_attempt":failed_claim["lease"]["attempt"],
+                "expected_run_id":failed_claim["run"]["run_id"]
             }),
         )
         .unwrap();

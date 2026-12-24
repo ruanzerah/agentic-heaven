@@ -395,7 +395,16 @@ fn bolt_generation_fences_reclaim_until_admin_reconciliation() {
             .code,
         "reconciliation_required"
     );
-    assert!(f.service.call_tool(&w1, "release_lease", &args).is_err());
+    let mut release = begin.clone();
+    release.as_object_mut().unwrap().remove("begin_bolt");
+    release["final_status"] = json!("completed");
+    assert_eq!(
+        f.service
+            .call_tool(&w1, "release_lease", &release)
+            .unwrap_err()
+            .code,
+        "reconciliation_required"
+    );
     f.raw_conn()
         .execute("UPDATE leases SET expires_at='2000-01-01T00:00:00Z'", [])
         .unwrap();
@@ -502,7 +511,13 @@ fn claim_lease_renew_release_and_expired_reclaim() {
         .call_tool(
             &w1,
             "renew_lease",
-            &json!({"project_id": "proj", "ticket_id": t1["ticket_id"], "lease_seconds": 120}),
+            &json!({
+                "project_id": "proj",
+                "ticket_id": t1["ticket_id"],
+                "lease_seconds": 120,
+                "expected_attempt": claim1["lease"]["attempt"],
+                "expected_run_id": claim1["run"]["run_id"]
+            }),
         )
         .unwrap();
     assert!(
@@ -519,7 +534,9 @@ fn claim_lease_renew_release_and_expired_reclaim() {
                 "project_id": "proj",
                 "ticket_id": t1["ticket_id"],
                 "final_status": "failed",
-                "note": "test failed"
+                "note": "test failed",
+                "expected_attempt": claim1["lease"]["attempt"],
+                "expected_run_id": claim1["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -597,7 +614,12 @@ fn claim_lease_renew_release_and_expired_reclaim() {
         .call_tool(
             &w1,
             "release_lease",
-            &json!({"project_id": "proj", "ticket_id": t1["ticket_id"]}),
+            &json!({
+                "project_id": "proj",
+                "ticket_id": t1["ticket_id"],
+                "expected_attempt": claim3["lease"]["attempt"],
+                "expected_run_id": claim3["run"]["run_id"]
+            }),
         )
         .unwrap();
     assert_eq!(done["final_status"], "completed");
@@ -642,7 +664,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     let t4 = f.ticket(&f.admin, "proj", "four", "ready", json!({}));
 
     // Claim T1, open PR and pass CI/review.
-    let _claimed = f
+    let claim1 = f
         .service
         .call_tool(
             &worker,
@@ -707,18 +729,21 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(err.code, "approval_pending");
 
     // Queue does not block: while AP1 waits, T2/T3/T4 continue to be worked on.
-    let release = |ticket: &Value| {
+    let release = |ticket: &Value, claim: &Value| {
         f.service
             .call_tool(
                 &worker,
                 "release_lease",
                 &json!({
-                    "project_id":"proj", "ticket_id":ticket["ticket_id"]
+                    "project_id":"proj",
+                    "ticket_id":ticket["ticket_id"],
+                    "expected_attempt":claim["lease"]["attempt"],
+                    "expected_run_id":claim["run"]["run_id"]
                 }),
             )
             .unwrap();
     };
-    release(&t1);
+    release(&t1, &claim1);
     let claim2 = f
         .service
         .call_tool(
@@ -768,7 +793,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         .unwrap();
     let ap2_id = ap2["approval_id"].as_str().unwrap().to_string();
 
-    release(&t2);
+    release(&t2, &claim2);
     let claim3 = f
         .service
         .call_tool(
@@ -922,7 +947,7 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
     assert_eq!(err.code, "approval_rejected");
 
     // T4 remains ready for work even with PRs awaiting a decision.
-    release(&t3);
+    release(&t3, &claim3);
     let claim4 = f
         .service
         .call_tool(
@@ -1495,7 +1520,13 @@ fn claim_ticket_reclaim_after_intervening_release_has_no_effect() {
         assert_eq!(claim["lease"]["attempt"], attempt);
         call(
             "release_lease",
-            &json!({"project_id":"proj", "ticket_id":ticket["ticket_id"], "final_status":"failed"}),
+            &json!({
+                "project_id":"proj",
+                "ticket_id":ticket["ticket_id"],
+                "final_status":"failed",
+                "expected_attempt":claim["lease"]["attempt"],
+                "expected_run_id":claim["run"]["run_id"]
+            }),
         )
         .unwrap();
     }
@@ -1621,7 +1652,9 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
                 "project_id": "proj",
                 "ticket_id": t1["ticket_id"],
                 "final_status": "failed",
-                "note": "test"
+                "note": "test",
+                "expected_attempt": first["lease"]["attempt"],
+                "expected_run_id": first["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -1645,4 +1678,474 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
     assert_eq!(retry["ticket"]["ticket_id"], t1["ticket_id"]);
     assert_eq!(retry["ticket"]["attempts"], 2);
     assert_ne!(retry["run"]["run_id"], first["run"]["run_id"]);
+}
+
+#[test]
+fn worker_lease_fences_are_required_and_rejections_do_not_mutate() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
+    let (other, _) = f.token("proj", "w-2", "agent-other", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "fenced", "ready", json!({}));
+    let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
+    let claim = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": ticket_id, "lease_seconds": 60}),
+        )
+        .unwrap();
+    let run_id = claim["run"]["run_id"].as_str().unwrap().to_string();
+    let attempt = claim["lease"]["attempt"].clone();
+    let wrong_attempt = json!(attempt.as_i64().unwrap() + 1);
+
+    let snapshot = || {
+        let db = f.raw_conn();
+        let lease: (String, String, i64) = db
+            .query_row(
+                "SELECT expires_at, renewed_at, attempt FROM leases \
+                 WHERE project_id='proj' AND ticket_id=?1",
+                rusqlite::params![ticket_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let run: (String, String, Option<String>) = db
+            .query_row(
+                "SELECT status, updated_at, finished_at FROM agent_runs \
+                 WHERE project_id='proj' AND run_id=?1",
+                rusqlite::params![run_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let chats: i64 = db
+            .query_row(
+                "SELECT count(*) FROM chat_messages WHERE project_id='proj'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (lease, run, chats)
+    };
+    let before = snapshot();
+
+    let invalid = [
+        (
+            "renew_lease",
+            json!({"project_id": "proj", "ticket_id": ticket_id, "expected_run_id": run_id}),
+            "checkpoint_mismatch",
+            409,
+        ),
+        (
+            "renew_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": wrong_attempt,
+                "expected_run_id": run_id
+            }),
+            "checkpoint_mismatch",
+            409,
+        ),
+        (
+            "renew_lease",
+            json!({"project_id": "proj", "ticket_id": ticket_id, "expected_attempt": attempt}),
+            "lease_expired",
+            409,
+        ),
+        (
+            "renew_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": ""
+            }),
+            "validation_error",
+            400,
+        ),
+        (
+            "renew_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": "RUN-9999"
+            }),
+            "lease_expired",
+            409,
+        ),
+        (
+            "release_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_run_id": run_id,
+                "final_status": "completed"
+            }),
+            "checkpoint_mismatch",
+            409,
+        ),
+        (
+            "release_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": wrong_attempt,
+                "expected_run_id": run_id,
+                "final_status": "completed"
+            }),
+            "checkpoint_mismatch",
+            409,
+        ),
+        (
+            "release_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "final_status": "completed"
+            }),
+            "lease_expired",
+            409,
+        ),
+        (
+            "release_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": "",
+                "final_status": "completed"
+            }),
+            "validation_error",
+            400,
+        ),
+        (
+            "release_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": "RUN-9999",
+                "final_status": "completed"
+            }),
+            "lease_expired",
+            409,
+        ),
+        (
+            "post_chat",
+            json!({"project_id": "proj", "sender": "agent-w", "message": "unfenced"}),
+            "lease_expired",
+            409,
+        ),
+        (
+            "post_chat",
+            json!({
+                "project_id": "proj",
+                "sender": "agent-w",
+                "message": "empty run",
+                "expected_run_id": ""
+            }),
+            "validation_error",
+            400,
+        ),
+        (
+            "post_chat",
+            json!({
+                "project_id": "proj",
+                "sender": "agent-w",
+                "message": "stale run",
+                "expected_run_id": "RUN-9999"
+            }),
+            "lease_expired",
+            409,
+        ),
+        (
+            "post_chat",
+            json!({
+                "project_id": "proj",
+                "sender": "not-agent-w",
+                "message": "spoofed sender",
+                "expected_run_id": run_id
+            }),
+            "forbidden",
+            403,
+        ),
+    ];
+    for (tool, args, code, status) in invalid {
+        let err = f.service.call_tool(&worker, tool, &args).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.status),
+            (code, status),
+            "{tool} {args}"
+        );
+        assert_eq!(snapshot(), before, "{tool} {args}");
+    }
+    for tool in ["renew_lease", "release_lease"] {
+        let mut args = json!({
+            "project_id": "proj",
+            "ticket_id": ticket_id,
+            "expected_attempt": attempt,
+            "expected_run_id": run_id
+        });
+        if tool == "renew_lease" {
+            args["lease_seconds"] = json!(300);
+        } else {
+            args["final_status"] = json!("completed");
+        }
+        let err = f.service.call_tool(&other, tool, &args).unwrap_err();
+        assert_eq!((err.code.as_str(), err.status), ("forbidden", 403));
+        assert_eq!(snapshot(), before, "{tool} from non-owner");
+    }
+    let (pm, _) = f.token("proj", "pm-1", "pm", "pm");
+    let err = f
+        .service
+        .call_tool(
+            &pm,
+            "post_chat",
+            &json!({
+                "project_id": "proj",
+                "sender": "pm",
+                "message": "non-worker run fence",
+                "expected_run_id": run_id
+            }),
+        )
+        .unwrap_err();
+    assert_eq!((err.code.as_str(), err.status), ("forbidden", 403));
+    assert_eq!(snapshot(), before, "non-worker post_chat with run fence");
+
+    // The same operations succeed with matching attempt/run fences.
+    let renewed = f
+        .service
+        .call_tool(
+            &worker,
+            "renew_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": run_id,
+                "lease_seconds": 600
+            }),
+        )
+        .unwrap();
+    assert!(
+        renewed["expires_at"].as_str().unwrap() > claim["lease"]["expires_at"].as_str().unwrap()
+    );
+    assert_ne!(snapshot(), before);
+
+    let posted = f
+        .service
+        .call_tool(
+            &worker,
+            "post_chat",
+            &json!({
+                "project_id": "proj",
+                "sender": "agent-w",
+                "message": "fenced",
+                "expected_run_id": run_id
+            }),
+        )
+        .unwrap();
+    assert_eq!(posted["sender"], "agent-w");
+    assert_eq!(
+        f.service
+            .call_tool(&f.admin, "read_chat", &json!({"project_id": "proj"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // An expired lease still rejects valid fenced calls without mutating state.
+    {
+        let db = f.raw_conn();
+        db.execute(
+            "UPDATE leases SET expires_at='2000-01-01T00:00:00Z' \
+             WHERE project_id='proj' AND ticket_id=?1",
+            rusqlite::params![ticket_id],
+        )
+        .unwrap();
+    }
+    let expired = snapshot();
+    for (tool, args) in [
+        (
+            "renew_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
+            }),
+        ),
+        (
+            "release_lease",
+            json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": run_id,
+                "final_status": "completed"
+            }),
+        ),
+        (
+            "post_chat",
+            json!({
+                "project_id": "proj",
+                "sender": "agent-w",
+                "message": "expired",
+                "expected_run_id": run_id
+            }),
+        ),
+    ] {
+        let err = f.service.call_tool(&worker, tool, &args).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.status),
+            ("lease_expired", 409),
+            "{tool} {args}"
+        );
+        assert_eq!(snapshot(), expired, "{tool} {args}");
+    }
+    {
+        let db = f.raw_conn();
+        db.execute(
+            "UPDATE leases SET expires_at='2999-01-01T00:00:00Z' \
+             WHERE project_id='proj' AND ticket_id=?1",
+            rusqlite::params![ticket_id],
+        )
+        .unwrap();
+    }
+
+    let released = f
+        .service
+        .call_tool(
+            &worker,
+            "release_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": attempt,
+                "expected_run_id": run_id,
+                "final_status": "completed"
+            }),
+        )
+        .unwrap();
+    assert_eq!(released["released"], true);
+    assert_eq!(released["run_id"], run_id);
+    let db = f.raw_conn();
+    let leases: i64 = db
+        .query_row(
+            "SELECT count(*) FROM leases WHERE project_id='proj' AND ticket_id=?1",
+            rusqlite::params![ticket_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leases, 0);
+}
+
+#[test]
+fn release_request_id_is_bound_to_the_exact_run_fence() {
+    let f = Fixture::new();
+    f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
+    let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
+    let ticket = f.ticket(&f.admin, "proj", "release-fence", "ready", json!({}));
+    let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
+    let claim = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": ticket_id}),
+        )
+        .unwrap();
+    let first_run = claim["run"]["run_id"].clone();
+    let first_attempt = claim["lease"]["attempt"].clone();
+    let original = json!({
+        "project_id": "proj",
+        "ticket_id": ticket_id,
+        "expected_attempt": first_attempt,
+        "expected_run_id": first_run,
+        "final_status": "failed",
+        "request_id": "release-fence-001"
+    });
+    let receipt = f
+        .service
+        .call_tool(&worker, "release_lease", &original)
+        .unwrap();
+    assert_eq!(receipt["run_id"], first_run);
+
+    let next = f
+        .service
+        .call_tool(
+            &worker,
+            "claim_ticket",
+            &json!({"project_id": "proj", "ticket_id": ticket_id}),
+        )
+        .unwrap();
+    let next_run = next["run"]["run_id"].clone();
+    let next_attempt = next["lease"]["attempt"].clone();
+    assert_eq!(next_attempt, 2);
+
+    // Exact replay returns the stored receipt for the original run.
+    assert_eq!(
+        f.service
+            .call_tool(&worker, "release_lease", &original)
+            .unwrap(),
+        receipt
+    );
+    // Reusing the same request_id for the new run/attempt is a conflict.
+    for (run, attempt) in [(&next_run, &next_attempt), (&first_run, &next_attempt)] {
+        let conflict = f
+            .service
+            .call_tool(
+                &worker,
+                "release_lease",
+                &json!({
+                    "project_id": "proj",
+                    "ticket_id": ticket_id,
+                    "expected_attempt": attempt,
+                    "expected_run_id": run,
+                    "final_status": "failed",
+                    "request_id": "release-fence-001"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!((conflict.code.as_str(), conflict.status), ("conflict", 409));
+    }
+
+    // The rejected conflicts did not remove the second lease or change its run.
+    let db = f.raw_conn();
+    let leases: i64 = db
+        .query_row(
+            "SELECT count(*) FROM leases WHERE project_id='proj' AND ticket_id=?1 AND attempt=2",
+            rusqlite::params![ticket_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leases, 1);
+    let run_status: String = db
+        .query_row(
+            "SELECT status FROM agent_runs WHERE project_id='proj' AND run_id=?1",
+            rusqlite::params![next_run.as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_status, "running");
+
+    f.service
+        .call_tool(
+            &worker,
+            "release_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": ticket_id,
+                "expected_attempt": next_attempt,
+                "expected_run_id": next_run,
+                "final_status": "completed",
+                "request_id": "release-fence-002"
+            }),
+        )
+        .unwrap();
 }

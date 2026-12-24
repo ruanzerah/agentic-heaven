@@ -1293,14 +1293,13 @@ fn verify_q_identity(job: &Value, record: &Value) -> Result<()> {
     Ok(())
 }
 async fn release(m: &Mcp, j: &Value, status: &str, note: &str, live: bool) -> Result<()> {
-    let mut args = json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note,
-        "expected_attempt":j["lease"]["attempt"]});
-    // The orchestrator only accepts expected_run_id on an unexpired lease.
-    if live {
-        args["expected_run_id"] = j["run_id"].clone();
-    }
+    let args = json!({"ticket_id":j["ticket_id"],"final_status":status,"note":note,
+        "expected_attempt":j["lease"]["attempt"],"expected_run_id":j["run_id"]});
     match m.call("release_lease", args).await {
-        Err(e) if e.0 == "not_found" => {
+        // A committed release deletes the lease. Terminal recovery may also
+        // find a lease that expired before cleanup; the ticket state proves
+        // whether the release effect was already applied.
+        Err(e) if e.0 == "not_found" || (!live && e.0 == "lease_expired") => {
             let tickets = m
                 .call("get_tickets", json!({"filter":{"id":j["ticket_id"]}}))
                 .await?;

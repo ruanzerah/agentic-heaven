@@ -177,6 +177,8 @@ struct Mock {
     github_repo: String,
     open_pr_error: Option<(String, String)>,
     open_pr_response: Option<Value>,
+    ticket_status: String,
+    expired_lease: bool,
     log: std::sync::Arc<std::sync::Mutex<MockLog>>,
 }
 
@@ -189,6 +191,8 @@ impl Mock {
             github_repo: String::new(),
             open_pr_error: None,
             open_pr_response: None,
+            ticket_status: "in_progress".into(),
+            expired_lease: false,
             log: Default::default(),
         }
     }
@@ -202,6 +206,11 @@ impl Mock {
     }
     fn with_open_pr_response(mut self, response: Value) -> Self {
         self.open_pr_response = Some(response);
+        self
+    }
+    fn with_expired_lease(mut self, ticket_status: &str) -> Self {
+        self.ticket_status = ticket_status.into();
+        self.expired_lease = true;
         self
     }
 }
@@ -359,7 +368,18 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
                         "stack": ctx.stack
                     }]),
                 ),
-                "renew_lease" => tool_ok(&id, lease(&ctx)),
+                "renew_lease" => {
+                    let lease = lease(&ctx);
+                    if args["expected_attempt"] != lease["attempt"] {
+                        tool_err(&id, "checkpoint_mismatch", "attempt mismatch")
+                    } else if args["expected_run_id"] != lease["run_id"] {
+                        tool_err(&id, "lease_expired", "lease run inactive")
+                    } else if ctx.expired_lease {
+                        tool_err(&id, "lease_expired", "lease expired; claim again")
+                    } else {
+                        tool_ok(&id, lease)
+                    }
+                }
                 "post_chat" => post_chat(&ctx, &id, &args),
                 "list_prs" => tool_ok(&id, json!(ctx.log.lock().unwrap().prs.clone())),
                 "open_pr" => {
@@ -390,8 +410,29 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
                         tool_ok(&id, pr)
                     }
                 }
+                "get_tickets" => tool_ok(
+                    &id,
+                    json!([{
+                        "project_id": ctx.project_id,
+                        "ticket_id": "T-1",
+                        "title": "Test ticket",
+                        "description": "Implement the test ticket.",
+                        "status": ctx.ticket_status,
+                        "attempts": 1,
+                        "assignee": "agent-1"
+                    }]),
+                ),
                 "release_lease" => {
-                    tool_ok(&id, json!({"released": true, "ticket_status": "ready"}))
+                    let lease = lease(&ctx);
+                    if args["expected_attempt"] != lease["attempt"] {
+                        tool_err(&id, "checkpoint_mismatch", "attempt mismatch")
+                    } else if args["expected_run_id"] != lease["run_id"] {
+                        tool_err(&id, "lease_expired", "lease run inactive")
+                    } else if ctx.expired_lease {
+                        tool_err(&id, "lease_expired", "lease run inactive")
+                    } else {
+                        tool_ok(&id, json!({"released": true, "ticket_status": "ready"}))
+                    }
                 }
                 _ => tool_err(&id, "not_found", &format!("unexpected tool: {name}")),
             }
@@ -1174,6 +1215,77 @@ async fn custom_config_reaches_child_and_normalizes_proxy_url() {
     assert_eq!(config["modelProxyUrl"], "http://proxy:4000/api/v1");
 }
 
+#[tokio::test]
+async fn recovery_release_expired_lease_confirms_ticket_state_with_fences() {
+    let tmp = TempDir::new("expired-release");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("workspace")).unwrap();
+    let mock = Mock::new("default", root.to_string_lossy().into_owned(), json!({}))
+        .with_expired_lease("in_review");
+    let log = mock.log.clone();
+    let mut expired_lease = lease(&mock);
+    expired_lease["expires_at"] = json!((chrono::Utc::now() - chrono::Duration::seconds(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let state_file = root.join("data/state.json");
+    save(
+        &state_file,
+        &json!({
+            "version": 1,
+            "pending_claim": null,
+            "job": {
+                "executor": "q",
+                "project_id": "default",
+                "worker_id": "worker-1",
+                "agent_id": "agent-1",
+                "ticket_id": "T-1",
+                "durable_task_id": "default/T-1/attempt-1",
+                "attempt": 1,
+                "run_id": "run-1",
+                "lease": expired_lease,
+                "lease_expires_at": expired_lease["expires_at"]
+            }
+        }),
+    )
+    .unwrap();
+    let (port, server) = start_mock(mock).await;
+    let out = run_worker_in(root, &worker_env(root, port)).await;
+    server.abort();
+    assert!(
+        out.status.success(),
+        "worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = log.lock().unwrap().calls.clone();
+    let renew = calls
+        .iter()
+        .find(|call| call["name"] == "renew_lease")
+        .expect("renew_lease");
+    assert_eq!(renew["args"]["expected_attempt"], 1);
+    assert_eq!(renew["args"]["expected_run_id"], "run-1");
+    let release = calls
+        .iter()
+        .find(|call| call["name"] == "release_lease")
+        .expect("release_lease");
+    assert_eq!(release["args"]["expected_attempt"], 1);
+    assert_eq!(release["args"]["expected_run_id"], "run-1");
+    assert_eq!(release["args"]["final_status"], "completed");
+    let tickets_calls = calls
+        .iter()
+        .filter(|call| call["name"] == "get_tickets")
+        .count();
+    assert_eq!(
+        tickets_calls, 2,
+        "release fallback must confirm ticket state after lease_expired: {calls:?}"
+    );
+    assert!(load(
+        &state_file,
+        json!({"version":1,"job":null,"pending_claim":null}),
+    )
+    .unwrap()["job"]
+        .is_null());
+}
+
 #[derive(Clone)]
 struct SwitchProject {
     project_id: String,
@@ -1498,9 +1610,7 @@ async fn switch_mcp_handler(
             let p = state.projects.get_mut(&project_id).unwrap();
             if !p.lease_active
                 || args["expected_attempt"] != json!(p.attempt)
-                || args
-                    .get("expected_run_id")
-                    .is_some_and(|v| v != &json!(p.run_id))
+                || args["expected_run_id"] != json!(p.run_id)
             {
                 tool_err(&id, "not_found", "lease not found")
             } else {

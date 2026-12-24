@@ -168,12 +168,23 @@ fn make_branch(repo: &Path, branch: &str, file: &str, content: &str) -> String {
     sha
 }
 
-fn release_ticket(f: &Fixture, worker: &AuthContext, project_id: &str, ticket: &Value) {
+fn release_ticket(
+    f: &Fixture,
+    worker: &AuthContext,
+    project_id: &str,
+    ticket: &Value,
+    claim: &Value,
+) {
     f.service
         .call_tool(
             worker,
             "release_lease",
-            &json!({"project_id": project_id, "ticket_id": ticket["ticket_id"]}),
+            &json!({
+                "project_id": project_id,
+                "ticket_id": ticket["ticket_id"],
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
+            }),
         )
         .unwrap();
 }
@@ -187,7 +198,8 @@ fn prepare_pr_with_review(
     branch: &str,
     sha: &str,
 ) -> String {
-    f.service
+    let claim = f
+        .service
         .call_tool(
             worker,
             "claim_ticket",
@@ -201,7 +213,7 @@ fn prepare_pr_with_review(
         ticket["ticket_id"].as_str().unwrap(),
         branch,
     );
-    release_ticket(f, worker, project_id, ticket);
+    release_ticket(f, worker, project_id, ticket, &claim);
     let pr_id = pr["pr_id"].as_str().unwrap().to_string();
     let push = f
         .service
@@ -721,7 +733,8 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
 
     // PR1: auto-enqueue on review approve and auto-process on tick.
     let t1 = f.ticket("gitproj", "one", json!({}));
-    f.service
+    let claim1 = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -771,9 +784,10 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
     assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
 
     // PR2: automatically enqueued, a new push makes the entry stale.
-    release_ticket(&f, &worker, "gitproj", &t1);
+    release_ticket(&f, &worker, "gitproj", &t1, &claim1);
     let t2 = f.ticket("gitproj", "two", json!({}));
-    f.service
+    let claim2 = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -788,7 +802,7 @@ fn merge_queue_auto_enqueue_tick_invalidation_and_gate_recheck() {
         "feat/t2",
     );
     let pr2_id = pr2["pr_id"].as_str().unwrap().to_string();
-    release_ticket(&f, &worker, "gitproj", &t2);
+    release_ticket(&f, &worker, "gitproj", &t2, &claim2);
     let push2 = f
         .service
         .push_observed(&f.admin, "gitproj", &pr2_id, &sha2, "diff", false)

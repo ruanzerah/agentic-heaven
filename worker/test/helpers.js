@@ -416,6 +416,20 @@ export async function startMcpServer(options = {}) {
     return run;
   }
 
+  function requireLeaseFences(args, lease) {
+    if (!Number.isInteger(args.expected_attempt) || args.expected_attempt !== lease?.attempt) {
+      throw new MockToolFailure("checkpoint_mismatch", "attempt mismatch");
+    }
+    const run = state.runs.find(item => item.ticket_id === args.ticket_id &&
+      item.status === "running" && item.attempt === lease.attempt &&
+      item.durable_task_id === lease.durable_task_id);
+    if (typeof args.expected_run_id !== "string" || !args.expected_run_id ||
+        args.expected_run_id !== run?.run_id) {
+      throw new MockToolFailure("lease_expired", "lease run inactive");
+    }
+    return run;
+  }
+
   function renewLease(args) {
     if (opts.workspaceRoot === "throw-transport") {
       // reserved test hook
@@ -438,7 +452,7 @@ export async function startMcpServer(options = {}) {
     if (lease.expires_at <= now) {
       throw new MockToolFailure("lease_expired", "lease expired; claim again");
     }
-    checkAttempt(args, lease);
+    requireLeaseFences(args, lease);
     const leaseSeconds = Number(args.lease_seconds ?? 300);
     lease.renewed_at = now;
     lease.expires_at = new Date(Date.now() + leaseSeconds * 1000).toISOString();
@@ -465,7 +479,10 @@ export async function startMcpServer(options = {}) {
     if (lease.worker_id !== opts.workerId || lease.agent_id !== opts.agentId) {
       throw new MockToolFailure("forbidden", "lease belongs to another worker/agent");
     }
-    const run = checkAttempt(args, lease);
+    const run = requireLeaseFences(args, lease);
+    if (lease.expires_at <= isoNow()) {
+      throw new MockToolFailure("lease_expired", "lease run inactive");
+    }
     const finalStatus = args.final_status ?? "completed";
     const now = isoNow();
     const ticket = state.tickets.get(args.ticket_id);
@@ -586,29 +603,30 @@ export async function startMcpServer(options = {}) {
   }
 
   function postChat(args) {
-    if (args.expected_run_id !== undefined) {
-      if (args.sender !== opts.agentId) {
-        throw new MockToolFailure("forbidden", "invalid run sender");
-      }
-      const now = isoNow();
-      const run = state.runs.find(
-        (item) =>
-          item.project_id === state.projectId &&
-          item.run_id === args.expected_run_id &&
-          item.status === "running",
-      );
-      const lease = run ? state.leases.get(run.ticket_id) : undefined;
-      if (
-        !run ||
-        !lease ||
-        lease.worker_id !== opts.workerId ||
-        lease.agent_id !== opts.agentId ||
-        lease.durable_task_id !== run.durable_task_id ||
-        lease.attempt !== run.attempt ||
-        lease.expires_at <= now
-      ) {
-        throw new MockToolFailure("lease_expired", "chat run inactive");
-      }
+    if (args.sender !== opts.agentId) {
+      throw new MockToolFailure("forbidden", "invalid run sender");
+    }
+    if (typeof args.expected_run_id !== "string" || !args.expected_run_id) {
+      throw new MockToolFailure("lease_expired", "chat run inactive");
+    }
+    const now = isoNow();
+    const run = state.runs.find(
+      (item) =>
+        item.project_id === state.projectId &&
+        item.run_id === args.expected_run_id &&
+        item.status === "running",
+    );
+    const lease = run ? state.leases.get(run.ticket_id) : undefined;
+    if (
+      !run ||
+      !lease ||
+      lease.worker_id !== opts.workerId ||
+      lease.agent_id !== opts.agentId ||
+      lease.durable_task_id !== run.durable_task_id ||
+      lease.attempt !== run.attempt ||
+      lease.expires_at <= now
+    ) {
+      throw new MockToolFailure("lease_expired", "chat run inactive");
     }
     state.chatSeq += 1;
     const message = {

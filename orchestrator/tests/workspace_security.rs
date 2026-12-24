@@ -127,7 +127,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn ready_ticket(&self) -> (String, AuthContext) {
+    fn ready_ticket(&self) -> (String, AuthContext, serde_json::Value) {
         let worker = self.worker();
         let ticket = self
             .service
@@ -148,14 +148,15 @@ impl Fixture {
             )
             .unwrap();
         let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
-        self.service
+        let claim = self
+            .service
             .call_tool(
                 &worker,
                 "claim_ticket",
                 &json!({"project_id": "default", "ticket_id": ticket_id}),
             )
             .unwrap();
-        (ticket_id, worker)
+        (ticket_id, worker, claim)
     }
 
     fn lease_fences(&self, ticket_id: &str) -> (i64, String) {
@@ -272,7 +273,7 @@ impl Fixture {
 fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     rejected_checkpoints_preserve_the_cache(&Fixture::new());
     let f = Fixture::new();
-    let (ticket_a, worker) = f.ready_ticket();
+    let (ticket_a, worker, claim_a) = f.ready_ticket();
 
     // Scenario A: the branch exists only in the malicious worktree (no bundle).
     // The control plane must not even resolve the branch through it.
@@ -343,13 +344,18 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .call_tool(
             &worker,
             "release_lease",
-            &json!({"project_id":"default", "ticket_id":ticket_a}),
+            &json!({
+                "project_id":"default",
+                "ticket_id":ticket_a,
+                "expected_attempt":claim_a["lease"]["attempt"],
+                "expected_run_id":claim_a["run"]["run_id"]
+            }),
         )
         .unwrap();
 
     // Scenario B: the worker exports a bundle into incoming/; the control plane
     // imports it into the root-owned cache and does diff/merge-tree/tick only in the cache.
-    let (ticket_b, worker2) = f.ready_ticket();
+    let (ticket_b, worker2, claim_b) = f.ready_ticket();
     let (wt_b, sha_b) = f.make_malicious_worktree("agent-2", "feat/sec-bundle");
     let bundle = f
         .workspace
@@ -434,11 +440,16 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         .call_tool(
             &worker2,
             "release_lease",
-            &json!({"project_id":"default", "ticket_id":ticket_b}),
+            &json!({
+                "project_id":"default",
+                "ticket_id":ticket_b,
+                "expected_attempt":claim_b["lease"]["attempt"],
+                "expected_run_id":claim_b["run"]["run_id"]
+            }),
         )
         .unwrap();
     // Migration: the old author no longer has an inbox, but the approved head exists.
-    let (ticket_c, _) = f.ready_ticket();
+    let (ticket_c, _, _) = f.ready_ticket();
     let inboxes = f.tmp.join("inboxes");
     fs::create_dir(&inboxes).unwrap();
     std::env::set_var("ORCHESTRATOR_INBOXES", &inboxes);
@@ -477,7 +488,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
 }
 
 fn rejected_checkpoints_preserve_the_cache(f: &Fixture) {
-    let (ticket, worker) = f.ready_ticket();
+    let (ticket, worker, _) = f.ready_ticket();
     let runs = f
         .service
         .call_tool(

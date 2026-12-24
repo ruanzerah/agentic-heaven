@@ -761,18 +761,19 @@ fn reconcile_bolt() -> OrchestratorError {
     )
 }
 
-fn match_attempt(args: &Value, lease: &Value) -> Result<(), OrchestratorError> {
-    if args
-        .get("expected_attempt")
-        .is_some_and(|a| *a != lease["attempt"])
-    {
+fn require_lease_fences<'a>(args: &'a Value, lease: &Value) -> Result<&'a str, OrchestratorError> {
+    let attempt = args.get("expected_attempt").and_then(Value::as_i64);
+    if attempt.is_none() || attempt != lease["attempt"].as_i64() {
         return Err(OrchestratorError::new(
             "checkpoint_mismatch",
             "attempt mismatch",
             409,
         ));
     }
-    Ok(())
+    args.get("expected_run_id")
+        .and_then(Value::as_str)
+        .filter(|run_id| !run_id.is_empty())
+        .ok_or_else(|| OrchestratorError::new("lease_expired", "lease run inactive", 409))
 }
 
 fn run_on_lease(
@@ -4157,7 +4158,22 @@ impl OrchestratorService {
             ));
         }
         let expected_run = args.get("expected_run_id").and_then(Value::as_str);
-        if expected_run.is_some() && (ctx.role != "worker" || sender != ctx.agent_id) {
+        if ctx.role == "worker" {
+            if sender != ctx.agent_id {
+                return Err(OrchestratorError::new(
+                    "forbidden",
+                    "invalid run sender",
+                    403,
+                ));
+            }
+            if expected_run.is_none_or(str::is_empty) {
+                return Err(OrchestratorError::new(
+                    "lease_expired",
+                    "chat run inactive",
+                    409,
+                ));
+            }
+        } else if expected_run.is_some() {
             return Err(OrchestratorError::new(
                 "forbidden",
                 "invalid run sender",
@@ -6185,15 +6201,13 @@ impl OrchestratorService {
                     409,
                 ));
             }
-            match_attempt(args, &lease)?;
-            if let Some(run_id) = args.get("expected_run_id").and_then(Value::as_str) {
-                if ctx.role != "worker" || !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
-                    return Err(OrchestratorError::new(
-                        "lease_expired",
-                        "lease run inactive",
-                        409,
-                    ));
-                }
+            let run_id = require_lease_fences(args, &lease)?;
+            if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+                return Err(OrchestratorError::new(
+                    "lease_expired",
+                    "lease run inactive",
+                    409,
+                ));
             }
             if args["begin_bolt"] == true {
                 let project = self.project(conn, project_id)?;
@@ -6305,15 +6319,13 @@ impl OrchestratorService {
                 ));
             }
             let now = now_utc();
-            match_attempt(args, &lease)?;
-            if let Some(run_id) = args.get("expected_run_id").and_then(Value::as_str) {
-                if ctx.role != "worker" || !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
-                    return Err(OrchestratorError::new(
-                        "lease_expired",
-                        "lease run inactive",
-                        409,
-                    ));
-                }
+            let run_id = require_lease_fences(args, &lease)?;
+            if !run_on_lease(conn, project_id, run_id, ctx, &lease)? {
+                return Err(OrchestratorError::new(
+                    "lease_expired",
+                    "lease run inactive",
+                    409,
+                ));
             }
             if bolt_generation(conn, project_id, ticket_id)?.is_some() {
                 return Err(reconcile_bolt());
