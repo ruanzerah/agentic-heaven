@@ -10,6 +10,7 @@
 use orchestrator::mcp::McpServer;
 use orchestrator::schemas::schema_for;
 use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::tools::tool_spec;
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
@@ -541,6 +542,33 @@ fn archived_projects_keep_read_only_tools_and_gate_mutations() {
             );
         }
     }
+}
+
+/// The archived-project test above cannot tell the static gate from the
+/// handlers' own archived check: both return `invalid_state` with the same
+/// message. This pins the registry metadata that selects the gate, so a
+/// mutating tool marked `read_only` fails here even though its handler would
+/// still refuse the call.
+#[test]
+fn archived_gate_metadata_matches_the_table() {
+    for tool in table() {
+        let spec = tool_spec(tool.name).expect(tool.name);
+        assert_eq!(spec.read_only, tool.read_only, "{} read_only", tool.name);
+        assert_eq!(spec.lifecycle, tool.lifecycle, "{} lifecycle", tool.name);
+        assert_eq!(
+            spec.requires_active_project(),
+            !(tool.read_only || tool.lifecycle),
+            "{} requires an active project",
+            tool.name
+        );
+    }
+    assert_eq!(
+        table()
+            .iter()
+            .filter(|tool| !(tool.read_only || tool.lifecycle))
+            .count(),
+        27
+    );
 }
 
 #[test]
