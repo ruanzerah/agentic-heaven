@@ -1,74 +1,15 @@
+mod common;
+
+use common::ServiceFixture as Fixture;
 use orchestrator::service::{AuthContext, OrchestratorService};
-use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-struct Fixture {
-    service: OrchestratorService,
-    tmp: PathBuf,
-    db_path: String,
-    admin: AuthContext,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.tmp);
-    }
-}
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = std::env::temp_dir().join(format!(
-            "orch-phase-a-{}-{}",
-            std::process::id(),
-            random_hex(6)
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let db_path = tmp.join("orchestrator.db").to_string_lossy().to_string();
-        let service = OrchestratorService::new(&db_path).unwrap();
-        let admin_token = service.issue_admin_token().unwrap();
-        let admin = service.authenticate(Some(&admin_token)).unwrap();
-        Self {
-            service,
-            tmp,
-            db_path,
-            admin,
-        }
-    }
-
-    fn register_project(&self, project_id: &str, extra: Value) {
-        let repo = self.tmp.join(project_id);
-        fs::create_dir_all(&repo).unwrap();
-        let mut args = json!({
-            "project_id": project_id,
-            "repo_path": repo.to_string_lossy(),
-            "ci_config": {"cmd": "true"},
-            "smoke_test_cmd": "true",
-            "required_approvals": 1
-        });
-        for (k, v) in extra.as_object().unwrap() {
-            args[k] = v.clone();
-        }
-        self.service
-            .call_tool(&self.admin, "register_project", &args)
-            .expect("register_project");
-    }
-
-    fn token(
-        &self,
-        project_id: &str,
-        worker_id: &str,
-        agent_id: &str,
-        role: &str,
-    ) -> (AuthContext, String) {
-        let token = self
-            .service
-            .issue_worker_token(project_id, worker_id, agent_id, role, "")
-            .expect("issue token");
-        let ctx = self.service.authenticate(Some(&token)).expect("auth");
-        (ctx, token)
+        Self::with_prefix("orch-phase-a")
     }
 
     fn ticket(
@@ -102,7 +43,7 @@ impl Fixture {
     }
 
     fn raw_conn(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(&self.db_path).unwrap()
+        rusqlite::Connection::open(self.tmp.join("orchestrator.db")).unwrap()
     }
 }
 
@@ -153,9 +94,9 @@ fn auto_vs_manual_ready_mode() {
         json!({"ticket_ready_mode": "auto", "human_approval_required": true}),
     );
     f.register_project("manual-proj", json!({"ticket_ready_mode": "manual"}));
-    let (pm_auto, _) = f.token("auto-proj", "pm-1", "pm-auto", "pm");
-    let (pm_manual, _) = f.token("manual-proj", "pm-1", "pm-manual", "pm");
-    let (worker_auto, _) = f.token("auto-proj", "w-1", "worker-auto", "worker");
+    let pm_auto = f.token("auto-proj", "pm-1", "pm-auto", "pm");
+    let pm_manual = f.token("manual-proj", "pm-1", "pm-manual", "pm");
+    let worker_auto = f.token("auto-proj", "w-1", "worker-auto", "worker");
 
     let projects = f
         .service
@@ -291,7 +232,7 @@ fn auto_vs_manual_ready_mode() {
 fn release_receipt_is_bound_to_the_exact_run() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode":"auto"}));
-    let (worker, _) = f.token("proj", "w-1", "a-1", "worker");
+    let worker = f.token("proj", "w-1", "a-1", "worker");
     let claim =
         |owner: &AuthContext, title| {
             let ticket = f.ticket(&f.admin, "proj", title, "ready", json!({}));
@@ -300,7 +241,7 @@ fn release_receipt_is_bound_to_the_exact_run() {
         })).unwrap()
         };
     let first = claim(&worker, "first");
-    let (other, _) = f.token("proj", "w-2", "a-1", "worker");
+    let other = f.token("proj", "w-2", "a-1", "worker");
     let second = claim(&other, "second");
     // Recreate a legacy overlap: both live runs have the same worker, agent,
     // attempt and durable ID. Only the ticket and run IDs distinguish them.
@@ -378,8 +319,8 @@ fn release_receipt_is_bound_to_the_exact_run() {
 fn bolt_generation_fences_reclaim_until_admin_reconciliation() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode":"auto"}));
-    let (w1, _) = f.token("proj", "w-1", "a-1", "worker");
-    let (w2, _) = f.token("proj", "w-2", "a-2", "worker");
+    let w1 = f.token("proj", "w-1", "a-1", "worker");
+    let w2 = f.token("proj", "w-2", "a-2", "worker");
     let t = f.ticket(&f.admin, "proj", "bolt", "ready", json!({}));
     let args = json!({"project_id":"proj","ticket_id":t["ticket_id"]});
     let claim = f.service.call_tool(&w1, "claim_ticket", &args).unwrap();
@@ -450,9 +391,9 @@ fn bolt_generation_fences_reclaim_until_admin_reconciliation() {
 fn claim_lease_renew_release_and_expired_reclaim() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (w1, _) = f.token("proj", "w-1", "agent-w1", "worker");
-    let (w2, _) = f.token("proj", "w-2", "agent-w2", "worker");
-    let (pm, _) = f.token("proj", "pm-1", "pm-agent", "pm");
+    let w1 = f.token("proj", "w-1", "agent-w1", "worker");
+    let w2 = f.token("proj", "w-2", "agent-w2", "worker");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
 
     let t1 = f.ticket(
         &f.admin,
@@ -655,8 +596,8 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
         "proj",
         json!({"ticket_ready_mode": "auto", "human_approval_required": true}),
     );
-    let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
-    let (reviewer, _) = f.token("proj", "r-1", "agent-rev", "reviewer");
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("proj", "r-1", "agent-rev", "reviewer");
 
     let t1 = f.ticket(&f.admin, "proj", "one", "ready", json!({}));
     let t2 = f.ticket(&f.admin, "proj", "two", "ready", json!({}));
@@ -963,9 +904,9 @@ fn approval_queue_is_non_blocking_batch_and_bound_to_head() {
 fn validations_artifacts_and_model_decisions() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
-    let (validator, _) = f.token("proj", "val-1", "agent-val", "validator");
-    let (pm, _) = f.token("proj", "pm-1", "pm-agent", "pm");
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let validator = f.token("proj", "val-1", "agent-val", "validator");
+    let pm = f.token("proj", "pm-1", "pm-agent", "pm");
 
     let t1 = f.ticket(&f.admin, "proj", "one", "ready", json!({}));
     let t2 = f.ticket(&f.admin, "proj", "two", "ready", json!({}));
@@ -1231,7 +1172,7 @@ fn validations_artifacts_and_model_decisions() {
 
     // Cross-project scope still applies to the new tables.
     f.register_project("other", json!({}));
-    let (other_worker, _) = f.token("other", "w-9", "agent-9", "worker");
+    let other_worker = f.token("other", "w-9", "agent-9", "worker");
     let err = f
         .service
         .call_tool(
@@ -1298,8 +1239,8 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
     git_in(&repo, &["checkout", "main"]);
     let main_before = git_in(&repo, &["rev-parse", "HEAD"]);
 
-    let (worker, _) = f.token("gitproj", "w-1", "agent-w", "worker");
-    let (reviewer, _) = f.token("gitproj", "r-1", "agent-rev", "reviewer");
+    let worker = f.token("gitproj", "w-1", "agent-w", "worker");
+    let reviewer = f.token("gitproj", "r-1", "agent-rev", "reviewer");
     let t1 = f.ticket(&f.admin, "gitproj", "git merge", "ready", json!({}));
     f.service
         .call_tool(
@@ -1371,8 +1312,8 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
     let fail_repo = f.tmp.join("failproj");
     init_git_project(&fail_repo);
     let fail_head_before = git_in(&fail_repo, &["rev-parse", "HEAD"]);
-    let (worker2, _) = f.token("failproj", "w-1", "agent-w", "worker");
-    let (reviewer2, _) = f.token("failproj", "r-1", "agent-rev", "reviewer");
+    let worker2 = f.token("failproj", "w-1", "agent-w", "worker");
+    let reviewer2 = f.token("failproj", "r-1", "agent-rev", "reviewer");
     let t2 = f.ticket(&f.admin, "failproj", "no branch", "ready", json!({}));
     f.service
         .call_tool(
@@ -1439,7 +1380,7 @@ fn merge_pr_git_merges_before_updating_state_and_fails_closed() {
 fn claim_ticket_reclaim_checks_checkpoint_and_replays_only_exact_requests() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (worker, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let worker = f.token("proj", "w-1", "agent-w1", "worker");
     let ticket = f.ticket(&f.admin, "proj", "reclaim", "ready", json!({}));
     let call = |tool, args: &Value| f.service.call_tool(&worker, tool, args);
     let args = json!({"project_id":"proj", "ticket_id":ticket["ticket_id"],
@@ -1506,7 +1447,7 @@ fn claim_ticket_reclaim_checks_checkpoint_and_replays_only_exact_requests() {
 fn claim_ticket_reclaim_after_intervening_release_has_no_effect() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (worker, _) = f.token("proj", "w-1", "agent-w1", "worker");
+    let worker = f.token("proj", "w-1", "agent-w1", "worker");
     let ticket = f.ticket(&f.admin, "proj", "intervention", "ready", json!({}));
     let call = |tool, args: &Value| f.service.call_tool(&worker, tool, args);
     let args = json!({"project_id":"proj", "ticket_id":ticket["ticket_id"],
@@ -1582,8 +1523,8 @@ fn claim_ticket_reclaim_after_intervening_release_has_no_effect() {
 fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (w1, _) = f.token("proj", "w-1", "agent-w1", "worker");
-    let (w2, _) = f.token("proj", "w-2", "agent-w2", "worker");
+    let w1 = f.token("proj", "w-1", "agent-w1", "worker");
+    let w2 = f.token("proj", "w-2", "agent-w2", "worker");
 
     let t1 = f.ticket(&f.admin, "proj", "t1", "ready", json!({}));
     let t2 = f.ticket(&f.admin, "proj", "t2", "ready", json!({}));
@@ -1684,8 +1625,8 @@ fn claim_ticket_claim_key_replays_same_claim_after_lost_response() {
 fn worker_lease_fences_are_required_and_rejections_do_not_mutate() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
-    let (other, _) = f.token("proj", "w-2", "agent-other", "worker");
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
+    let other = f.token("proj", "w-2", "agent-other", "worker");
     let ticket = f.ticket(&f.admin, "proj", "fenced", "ready", json!({}));
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     let claim = f
@@ -1898,7 +1839,7 @@ fn worker_lease_fences_are_required_and_rejections_do_not_mutate() {
         assert_eq!((err.code.as_str(), err.status), ("forbidden", 403));
         assert_eq!(snapshot(), before, "{tool} from non-owner");
     }
-    let (pm, _) = f.token("proj", "pm-1", "pm", "pm");
+    let pm = f.token("proj", "pm-1", "pm", "pm");
     let err = f
         .service
         .call_tool(
@@ -2049,7 +1990,7 @@ fn worker_lease_fences_are_required_and_rejections_do_not_mutate() {
 fn release_request_id_is_bound_to_the_exact_run_fence() {
     let f = Fixture::new();
     f.register_project("proj", json!({"ticket_ready_mode": "auto"}));
-    let (worker, _) = f.token("proj", "w-1", "agent-w", "worker");
+    let worker = f.token("proj", "w-1", "agent-w", "worker");
     let ticket = f.ticket(&f.admin, "proj", "release-fence", "ready", json!({}));
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     let claim = f
