@@ -51,9 +51,31 @@ fn registry_is_empty(fixture: &Fixture) -> bool {
     .unwrap_or(true)
 }
 
+/// A process that no launcher owns. It is killed and reaped when the guard is
+/// dropped, also when the test panics, so one failing test cannot leave a
+/// process behind that makes another test's identity look like in use.
+struct Leaked(std::process::Child);
+
+impl Leaked {
+    fn id(&self) -> i32 {
+        self.0.id() as i32
+    }
+
+    fn wait(&mut self) {
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Leaked {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Leaves a process running under `uid` that no launcher owns, as a crashed
 /// orchestrator would.
-fn leak_process_as(fixture: &Fixture, uid: u32) -> std::process::Child {
+fn leak_process_as(fixture: &Fixture, uid: u32) -> Leaked {
     let mut child = Command::new("/bin/sleep");
     child
         .arg("60")
@@ -81,7 +103,7 @@ fn leak_process_as(fixture: &Fixture, uid: u32) -> std::process::Child {
         !scan_uid_tasks(uid).unwrap().is_empty(),
         "the leaked process did not start"
     );
-    child
+    Leaked(child)
 }
 
 fn wait_until(deadline: Instant, condition: impl Fn() -> bool) -> bool {
@@ -188,6 +210,11 @@ fn launch_denies_cross_run_signals_and_memory_access() {
         let registry =
             IdentityRegistry::new(&fixture.config.registry_root, 200000..201024, (0, 0)).unwrap();
         loop {
+            match rx.try_recv() {
+                Ok(Err(error)) => panic!("run A failed to start: {error}"),
+                Ok(Ok(outcome)) => panic!("run A ended too early: {outcome:?}"),
+                Err(_) => {}
+            }
             if let Some(uid) = registry.reservations().unwrap().first().map(|r| r.uid) {
                 break uid;
             }
@@ -240,7 +267,7 @@ fn launch_denies_cross_run_signals_and_memory_access() {
         outcome.logs
     );
     // Run A was untouched by run B and ended by its own timeout.
-    let outcome_a = rx.recv().unwrap().expect("run A");
+    let outcome_a = rx.recv().unwrap().expect("run A ended with a launch error");
     assert!(outcome_a.timed_out, "{}", outcome_a.logs);
     assert_eq!(outcome_a.identity, Some((uid, uid)));
     assert!(registry_is_empty(&fixture));
@@ -323,7 +350,7 @@ fn launch_enforces_an_exact_process_limit() {
 
 /// A reservation with the launcher's marker, a leaked process and stale files
 /// in the run's directories, as a crashed orchestrator leaves them.
-fn seed_crashed_run(fixture: &Fixture, uid: u32) -> (std::process::Child, Scratch) {
+fn seed_crashed_run(fixture: &Fixture, uid: u32) -> (Leaked, Scratch) {
     let registry = IdentityRegistry::new(
         &fixture.config.registry_root,
         fixture.config.id_range.clone(),
@@ -339,14 +366,17 @@ fn seed_crashed_run(fixture: &Fixture, uid: u32) -> (std::process::Child, Scratc
     assert_eq!(identity.uid, uid);
     let run = Scratch::under(&fixture.config.scratch_root, &uid.to_string());
     create_run_dirs(&identity, &run).expect("run directories of the crashed run");
-    let leaked = leak_process_as(fixture, uid);
-    crate::sandbox::prototype::launcher::run_as_identity(uid, &|| {
+    let mut leaked = leak_process_as(fixture, uid);
+    let seeded = crate::sandbox::prototype::launcher::run_as_identity(uid, &|| {
         fs::create_dir_all(run.tmp.join("private"))?;
         fs::set_permissions(run.tmp.join("private"), fs::Permissions::from_mode(0o700))?;
         fs::write(run.tmp.join("private").join("secret"), b"stale")?;
         Ok(())
-    })
-    .expect("seed stale files as the crashed identity");
+    });
+    if let Err(error) = seeded {
+        leaked.wait();
+        panic!("could not seed stale files as identity {uid}: {error}");
+    }
     (leaked, run)
 }
 
@@ -367,9 +397,9 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
     assert!(outcome.passed(), "{}", outcome.logs);
     // The leaked process is dead and the stale files are gone.
     assert!(wait_until(Instant::now() + Duration::from_secs(5), || {
-        !alive(leaked.id() as i32)
+        !alive(leaked.id())
     }));
-    let _ = leaked.wait();
+    leaked.wait();
     assert!(!stale.exists());
     assert!(
         !run.tmp.exists(),
@@ -387,10 +417,10 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
 fn launch_leaves_forged_registry_entries_and_their_processes_alone() {
     require_root();
     let mut fixture = Fixture::new("root-forged");
-    fixture.config.id_range = 200000..200002;
+    fixture.config.id_range = 200200..200202;
     // No marker file: indistinguishable from an entry planted by someone else.
-    let mut leaked = leak_process_as(&fixture, 200000);
-    let forged = fixture.config.registry_root.join("200000");
+    let mut leaked = leak_process_as(&fixture, 200200);
+    let forged = fixture.config.registry_root.join("200200");
     let outcome = launch(&fixture.request(
         &["/bin/true".to_string()],
         Duration::from_secs(20),
@@ -400,7 +430,7 @@ fn launch_leaves_forged_registry_entries_and_their_processes_alone() {
     assert!(outcome.passed(), "{}", outcome.logs);
     assert_eq!(
         outcome.identity,
-        Some((200001, 200001)),
+        Some((200201, 200201)),
         "a forged identity was used"
     );
     assert!(
@@ -409,13 +439,12 @@ fn launch_leaves_forged_registry_entries_and_their_processes_alone() {
         outcome.logs
     );
     assert!(
-        alive(leaked.id() as i32),
+        alive(leaked.id()),
         "a process of a forged entry was signalled"
     );
     assert!(forged.is_dir(), "the forged entry was removed");
     assert!(!forged.join("run-identity").exists());
-    let _ = leaked.kill();
-    let _ = leaked.wait();
+    leaked.wait();
     fixture.cleanup();
 }
 
@@ -547,9 +576,10 @@ fn scratch_parents_are_empty(fixture: &Fixture) -> bool {
 fn launch_fails_closed_when_every_identity_is_in_use() {
     require_root();
     let mut fixture = Fixture::new("root-exhausted");
-    fixture.config.id_range = 200000..200001;
+    // A range no other test uses, so a stray process cannot change the result.
+    fixture.config.id_range = 200100..200101;
     let marker = fixture.control_dir.join("marker");
-    let mut leaked = leak_process_as(&fixture, 200000);
+    let mut leaked = leak_process_as(&fixture, 200100);
     let request = LaunchRequest {
         config: fixture.config.clone(),
         limits: Limits::default(),
@@ -565,9 +595,8 @@ fn launch_fails_closed_when_every_identity_is_in_use() {
     let error = launch(&request).expect_err("the only identity is in use");
     assert!(error.to_string().contains("exhausted"), "{error}");
     assert!(!marker.exists(), "the command ran without a fresh identity");
-    assert!(alive(leaked.id() as i32), "an identity in use was touched");
-    let _ = leaked.kill();
-    let _ = leaked.wait();
+    assert!(alive(leaked.id()), "an identity in use was touched");
+    leaked.wait();
     fixture.cleanup();
 }
 
@@ -582,7 +611,20 @@ fn policy_only_validation_refuses_a_root_runner() {
         Limits::default(),
     ))
     .expect_err("policy-only validation must refuse root");
-    assert!(error.to_string().contains("host cannot run"), "{error}");
+    // Refused by the parent, before any directory, process or lock is created.
+    assert!(
+        error
+            .to_string()
+            .contains("host cannot run policy validation"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("root"), "{error}");
+    assert!(!fixture
+        .config
+        .scratch_root
+        .join("workspace")
+        .join("policy-x")
+        .exists());
     fixture.cleanup();
 }
 
@@ -592,7 +634,7 @@ fn release_refuses_while_a_task_of_the_identity_is_alive() {
     require_root();
     let fixture = Fixture::new("root-release");
     let registry =
-        IdentityRegistry::new(&fixture.config.registry_root, 200000..200001, (0, 0)).unwrap();
+        IdentityRegistry::new(&fixture.config.registry_root, 200300..200301, (0, 0)).unwrap();
     let identity = registry.allocate().expect("identity");
     let mut leaked = leak_process_as(&fixture, identity.uid);
     let error = registry
@@ -604,8 +646,7 @@ fn release_refuses_while_a_task_of_the_identity_is_alive() {
         .unwrap()
         .iter()
         .any(|r| r.uid == identity.uid));
-    let _ = leaked.kill();
-    let _ = leaked.wait();
+    leaked.wait();
     let deadline = Instant::now() + Duration::from_secs(5);
     assert!(wait_until(deadline, || scan_uid_tasks(identity.uid)
         .unwrap()

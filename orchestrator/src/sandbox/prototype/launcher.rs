@@ -43,7 +43,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::ci;
-use crate::sandbox::probe::{Requirements, SandboxCapabilities, CI_REQUIREMENTS};
+use crate::sandbox::probe::{Privileges, Requirements, SandboxCapabilities, CI_REQUIREMENTS};
 
 use super::identity::{
     passwd_uids, require_private_dir, scan_uid_tasks, uid_task_count, CiLock, Identity,
@@ -210,6 +210,13 @@ fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> 
             reasons.join("; ")
         ));
     }
+    // Policy validation keeps the caller's identity, so it must refuse a
+    // privileged caller before it creates anything or forks.
+    if mode == Mode::PolicyOnly {
+        policy_only_caller(SandboxCapabilities::probe().privileges).map_err(|reasons| {
+            SandboxError(format!("host cannot run policy validation: {reasons}"))
+        })?;
+    }
     let _active = ACTIVE_RUN
         .lock()
         .map_err(|_| SandboxError("CI launcher lock is poisoned".to_string()))?;
@@ -221,6 +228,29 @@ fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> 
     };
     drop(lock);
     result
+}
+
+/// Policy validation must never run with privileges: the child would keep the
+/// caller's identity and capabilities. Unknown privileges fail closed.
+fn policy_only_caller(privileges: Option<Privileges>) -> Result<(), String> {
+    let Some(privileges) = privileges else {
+        return Err(
+            "process privileges are unknown (/proc/self/status is unreadable or malformed)"
+                .to_string(),
+        );
+    };
+    let mut reasons = Vec::new();
+    if privileges.euid == 0 {
+        reasons.push("the caller is root".to_string());
+    }
+    if privileges.can_setuid || privileges.can_setgid || privileges.can_signal_other_users {
+        reasons.push("the caller holds capabilities".to_string());
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join("; "))
+    }
 }
 
 fn check_layout(request: &LaunchRequest) -> Result<(), SandboxError> {
@@ -1833,6 +1863,42 @@ mod tests {
     use crate::sandbox::prototype::test_support::temp_dir;
 
     /// A helper that never finishes is killed once its wait bound expires.
+    /// The parent refuses root, any capability and unknown privileges before
+    /// policy validation creates anything.
+    #[test]
+    fn policy_validation_refuses_privileged_callers_in_the_parent() {
+        let unprivileged = Privileges {
+            euid: 1000,
+            egid: 1000,
+            can_setuid: false,
+            can_setgid: false,
+            can_signal_other_users: false,
+        };
+        assert_eq!(policy_only_caller(Some(unprivileged)), Ok(()));
+        for privileges in [
+            Privileges {
+                euid: 0,
+                ..unprivileged
+            },
+            Privileges {
+                can_setuid: true,
+                ..unprivileged
+            },
+            Privileges {
+                can_signal_other_users: true,
+                ..unprivileged
+            },
+        ] {
+            let error = policy_only_caller(Some(privileges)).expect_err("privileged caller");
+            assert!(
+                error.contains("root") || error.contains("capabilities"),
+                "{error}"
+            );
+        }
+        let error = policy_only_caller(None).expect_err("unknown privileges");
+        assert!(error.contains("unknown"), "{error}");
+    }
+
     #[test]
     fn a_stuck_helper_is_killed_after_the_wait_bound() {
         let pid = unsafe {

@@ -235,3 +235,10 @@ fn identity_launcher_helper() {
     };
     let _ = crate::sandbox::prototype::launcher::launch(&request);
 }
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Also runs when a test panics, so a failing test leaves no state.
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
