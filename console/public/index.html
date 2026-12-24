@@ -489,7 +489,7 @@
       if (hooks.onReset) hooks.onReset();
       if (hooks.onProjectChange) hooks.onProjectChange();
       if (!state.workspaceMode) {
-        if (hooks.onLoadView) hooks.onLoadView();
+        if (hooks.onLoadView) await hooks.onLoadView();
         return;
       }
       try {
@@ -1143,7 +1143,7 @@
 
   async function selectProject(projectId, statusHint) {
     const loadView = () => {
-      if (!state.workspaceMode) { loadStatus(); return; }
+      if (!state.workspaceMode) return loadStatus();
       if (state.currentView === "status") loadStatus();
       if (state.currentView === "approvals") loadApprovals();
       if (state.currentView === "tickets") loadTickets();

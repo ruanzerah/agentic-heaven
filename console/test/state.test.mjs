@@ -346,3 +346,38 @@ test("stale responses are ignored when the selection epoch changes", async () =>
   await flush();
   assert.deepEqual(events, []);
 });
+
+test("legacy selectProject awaits the status load before resolving", async () => {
+  const gate = deferred();
+  const { state, calls } = makeState((path) => {
+    if (path === "/api/status") return gate.promise;
+    throw new Error(`unexpected ${path}`);
+  });
+  state.workspaceMode = false;
+  state.selectedProjectId = "legacy";
+  state.selectedProjectStatus = "active";
+  state.knownProjects = [{ project_id: "legacy", status: "active" }];
+  const renders = [];
+  let settled = false;
+  const pending = state.selectProject("legacy", "active", {
+    onReset() {},
+    onProjectChange() {},
+    onLoadView: () => state.loadResource({
+      path: () => state.withProject("/api/status"),
+      onSuccess: (data) => renders.push(data),
+    }),
+  }).then((value) => {
+    settled = true;
+    return value;
+  });
+
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/status");
+  gate.resolve(response({ counts: { tickets: 2 } }));
+  await pending;
+  assert.equal(settled, true);
+  assert.equal(renders.length, 1);
+  assert.equal(renders[0].counts.tickets, 2);
+});
