@@ -127,28 +127,6 @@ fn is_sandbox_probe(cmdline: &str) -> bool {
     cmdline.contains("--exact\0sandbox::prototype::tests::probe_entry\0")
 }
 
-/// Kills descendants that left the run's process group. The policy-only
-/// launcher cannot reach them (the identity launcher terminates them by UID).
-fn kill_leftover_probes() {
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        let Ok(cmdline) = fs::read_to_string(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if is_sandbox_probe(&cmdline) {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-    }
-}
-
 fn scratch_is_empty(fixture: &Fixture) -> bool {
     use crate::sandbox::prototype::landlock_policy::Scratch;
     Scratch::new(&fixture.config.scratch_root)
@@ -947,6 +925,5 @@ fn parent_death_kills_the_confined_child() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(confined(), 0, "the confined child survived its launcher");
-    kill_leftover_probes();
     fixture.cleanup();
 }
