@@ -38,6 +38,92 @@ db "CREATE TABLE IF NOT EXISTS marker (id INT PRIMARY KEY, display_id VARCHAR(8)
 test "$(db 'SELECT display_id FROM marker')" = "$DISPLAY"
 echo "$DISPLAY" > "$(git branch --show-current | cut -d/ -f2).txt"
 echo CHECK_OK"#;
+const CORE_CHECK_COMMAND: &str = r#"set -eu
+test "$(id -u)" = 10001
+test -z "${ORCHESTRATOR_TOKEN:-}"
+test -z "${DISPLAY:-}"
+test -z "${WORKER_DB_HOST:-}"
+test -z "${WORKER_DB_PASSWORD:-}"
+! getent hosts worker-db >/dev/null
+test ! -w /workspace-src/repos/__PROJECT__/.git
+test ! -r /data/state.json
+for dir in /workspace /data/agent /workspace-shared/incoming/__PROJECT__; do
+  test ! -e "$dir/marker" || test "$(cat "$dir/marker")" = CORE_OK
+  echo CORE_OK > "$dir/marker"
+done
+echo CORE_OK > "$(git branch --show-current | cut -d/ -f2).txt"
+echo CHECK_OK"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureProfile {
+    Sample,
+    Core,
+}
+
+impl FixtureProfile {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "sample" => Ok(Self::Sample),
+            "core" => Ok(Self::Core),
+            other => bail!("invalid E2E_FIXTURE_PROFILE: {other} (expected sample|core)"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureConfig {
+    pub project_id: String,
+    pub profile: FixtureProfile,
+}
+
+impl Default for FixtureConfig {
+    fn default() -> Self {
+        Self {
+            project_id: "default".into(),
+            profile: FixtureProfile::Sample,
+        }
+    }
+}
+
+impl FixtureConfig {
+    pub fn new(project_id: impl Into<String>, profile: FixtureProfile) -> Result<Self> {
+        let project_id = project_id.into();
+        let valid = !project_id.is_empty()
+            && project_id.len() <= 63
+            && project_id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && (project_id.as_bytes()[0].is_ascii_lowercase()
+                || project_id.as_bytes()[0].is_ascii_digit());
+        anyhow::ensure!(valid, "invalid project id: use ^[a-z0-9][a-z0-9-]{{0,62}}$");
+        Ok(Self {
+            project_id,
+            profile,
+        })
+    }
+
+    pub fn from_env() -> Result<Self> {
+        let project_id =
+            std::env::var("E2E_FIXTURE_PROJECT_ID").unwrap_or_else(|_| "default".into());
+        let profile = std::env::var("E2E_FIXTURE_PROFILE").unwrap_or_else(|_| "sample".into());
+        Self::new(project_id, FixtureProfile::parse(&profile)?)
+    }
+
+    fn repo_path(&self) -> String {
+        format!("/data/workspace/repos/{}", self.project_id)
+    }
+
+    fn check_command(&self) -> String {
+        match self.profile {
+            FixtureProfile::Sample => CHECK_COMMAND.replace("default", &self.project_id),
+            FixtureProfile::Core => CORE_CHECK_COMMAND.replace("__PROJECT__", &self.project_id),
+        }
+    }
+
+    fn is_core(&self) -> bool {
+        self.profile == FixtureProfile::Core
+    }
+}
 
 #[derive(Debug, Serialize, Default)]
 struct Delta {
@@ -90,8 +176,8 @@ fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap()
 }
 
-fn bash_check_args() -> String {
-    format!(r#"{{"command":{}}}"#, json_string(CHECK_COMMAND))
+fn bash_check_args(config: &FixtureConfig) -> String {
+    format!(r#"{{"command":{}}}"#, json_string(&config.check_command()))
 }
 
 fn truthy(value: Option<&Value>) -> bool {
@@ -165,7 +251,7 @@ fn content_json(message: &Value) -> String {
     }
 }
 
-fn steps_for(bolt: Option<char>) -> Vec<Step> {
+fn steps_for(bolt: Option<char>, config: &FixtureConfig) -> Vec<Step> {
     let label = bolt
         .map(|c| c.to_string())
         .unwrap_or_else(|| "undefined".into());
@@ -213,7 +299,7 @@ fn steps_for(bolt: Option<char>) -> Vec<Step> {
         },
         Step {
             name: "bash",
-            args: bash_check_args(),
+            args: bash_check_args(config),
             marker: "CHECK_OK".into(),
         },
         Step {
@@ -278,7 +364,12 @@ async fn health_handler(uri: Uri, headers: HeaderMap) -> Response {
     "ok".into_response()
 }
 
-async fn completions(uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+async fn completions(
+    axum::extract::State(config): axum::extract::State<FixtureConfig>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if uri.query().is_some() {
         return allowed_path_not_found(&headers).into_response();
     }
@@ -346,7 +437,7 @@ async fn completions(uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
         .iter()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
         .collect();
-    let steps = steps_for(bolt);
+    let steps = steps_for(bolt, &config);
     if bolt.is_some() {
         let failed = results.iter().enumerate().find(|(i, message)| {
             steps
@@ -401,7 +492,7 @@ async fn completions(uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
         push_chunk(
             &mut sse,
             &model,
-            tool_delta(1, "bash", &bash_check_args()),
+            tool_delta(1, "bash", &bash_check_args(&config)),
             None,
         );
     }
@@ -423,16 +514,24 @@ async fn not_found(headers: HeaderMap) -> StatusCode {
     allowed_path_not_found(&headers)
 }
 
-fn model_router() -> Router {
+fn model_router(config: FixtureConfig) -> Router {
     Router::new()
         .route("/health", any(health_handler))
         .route("/v1/chat/completions", any(completions))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(32 << 20))
+        .with_state(config)
 }
 
 pub async fn serve_model(listener: tokio::net::TcpListener) -> Result<()> {
-    axum::serve(listener, model_router()).await?;
+    serve_model_with_config(listener, FixtureConfig::default()).await
+}
+
+pub async fn serve_model_with_config(
+    listener: tokio::net::TcpListener,
+    config: FixtureConfig,
+) -> Result<()> {
+    axum::serve(listener, model_router(config)).await?;
     Ok(())
 }
 
@@ -534,6 +633,7 @@ struct Check {
     owner: Option<String>,
     orchestrator_url: String,
     openbot_url: String,
+    config: FixtureConfig,
 }
 
 impl Check {
@@ -542,6 +642,7 @@ impl Check {
         owner: Option<String>,
         orchestrator_url: &str,
         openbot_url: &str,
+        config: FixtureConfig,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -553,6 +654,7 @@ impl Check {
             owner,
             orchestrator_url: orchestrator_url.to_string(),
             openbot_url: openbot_url.to_string(),
+            config,
         })
     }
 
@@ -562,7 +664,7 @@ impl Check {
 
     async fn call_as(&self, name: &str, args: Value, token: Option<&str>) -> Result<Value> {
         let mut arguments = serde_json::Map::new();
-        arguments.insert("project_id".into(), json!("default"));
+        arguments.insert("project_id".into(), json!(self.config.project_id));
         if let Some(object) = args.as_object() {
             for (key, value) in object {
                 arguments.insert(key.clone(), value.clone());
@@ -625,6 +727,11 @@ impl Check {
     }
 
     async fn ticket(&self, title: &str) -> Result<Value> {
+        let acceptance = if self.config.is_core() {
+            "Prove core Linux execution without a display or a private database"
+        } else {
+            "Prove access to the display and the private database"
+        };
         self.call(
             "create_ticket",
             json!({
@@ -632,7 +739,7 @@ impl Check {
                     "type": "feature",
                     "title": title,
                     "description": "Isolation test",
-                    "acceptance_criteria": ["Prove access to the display and the private database"],
+                    "acceptance_criteria": [acceptance],
                     "depends_on": [],
                     "status": "ready"
                 }
@@ -643,7 +750,8 @@ impl Check {
 }
 
 pub async fn run_check(step: &str, input: &str) -> Result<()> {
-    run_check_with_urls(step, input, ORCHESTRATOR_URL, OPENBOT_URL).await
+    let config = FixtureConfig::from_env()?;
+    run_check_with_urls_for(step, input, ORCHESTRATOR_URL, OPENBOT_URL, config).await
 }
 
 pub async fn run_check_with_urls(
@@ -652,11 +760,28 @@ pub async fn run_check_with_urls(
     orchestrator_url: &str,
     openbot_url: &str,
 ) -> Result<()> {
+    run_check_with_urls_for(
+        step,
+        input,
+        orchestrator_url,
+        openbot_url,
+        FixtureConfig::default(),
+    )
+    .await
+}
+
+pub async fn run_check_with_urls_for(
+    step: &str,
+    input: &str,
+    orchestrator_url: &str,
+    openbot_url: &str,
+    config: FixtureConfig,
+) -> Result<()> {
     let trimmed = input.trim();
     let mut lines = trimmed.split('\n');
     let admin = lines.next().unwrap_or("").to_string();
     let owner = lines.next().map(str::to_string);
-    let check = Check::with_urls(admin, owner, orchestrator_url, openbot_url)?;
+    let check = Check::with_urls(admin, owner, orchestrator_url, openbot_url, config)?;
     match step {
         "start" => {
             let phases = vec![
@@ -666,17 +791,25 @@ pub async fn run_check_with_urls(
                 json!({"name": "visual", "kind": "visual", "cmd": r#"xdpyinfo >/dev/null && "$VALIDATOR_SCREENSHOT_HELPER" scenario"#}),
                 json!({"name": "smoke", "kind": "smoke", "cmd": "./check && grep -qx :91 T-*-attempt-*.txt"}),
             ];
+            let (ci_config, validation_config) = if check.config.is_core() {
+                (json!({}), json!({"required": false, "phases": []}))
+            } else {
+                (
+                    json!({"cmd": "grep -qx :91 T-*-attempt-*.txt"}),
+                    json!({"required": true, "phases": phases}),
+                )
+            };
             check
                 .call(
                     "register_project",
                     json!({
-                        "repo_path": "/data/workspace/repos/default",
+                        "repo_path": check.config.repo_path(),
                         "ticket_ready_mode": "auto",
                         "human_approval_required": true,
                         "required_approvals": 1,
                         "smoke_test_cmd": "",
-                        "ci_config": {"cmd": "grep -qx :91 T-*-attempt-*.txt"},
-                        "validation_config": {"required": true, "phases": phases}
+                        "ci_config": ci_config,
+                        "validation_config": validation_config
                     }),
                 )
                 .await?;
@@ -751,9 +884,30 @@ pub async fn run_check_with_urls(
                     diagnostic
                 );
             }
-            check
-                .call("request_validation", json!({"pr_id": pr_id}))
-                .await?;
+            if check.config.is_core() {
+                let validations = check
+                    .call("list_validations", json!({"pr_id": pr_id.clone()}))
+                    .await?;
+                let validations = validations
+                    .as_array()
+                    .context("validations is not an array")?;
+                anyhow::ensure!(
+                    validations.is_empty(),
+                    "core profile created unexpected validations"
+                );
+                let artifacts = check
+                    .call("list_artifacts", json!({"pr_id": pr_id}))
+                    .await?;
+                let artifacts = artifacts.as_array().context("artifacts is not an array")?;
+                anyhow::ensure!(
+                    artifacts.is_empty(),
+                    "core profile created unexpected artifacts"
+                );
+            } else {
+                check
+                    .call("request_validation", json!({"pr_id": pr_id}))
+                    .await?;
+            }
         }
         "merge" => {
             let prs = check.call("list_prs", json!({})).await?;
@@ -766,57 +920,75 @@ pub async fn run_check_with_urls(
             let validations = check
                 .call("list_validations", json!({"pr_id": pr_id.clone()}))
                 .await?;
-            let validation = validations
-                .as_array()
-                .and_then(|list| list.first())
-                .context("missing validation")?;
-            anyhow::ensure!(
-                same_field(validation, pr, "head_sha"),
-                "validation head mismatch"
-            );
-            anyhow::ensure!(
-                field_equals(validation, "status", &json!("pass")),
-                "{}",
-                serde_json::to_string(validation)?
-            );
-            let phases = validation
-                .get("phases")
-                .and_then(Value::as_array)
-                .context("missing phases")?;
-            let statuses: Vec<Value> = phases
-                .iter()
-                .map(|p| required_field(p, "status").cloned())
-                .collect::<Result<_>>()?;
-            anyhow::ensure!(
-                statuses == vec![json!("pass"); 5],
-                "unexpected validation phases"
-            );
-            let shots = check
-                .call(
-                    "list_artifacts",
-                    json!({
-                        "pr_id": pr_id.clone(),
-                        "validation_id": required_field(validation, "validation_id")?.clone(),
-                        "kind": "screenshot"
-                    }),
-                )
-                .await?;
-            let shots = shots.as_array().context("artifacts is not an array")?;
-            anyhow::ensure!(shots.len() == 3, "expected three screenshots");
-            let artifact_id = js_string(shots[0].get("artifact_id"));
-            let png = check
-                .call_owner("read_artifact", json!({"artifact_id": artifact_id}))
-                .await?;
-            anyhow::ensure!(
-                field_equals(&png, "encoding", &json!("base64")),
-                "png encoding"
-            );
-            anyhow::ensure!(
-                png.get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("iVBOR")),
-                "png signature"
-            );
+            if check.config.is_core() {
+                let validations = validations
+                    .as_array()
+                    .context("validations is not an array")?;
+                anyhow::ensure!(
+                    validations.is_empty(),
+                    "core profile created unexpected validations"
+                );
+                let artifacts = check
+                    .call("list_artifacts", json!({"pr_id": pr_id.clone()}))
+                    .await?;
+                let artifacts = artifacts.as_array().context("artifacts is not an array")?;
+                anyhow::ensure!(
+                    artifacts.is_empty(),
+                    "core profile created unexpected artifacts"
+                );
+            } else {
+                let validation = validations
+                    .as_array()
+                    .and_then(|list| list.first())
+                    .context("missing validation")?;
+                anyhow::ensure!(
+                    same_field(validation, pr, "head_sha"),
+                    "validation head mismatch"
+                );
+                anyhow::ensure!(
+                    field_equals(validation, "status", &json!("pass")),
+                    "{}",
+                    serde_json::to_string(validation)?
+                );
+                let phases = validation
+                    .get("phases")
+                    .and_then(Value::as_array)
+                    .context("missing phases")?;
+                let statuses: Vec<Value> = phases
+                    .iter()
+                    .map(|p| required_field(p, "status").cloned())
+                    .collect::<Result<_>>()?;
+                anyhow::ensure!(
+                    statuses == vec![json!("pass"); 5],
+                    "unexpected validation phases"
+                );
+                let shots = check
+                    .call(
+                        "list_artifacts",
+                        json!({
+                            "pr_id": pr_id.clone(),
+                            "validation_id": required_field(validation, "validation_id")?.clone(),
+                            "kind": "screenshot"
+                        }),
+                    )
+                    .await?;
+                let shots = shots.as_array().context("artifacts is not an array")?;
+                anyhow::ensure!(shots.len() == 3, "expected three screenshots");
+                let artifact_id = js_string(shots[0].get("artifact_id"));
+                let png = check
+                    .call_owner("read_artifact", json!({"artifact_id": artifact_id}))
+                    .await?;
+                anyhow::ensure!(
+                    field_equals(&png, "encoding", &json!("base64")),
+                    "png encoding"
+                );
+                anyhow::ensure!(
+                    png.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("iVBOR")),
+                    "png signature"
+                );
+            }
             let approval = check
                 .call("request_approval", json!({"pr_id": pr_id.clone()}))
                 .await?;
@@ -912,7 +1084,12 @@ pub async fn run_check_with_urls(
                     )
                     .await?;
                 let diff = pr_diff(&diff)?;
-                anyhow::ensure!(diff.contains("+:91"), "{diff}");
+                let expected = if check.config.is_core() {
+                    "+CORE_OK"
+                } else {
+                    "+:91"
+                };
+                anyhow::ensure!(diff.contains(expected), "{diff}");
             }
             println!("E2E_QUEUE_OK");
         }
@@ -1000,8 +1177,9 @@ pub async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("model") => {
+            let config = FixtureConfig::from_env()?;
             let listener = tokio::net::TcpListener::bind(("0.0.0.0", 4000)).await?;
-            serve_model(listener).await
+            serve_model_with_config(listener, config).await
         }
         Some("check") => {
             let step = args.get(1).context("usage: e2e-fixture check <step>")?;
@@ -1057,7 +1235,7 @@ mod tests {
 
     #[test]
     fn steps_preserve_exact_names_markers_and_argument_order() {
-        let steps = steps_for(Some('B'));
+        let steps = steps_for(Some('B'), &FixtureConfig::default());
         let names: Vec<&str> = steps.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
@@ -1109,5 +1287,41 @@ mod tests {
         let valid = json!({"a": 1});
         assert!(field_equals(&valid, "a", &json!(1)));
         assert!(required_field(&valid, "a").is_ok());
+    }
+
+    #[test]
+    fn fixture_config_defaults_and_validates_project_and_profile() {
+        let default = FixtureConfig::default();
+        assert_eq!(default.project_id, "default");
+        assert_eq!(default.profile, FixtureProfile::Sample);
+        assert_eq!(default.check_command(), CHECK_COMMAND);
+        assert_eq!(default.repo_path(), "/data/workspace/repos/default");
+
+        let core = FixtureConfig::new("beta", FixtureProfile::Core).unwrap();
+        assert_eq!(core.repo_path(), "/data/workspace/repos/beta");
+        let command = core.check_command();
+        assert!(command.contains("test -z \"${DISPLAY:-}\""));
+        assert!(command.contains("test -z \"${WORKER_DB_HOST:-}\""));
+        assert!(command.contains("! getent hosts worker-db"));
+        assert!(command.contains("/workspace-src/repos/beta/.git"));
+        assert!(command.contains("/workspace-shared/incoming/beta"));
+        assert!(!command.contains(":91"));
+        assert!(!command.contains("mariadb"));
+        assert!(!command.contains("scrot"));
+
+        let sample = FixtureConfig::new("alpha", FixtureProfile::Sample).unwrap();
+        let command = sample.check_command();
+        assert!(command.contains("/workspace-src/repos/alpha/.git"));
+        assert!(command.contains("/workspace-shared/incoming/alpha"));
+        assert!(command.contains(":91"));
+        assert!(FixtureConfig::new("Upper", FixtureProfile::Sample).is_err());
+        assert!(FixtureConfig::new("a/b", FixtureProfile::Core).is_err());
+        assert!(FixtureConfig::new("", FixtureProfile::Core).is_err());
+        assert!(FixtureProfile::parse("other").is_err());
+        assert_eq!(FixtureProfile::parse("core").unwrap(), FixtureProfile::Core);
+        assert_eq!(
+            FixtureProfile::parse("sample").unwrap(),
+            FixtureProfile::Sample
+        );
     }
 }
