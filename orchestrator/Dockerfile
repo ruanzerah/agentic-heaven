@@ -9,7 +9,7 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash bubblewrap ca-certificates curl git util-linux \
+    && apt-get install -y --no-install-recommends bash bubblewrap ca-certificates git util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 infra \
     && useradd --create-home --uid 10001 --gid infra infra \

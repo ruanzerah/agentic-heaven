@@ -73,7 +73,7 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/health"]
+      test: ["CMD", "orchestrator", "health"]
       interval: 10s
       timeout: 3s
       retries: 5
