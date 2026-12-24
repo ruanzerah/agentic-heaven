@@ -15,6 +15,22 @@
 //!
 //! [`launch_policy_only`] exists for isolated Landlock/seccomp policy
 //! validation on hosts without privileges. It is not a sandbox.
+//!
+//! # Residual risks
+//!
+//! * **After `fork`.** The ruleset and the seccomp program are prepared before
+//!   the fork; the child itself only calls libc functions, copies the checkout
+//!   into the run directory (as the run identity, before any confinement) and
+//!   reports errors. That copy allocates memory in a forked copy of a possibly
+//!   multi-threaded process. It is bounded by `RLIMIT_FSIZE`, `RLIMIT_NOFILE`
+//!   and a depth limit, and the gate handshake bounds the parent's wait.
+//! * **Parent death.** `PR_SET_PDEATHSIG` covers the direct child only. If the
+//!   orchestrator dies, descendants that were already reparented keep running,
+//!   confined, until the next launch reclaims their identity. If the
+//!   orchestrator never returns they stay; the service supervisor must restart
+//!   it. The launcher does not make the orchestrator a child subreaper.
+//! * **Disk.** No byte or inode quota is enforced here; the next slice adds
+//!   static tmpfs mounts with exact limits.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -704,7 +720,7 @@ fn kill_identity_tasks(uid: u32, registry: &IdentityRegistry) -> Result<(), Stri
 /// Creates the run directories owned by the launcher and writable only by the
 /// run's group: `root:<run gid>` with mode `0770`. No directory is ever
 /// writable by other users.
-fn create_run_dirs(identity: &Identity, run: &Scratch) -> Result<(), SandboxError> {
+pub(super) fn create_run_dirs(identity: &Identity, run: &Scratch) -> Result<(), SandboxError> {
     let gid = identity.gid;
     run_helper(
         &|gid| {
@@ -1011,12 +1027,15 @@ fn execute(
         err,
         mut gate_write,
         mut ready_read,
-    } = HeldPipes::new(fds).map_err(|error| {
-        let _ = ci::kill_process_tree(pid as u32);
-        let _ = ci::kill_process_group(pid as u32);
-        reap(pid);
-        error
-    })?;
+    } = match HeldPipes::new(fds) {
+        Ok(pipes) => pipes,
+        Err(error) => {
+            ci::kill_process_tree(pid as u32);
+            ci::kill_process_group(pid as u32);
+            reap(pid);
+            return Err(error);
+        }
+    };
     let (mut out, mut err) = (out, err);
 
     let ready = await_ready(ready_read.raw(), Duration::from_secs(600));
@@ -1024,8 +1043,8 @@ fn execute(
     match ready {
         Ok(true) => {}
         Ok(false) | Err(_) => {
-            let _ = ci::kill_process_tree(pid as u32);
-            let _ = ci::kill_process_group(pid as u32);
+            ci::kill_process_tree(pid as u32);
+            ci::kill_process_group(pid as u32);
             reap(pid);
             let logs = drain_now(&mut [&mut out, &mut err]);
             return fail(format!(
@@ -1035,15 +1054,15 @@ fn execute(
         }
     }
     if let Err(error) = verify_child(pid, identity) {
-        let _ = ci::kill_process_tree(pid as u32);
-        let _ = ci::kill_process_group(pid as u32);
+        ci::kill_process_tree(pid as u32);
+        ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("confined child failed verification: {error}"));
     }
     // Release the child: it closes the gate and execs the command.
     if unsafe { libc::write(gate_write.raw(), b"g".as_ptr() as *const _, 1) } != 1 {
-        let _ = ci::kill_process_tree(pid as u32);
-        let _ = ci::kill_process_group(pid as u32);
+        ci::kill_process_tree(pid as u32);
+        ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("cannot release the CI child: {}", errno()));
     }

@@ -1,7 +1,7 @@
 //! Root-required adversarial tests for the identity launcher.
 //!
-//! Each test needs the unique UID/GID drop, so it only runs for a root test
-//! runner and is ignored otherwise. Run them explicitly:
+//! Each test needs the unique UID/GID drop, so it is ignored by default and
+//! must be started explicitly by a root test runner. Run them with:
 //!
 //! ```text
 //! sudo -E env PATH="$PATH" cargo test --locked --lib \
@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use super::{parse, Fixture};
 use crate::sandbox::prototype::identity::{scan_uid_tasks, IdentityRegistry};
+use crate::sandbox::prototype::landlock_policy::Scratch;
+use crate::sandbox::prototype::launcher::create_run_dirs;
 use crate::sandbox::prototype::launcher::{
     launch, launch_policy_only, LaunchRequest, Limits, RunOutcome,
 };
@@ -319,20 +321,43 @@ fn launch_enforces_an_exact_process_limit() {
     fixture.cleanup();
 }
 
+/// A reservation with the launcher's marker, a leaked process and stale files
+/// in the run's directories, as a crashed orchestrator leaves them.
+fn seed_crashed_run(fixture: &Fixture, uid: u32) -> (std::process::Child, Scratch) {
+    let registry = IdentityRegistry::new(
+        &fixture.config.registry_root,
+        fixture.config.id_range.clone(),
+        (0, 0),
+    )
+    .expect("registry");
+    let identity = registry
+        .allocate_with(
+            &|_| Ok(0),
+            &crate::sandbox::prototype::identity::passwd_uids,
+        )
+        .expect("identity");
+    assert_eq!(identity.uid, uid);
+    let run = Scratch::under(&fixture.config.scratch_root, &uid.to_string());
+    create_run_dirs(&identity, &run).expect("run directories of the crashed run");
+    let leaked = leak_process_as(fixture, uid);
+    crate::sandbox::prototype::launcher::run_as_identity(uid, &|| {
+        fs::create_dir_all(run.tmp.join("private"))?;
+        fs::set_permissions(run.tmp.join("private"), fs::Permissions::from_mode(0o700))?;
+        fs::write(run.tmp.join("private").join("secret"), b"stale")?;
+        Ok(())
+    })
+    .expect("seed stale files as the crashed identity");
+    (leaked, run)
+}
+
 #[test]
 #[ignore = "requires root: identity reclamation"]
 fn launch_reclaims_an_identity_left_by_a_crashed_run() {
     require_root();
     let fixture = Fixture::new("root-reclaim");
-    let mut leaked = leak_process_as(&fixture, 200000);
-    let junk = fixture.config.scratch_root.join("tmp").join("stale");
-    crate::sandbox::prototype::launcher::run_as_identity(200000, &|| {
-        fs::create_dir_all(&junk)?;
-        fs::set_permissions(&junk, fs::Permissions::from_mode(0o700))?;
-        fs::write(junk.join("secret"), b"stale")?;
-        Ok(())
-    })
-    .expect("seed stale files as the crashed identity");
+    let (mut leaked, run) = seed_crashed_run(&fixture, 200000);
+    let stale = run.tmp.join("private").join("secret");
+    assert!(stale.exists());
     let outcome = launch(&fixture.request(
         &["/bin/true".to_string()],
         Duration::from_secs(20),
@@ -345,9 +370,176 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
         !alive(leaked.id() as i32)
     }));
     let _ = leaked.wait();
-    assert!(!junk.exists());
+    assert!(!stale.exists());
+    assert!(
+        !run.tmp.exists(),
+        "run directory of the crashed run survived"
+    );
     assert!(registry_is_empty(&fixture));
+    assert!(scratch_parents_are_empty(&fixture));
     fixture.cleanup();
+}
+
+/// A registry entry without the launcher's marker is not ours: its identity
+/// is neither signalled nor cleaned, and the entry stays as it is.
+#[test]
+#[ignore = "requires root: forged registry entries"]
+fn launch_leaves_forged_registry_entries_and_their_processes_alone() {
+    require_root();
+    let mut fixture = Fixture::new("root-forged");
+    fixture.config.id_range = 200000..200002;
+    // No marker file: indistinguishable from an entry planted by someone else.
+    let mut leaked = leak_process_as(&fixture, 200000);
+    let forged = fixture.config.registry_root.join("200000");
+    let outcome = launch(&fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect("launch");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    assert_eq!(
+        outcome.identity,
+        Some((200001, 200001)),
+        "a forged identity was used"
+    );
+    assert!(
+        outcome.logs.contains("not written by this launcher"),
+        "{}",
+        outcome.logs
+    );
+    assert!(
+        alive(leaked.id() as i32),
+        "a process of a forged entry was signalled"
+    );
+    assert!(forged.is_dir(), "the forged entry was removed");
+    assert!(!forged.join("run-identity").exists());
+    let _ = leaked.kill();
+    let _ = leaked.wait();
+    fixture.cleanup();
+}
+
+/// Data inside the scratch parents that belongs to no reserved identity
+/// blocks the launch instead of being removed or used.
+#[test]
+#[ignore = "requires root: scratch ownership"]
+fn launch_refuses_scratch_entries_of_no_reserved_identity() {
+    require_root();
+    let fixture = Fixture::new("root-stray");
+    let stray = fixture.config.scratch_root.join("workspace").join("stray");
+    fs::write(&stray, b"x").unwrap();
+    let marker = fixture.control_dir.join("marker");
+    let request = LaunchRequest {
+        config: fixture.config.clone(),
+        limits: Limits::default(),
+        source: fixture.source.clone(),
+        command: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("touch {}", marker.display()),
+        ],
+        extra_env: Vec::new(),
+        timeout: Duration::from_secs(20),
+    };
+    let error = launch(&request).expect_err("stray entry must block the launch");
+    assert!(
+        error
+            .to_string()
+            .contains("belongs to no reserved identity"),
+        "{error}"
+    );
+    assert!(!marker.exists(), "the command ran");
+    assert_eq!(
+        fs::read_to_string(&stray).unwrap(),
+        "x",
+        "the stray entry was changed"
+    );
+    fs::remove_file(&stray).unwrap();
+    assert!(
+        launch(&request).is_ok(),
+        "launch works once the stray entry is gone"
+    );
+    fixture.cleanup();
+}
+
+/// When the orchestrator dies, reparented descendants keep running, confined,
+/// under their reserved identity until the next launch reclaims it. This is the
+/// documented residual risk of parent death; the test pins the recovery.
+#[test]
+#[ignore = "requires root: parent death recovery"]
+fn a_killed_launcher_is_cleaned_up_by_the_next_launch() {
+    require_root();
+    let fixture = Fixture::new("root-launcher-death");
+    let mut helper = Command::new(std::env::current_exe().unwrap());
+    helper
+        .args([
+            "--exact",
+            "sandbox::prototype::tests::identity_launcher_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AH_LAUNCH_ROOT", &fixture.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut helper = helper.spawn().expect("spawn launcher helper");
+    let registry = IdentityRegistry::new(
+        &fixture.config.registry_root,
+        fixture.config.id_range.clone(),
+        (0, 0),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let uid = loop {
+        if let Some(uid) = registry
+            .reservations()
+            .unwrap_or_default()
+            .first()
+            .map(|r| r.uid)
+        {
+            if scan_uid_tasks(uid).map(|t| t.len() >= 2).unwrap_or(false) {
+                break uid;
+            }
+        }
+        assert!(Instant::now() < deadline, "the orphan never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The orchestrator dies without cleanup.
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(5), || {
+            !scan_uid_tasks(uid).unwrap().is_empty()
+        }),
+        "expected the orphan to survive the launcher"
+    );
+    let outcome = launch(&fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect("the next launch reclaims the identity");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(5), || {
+            scan_uid_tasks(uid).unwrap().is_empty()
+        }),
+        "the orphan survived the next launch"
+    );
+    assert!(registry_is_empty(&fixture));
+    assert!(scratch_parents_are_empty(&fixture));
+    fixture.cleanup();
+}
+
+fn scratch_parents_are_empty(fixture: &Fixture) -> bool {
+    Scratch::parents(&fixture.config.scratch_root)
+        .iter()
+        .all(|dir| {
+            fs::read_dir(dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false)
+        })
 }
 
 #[test]
@@ -356,7 +548,7 @@ fn launch_fails_closed_when_every_identity_is_in_use() {
     require_root();
     let mut fixture = Fixture::new("root-exhausted");
     fixture.config.id_range = 200000..200001;
-    let marker = fixture.config.scratch_root.join("ci-home").join("marker");
+    let marker = fixture.control_dir.join("marker");
     let mut leaked = leak_process_as(&fixture, 200000);
     let request = LaunchRequest {
         config: fixture.config.clone(),

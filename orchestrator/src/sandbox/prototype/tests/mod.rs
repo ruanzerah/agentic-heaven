@@ -215,3 +215,23 @@ fn launcher_helper() {
     request.command.push(token);
     let _ = crate::sandbox::prototype::launcher::launch_policy_only(&request);
 }
+
+/// Launcher process for the root-required parent-death test; started by that
+/// test only, as root.
+#[test]
+#[ignore = "helper process for the parent-death test"]
+fn identity_launcher_helper() {
+    let Ok(root) = std::env::var("AH_LAUNCH_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let request = LaunchRequest {
+        config: SandboxConfig::under(&root),
+        limits: Limits::default(),
+        source: root.join("checkout"),
+        command: probe_command(),
+        extra_env: vec![("CI_PROBE".to_string(), "orphan".to_string())],
+        timeout: Duration::from_secs(600),
+    };
+    let _ = crate::sandbox::prototype::launcher::launch(&request);
+}

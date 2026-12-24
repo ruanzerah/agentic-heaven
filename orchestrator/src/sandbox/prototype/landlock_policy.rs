@@ -13,6 +13,7 @@
 //! Test-only prototype code; not compiled into production builds.
 
 use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -190,15 +191,26 @@ pub(super) fn build_ruleset(scratch: &Scratch, abi: u32) -> Result<RulesetCreate
     Ok(ruleset)
 }
 
-/// Enforces the prepared ruleset on the calling thread and requires full
-/// enforcement and `no_new_privs`. Irreversible; only called in the forked
-/// child, immediately before `exec`.
+/// Enforces the prepared ruleset on the calling thread through its descriptor,
+/// exactly as the launcher does, and requires `no_new_privs`. Irreversible;
+/// only called in a forked child.
 pub(super) fn enforce(ruleset: RulesetCreated) -> Result<(), String> {
-    let status = ruleset
-        .restrict_self()
-        .map_err(|e| format!("Landlock refused to restrict the child: {e}"))?;
-    if status.ruleset != landlock::RulesetStatus::FullyEnforced || !status.no_new_privs {
-        return Err("Landlock ruleset is not fully enforced".to_string());
+    let fd =
+        Option::<OwnedFd>::from(ruleset).ok_or_else(|| "ruleset has no descriptor".to_string())?;
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // The ruleset was built with HardRequirement: the kernel enforces all
+        // of it or refuses.
+        if libc::syscall(
+            libc::SYS_landlock_restrict_self,
+            fd.as_raw_fd() as libc::c_uint,
+            0 as libc::c_uint,
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
     }
     Ok(())
 }
@@ -349,6 +361,47 @@ mod tests {
         assert!(abi >= 4, "this host must support Landlock ABI 4");
         let ruleset = build_ruleset(&run, abi);
         assert!(ruleset.is_ok(), "{ruleset:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Isolated Landlock validation: the kernel must enforce the prepared
+    /// ruleset in a forked child, refusing a path without a rule and allowing
+    /// the run's directory. This does not validate the launcher or seccomp.
+    #[test]
+    fn kernel_enforces_the_ruleset_in_a_child() {
+        let root = temp_dir("landlock-enforce");
+        let run = make_run_dirs(&root);
+        let secret = root.join("control-plane-secret");
+        fs::write(&secret, b"token").unwrap();
+        let allowed = run.tmp.join("note");
+        fs::write(&allowed, b"ok").unwrap();
+        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
+            .landlock_abi
+            .unwrap();
+        let ruleset = build_ruleset(&run, abi).expect("ruleset");
+        let secret_path = std::ffi::CString::new(secret.as_os_str().as_encoded_bytes()).unwrap();
+        let allowed_path = std::ffi::CString::new(allowed.as_os_str().as_encoded_bytes()).unwrap();
+        let verdict = unsafe {
+            match libc::fork() {
+                -1 => panic!("fork failed"),
+                0 => {
+                    if enforce(ruleset).is_err() {
+                        libc::_exit(2);
+                    }
+                    let denied = libc::open(secret_path.as_ptr(), libc::O_RDONLY) == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES);
+                    let granted = libc::open(allowed_path.as_ptr(), libc::O_RDONLY) >= 0;
+                    libc::_exit(i32::from(!(denied && granted)))
+                }
+                pid => pid,
+            }
+        };
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(verdict, &mut status, 0) }, verdict);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child status {status}"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
