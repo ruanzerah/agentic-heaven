@@ -5,6 +5,9 @@
 //! several orchestrator processes sharing a scratch root cannot pick the same
 //! pair. A pair is released only after the launcher has confirmed that no task
 //! of that UID remains, and it is never handed out while it is registered.
+//! Released pairs are handed out again in round-robin order, so two runs in a
+//! row receive different pairs as long as the range holds a pair that no run
+//! used since the order last wrapped around.
 //!
 //! Every answer about the system ("does this UID have tasks?", "is it a host
 //! account?") fails closed: when the kernel's process table or the account
@@ -30,6 +33,9 @@ pub(super) const DEFAULT_ID_RANGE: Range<u32> = 200000..201024;
 /// launcher.
 const MARKER: &str = "agentic-heaven-sandbox run identity v1";
 const MARKER_FILE: &str = "run-identity";
+/// Name of the file that records the identity handed out last. It only
+/// steers the order in which pairs are handed out.
+const POSITION_FILE: &str = "next-identity";
 
 /// A UID/GID pair reserved for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,27 +105,52 @@ impl IdentityRegistry {
         self.root.join(format!("{uid}"))
     }
 
+    /// The first identity to try: the one after the identity recorded as
+    /// handed out last, or the lowest identity of the range when the record
+    /// is missing, unreadable, malformed or outside the range. The record is
+    /// never trusted: every candidate is checked before it is handed out.
+    fn after_last_handed_out(&self) -> u32 {
+        let recorded = fs::read_to_string(self.root.join(POSITION_FILE))
+            .ok()
+            .and_then(|record| record.trim().parse::<u32>().ok());
+        match recorded {
+            Some(last) if self.range.contains(&last) && last + 1 < self.range.end => last + 1,
+            Some(last) if self.range.contains(&last) => self.range.start,
+            _ => self.range.start,
+        }
+    }
+
     /// True when `uid` may be handed to a run: inside the configured range
     /// and not the launcher's own identity.
     pub(super) fn allows(&self, uid: u32) -> bool {
         self.range.contains(&uid) && uid != unsafe { libc::getuid() }
     }
 
-    /// Reserves the first free pair. Fails closed when the range is exhausted,
-    /// a reservation cannot be made, or the system state cannot be read; a
+    /// Reserves the next free pair in round-robin order (see
+    /// [`Self::allocate_with`]). Fails closed when the range is exhausted, a
+    /// reservation cannot be made, or the system state cannot be read; a
     /// registered pair is never reused.
     pub(super) fn allocate(&self) -> Result<Identity, String> {
         self.allocate_with(&uid_task_count, &passwd_uids)
     }
 
     /// [`Self::allocate`] with the system facts supplied by the caller.
+    ///
+    /// Pairs are handed out in round-robin order: the search starts after the
+    /// identity recorded as handed out last and wraps around at the end of
+    /// the range. A pair whose run ended is therefore not handed out again
+    /// while the range holds one that no run used since the last wrap. The
+    /// order is a preference only: a pair is taken when, and only when, it is
+    /// not reserved here, runs no task and belongs to no host account.
     pub(super) fn allocate_with(
         &self,
         live_tasks: TaskCount<'_>,
         passwd: Passwd<'_>,
     ) -> Result<Identity, String> {
         let passwd = passwd()?;
-        for uid in self.range.clone() {
+        let first = self.after_last_handed_out();
+        let order = (first..self.range.end).chain(self.range.start..first);
+        for uid in order {
             if passwd.contains(&uid) {
                 // A host account owns this identity already.
                 continue;
@@ -140,6 +171,21 @@ impl IdentityRegistry {
                         // The entry stays reserved: a half-written reservation
                         // is never reused and is not reclaimed automatically.
                         return Err(format!("cannot record run identity {uid}: {e}"));
+                    }
+                    // The reservation is complete; only the record of the
+                    // order is still missing. Without it the next allocation
+                    // could start before this pair and hand it out again as
+                    // soon as it is released, so this pair is given back.
+                    if let Err(e) = fs::write(self.root.join(POSITION_FILE), format!("{uid}\n")) {
+                        let given_back = self.remove_reservation(uid).is_ok();
+                        return Err(format!(
+                            "cannot record the position of run identity {uid}: {e}{}",
+                            if given_back {
+                                ""
+                            } else {
+                                "; the identity stays reserved"
+                            }
+                        ));
                     }
                     return Ok(Identity { uid, gid: uid });
                 }
@@ -501,6 +547,168 @@ mod tests {
             .into_iter()
             .map(|r| r.uid)
             .collect()
+    }
+
+    /// A second registry over the same root, as a second orchestrator
+    /// process would open it.
+    fn second_registry(root: &Path, range: Range<u32>) -> IdentityRegistry {
+        IdentityRegistry::new(root, range, unsafe { (libc::getuid(), libc::getgid()) })
+            .expect("second registry")
+    }
+
+    fn released(registry: &IdentityRegistry, identity: Identity) {
+        registry
+            .release_with(identity, &no_tasks)
+            .expect("confirmed clean: released");
+    }
+
+    /// Allocation order: a fresh registry starts at its lowest identity and
+    /// every later allocation, by any registry over the root, continues after
+    /// the identity handed out last.
+    #[test]
+    fn sequential_allocations_continue_after_the_identity_handed_out_last() {
+        let (root, registry) = registry(200000..200003);
+        let first = reserve(&registry).expect("first");
+        let second = second_registry(&root, 200000..200003)
+            .allocate_with(&no_tasks, &no_accounts)
+            .expect("second");
+        let third = reserve(&registry).expect("third");
+        assert_eq!([first.uid, second.uid, third.uid], [200000, 200001, 200002]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A pair whose run ended and was confirmed clean is not handed out again
+    /// while the range still has a pair that no run used since the registry
+    /// last wrapped around.
+    #[test]
+    fn a_released_pair_is_not_handed_out_again_while_unused_pairs_remain() {
+        let (root, registry) = registry(200000..200003);
+        let mut handed_out = Vec::new();
+        for expected in [200000, 200001, 200002] {
+            let identity = reserve(&registry).expect("identity");
+            assert_eq!(identity.uid, expected, "the order moved backwards");
+            assert!(
+                !handed_out.contains(&identity.uid),
+                "identity {} was handed out twice in a row of finished runs",
+                identity.uid
+            );
+            handed_out.push(identity.uid);
+            released(&registry, identity);
+        }
+        // Every pair has been used since the start: the order wraps.
+        let wrapped = reserve(&registry).expect("identity after wrap");
+        assert_eq!(wrapped.uid, 200000);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn allocation_wraps_when_only_an_earlier_pair_is_free() {
+        let (root, registry) = registry(200000..200003);
+        let first = reserve(&registry).expect("first");
+        let second = reserve(&registry).expect("second");
+        let third = reserve(&registry).expect("third");
+        // The last pair of the range is in use: nothing follows it.
+        let earlier = second.uid;
+        released(&registry, second);
+        let reused = reserve(&registry).expect("only the earlier pair is free");
+        assert_eq!(reused.uid, earlier);
+        assert_eq!(reserved(&registry), vec![first.uid, earlier, third.uid]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The record of the last identity is a hint for the order only. It is
+    /// never trusted: unreadable, malformed or out-of-range content falls
+    /// back to the lowest identity, and no pair is handed out that is not free.
+    #[test]
+    fn the_record_of_the_last_identity_is_only_a_hint() {
+        let (root, registry) = registry(200000..200003);
+        let record = root.join(POSITION_FILE);
+        for content in ["not a number", "", "999", "200003", "-1", "4294967296"] {
+            fs::write(&record, content).unwrap();
+            let identity = reserve(&registry).expect("identity");
+            assert_eq!(identity.uid, 200000, "content {content:?}");
+            released(&registry, identity);
+        }
+        // A record outside the range is ignored: the order starts at the
+        // lowest identity and still skips the pair that is in use.
+        let held = reserve(&registry).expect("held");
+        fs::write(&record, format!("{}\n", held.uid - 1)).unwrap();
+        let next = reserve(&registry).expect("next");
+        assert_eq!(next.uid, held.uid + 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The order never decides on its own: a pair that is reserved, holds a
+    /// live task, belongs to a host account or carries a foreign entry is
+    /// skipped wherever it lies, and nothing is reserved when none is free.
+    #[test]
+    fn the_allocation_order_never_overrides_the_safety_checks() {
+        let (root, registry) = registry(200000..200005);
+        let held = reserve(&registry).expect("held");
+        assert_eq!(held.uid, 200000);
+        // A foreign entry without the marker, where the order would continue.
+        fs::create_dir(root.join("200001")).unwrap();
+        let not_free =
+            || registry.allocate_with(&|uid| Ok(u64::from(uid == 200003)), &|| Ok(vec![200002]));
+        // 200000 is reserved, 200001 is a foreign entry, 200002 is a host
+        // account and 200003 runs a task that is not registered here.
+        let identity = not_free().expect("one pair is free");
+        assert_eq!(
+            identity.uid, 200004,
+            "the order handed out a pair that was not free"
+        );
+        let blocked = not_free().expect_err("no pair is free");
+        assert!(blocked.contains("exhausted"), "{blocked}");
+        // The foreign entry stays where it is, unproven.
+        let proven: Vec<u32> = registry
+            .reservations()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.proven)
+            .map(|r| r.uid)
+            .collect();
+        assert_eq!(proven, vec![held.uid, identity.uid]);
+        assert!(root.join("200001").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// More sequential runs than the range holds pairs succeed, because a
+    /// pair whose run was confirmed clean may be handed out again.
+    #[test]
+    fn sequential_runs_beyond_the_range_width_succeed_through_confirmed_release() {
+        let (root, registry) = registry(200000..200002);
+        let active = reserve(&registry).expect("active run");
+        for _ in 0..12 {
+            let identity = reserve(&registry).expect("identity for the next run");
+            assert_ne!(identity.uid, active.uid, "an active pair was handed out");
+            released(&registry, identity);
+        }
+        assert_eq!(reserved(&registry), vec![active.uid]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Two registries over one root interleave their allocations without
+    /// ever handing the same pair to two active runs.
+    #[test]
+    fn active_runs_of_two_registries_never_share_a_pair() {
+        let (root, first) = registry(200000..200003);
+        let second = second_registry(&root, 200000..200003);
+        let a = reserve(&first).expect("first, run one");
+        let b = second
+            .allocate_with(&no_tasks, &no_accounts)
+            .expect("second, run one");
+        let c = reserve(&first).expect("first, run two");
+        let mut active = [a.uid, b.uid, c.uid];
+        active.sort_unstable();
+        assert_eq!(active, [200000, 200001, 200002]);
+        let blocked = second
+            .allocate_with(&no_tasks, &no_accounts)
+            .expect_err("three active runs fill the range");
+        assert!(blocked.contains("exhausted"), "{blocked}");
+        released(&second, b);
+        let d = reserve(&first).expect("first, run three");
+        assert!(d.uid != a.uid && d.uid != c.uid);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -966,6 +1174,24 @@ mod tests {
         assert!(uid_task_count(me).unwrap() >= 1);
     }
 
+    /// A reservation is complete only together with the record of the order.
+    /// When that record cannot be written, the just-reserved pair is given
+    /// back instead of being handed out without a recorded position.
+    #[test]
+    fn a_reservation_is_given_back_when_its_position_cannot_be_recorded() {
+        let (root, registry) = registry(200000..200002);
+        // A directory in place of the record: it cannot be written.
+        fs::create_dir(root.join(POSITION_FILE)).unwrap();
+        let error = reserve(&registry).expect_err("the position cannot be recorded");
+        assert!(error.contains("cannot record the position"), "{error}");
+        assert!(registry.reservations().unwrap().is_empty(), "{error}");
+        assert!(!root.join("200000").exists(), "the pair stayed reserved");
+        fs::remove_dir(root.join(POSITION_FILE)).unwrap();
+        let identity = reserve(&registry).expect("identity once the record can be written");
+        assert_eq!(identity.uid, 200000);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn an_identity_with_live_tasks_is_never_allocated() {
         let (root, registry) = registry(200000..200002);
@@ -1082,9 +1308,17 @@ mod tests {
             .drop_reservation(200000)
             .expect("no tasks left: the stale reservation is reclaimed");
         assert!(stale.reservations().unwrap().is_empty());
-        // The reclaimed pair is handed out again, and only now.
-        let reused = registry.allocate().expect("identity");
-        assert_eq!(reused.uid, 200000);
+        // The reclaimed pair is not handed out again while the range holds
+        // unused pairs, and it comes back once the order has wrapped.
+        let next = registry.allocate().expect("identity");
+        assert_eq!(next.uid, 200002);
+        let last = registry.allocate().expect("identity");
+        assert_eq!(last.uid, 200003);
+        let wrapped = registry.allocate().expect("identity after wrap");
+        assert_eq!(
+            wrapped.uid, 200000,
+            "the range was exhausted before the wrap"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
