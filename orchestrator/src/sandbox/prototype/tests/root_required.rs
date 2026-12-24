@@ -161,7 +161,7 @@ fn launch_denies_cross_run_signals_and_memory_access() {
     let (tx, rx) = std::sync::mpsc::channel();
     // Run A stays alive in its own session until its timeout.
     std::thread::spawn(move || {
-        let mut request = LaunchRequest {
+        let request = LaunchRequest {
             config,
             limits: Limits::default(),
             source,

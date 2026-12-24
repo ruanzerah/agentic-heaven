@@ -76,10 +76,6 @@ impl Fixture {
         }
     }
 
-    fn scratch(&self) -> PathBuf {
-        self.config.scratch_root.clone()
-    }
-
     fn request(&self, command: &[String], timeout: Duration, limits: Limits) -> LaunchRequest {
         LaunchRequest {
             config: self.config.clone(),
@@ -164,8 +160,6 @@ fn status(report: &BTreeMap<String, String>, key: &str) -> i32 {
         .unwrap_or(-1)
 }
 
-const EPERM: &str = "1";
-const EACCES: &str = "13";
 const ENOSPC: &str = "28";
 
 /// The test binary itself, executed inside the sandbox by the probes.

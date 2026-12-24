@@ -190,7 +190,8 @@ pub(super) fn tasks_of_uid(uid: u32) -> Vec<i32> {
 /// The advisory lock that permits one active CI run per scratch root. The
 /// kernel releases it when the owning process dies.
 pub(super) struct CiLock {
-    file: fs::File,
+    /// Keeps the open file description that owns the kernel lock.
+    _held: fs::File,
 }
 
 impl std::fmt::Debug for CiLock {
@@ -224,7 +225,7 @@ impl CiLock {
             // the same process exclude each other as well.
             let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if taken == 0 {
-                return Ok(Self { file });
+                return Ok(Self { _held: file });
             }
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::EWOULDBLOCK) {

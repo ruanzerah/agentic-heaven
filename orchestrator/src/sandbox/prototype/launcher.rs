@@ -473,7 +473,8 @@ struct ChildContext<'a> {
     /// Landlock ABI the ruleset must be built for.
     abi: u32,
     fprog: libc::sock_fprog,
-    nproc: u64,
+    /// Exact per-identity process limit; absent in policy validation.
+    nproc: Option<u64>,
     exec: PreparedExec,
     parent_pid: libc::pid_t,
 }
@@ -490,7 +491,7 @@ fn spawn(
     request: &LaunchRequest,
     mode: Mode,
     identity: Option<&Identity>,
-    nproc: u64,
+    nproc: Option<u64>,
 ) -> Result<(libc::pid_t, ParentFds), SandboxError> {
     let scratch = Scratch::new(&request.config.scratch_root);
     let abi = SandboxCapabilities::probe()
@@ -609,19 +610,21 @@ fn execute(
 ) -> Result<RunOutcome, SandboxError> {
     let nproc = match mode {
         // A fresh identity owns no other task, so the limit is exact.
-        Mode::UniqueIdentity => request.limits.max_processes,
-        // Shared UID: keep the existing task count and add the run's budget.
-        Mode::PolicyOnly => ci::count_uid_tasks(unsafe { libc::getuid() })
-            .saturating_add(request.limits.max_processes),
+        Mode::UniqueIdentity => Some(request.limits.max_processes),
+        // The caller shares its UID with unrelated processes; a limit here
+        // would count them and could not be enforced exactly, so policy
+        // validation leaves RLIMIT_NPROC alone.
+        Mode::PolicyOnly => None,
     };
     let started = Instant::now();
     let (pid, fds) = spawn(request, mode, identity, nproc)?;
     let HeldPipes {
-        out: mut out,
-        err: mut err,
+        out,
+        err,
         mut gate_write,
         mut ready_read,
     } = HeldPipes::new(fds)?;
+    let (mut out, mut err) = (out, err);
 
     let ready = await_ready(ready_read.raw(), Duration::from_secs(600));
     ready_read.close();
@@ -1142,7 +1145,7 @@ fn child_close_others(keep: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
-fn child_rlimits(limits: Limits, nproc: u64) -> io::Result<()> {
+fn child_rlimits(limits: Limits, nproc: Option<u64>) -> io::Result<()> {
     let set = |resource: libc::__rlimit_resource_t, soft: u64, hard: u64| unsafe {
         let limit = libc::rlimit {
             rlim_cur: soft as libc::rlim_t,
@@ -1162,7 +1165,9 @@ fn child_rlimits(limits: Limits, nproc: u64) -> io::Result<()> {
         limits.cpu_secs,
         limits.cpu_secs.saturating_add(1),
     )?;
-    set(libc::RLIMIT_NPROC, nproc, nproc)?;
+    if let Some(nproc) = nproc {
+        set(libc::RLIMIT_NPROC, nproc, nproc)?;
+    }
     let file = limits.max_file_mb.saturating_mul(1024 * 1024);
     set(libc::RLIMIT_FSIZE, file, file)?;
     set(libc::RLIMIT_NOFILE, limits.max_files, limits.max_files)?;
