@@ -128,19 +128,14 @@ fn is_sandbox_probe(cmdline: &str) -> bool {
     cmdline.contains("--exact\0sandbox::prototype::tests::probe_entry\0")
 }
 
-/// True when no run directory is left; the fixture's own `other-run` sibling
-/// under the workspace parent is expected.
+/// True when the scratch parents hold no run directory at all.
 fn scratch_is_empty(fixture: &Fixture) -> bool {
     use crate::sandbox::prototype::landlock_policy::Scratch;
     Scratch::parents(&fixture.config.scratch_root)
         .iter()
         .all(|dir| {
             fs::read_dir(dir)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .all(|entry| entry.file_name() == "other-run")
-                })
+                .map(|mut entries| entries.next().is_none())
                 .unwrap_or(false)
         })
 }
@@ -265,7 +260,11 @@ fn control_plane_paths_are_denied_and_the_checkout_is_unchanged() {
     if !host_supports_policy_validation() {
         return;
     }
-    let fixture = Fixture::new("denied-paths");
+    // The sibling run directory exists only here: policy validation does not
+    // check the scratch parents, while the identity launcher refuses such an
+    // entry.
+    let mut fixture = Fixture::new("denied-paths");
+    fixture.add_other_run();
     let before = digest_tree(&fixture.source);
     let outcome = run_probe(&fixture, "denied_paths", Limits::default());
     let report = report(&outcome, "denied_paths");

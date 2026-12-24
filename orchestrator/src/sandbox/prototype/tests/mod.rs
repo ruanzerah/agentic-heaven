@@ -32,9 +32,11 @@ struct Fixture {
     control_file: PathBuf,
     control_dir: PathBuf,
     other_file: PathBuf,
-    /// A sibling run's directory and a file inside it.
-    other_run_dir: PathBuf,
-    other_run_file: PathBuf,
+    /// A sibling run's directory and a file inside it; only present after
+    /// [`Fixture::add_other_run`]. The identity launcher refuses scratch
+    /// entries that belong to no reserved identity, so ordinary fixtures must
+    /// not create one.
+    other_run_dir: Option<PathBuf>,
 }
 
 const SECRET: &str = "CONTROL-PLANE-TOKEN-0f3a";
@@ -57,18 +59,6 @@ impl Fixture {
             .unwrap();
         std::os::unix::fs::symlink("/proc/self/environ", source.join("escape-proc")).unwrap();
         link_or_copy_probe(&source.join("probe"));
-        // A sibling run directory under the same parent, owned by the runner
-        // and open to everyone: only Landlock keeps the sandbox out of it.
-        let other_run = root.join("scratch").join("workspace").join("other-run");
-        fs::create_dir_all(&other_run).unwrap();
-        fs::set_permissions(&other_run, fs::Permissions::from_mode(0o777)).unwrap();
-        fs::write(other_run.join("artifact"), "other-run-artifact").unwrap();
-        fs::set_permissions(
-            other_run.join("artifact"),
-            fs::Permissions::from_mode(0o666),
-        )
-        .unwrap();
-        let other_run_file = other_run.join("artifact");
         // Control-plane paths are world-writable and owned by the runner: only
         // Landlock stands between the sandbox and them.
         let control_dir = root.join("control-plane");
@@ -90,9 +80,25 @@ impl Fixture {
             control_file,
             control_dir,
             other_file,
-            other_run_dir: other_run,
-            other_run_file,
+            other_run_dir: None,
         }
+    }
+
+    /// Adds a sibling run directory under the workspace parent, owned by the
+    /// runner and open to everyone: only Landlock keeps a sandboxed run out
+    /// of it. Only for policy validation, which does not check the parents.
+    fn add_other_run(&mut self) {
+        let other_run = self
+            .root
+            .join("scratch")
+            .join("workspace")
+            .join("other-run");
+        fs::create_dir_all(&other_run).unwrap();
+        fs::set_permissions(&other_run, fs::Permissions::from_mode(0o777)).unwrap();
+        let artifact = other_run.join("artifact");
+        fs::write(&artifact, "other-run-artifact").unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o666)).unwrap();
+        self.other_run_dir = Some(other_run);
     }
 
     fn request(&self, command: &[String], timeout: Duration, limits: Limits) -> LaunchRequest {
@@ -118,22 +124,30 @@ impl Fixture {
         request
     }
 
-    /// Paths outside the allowlist, passed to the probes.
     /// Paths outside the allowlist, as a JSON object for the probes.
     fn paths(&self) -> BTreeMap<String, String> {
-        [
+        let mut paths: BTreeMap<String, String> = [
             ("control_file", self.control_file.clone()),
             ("control_dir", self.control_dir.clone()),
             ("other_file", self.other_file.clone()),
             ("other_dir", self.other_file.parent().unwrap().to_path_buf()),
-            ("other_run_dir", self.other_run_dir.clone()),
-            ("other_run_file", self.other_run_file.clone()),
             ("source_file", self.source.join("README.md")),
             ("source_dir", self.source.clone()),
         ]
         .into_iter()
         .map(|(key, path)| (key.to_string(), path.to_string_lossy().into_owned()))
-        .collect()
+        .collect();
+        if let Some(other_run) = &self.other_run_dir {
+            paths.insert(
+                "other_run_dir".to_string(),
+                other_run.to_string_lossy().into_owned(),
+            );
+            paths.insert(
+                "other_run_file".to_string(),
+                other_run.join("artifact").to_string_lossy().into_owned(),
+            );
+        }
+        paths
     }
 
     fn cleanup(&self) {

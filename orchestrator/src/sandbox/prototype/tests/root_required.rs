@@ -61,7 +61,9 @@ impl Leaked {
         self.0.id() as i32
     }
 
-    fn wait(&mut self) {
+    /// Kills the process and reaps it, so no task of its identity remains.
+    fn stop(&mut self) {
+        let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
@@ -374,7 +376,7 @@ fn seed_crashed_run(fixture: &Fixture, uid: u32) -> (Leaked, Scratch) {
         Ok(())
     });
     if let Err(error) = seeded {
-        leaked.wait();
+        leaked.stop();
         panic!("could not seed stale files as identity {uid}: {error}");
     }
     (leaked, run)
@@ -399,7 +401,7 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
     assert!(wait_until(Instant::now() + Duration::from_secs(5), || {
         !alive(leaked.id())
     }));
-    leaked.wait();
+    leaked.stop();
     assert!(!stale.exists());
     assert!(
         !run.tmp.exists(),
@@ -444,7 +446,7 @@ fn launch_leaves_forged_registry_entries_and_their_processes_alone() {
     );
     assert!(forged.is_dir(), "the forged entry was removed");
     assert!(!forged.join("run-identity").exists());
-    leaked.wait();
+    leaked.stop();
     fixture.cleanup();
 }
 
@@ -596,7 +598,7 @@ fn launch_fails_closed_when_every_identity_is_in_use() {
     assert!(error.to_string().contains("exhausted"), "{error}");
     assert!(!marker.exists(), "the command ran without a fresh identity");
     assert!(alive(leaked.id()), "an identity in use was touched");
-    leaked.wait();
+    leaked.stop();
     fixture.cleanup();
 }
 
@@ -646,14 +648,15 @@ fn release_refuses_while_a_task_of_the_identity_is_alive() {
         .unwrap()
         .iter()
         .any(|r| r.uid == identity.uid));
-    leaked.wait();
+    leaked.stop();
     let deadline = Instant::now() + Duration::from_secs(5);
     assert!(wait_until(deadline, || scan_uid_tasks(identity.uid)
         .unwrap()
         .is_empty()));
+    let tasks = scan_uid_tasks(identity.uid);
     registry
         .release(identity)
-        .expect("release after the task is gone");
+        .unwrap_or_else(|error| panic!("release after the task is gone ({tasks:?}): {error}"));
     assert!(registry.reservations().unwrap().is_empty());
     fixture.cleanup();
 }

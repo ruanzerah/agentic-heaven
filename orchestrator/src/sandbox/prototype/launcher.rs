@@ -462,10 +462,7 @@ fn policy_only_run(request: &LaunchRequest, run: &Scratch) -> Result<RunOutcome,
         return fail(format!("cannot become a child subreaper: {}", errno()));
     }
     for dir in run.dirs() {
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-            .create(dir)
+        create_dir_exact(dir, 0o700)
             .map_err(|e| SandboxError(format!("cannot create {}: {e}", dir.display())))?;
     }
     let outcome = execute(request, Mode::PolicyOnly, None, None, run);
@@ -762,21 +759,30 @@ pub(super) fn create_run_dirs(identity: &Identity, run: &Scratch) -> Result<(), 
         gid,
         &|| {
             for dir in run.dirs() {
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o770);
-                builder.create(dir)?;
-                let meta = fs::symlink_metadata(dir)?;
-                if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o770 {
-                    return Err(io::Error::other(format!(
-                        "{} has an unexpected mode",
-                        dir.display()
-                    )));
-                }
+                create_dir_exact(dir, 0o770)?;
             }
             Ok(())
         },
     )
     .map_err(SandboxError)
+}
+
+/// Creates a directory with exactly `mode`. `DirBuilder::mode` is masked by
+/// the process umask, so the mode is set explicitly and verified afterwards.
+fn create_dir_exact(dir: &Path, mode: u32) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(mode);
+    builder.create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+    let created = fs::symlink_metadata(dir)?;
+    if !created.is_dir() || created.permissions().mode() & 0o777 != mode {
+        return Err(io::Error::other(format!(
+            "{} has mode {:o} instead of {mode:o}",
+            dir.display(),
+            created.permissions().mode() & 0o777
+        )));
+    }
+    Ok(())
 }
 
 /// Runs `action` in a forked child after `prepare`, with a bounded wait.
@@ -1897,6 +1903,31 @@ mod tests {
         }
         let error = policy_only_caller(None).expect_err("unknown privileges");
         assert!(error.contains("unknown"), "{error}");
+    }
+
+    /// The umask must not widen the permissions of a run directory.
+    #[test]
+    fn run_directories_get_their_exact_mode_despite_the_umask() {
+        let root = temp_dir("run-dir-mode");
+        unsafe {
+            let previous = libc::umask(0o022);
+            let run = Scratch::under(&root, "run");
+            let created = (|| {
+                fs::create_dir_all(root.join("workspace"))?;
+                create_dir_exact(&run.workspace, 0o770)
+            })();
+            libc::umask(previous);
+            created.expect("create run directory");
+            assert_eq!(
+                fs::symlink_metadata(&run.workspace)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o770
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
