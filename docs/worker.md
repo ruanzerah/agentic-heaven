@@ -49,7 +49,10 @@ limits in [Pi-Bolt worker](bolt-worker.md).
   and persists up to 32 receipts in job state (`chat_receipts`). Replaying the
   same `request_id` returns the persisted receipt without a second chat;
   orchestrator `mutation_requests` dedupe covers a lost response or receipt.
-  Lease loss or an inactive run fails closed without posting under a stale run.
+  The orchestrator rejects worker chat without a non-empty `expected_run_id`
+  (`lease_expired`, 409) or with a sender other than the authenticated agent
+  (`forbidden`, 403). Lease loss or an inactive run fails closed without
+  posting under a stale run.
 - **Delivery/idempotent finalization:** for Q delivery renews the lease before
   publishing and lists project metadata to detect a GitHub-linked project, then
   looks for an open PR on the claimed branch/ticket, verifies
@@ -63,10 +66,11 @@ limits in [Pi-Bolt worker](bolt-worker.md).
   after a conflict or `invalid_state` (including the `in_review` race), and
   missing, ambiguous, foreign or divergent PRs return `checkpoint_mismatch`
   without releasing the job, checkpoint or attempt. Final release reports
-  `completed`/`failed` and always identifies run and attempt; after a committed
-  release with a lost response or during terminal recovery of an expired lease,
-  `not_found`/`lease_expired` is accepted only when the ticket already reached
-  the matching terminal state. Bolt additionally records `bolt_started`,
+  `completed`/`failed` and always identifies run and attempt; worker renewal
+  and release calls with missing or mismatched fences are rejected before
+  mutation. After a committed release with a lost response or during terminal
+  recovery of an expired lease, `not_found`/`lease_expired` is accepted only
+  when the ticket already reached the matching terminal state. Bolt additionally records `bolt_started`,
   `bolt_commit` and `release_intent`; ambiguous Bolt states stop with
   `Bolt interrupted: reconciliation required` rather than guessing. Neither
   path claims safety for external side effects outside Pi Durable/receipts;

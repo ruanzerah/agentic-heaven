@@ -621,10 +621,12 @@ and existing PR references. Deliver in verifiable steps:
     receipt project, ticket, branch, author, open status, known non-empty PR ID
     and non-zero 40-hex head before persisting `pr_id`/`q_opened_head`; a
     mismatch requires reconciliation without releasing the lease. Worker
-    `open_pr` calls without both lease fences, or with stale attempt/run, are
-    rejected with `checkpoint_mismatch` (409) before ticket or GitHub
-    mutation. Bolt retains its `release_intent` replay, lease verification and
-    `checkpoint_mismatch` path. Local Rust/Node suites cover the replay,
+    `open_pr`, `renew_lease`, `release_lease` and `post_chat` calls require
+    both lease fences (`expected_attempt`/non-empty `expected_run_id`), and a
+    worker can only post chat as its authenticated agent; missing or stale
+    fences are rejected with `checkpoint_mismatch`/`lease_expired` (409) or
+    `forbidden` (403) before ticket, chat or GitHub mutation. Bolt retains its
+    `release_intent` replay, lease verification and `checkpoint_mismatch` path. Local Rust/Node suites cover the replay,
     rejection and receipt cases. A Compose E2E exercised the integrated stack with the real
     Pi-Bolt v1.6.0 JIT binary and the synthetic Rust fixture provider,
     orchestrator and OpenBot locally and in hosted CI; it remains synthetic
