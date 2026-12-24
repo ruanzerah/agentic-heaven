@@ -59,6 +59,22 @@ Local verification is split by component and by end-to-end flow:
   worker drains queued tickets sequentially with distinct
   tickets/branches/commits, isolated volume/display/db checks). It does not
   access GitHub or compile a real product repository.
+- **Synthetic two-project Compose acceptance:** `bash e2e/u4e-two-project.sh`
+  (Linux, Docker Compose, delegated cgroup v2, local images) starts two
+  isolated disposable Compose projects: `alpha` with the sample profile and
+  database/visual overlays, and `beta` with the core profile and base stack
+  only. It proves equal `T-0001` ticket IDs, cross-stack admin/proxy token
+  rejection, disjoint volumes/networks/repositories, absence of `worker-db` in
+  the core stack, persistence across stop/switch/restart, and local SQLite
+  backup/verify/simulate/restore on `alpha`. It prints
+  `E2E_U4E_ISOLATION_OK`, `E2E_CHAT_OK`, `E2E_QUEUE_OK`,
+  `E2E_U4E_SWITCH_OK`, `E2E_U4E_BACKUP_RESTORE_OK` and
+  `E2E_U4E_TWO_PROJECT_OK`, and removes its own containers, volumes, networks,
+  cgroup subpaths and temporary files. It builds the local images by default;
+  set `U4E_TWO_PROJECT_SKIP_BUILD=1` to reuse prebuilt local images. This is
+  local synthetic evidence; it does not replace real two-project deployment,
+  real GitHub/provider credentials, real Bolt/AppArmor or off-host restore
+  acceptance.
 - **Optional Bolt E2E:** set `BOLT_ARCHIVE` to the path printed by
   `bash e2e/bolt-runtime.sh --archive` and optionally
   `BOLT_VARIANT=jit` (default) or `default`. The helper resolves the latest
