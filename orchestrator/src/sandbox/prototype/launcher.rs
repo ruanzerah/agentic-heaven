@@ -1,0 +1,1364 @@
+//! Landlock + seccomp + unique-identity CI launcher prototype.
+//!
+//! Test-only prototype code; not compiled into production builds. Nothing in
+//! MCP, the service, the CLI or `run_ci` can reach it.
+//!
+//! Lifecycle of [`launch`]: probe the host -> take the CI lock -> reclaim
+//! identities left by crashed runs -> reserve a fresh UID/GID -> fork a child
+//! that closes every inherited descriptor, drops to the run identity, copies the
+//! checkout into the scratch area, applies the rlimits, `no_new_privs`, the
+//! Landlock ruleset and the seccomp filter, and only then executes the command
+//! -> the parent verifies the child's identity and confinement before releasing
+//! it -> monitor with timeout, memory/CPU watchdog and bounded logs -> kill the
+//! whole run -> clean the scratch area as the run identity -> release the
+//! identity and the lock.
+//!
+//! [`launch_policy_only`] exists for isolated Landlock/seccomp policy
+//! validation on hosts without privileges. It is not a sandbox.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::os::fd::RawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::ci;
+use crate::sandbox::probe::{Requirements, SandboxCapabilities, CI_REQUIREMENTS};
+
+use super::identity::{tasks_of_uid, CiLock, Identity, IdentityRegistry, DEFAULT_ID_RANGE};
+use super::landlock_policy::{self, Scratch};
+use super::seccomp::SyscallFilter;
+
+/// Resource limits of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Limits {
+    pub memory_mb: u64,
+    pub cpu_secs: u64,
+    pub max_processes: u64,
+    pub max_file_mb: u64,
+    pub max_files: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory_mb: ci::DEFAULT_MEMORY_MB,
+            cpu_secs: ci::DEFAULT_CPU_SECS,
+            max_processes: ci::DEFAULT_MAX_PROCESSES,
+            max_file_mb: ci::DEFAULT_MAX_FILE_MB,
+            max_files: ci::DEFAULT_MAX_FILES,
+        }
+    }
+}
+
+/// Where the sandbox keeps its state.
+#[derive(Debug, Clone)]
+pub(super) struct SandboxConfig {
+    /// Holds the static `workspace`, `ci-home` and `tmp` directories.
+    pub scratch_root: PathBuf,
+    /// Directory of reserved run identities.
+    pub registry_root: PathBuf,
+    /// Lock file that permits one active run.
+    pub lock_path: PathBuf,
+    pub id_range: std::ops::Range<u32>,
+    pub max_lock_wait: Duration,
+}
+
+impl SandboxConfig {
+    /// Layout rooted at `root`.
+    pub(super) fn under(root: &Path) -> Self {
+        Self {
+            scratch_root: root.join("scratch"),
+            registry_root: root.join("identities"),
+            lock_path: root.join("ci.lock"),
+            id_range: DEFAULT_ID_RANGE,
+            max_lock_wait: Duration::from_secs(30),
+        }
+    }
+}
+
+/// One CI run.
+#[derive(Debug, Clone)]
+pub(super) struct LaunchRequest {
+    pub config: SandboxConfig,
+    pub limits: Limits,
+    /// Read-only checkout that is copied into the scratch area.
+    pub source: PathBuf,
+    pub command: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+    pub timeout: Duration,
+}
+
+/// The sandbox could not be established; the command was not executed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SandboxError(pub String);
+
+impl std::fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for SandboxError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for SandboxError {
+    fn from(message: &str) -> Self {
+        Self(message.to_string())
+    }
+}
+
+/// Result of a run that was executed inside the sandbox.
+#[derive(Debug, Clone)]
+pub(super) struct RunOutcome {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub memory_exceeded: bool,
+    pub cpu_exceeded: bool,
+    /// Captured output, bounded to `ci::MAX_LOG_BYTES`.
+    pub logs: String,
+    pub duration_ms: i64,
+    /// UID/GID of the run; `None` for policy-only validation.
+    pub identity: Option<(u32, u32)>,
+}
+
+impl RunOutcome {
+    /// True when the command exited successfully within every limit.
+    pub(super) fn passed(&self) -> bool {
+        self.exit_code == 0 && !self.timed_out && !self.memory_exceeded && !self.cpu_exceeded
+    }
+}
+
+/// Serializes launches inside one process; the file lock covers other processes.
+static ACTIVE_RUN: Mutex<()> = Mutex::new(());
+
+/// How the identity of the child is established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Production prototype: drop to a fresh UID/GID and verify everything.
+    UniqueIdentity,
+    /// Isolated policy validation without a UID drop; not a sandbox.
+    PolicyOnly,
+}
+
+/// Runs `command` inside the sandbox. Fails closed: a missing capability or a
+/// failed control returns an error and never executes the command unconfined.
+pub(super) fn launch(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
+    run(request, Mode::UniqueIdentity)
+}
+
+/// Isolated Landlock/seccomp policy validation on hosts without privileges.
+///
+/// The child keeps the caller's UID and groups, so identity isolation,
+/// cross-run signals, exact process limits and identity-scoped cleanup are not
+/// validated here. It refuses to run for a privileged caller.
+#[cfg(test)]
+pub(super) fn launch_policy_only(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
+    run(request, Mode::PolicyOnly)
+}
+
+fn fail<T>(message: impl Into<String>) -> Result<T, SandboxError> {
+    Err(SandboxError(message.into()))
+}
+
+fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> {
+    check_layout(request)?;
+    let requirements = match mode {
+        Mode::UniqueIdentity => CI_REQUIREMENTS,
+        Mode::PolicyOnly => Requirements {
+            identity_drop: false,
+            ..CI_REQUIREMENTS
+        },
+    };
+    let reasons = SandboxCapabilities::probe()
+        .require(requirements)
+        .err()
+        .unwrap_or_default();
+    if !reasons.is_empty() {
+        return fail(format!(
+            "host cannot run the CI sandbox: {}",
+            reasons.join("; ")
+        ));
+    }
+    let _active = ACTIVE_RUN
+        .lock()
+        .map_err(|_| SandboxError("CI launcher lock is poisoned".to_string()))?;
+    let lock = CiLock::acquire(&request.config.lock_path, request.config.max_lock_wait)
+        .map_err(SandboxError)?;
+    let result = match mode {
+        Mode::UniqueIdentity => run_with_identity(request),
+        Mode::PolicyOnly => run_policy_only(request),
+    };
+    drop(lock);
+    result
+}
+
+fn check_layout(request: &LaunchRequest) -> Result<(), SandboxError> {
+    let config = &request.config;
+    for path in [
+        &config.scratch_root,
+        &config.registry_root,
+        &config.lock_path,
+        &request.source,
+    ] {
+        if !path.is_absolute() {
+            return fail(format!(
+                "sandbox paths must be absolute: {}",
+                path.display()
+            ));
+        }
+    }
+    if !request.source.is_dir() {
+        return fail(format!(
+            "checkout does not exist: {}",
+            request.source.display()
+        ));
+    }
+    for (inner, outer) in [
+        (&config.registry_root, &config.scratch_root),
+        (&request.source, &config.scratch_root),
+    ] {
+        if inner.starts_with(outer) {
+            return fail(format!(
+                "{} must not be inside the scratch root {}",
+                inner.display(),
+                outer.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
+    let registry = IdentityRegistry::new(
+        &request.config.registry_root,
+        request.config.id_range.clone(),
+        unsafe { (libc::getuid(), libc::getgid()) },
+    )
+    .map_err(SandboxError)?;
+    let scratch = Scratch::new(&request.config.scratch_root);
+    let problems = reclaim_orphans(&registry, &scratch);
+    prepare_scratch(&scratch)?;
+    let identity = registry.allocate().map_err(SandboxError)?;
+    let mut outcome = execute(request, Mode::UniqueIdentity, Some(&identity));
+    let cleanup = cleanup_identity(&identity, &scratch, &registry);
+    for problem in problems {
+        if let Ok(outcome) = &mut outcome {
+            outcome
+                .logs
+                .push_str(&format!("\nSANDBOX WARNING: {problem}"));
+        }
+    }
+    match (outcome, cleanup) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(cleanup)) => Err(SandboxError(format!(
+            "run finished but the sandbox could not be cleaned: {cleanup}"
+        ))),
+    }
+}
+
+fn run_policy_only(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
+    let scratch = Scratch::new(&request.config.scratch_root);
+    prepare_scratch(&scratch)?;
+    let result = execute(request, Mode::PolicyOnly, None);
+    if let Err(error) = clean_scratch(&scratch) {
+        return fail(format!("cannot clean the scratch area: {error}"));
+    }
+    result
+}
+
+/// Ensures the three static scratch directories exist, can be written by any
+/// run identity, and hold no data from an earlier run.
+fn prepare_scratch(scratch: &Scratch) -> Result<(), SandboxError> {
+    for dir in scratch.dirs() {
+        let meta = match fs::metadata(dir) {
+            Ok(meta) => meta,
+            Err(_) => return fail(format!("scratch directory is missing: {}", dir.display())),
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return fail(format!(
+                "scratch path is not a directory: {}",
+                dir.display()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o1777)).map_err(|e| {
+            SandboxError(format!(
+                "cannot open {} to run identities: {e}",
+                dir.display()
+            ))
+        })?;
+        let empty = fs::read_dir(dir)
+            .map_err(|e| SandboxError(format!("cannot inspect {}: {e}", dir.display())))?
+            .next()
+            .is_none();
+        if !empty {
+            return fail(format!("scratch directory is not empty: {}", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Reservations left by an orchestrator that died. Every task of such an
+/// identity is terminated first; then the identity cleans its own files. An
+/// identity that cannot be reclaimed stays reserved and is never reused.
+fn reclaim_orphans(registry: &IdentityRegistry, scratch: &Scratch) -> Vec<String> {
+    let mut problems = Vec::new();
+    for uid in registry.reserved() {
+        if let Err(error) = reclaim_identity(registry, scratch, uid) {
+            problems.push(format!(
+                "identity {uid} left by a crashed run is not reclaimed: {error}"
+            ));
+        }
+    }
+    problems
+}
+
+fn reclaim_identity(
+    registry: &IdentityRegistry,
+    scratch: &Scratch,
+    uid: u32,
+) -> Result<(), String> {
+    kill_identity_tasks(uid)?;
+    run_as_identity(uid, &|| clean_scratch(scratch))?;
+    registry.drop_reservation(uid)
+}
+
+/// Terminates every task running under `uid` and waits for them to go away.
+fn kill_identity_tasks(uid: u32) -> Result<(), String> {
+    for pid in tasks_of_uid(uid) {
+        // ESRCH: the task exited between the scan and the signal.
+        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0
+            && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        {
+            return Err(format!(
+                "cannot signal task {pid} of identity {uid}: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tasks = tasks_of_uid(uid);
+        for pid in &tasks {
+            // Reap zombies that were reparented to this process.
+            unsafe {
+                libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG);
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "identity {uid} still has {} live task(s) after SIGKILL",
+                tasks.len()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs `action` in a forked child as the run identity. Needed because the
+/// orchestrator cannot remove files inside directories that the run identity
+/// created with mode 0700.
+fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> Result<(), String> {
+    let pid = unsafe {
+        match libc::fork() {
+            -1 => return Err(format!("cannot fork the cleanup helper: {}", errno())),
+            0 => {
+                if descend_to_identity(uid, uid).is_err() {
+                    libc::_exit(1);
+                }
+                match action() {
+                    Ok(()) => libc::_exit(0),
+                    Err(_) => libc::_exit(2),
+                }
+            }
+            pid => pid,
+        }
+    };
+    let mut status = 0;
+    if unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
+        return Err(format!("cannot wait for the identity helper: {}", errno()));
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        Err("identity helper failed".to_string())
+    }
+}
+
+/// Removes everything inside the scratch directories, keeping the directories.
+fn clean_scratch(scratch: &Scratch) -> io::Result<()> {
+    for dir in scratch.dirs() {
+        for entry in fs::read_dir(dir)?.flatten() {
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After the run: no task of the identity may remain, the scratch area must be
+/// clean, and only then is the pair released.
+fn cleanup_identity(
+    identity: &Identity,
+    scratch: &Scratch,
+    registry: &IdentityRegistry,
+) -> Result<(), String> {
+    kill_identity_tasks(identity.uid)?;
+    run_as_identity(identity.uid, &|| clean_scratch(scratch))?;
+    for dir in scratch.dirs() {
+        let entries = fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .count();
+        if entries != 0 {
+            return Err(format!(
+                "{} still holds {entries} entr(y/ies)",
+                dir.display()
+            ));
+        }
+    }
+    registry.release_with(identity.clone(), ci::count_uid_tasks)
+}
+
+// ---------------------------------------------------------------------------
+// Spawning
+// ---------------------------------------------------------------------------
+
+/// Child-side descriptors kept until `exec`.
+struct ChildFds {
+    stdout: RawFd,
+    stderr: RawFd,
+    gate_read: RawFd,
+    ready_write: RawFd,
+}
+
+/// Parent-side descriptors.
+struct ParentFds {
+    stdout: RawFd,
+    stderr: RawFd,
+    gate_write: RawFd,
+    ready_read: RawFd,
+}
+
+fn make_pipe() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(errno());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+/// Everything the child needs after `fork`; prepared before it.
+struct ChildContext<'a> {
+    fds: ChildFds,
+    request: &'a LaunchRequest,
+    scratch: &'a Scratch,
+    mode: Mode,
+    identity: Option<Identity>,
+    /// Landlock ABI the ruleset must be built for.
+    abi: u32,
+    fprog: libc::sock_fprog,
+    nproc: u64,
+    exec: PreparedExec,
+    parent_pid: libc::pid_t,
+}
+
+#[derive(Clone)]
+struct PreparedExec {
+    command: Vec<CString>,
+    env: Vec<CString>,
+}
+
+/// Forks the child that confines itself and executes the command. Returns the
+/// child PID and the parent-side pipes; the child is blocked on the gate.
+fn spawn(
+    request: &LaunchRequest,
+    mode: Mode,
+    identity: Option<&Identity>,
+    nproc: u64,
+) -> Result<(libc::pid_t, ParentFds), SandboxError> {
+    let scratch = Scratch::new(&request.config.scratch_root);
+    let abi = SandboxCapabilities::probe()
+        .landlock_abi
+        .ok_or_else(|| SandboxError("Landlock is not available".to_string()))?;
+    let filter = SyscallFilter::for_current_architecture().map_err(SandboxError)?;
+    let fprog = filter.as_fprog();
+    let exec = prepare_exec(request)?;
+    let (stdout_read, stdout_write) =
+        make_pipe().map_err(|_| "cannot create stdout pipe".to_string())?;
+    let (stderr_read, stderr_write) =
+        make_pipe().map_err(|_| "cannot create stderr pipe".to_string())?;
+    let (gate_read, gate_write) = make_pipe().map_err(|_| "cannot create gate pipe".to_string())?;
+    let (ready_read, ready_write) =
+        make_pipe().map_err(|_| "cannot create ready pipe".to_string())?;
+    let context = ChildContext {
+        fds: ChildFds {
+            stdout: stdout_write,
+            stderr: stderr_write,
+            gate_read,
+            ready_write,
+        },
+        request,
+        scratch: &scratch,
+        mode,
+        identity: identity.cloned(),
+        abi,
+        fprog,
+        nproc,
+        exec,
+        parent_pid: std::process::id() as libc::pid_t,
+    };
+    let pid = unsafe {
+        match libc::fork() {
+            -1 => return fail(format!("cannot fork the CI child: {}", errno())),
+            0 => child_main(context),
+            pid => pid,
+        }
+    };
+    // Only the child keeps its ends of the pipes; the parent must not hold them
+    // open, or it would never see the end of the child's output.
+    for fd in [stdout_write, stderr_write, gate_read, ready_write] {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+    Ok((
+        pid,
+        ParentFds {
+            stdout: stdout_read,
+            stderr: stderr_read,
+            gate_write,
+            ready_read,
+        },
+    ))
+}
+
+/// Only the sanitized environment and the command reach the child.
+fn prepare_exec(request: &LaunchRequest) -> Result<PreparedExec, SandboxError> {
+    let to_cstring = |value: &str| -> Result<CString, SandboxError> {
+        CString::new(value)
+            .map_err(|_| SandboxError("command or environment contains a NUL byte".to_string()))
+    };
+    if request.command.is_empty() {
+        return fail("command cannot be empty");
+    }
+    let command = request
+        .command
+        .iter()
+        .map(|arg| to_cstring(arg))
+        .collect::<Result<_, _>>()?;
+    let scratch = Scratch::new(&request.config.scratch_root);
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for key in ci::SAFE_ENV_KEYS {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                env.insert(key.to_string(), value);
+            }
+        }
+    }
+    env.entry("PATH".to_string())
+        .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+    env.insert(
+        "HOME".to_string(),
+        scratch.home.to_string_lossy().to_string(),
+    );
+    env.insert(
+        "TMPDIR".to_string(),
+        scratch.tmp.to_string_lossy().to_string(),
+    );
+    for (key, value) in &request.extra_env {
+        if key.starts_with("CI_") || key == "PROJECT_ID" {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    let env = env
+        .into_iter()
+        .map(|(key, value)| to_cstring(&format!("{key}={value}")))
+        .collect::<Result<_, _>>()?;
+    Ok(PreparedExec { command, env })
+}
+
+fn errno() -> io::Error {
+    io::Error::last_os_error()
+}
+
+// ---------------------------------------------------------------------------
+// Parent side
+// ---------------------------------------------------------------------------
+
+/// Forks, verifies the confined child, runs it and terminates its whole tree.
+fn execute(
+    request: &LaunchRequest,
+    mode: Mode,
+    identity: Option<&Identity>,
+) -> Result<RunOutcome, SandboxError> {
+    let nproc = match mode {
+        // A fresh identity owns no other task, so the limit is exact.
+        Mode::UniqueIdentity => request.limits.max_processes,
+        // Shared UID: keep the existing task count and add the run's budget.
+        Mode::PolicyOnly => ci::count_uid_tasks(unsafe { libc::getuid() })
+            .saturating_add(request.limits.max_processes),
+    };
+    let started = Instant::now();
+    let (pid, fds) = spawn(request, mode, identity, nproc)?;
+    let HeldPipes {
+        out: mut out,
+        err: mut err,
+        mut gate_write,
+        mut ready_read,
+    } = HeldPipes::new(fds)?;
+
+    let ready = await_ready(ready_read.raw(), Duration::from_secs(600));
+    ready_read.close();
+    match ready {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            let _ = ci::kill_process_tree(pid as u32);
+            let _ = ci::kill_process_group(pid as u32);
+            reap(pid);
+            let logs = drain_now(&mut [&mut out, &mut err]);
+            return fail(format!(
+                "the sandbox could not be established before exec: {}",
+                tail(&logs, 512)
+            ));
+        }
+    }
+    if let Err(error) = verify_child(pid, identity) {
+        let _ = ci::kill_process_tree(pid as u32);
+        let _ = ci::kill_process_group(pid as u32);
+        reap(pid);
+        return fail(format!("confined child failed verification: {error}"));
+    }
+    // Release the child: it closes the gate and execs the command.
+    if unsafe { libc::write(gate_write.raw(), b"g".as_ptr() as *const _, 1) } != 1 {
+        let _ = ci::kill_process_tree(pid as u32);
+        let _ = ci::kill_process_group(pid as u32);
+        reap(pid);
+        return fail(format!("cannot release the CI child: {}", errno()));
+    }
+    gate_write.close();
+
+    let monitor = monitor_run(
+        pid,
+        &mut out,
+        &mut err,
+        request.limits,
+        request.timeout,
+        started,
+    );
+    // No descendant may outlive the run.
+    ci::kill_process_group(pid as u32);
+    if let Some(identity) = identity {
+        if let Err(error) = kill_identity_tasks(identity.uid) {
+            return fail(format!("run processes could not be terminated: {error}"));
+        }
+    }
+    let logs = bounded_logs(&out, &err);
+    Ok(RunOutcome {
+        exit_code: monitor.exit_code,
+        timed_out: monitor.timed_out,
+        memory_exceeded: monitor.memory_exceeded,
+        cpu_exceeded: monitor.cpu_exceeded,
+        logs,
+        duration_ms: started.elapsed().as_millis() as i64,
+        identity: identity.map(|id| (id.uid, id.gid)),
+    })
+}
+
+/// Parent-side pipe ends; every descriptor is closed on drop.
+struct HeldPipes {
+    out: ci::PipeSlot,
+    err: ci::PipeSlot,
+    gate_write: HeldFd,
+    ready_read: HeldFd,
+}
+
+impl HeldPipes {
+    fn new(fds: ParentFds) -> Result<Self, SandboxError> {
+        let out = ci::PipeSlot::new(fds.stdout).map_err(|e| SandboxError(e.to_string()))?;
+        let err = ci::PipeSlot::new(fds.stderr).map_err(|e| SandboxError(e.to_string()))?;
+        Ok(Self {
+            out,
+            err,
+            gate_write: HeldFd(Some(fds.gate_write)),
+            ready_read: HeldFd(Some(fds.ready_read)),
+        })
+    }
+}
+
+struct HeldFd(Option<RawFd>);
+
+impl HeldFd {
+    fn raw(&self) -> RawFd {
+        self.0.unwrap_or(-1)
+    }
+
+    fn close(&mut self) {
+        if let Some(fd) = self.0.take() {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+impl Drop for HeldFd {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Waits for the child to report that confinement is complete.
+fn await_ready(fd: RawFd, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let rc = unsafe {
+            libc::poll(
+                &mut pollfd as *mut libc::pollfd,
+                1,
+                remaining.as_millis().min(i32::MAX as u128) as i32,
+            )
+        };
+        if rc < 0 {
+            if errno().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(errno());
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "confinement timed out",
+            ));
+        }
+        let mut byte = [0u8; 1];
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr() as *mut _, 1) };
+        return Ok(n == 1);
+    }
+}
+
+/// Reads `/proc/<pid>/status` of the blocked child before it executes anything.
+fn verify_child(pid: libc::pid_t, identity: Option<&Identity>) -> Result<(), SandboxError> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("cannot read the child's status: {e}"))?;
+    let field = |key: &str| -> Result<String, String> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(|rest| rest.trim().to_string())
+            .ok_or_else(|| format!("{key} missing from the child's status"))
+    };
+    let state = field("State:")?;
+    if state.starts_with('Z') {
+        return fail("child exited during setup");
+    }
+    for cap in ["CapEff:", "CapPrm:", "CapAmb:"] {
+        if field(cap)? != "0000000000000000" {
+            return fail(format!("{} is not empty", cap.trim_end_matches(':')));
+        }
+    }
+    if field("NoNewPrivs:")? != "1" {
+        return fail("no_new_privs is not set");
+    }
+    if field("Seccomp:")? != "2" {
+        return fail("seccomp filter mode is not active");
+    }
+    if let Some(identity) = identity {
+        let uids = field("Uid:")?;
+        let expected = identity.uid.to_string();
+        if uids.split_whitespace().any(|uid| uid != expected) {
+            return fail(format!("child UID is {uids:?}, expected {expected}"));
+        }
+        let gids = field("Gid:")?;
+        let expected_gid = identity.gid.to_string();
+        if gids.split_whitespace().any(|gid| gid != expected_gid) {
+            return fail(format!("child GID is {gids:?}, expected {expected_gid}"));
+        }
+        if !field("Groups:")?.is_empty() {
+            return fail("child has supplementary groups");
+        }
+    }
+    Ok(())
+}
+
+fn reap(pid: libc::pid_t) {
+    unsafe {
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+}
+
+fn drain_now(slots: &mut [&mut ci::PipeSlot]) -> String {
+    for _ in 0..20 {
+        ci::poll_pipes(slots, 20);
+    }
+    slots
+        .iter()
+        .map(|slot| String::from_utf8_lossy(&slot.buf).into_owned())
+        .collect()
+}
+
+fn tail(text: &str, max: usize) -> String {
+    let len = text.len();
+    text[len.saturating_sub(max)..].to_string()
+}
+
+fn bounded_logs(out: &ci::PipeSlot, err: &ci::PipeSlot) -> String {
+    let mut logs = String::from_utf8_lossy(&out.buf).into_owned();
+    logs.push_str(&String::from_utf8_lossy(&err.buf));
+    ci::truncate_tail(logs)
+}
+
+#[derive(Debug)]
+struct MonitorResult {
+    exit_code: i32,
+    timed_out: bool,
+    memory_exceeded: bool,
+    cpu_exceeded: bool,
+}
+
+/// Waits for the run while draining output, enforcing the timeout and the
+/// aggregate memory/CPU watchdog exactly like the Bubblewrap path.
+fn monitor_run(
+    pid: libc::pid_t,
+    out: &mut ci::PipeSlot,
+    err: &mut ci::PipeSlot,
+    limits: Limits,
+    timeout: Duration,
+    started: Instant,
+) -> MonitorResult {
+    let mut result = MonitorResult {
+        exit_code: 0,
+        timed_out: false,
+        memory_exceeded: false,
+        cpu_exceeded: false,
+    };
+    let mut exited = false;
+    let mut drain_deadline: Option<Instant> = None;
+    let memory_limit_kb = limits.memory_mb.saturating_mul(1024);
+    let cpu_limit_usec = limits.cpu_secs.saturating_mul(1_000_000);
+    let mut last_check = started;
+    let mut peak_memory_kb = 0;
+    let mut peak_cpu_usec = 0;
+    while !exited || !(out.closed && err.closed) {
+        if !exited {
+            let mut status = 0;
+            let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            let now = Instant::now();
+            if rc == pid {
+                result.exit_code = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                };
+                exited = true;
+                ci::kill_process_group(pid as u32);
+                drain_deadline = Some(now + Duration::from_millis(300));
+            } else if rc < 0 {
+                result.exit_code = -1;
+                exited = true;
+                ci::kill_process_tree(pid as u32);
+                ci::kill_process_group(pid as u32);
+                drain_deadline = Some(now + Duration::from_millis(300));
+            } else {
+                let elapsed = now.duration_since(started);
+                if elapsed >= timeout {
+                    result.timed_out = true;
+                    result.exit_code = 124;
+                    exited = true;
+                    ci::kill_process_tree(pid as u32);
+                    ci::kill_process_group(pid as u32);
+                    reap(pid);
+                    drain_deadline = Some(now + Duration::from_millis(300));
+                } else {
+                    if now.duration_since(last_check) >= Duration::from_millis(20) {
+                        last_check = now;
+                        let (rss_kb, cpu_usec) = ci::process_tree_usage(pid as u32);
+                        peak_memory_kb = peak_memory_kb.max(rss_kb);
+                        peak_cpu_usec = peak_cpu_usec.max(cpu_usec);
+                        if rss_kb > memory_limit_kb || cpu_usec >= cpu_limit_usec {
+                            result.memory_exceeded = rss_kb > memory_limit_kb;
+                            result.cpu_exceeded = cpu_usec >= cpu_limit_usec;
+                            result.exit_code = 137;
+                            exited = true;
+                            ci::kill_process_tree(pid as u32);
+                            ci::kill_process_group(pid as u32);
+                            reap(pid);
+                            drain_deadline = Some(now + Duration::from_millis(300));
+                        }
+                    }
+                    if !exited {
+                        let remaining = (timeout - elapsed).as_millis().min(20) as i32;
+                        ci::poll_pipes(&mut [out, err], remaining.max(1));
+                    }
+                }
+            }
+        }
+        if !exited {
+            continue;
+        }
+        if out.closed && err.closed {
+            break;
+        }
+        let now = Instant::now();
+        match drain_deadline {
+            Some(deadline) if now < deadline => {
+                let wait = (deadline - now).as_millis().min(20) as i32;
+                ci::poll_pipes(&mut [out, err], wait.max(1));
+            }
+            _ => break,
+        }
+    }
+    if peak_memory_kb > memory_limit_kb {
+        result.memory_exceeded = true;
+        if result.exit_code == 0 || result.exit_code == -1 {
+            result.exit_code = 137;
+        }
+    }
+    if peak_cpu_usec > cpu_limit_usec {
+        result.cpu_exceeded = true;
+        if result.exit_code == 0 {
+            result.exit_code = 137;
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Child side (after fork, before exec)
+// ---------------------------------------------------------------------------
+
+fn child_main(context: ChildContext) -> ! {
+    let ChildContext {
+        fds,
+        request,
+        scratch,
+        mode,
+        identity,
+        abi,
+        fprog,
+        nproc,
+        exec,
+        parent_pid,
+    } = context;
+    let setup = || -> Result<(), (&'static str, io::Error)> {
+        child_reset_signals().map_err(|e| ("reset signals", e))?;
+        child_new_session(parent_pid).map_err(|e| ("new session", e))?;
+        child_stdio(&fds).map_err(|e| ("stdio", e))?;
+        child_close_others(&[0, 1, 2, fds.gate_read, fds.ready_write])
+            .map_err(|e| ("close inherited descriptors", e))?;
+        child_rlimits(request.limits, nproc).map_err(|e| ("resource limits", e))?;
+        match mode {
+            Mode::UniqueIdentity => {
+                let identity = identity
+                    .as_ref()
+                    .expect("identity is required in identity mode");
+                child_identity(identity).map_err(|e| ("run identity", e))?;
+            }
+            Mode::PolicyOnly => {
+                child_unprivileged().map_err(|e| ("unprivileged policy validation", e))?;
+            }
+        }
+        child_copy_checkout(&request.source, &scratch.workspace)
+            .map_err(|e| ("copy checkout", e))?;
+        std::env::set_current_dir(&scratch.workspace).map_err(|e| ("working directory", e))?;
+        // Built here, after the descriptor cleanup, so the ruleset descriptor is
+        // the child's own and closes with it.
+        let ruleset = landlock_policy::build_ruleset(scratch, abi)
+            .map_err(|e| ("build ruleset", io::Error::other(e)))?;
+        child_confine(ruleset, &fprog).map_err(|e| ("confinement", e))?;
+        child_announce_and_wait(&fds).map_err(|e| ("handshake", e))
+    };
+    if let Err((stage, error)) = setup() {
+        report_failure(stage, &error.to_string());
+        unsafe { libc::_exit(125) };
+    }
+    child_exec(&exec)
+}
+
+fn child_reset_signals() -> io::Result<()> {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        if libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut()) != 0 {
+            return Err(errno());
+        }
+        for signal in 1..=31 {
+            if signal != libc::SIGKILL && signal != libc::SIGSTOP {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn child_new_session(parent_pid: libc::pid_t) -> io::Result<()> {
+    unsafe {
+        // Own session and process group, so the run can be signalled as a whole.
+        if libc::setsid() == -1 {
+            return Err(errno());
+        }
+        // Second backstop when the orchestrator dies: the kernel kills this
+        // process when the thread that created it exits.
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            return Err(errno());
+        }
+        if libc::getppid() != parent_pid {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "parent exited"));
+        }
+    }
+    Ok(())
+}
+
+/// stdin reads from `/dev/null`; stdout and stderr go to the parent's pipes.
+fn child_stdio(fds: &ChildFds) -> io::Result<()> {
+    unsafe {
+        let null = libc::open(b"/dev/null\0".as_ptr() as *const _, libc::O_RDONLY);
+        if null < 0 {
+            return Err(errno());
+        }
+        dup2_and_close(null, 0)?;
+        dup2_and_close(fds.stdout, 1)?;
+        dup2_and_close(fds.stderr, 2)?;
+    }
+    Ok(())
+}
+
+fn dup2_and_close(from: RawFd, to: RawFd) -> io::Result<()> {
+    unsafe {
+        if from != to {
+            if libc::dup2(from, to) == -1 {
+                return Err(errno());
+            }
+            libc::close(from);
+        }
+    }
+    Ok(())
+}
+
+/// Landlock does not restrict descriptors that are already open, so everything
+/// except `keep` is closed and the kernel is asked to confirm the result.
+fn child_close_others(keep: &[RawFd]) -> io::Result<()> {
+    let mut sorted = keep.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let close_range = |first: u32, last: u32| unsafe {
+        if first > last {
+            return Ok(());
+        }
+        if libc::syscall(
+            libc::SYS_close_range,
+            first as libc::c_uint,
+            last as libc::c_uint,
+            0 as libc::c_uint,
+        ) != 0
+        {
+            return Err(errno());
+        }
+        Ok(())
+    };
+    let mut previous = 2u32;
+    for fd in &sorted {
+        let fd =
+            u32::try_from(*fd).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fd"))?;
+        close_range(previous + 1, fd.saturating_sub(1))?;
+        previous = fd;
+    }
+    close_range(previous + 1, u32::MAX)?;
+    // Prove it: nothing outside the keep set answers `F_GETFD`.
+    let highest = sorted
+        .iter()
+        .filter(|fd| **fd >= 3)
+        .copied()
+        .max()
+        .unwrap_or(2);
+    for fd in 3..=highest {
+        if sorted.contains(&fd) {
+            continue;
+        }
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if rc >= 0 || errno().raw_os_error() != Some(libc::EBADF) {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("descriptor {fd} survived the close"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn child_rlimits(limits: Limits, nproc: u64) -> io::Result<()> {
+    let set = |resource: libc::__rlimit_resource_t, soft: u64, hard: u64| unsafe {
+        let limit = libc::rlimit {
+            rlim_cur: soft as libc::rlim_t,
+            rlim_max: hard as libc::rlim_t,
+        };
+        if libc::setrlimit(resource, &limit) != 0 {
+            Err(errno())
+        } else {
+            Ok(())
+        }
+    };
+    let memory = limits.memory_mb.saturating_mul(1024 * 1024);
+    set(libc::RLIMIT_CORE, 0, 0)?;
+    set(libc::RLIMIT_AS, memory, memory)?;
+    set(
+        libc::RLIMIT_CPU,
+        limits.cpu_secs,
+        limits.cpu_secs.saturating_add(1),
+    )?;
+    set(libc::RLIMIT_NPROC, nproc, nproc)?;
+    let file = limits.max_file_mb.saturating_mul(1024 * 1024);
+    set(libc::RLIMIT_FSIZE, file, file)?;
+    set(libc::RLIMIT_NOFILE, limits.max_files, limits.max_files)?;
+    Ok(())
+}
+
+fn descend_to_identity(uid: u32, gid: u32) -> io::Result<()> {
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0 {
+            return Err(errno());
+        }
+        if libc::setgid(gid) != 0 {
+            return Err(errno());
+        }
+        if libc::setuid(uid) != 0 {
+            return Err(errno());
+        }
+    }
+    Ok(())
+}
+
+fn status_field(status: &str, key: &str) -> io::Result<String> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .map(|rest| rest.trim().to_string())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{key} missing")))
+}
+
+/// Drops to the run identity and proves it from the kernel's own report.
+fn child_identity(identity: &Identity) -> io::Result<()> {
+    descend_to_identity(identity.uid, identity.gid)?;
+    let status = fs::read_to_string("/proc/self/status")?;
+    let uid = status_field(&status, "Uid:")?;
+    let gid = status_field(&status, "Gid:")?;
+    let expected = identity.uid.to_string();
+    if uid.split_whitespace().any(|v| v != expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UID not switched",
+        ));
+    }
+    let expected_gid = identity.gid.to_string();
+    if gid.split_whitespace().any(|v| v != expected_gid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "GID not switched",
+        ));
+    }
+    if !status_field(&status, "Groups:")?.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "groups not empty",
+        ));
+    }
+    for cap in ["CapEff:", "CapPrm:", "CapAmb:"] {
+        if status_field(&status, cap)? != "0000000000000000" {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "capabilities kept",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Policy validation must never run with privileges.
+fn child_unprivileged() -> io::Result<()> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    for cap in ["CapEff:", "CapPrm:", "CapAmb:"] {
+        if status_field(&status, cap)? != "0000000000000000" {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "privileged caller",
+            ));
+        }
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "root caller",
+        ));
+    }
+    Ok(())
+}
+
+/// Copies the read-only checkout into the scratch area as the run identity, so
+/// the run owns its copy and the original stays untouched.
+fn child_copy_checkout(source: &Path, destination: &Path) -> io::Result<()> {
+    fn copy_tree(source: &Path, destination: &Path, depth: u32) -> io::Result<()> {
+        if depth > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkout too deep",
+            ));
+        }
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let from = entry.path();
+            let to = destination.join(entry.file_name());
+            if kind.is_symlink() {
+                let target = fs::read_link(&from)?;
+                std::os::unix::fs::symlink(target, &to)?;
+            } else if kind.is_dir() {
+                fs::create_dir(&to)?;
+                copy_tree(&from, &to, depth + 1)?;
+            } else if kind.is_file() {
+                fs::copy(&from, &to)?;
+                let mode = fs::metadata(&from)?.permissions().mode() & 0o777;
+                fs::set_permissions(&to, fs::Permissions::from_mode(mode))?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkout contains a special file",
+                ));
+            }
+        }
+        Ok(())
+    }
+    copy_tree(source, destination, 0)
+}
+
+/// Applies `no_new_privs`, the Landlock ruleset and the seccomp filter, and
+/// proves from the kernel that all three are active.
+fn child_confine(ruleset: landlock::RulesetCreated, fprog: &libc::sock_fprog) -> io::Result<()> {
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(errno());
+        }
+    }
+    landlock_policy::enforce(ruleset).map_err(io::Error::other)?;
+    unsafe {
+        if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, fprog) != 0 {
+            return Err(errno());
+        }
+        if libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) != libc::SECCOMP_MODE_FILTER as libc::c_int
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "seccomp filter not active",
+            ));
+        }
+        if libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "no_new_privs not active",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tells the parent that confinement is complete, then waits for its release.
+fn child_announce_and_wait(fds: &ChildFds) -> io::Result<()> {
+    unsafe {
+        if libc::write(fds.ready_write, b"r".as_ptr() as *const _, 1) != 1 {
+            return Err(errno());
+        }
+        let mut byte = [0u8; 1];
+        if libc::read(fds.gate_read, byte.as_mut_ptr() as *mut _, 1) != 1 {
+            return Err(errno());
+        }
+        libc::close(fds.gate_read);
+        libc::close(fds.ready_write);
+    }
+    Ok(())
+}
+
+fn child_exec(exec: &PreparedExec) -> ! {
+    // Nothing but the command's own descriptors reaches the untrusted program.
+    child_close_others(&[0, 1, 2]).ok();
+    unsafe {
+        let argv: Vec<*const libc::c_char> = exec
+            .command
+            .iter()
+            .map(|arg| arg.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let envp: Vec<*const libc::c_char> = exec
+            .env
+            .iter()
+            .map(|entry| entry.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        for path in candidate_paths(&exec.command[0], &exec.env) {
+            let path = match CString::new(path) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            match errno().raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::EACCES) => continue,
+                _ => {}
+            }
+        }
+    }
+    report_failure("exec", &errno().to_string());
+    unsafe { libc::_exit(127) }
+}
+
+/// Absolute paths are used as given; bare names are searched in the sanitized
+/// `PATH`, which keeps execution inside the Landlock-executable directories.
+fn candidate_paths(command: &CString, env: &[CString]) -> Vec<String> {
+    let text = String::from_utf8_lossy(command.to_bytes()).into_owned();
+    if text.contains('/') {
+        return vec![text];
+    }
+    let path = env
+        .iter()
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry.to_bytes()).into_owned();
+            entry.strip_prefix("PATH=").map(str::to_string)
+        })
+        .next()
+        .unwrap_or_else(|| "/usr/bin:/bin".to_string());
+    path.split(':')
+        .map(|dir| {
+            if dir.is_empty() {
+                format!("./{text}")
+            } else {
+                format!("{dir}/{text}")
+            }
+        })
+        .collect()
+}
+
+/// Writes a fixed stage name and an error to the parent's stderr pipe.
+fn report_failure(stage: &str, error: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(
+        format!("agentic-heaven-sandbox: setup failed at {stage}: {error}\n").as_bytes(),
+    );
+}

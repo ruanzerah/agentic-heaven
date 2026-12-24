@@ -4,5 +4,8 @@
 
 pub(super) mod identity;
 pub(super) mod landlock_policy;
+pub(super) mod launcher;
 pub(super) mod seccomp;
 pub(super) mod test_support;
+#[cfg(test)]
+mod tests;

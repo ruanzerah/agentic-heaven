@@ -201,7 +201,7 @@ fn command_from_config(ci_config: &Value) -> Result<Option<Vec<String>>, CIError
     ))
 }
 
-fn truncate_tail(logs: String) -> String {
+pub(crate) fn truncate_tail(logs: String) -> String {
     if logs.len() <= MAX_LOG_BYTES {
         return logs;
     }
@@ -212,7 +212,7 @@ fn truncate_tail(logs: String) -> String {
     logs[start..].to_string()
 }
 
-fn append_bounded(buf: &mut Vec<u8>, data: &[u8]) {
+pub(crate) fn append_bounded(buf: &mut Vec<u8>, data: &[u8]) {
     if data.is_empty() {
         return;
     }
@@ -323,7 +323,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
@@ -481,7 +481,7 @@ fn clock_ticks_per_second() -> u64 {
 /// Returns `(aggregate_rss_kb, aggregate_cpu_usec)` for the sandbox tree in
 /// the outer namespace. This limits aggregate consumption without relying on
 /// host-delegated cgroups.
-fn process_tree_usage(root_pid: u32) -> (u64, u64) {
+pub(crate) fn process_tree_usage(root_pid: u32) -> (u64, u64) {
     let mut rss_kb = 0u64;
     let mut ticks = 0u64;
     for pid in process_tree_pids(root_pid) {
@@ -496,7 +496,7 @@ fn process_tree_usage(root_pid: u32) -> (u64, u64) {
     (rss_kb, cpu_usec)
 }
 
-fn kill_process_tree(root_pid: u32) {
+pub(crate) fn kill_process_tree(root_pid: u32) {
     for pid in process_tree_pids(root_pid).into_iter().rev() {
         if pid != std::process::id() {
             unsafe {
@@ -785,14 +785,14 @@ exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-
     }
 }
 
-struct PipeSlot {
-    fd: RawFd,
-    closed: bool,
-    buf: Vec<u8>,
+pub(crate) struct PipeSlot {
+    pub(crate) fd: RawFd,
+    pub(crate) closed: bool,
+    pub(crate) buf: Vec<u8>,
 }
 
 impl PipeSlot {
-    fn new(fd: RawFd) -> Result<Self, CIError> {
+    pub(crate) fn new(fd: RawFd) -> Result<Self, CIError> {
         set_nonblocking(fd).map_err(|e| CIError(format!("failed to configure CI pipe: {e}")))?;
         Ok(Self {
             fd,
@@ -828,7 +828,7 @@ impl PipeSlot {
     }
 }
 
-fn poll_pipes(slots: &mut [&mut PipeSlot], timeout_ms: i32) {
+pub(crate) fn poll_pipes(slots: &mut [&mut PipeSlot], timeout_ms: i32) {
     let mut fds: Vec<libc::pollfd> = slots
         .iter()
         .filter(|slot| !slot.closed)

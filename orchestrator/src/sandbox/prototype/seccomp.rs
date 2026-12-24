@@ -16,6 +16,8 @@ pub(super) enum Decision {
     Allow,
     /// The syscall returns `EPERM` without running.
     Deny,
+    /// The syscall reports `ENOSYS`, so libraries fall back to the legacy call.
+    Unavailable,
     /// The calling process is killed (`SECCOMP_RET_KILL_PROCESS`).
     KillProcess,
 }
@@ -78,6 +80,10 @@ const BPF_RET: u32 = libc::BPF_RET | libc::BPF_K;
 
 const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
 const DENY: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+/// `clone3` cannot be argument-checked by seccomp (its flags live in a memory
+/// structure), so it reports "not implemented" and libc falls back to the
+/// `clone` syscall, which is checked.
+const UNAVAILABLE: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
 const KILL_PROCESS: u32 = libc::SECCOMP_RET_KILL_PROCESS;
 
 /// `__X32_SYSCALL_BIT`: syscall numbers of the x32 ABI set this bit.
@@ -448,6 +454,7 @@ impl SyscallFilter {
             let kill = p.label();
             let native = p.label();
             let deny = p.label();
+            let unavailable = p.label();
             let allow = p.label();
             // A syscall from another ABI (e.g. a 32-bit x86 binary) would see a
             // different number space: kill the process instead of guessing.
@@ -462,6 +469,12 @@ impl SyscallFilter {
             p.emit(Instruction::Return(KILL_PROCESS));
             p.mark(native);
             p.emit(Instruction::Load(NR));
+            p.emit(Instruction::Compare {
+                code: BPF_JEQ,
+                k: nr(libc::SYS_clone3),
+                taken: Target::Label(unavailable),
+                skipped: Target::Next,
+            });
             // The x32 ABI shares this architecture number but sets the high
             // bit of every syscall number.
             p.emit(Instruction::Compare {
@@ -494,6 +507,8 @@ impl SyscallFilter {
             }
             p.mark(deny);
             p.emit(Instruction::Return(DENY));
+            p.mark(unavailable);
+            p.emit(Instruction::Return(UNAVAILABLE));
             p.mark(allow);
             p.emit(Instruction::Return(ALLOW));
             let deny_checked = p.label();
@@ -624,6 +639,7 @@ mod tests {
                     return match ins.k {
                         ALLOW => Decision::Allow,
                         DENY => Decision::Deny,
+                        UNAVAILABLE => Decision::Unavailable,
                         KILL_PROCESS => Decision::KillProcess,
                         other => panic!("unexpected return action {other:#x}"),
                     };
@@ -748,6 +764,73 @@ mod tests {
                 nr(syscall)
             );
         }
+    }
+
+    #[test]
+    fn clone3_is_unavailable_so_libc_falls_back_to_the_checked_clone() {
+        let filter = filter();
+        assert_eq!(
+            decide(&filter, nr(libc::SYS_clone3), &NONE),
+            Decision::Unavailable
+        );
+        // Every namespace flag still has a syscall number the filter knows.
+        assert_eq!(
+            decide(&filter, nr(libc::SYS_unshare), &NONE),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn seccomp_kernel_check_allows_threads_after_clone3_falls_back() {
+        let filter = filter();
+        let installed = unsafe {
+            match libc::fork() {
+                -1 => panic!("fork failed"),
+                0 => {
+                    let fprog = filter.as_fprog();
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                        || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog) != 0
+                    {
+                        libc::_exit(2);
+                    }
+                    // A thread needs clone3 -> ENOSYS -> clone; a child needs fork.
+                    let thread = std::thread::spawn(|| 6 * 7).join();
+                    let mut status = 0;
+                    let forked = libc::fork();
+                    let child_ok = if forked == 0 {
+                        libc::_exit(0);
+                    } else {
+                        libc::waitpid(forked, &mut status, 0) == forked
+                            && libc::WIFEXITED(status)
+                            && libc::WEXITSTATUS(status) == 0
+                    };
+                    let clone3 = libc::syscall(
+                        libc::SYS_clone3,
+                        std::ptr::null::<libc::c_void>(),
+                        0 as libc::c_ulong,
+                    );
+                    let clone3_unavailable = clone3 == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS);
+                    libc::_exit(
+                        if thread.ok() == Some(42) && child_ok && clone3_unavailable {
+                            0
+                        } else {
+                            3
+                        },
+                    )
+                }
+                pid => pid,
+            }
+        };
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(installed, &mut status, 0) },
+            installed
+        );
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child status {status}"
+        );
     }
 
     #[test]
@@ -1018,7 +1101,7 @@ mod tests {
                 // Only the three vetted actions may appear; RET_TRACE would let
                 // a tracer take over, RET_LOG and RET_TRAP are never used.
                 assert!(
-                    [ALLOW, DENY, KILL_PROCESS].contains(&instruction.k),
+                    [ALLOW, DENY, UNAVAILABLE, KILL_PROCESS].contains(&instruction.k),
                     "unexpected return action {:#x}",
                     instruction.k
                 );
