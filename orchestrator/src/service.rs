@@ -1119,7 +1119,12 @@ fn external_effect_other_owner(
             (Some(a), Some(b)) if a != b => a > b,
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            _ => s(candidate, "created_at") > current_created,
+            _ => {
+                let candidate_created = s(candidate, "created_at");
+                candidate_created > current_created
+                    || (candidate_created == current_created
+                        && s(candidate, "effect_id") > effect_id)
+            }
         };
         if newer {
             return Ok(Some((
@@ -5793,6 +5798,7 @@ impl OrchestratorService {
             "reconciled": 0,
             "compensated": 0,
             "superseded": 0,
+            "skipped": 0,
             "failed": 0,
             "pending": 0,
             "errors": [],
@@ -5824,7 +5830,9 @@ impl OrchestratorService {
                     if let Some(obj) = summary.as_object_mut() {
                         let action = outcome["action"].as_str().unwrap_or("");
                         match action {
-                            "skipped" => {}
+                            "skipped" => {
+                                obj["skipped"] = json!(obj["skipped"].as_i64().unwrap_or(0) + 1)
+                            }
                             "reconciled" => {
                                 obj["reconciled"] =
                                     json!(obj["reconciled"].as_i64().unwrap_or(0) + 1)
