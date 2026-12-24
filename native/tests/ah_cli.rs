@@ -782,10 +782,13 @@ fn ensure_env_file_creates_0600_and_is_idempotent() {
     assert!(text
         .trim_end()
         .ends_with(&format!("MODEL_PROXY_PROJECT_TOKEN={}", model)));
+    assert!(!text.contains("MODEL_PROXY_PROJECT_TOKENS"));
     let map: serde_json::Value =
-        serde_json::from_str(&env_line(&text, "MODEL_PROXY_PROJECT_TOKENS")).unwrap();
+        serde_json::from_str(&env_line(&text, "MODEL_PROXY_PROJECTS")).unwrap();
     assert_eq!(
-        map.get("alpha").and_then(|v| v.as_str()),
+        map.get("alpha")
+            .and_then(|v| v.get("token"))
+            .and_then(|v| v.as_str()),
         Some(model.as_str())
     );
 
@@ -891,7 +894,7 @@ fn ensure_env_file_database_defaults_and_operator_updates() {
 }
 
 #[test]
-fn ensure_env_file_preserves_project_token_map_entries() {
+fn ensure_env_file_migrates_and_preserves_project_policy_map_entries() {
     let tmp = TempDir::new("ah-env-map");
     let dir = tmp.join("project");
     fs::create_dir_all(&dir).unwrap();
@@ -919,10 +922,18 @@ fn ensure_env_file_preserves_project_token_map_entries() {
             .map(String::as_str),
         Some("wtok")
     );
+    assert!(!ensured.values.contains_key("MODEL_PROXY_PROJECT_TOKENS"));
+    assert!(!ensured.text.contains("MODEL_PROXY_PROJECT_TOKENS"));
     let map: serde_json::Value =
-        serde_json::from_str(&ensured.values["MODEL_PROXY_PROJECT_TOKENS"]).unwrap();
-    assert_eq!(map.get("other").and_then(|v| v.as_str()), Some("keep"));
-    assert_eq!(map.get("alpha").and_then(|v| v.as_str()), Some("wtok"));
+        serde_json::from_str(&ensured.values["MODEL_PROXY_PROJECTS"]).unwrap();
+    assert_eq!(
+        map.pointer("/other/token").and_then(|v| v.as_str()),
+        Some("keep")
+    );
+    assert_eq!(
+        map.pointer("/alpha/token").and_then(|v| v.as_str()),
+        Some("wtok")
+    );
     assert_eq!(env_line(&ensured.text, "MODEL_PROXY_ADMIN_TOKEN"), "aaa");
     assert_eq!(env_line(&ensured.text, "CONSOLE_ACCESS_TOKEN"), "bbb");
     assert!(
@@ -935,46 +946,104 @@ fn ensure_env_file_preserves_project_token_map_entries() {
         &ensured
             .text
             .lines()
-            .find(|l| l.starts_with("MODEL_PROXY_PROJECT_TOKENS="))
+            .find(|l| l.starts_with("MODEL_PROXY_PROJECTS="))
             .unwrap()
             .to_string(),
-        "MODEL_PROXY_PROJECT_TOKENS={\"alpha\":\"custom\",\"other\":\"keep\"}",
+        "MODEL_PROXY_PROJECTS={\"alpha\":{\"rate_limit_rpm\":10,\"token\":\"custom\"},\"other\":{\"max_concurrent\":2,\"token\":\"keep\"}}",
     );
     fs::write(&env_path, &custom).unwrap();
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
     let custom_ensured = ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap();
     assert!(!custom_ensured.changed);
-    assert!(custom_ensured
-        .text
-        .contains("MODEL_PROXY_PROJECT_TOKENS={\"alpha\":\"custom\",\"other\":\"keep\"}\n"));
+    assert!(custom_ensured.text.contains(
+        "MODEL_PROXY_PROJECTS={\"alpha\":{\"rate_limit_rpm\":10,\"token\":\"custom\"},\"other\":{\"max_concurrent\":2,\"token\":\"keep\"}}\n"
+    ));
     let map: serde_json::Value =
-        serde_json::from_str(&custom_ensured.values["MODEL_PROXY_PROJECT_TOKENS"]).unwrap();
-    assert_eq!(map.get("alpha").and_then(|v| v.as_str()), Some("custom"));
+        serde_json::from_str(&custom_ensured.values["MODEL_PROXY_PROJECTS"]).unwrap();
+    assert_eq!(
+        map.pointer("/alpha/token").and_then(|v| v.as_str()),
+        Some("custom")
+    );
+    assert_eq!(
+        map.pointer("/alpha/rate_limit_rpm")
+            .and_then(|v| v.as_u64()),
+        Some(10)
+    );
+    assert_eq!(
+        map.pointer("/other/max_concurrent")
+            .and_then(|v| v.as_u64()),
+        Some(2)
+    );
 
     fs::write(
         &env_path,
-        format!("{}MODEL_PROXY_PROJECT_TOKENS=not-json\n", base),
+        format!(
+            "{}MODEL_PROXY_PROJECT_TOKENS={{\"alpha\":\"legacy\"}}\nMODEL_PROXY_PROJECTS={{\"alpha\":{{\"rate_limit_rpm\":10}}}}\n",
+            base
+        ),
     )
     .unwrap();
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let merged = ensure_env_file(&dir_s, &config, &[], false, &[]).unwrap();
+    assert!(merged.changed);
+    assert!(!merged.values.contains_key("MODEL_PROXY_PROJECT_TOKENS"));
+    assert!(!merged.text.contains("MODEL_PROXY_PROJECT_TOKENS"));
+    let map: serde_json::Value =
+        serde_json::from_str(&merged.values["MODEL_PROXY_PROJECTS"]).unwrap();
+    assert_eq!(
+        map.pointer("/alpha/token").and_then(|v| v.as_str()),
+        Some("legacy")
+    );
+    assert_eq!(
+        map.pointer("/alpha/rate_limit_rpm")
+            .and_then(|v| v.as_u64()),
+        Some(10)
+    );
+
+    for raw in ["not-json", "[]"] {
+        fs::write(
+            &env_path,
+            format!("{}MODEL_PROXY_PROJECT_TOKENS={}\n", base, raw),
+        )
+        .unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            ensure_env_file(&dir_s, &config, &[], false, &[])
+                .unwrap_err()
+                .0,
+            "MODEL_PROXY_PROJECT_TOKENS must be a JSON object"
+        );
+    }
+    for raw in ["not-json", "[]"] {
+        fs::write(&env_path, format!("{}MODEL_PROXY_PROJECTS={}\n", base, raw)).unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            ensure_env_file(&dir_s, &config, &[], false, &[])
+                .unwrap_err()
+                .0,
+            "MODEL_PROXY_PROJECTS must be a JSON object"
+        );
+    }
+}
+
+#[test]
+fn ensure_env_file_rejects_conflicting_project_token_sources() {
+    let tmp = TempDir::new("ah-env-map-conflict");
+    let dir = tmp.join("project");
+    fs::create_dir_all(&dir).unwrap();
+    let dir_s = dir.to_string_lossy().into_owned();
+    let config = normalize_ok(base_raw());
+    let env_path = dir.join(".env");
+    let original = "MODEL_PROXY_ADMIN_TOKEN=aaa\nCONSOLE_ACCESS_TOKEN=bbb\nWORKER_MODEL_PROXY_TOKEN=wtok\nMODEL_PROXY_PROJECT_TOKENS={\"alpha\":\"legacy\"}\nMODEL_PROXY_PROJECTS={\"alpha\":{\"token\":\"custom\"}}\n";
+    fs::write(&env_path, original).unwrap();
     fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
         ensure_env_file(&dir_s, &config, &[], false, &[])
             .unwrap_err()
             .0,
-        "MODEL_PROXY_PROJECT_TOKENS must be a JSON object"
+        "invalid project token source"
     );
-    fs::write(
-        &env_path,
-        format!("{}MODEL_PROXY_PROJECT_TOKENS=[]\n", base),
-    )
-    .unwrap();
-    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(
-        ensure_env_file(&dir_s, &config, &[], false, &[])
-            .unwrap_err()
-            .0,
-        "MODEL_PROXY_PROJECT_TOKENS must be a JSON object"
-    );
+    assert_eq!(fs::read_to_string(&env_path).unwrap(), original);
 }
 
 #[test]
@@ -1266,7 +1335,14 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     let env_text1 = fs::read_to_string(&env_path).unwrap();
     let worker_token = env_line(&env_text1, "WORKER_TOKEN");
     assert!(!worker_token.is_empty());
-    assert!(env_text1.contains("\"alpha\":\""));
+    let project_token = env_line(&env_text1, "WORKER_MODEL_PROXY_TOKEN");
+    assert!(!env_text1.contains("MODEL_PROXY_PROJECT_TOKENS"));
+    let project_map: serde_json::Value =
+        serde_json::from_str(&env_line(&env_text1, "MODEL_PROXY_PROJECTS")).unwrap();
+    assert_eq!(
+        project_map.pointer("/alpha/token").and_then(|v| v.as_str()),
+        Some(project_token.as_str())
+    );
     assert!(!r.stdout.contains(&worker_token));
     assert!(!r.stderr.contains(&worker_token));
     assert!(!r.stdout.contains("SECRET_PARENT"));
@@ -1516,7 +1592,7 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
     r.ok();
     let after = fs::read_to_string(&env_path).unwrap();
     assert_ne!(before, after);
-    assert!(after.contains("\"alpha\":\""));
+    assert!(after.contains("\"alpha\":{\"token\":\""));
     assert_ne!(
         env_line(&before, "WORKER_TOKEN"),
         env_line(&after, "WORKER_TOKEN")
@@ -1659,6 +1735,27 @@ fn assert_no_secret_leak(run: &CliRun, env_path: &Path) {
                     key,
                     run.stderr
                 );
+            }
+        }
+    }
+    if let Some(raw) = values.get("MODEL_PROXY_PROJECTS") {
+        let map: serde_json::Value = serde_json::from_str(raw).expect("parse project map");
+        if let Some(projects) = map.as_object() {
+            for (project, policy) in projects {
+                if let Some(secret) = policy.get("token").and_then(|v| v.as_str()) {
+                    if secret.len() >= 8 {
+                        assert!(
+                            !run.stdout.contains(secret),
+                            "project token for {} leaked to stdout",
+                            project
+                        );
+                        assert!(
+                            !run.stderr.contains(secret),
+                            "project token for {} leaked to stderr",
+                            project
+                        );
+                    }
+                }
             }
         }
     }

@@ -6,27 +6,30 @@ MCP HTTP/JSON-RPC. Agents (PM, worker, reviewer, validator) and the Console
 operator UI authenticate with project-scoped tokens; Git remains the source of
 truth for code.
 
-The platform targets a trusted operator on Linux. Use separate installations,
-credentials, networks and volumes for projects with different owners. Q
-(Pi Durable) is the default worker runtime; Pi-Bolt is experimental and
-opt-in. See [SECURITY.md](SECURITY.md) and the [roadmap](docs/blueprint.md).
+The platform targets a trusted operator on Linux. Q (Pi Durable) is the
+default worker runtime; Pi-Bolt is experimental and opt-in. Normative
+guarantees are in [docs/rules.md](docs/rules.md); see also
+[SECURITY.md](SECURITY.md) and the [roadmap](docs/blueprint.md).
 
 ## What it does
 
 - The PM turns operator chat and repository context into tickets; the operator
   promotes work in `manual` mode or lets the PM do it in `auto` mode.
-- Workers claim one ticket at a time from a per-project priority/FIFO queue
-  with anti-starvation promotion, a single active lease per `(project, worker)`
-  and project-scoped isolation.
-- The orchestrator observes PR heads, runs CI in a sandbox, records
-  validations and artifacts, and keeps approvals bound to the current head.
+- A single worker claims one ticket at a time from a per-project priority/FIFO
+  queue and delivers changes through the worker harness; see
+  [docs/worker.md](docs/worker.md).
+- The orchestrator observes PR heads, runs deterministic validation and CI in
+  a sandbox, records artifacts, and keeps review, approval and merge bound to
+  the reviewed head.
 - An independent reviewer works with clean context; the operator approves when
   human approval is required; the merge queue revalidates and merges only the
   approved head.
-- Console provides the operator UI; project profiles and repository-owned
+- Console provides the operator UI; versioned profiles and repository-owned
   stacks keep the platform generic across projects.
-- Online SQLite backup/restore verification and guarded legacy volume recovery
+- Local SQLite backup/restore verification and guarded legacy volume recovery
   are provided for upgrades.
+
+The full normative contract is [docs/rules.md](docs/rules.md).
 
 ## Components
 
@@ -58,10 +61,11 @@ code is Rust.
 - Docker Engine with Compose >= 2.24.4 and unprivileged user namespaces.
 - `bash`, `jq` and `openssl` for Compose helpers and verification scripts.
 
-The CI sandbox runs inside the orchestrator container with Bubblewrap
-namespaces, the seccomp profile in `deploy/` and process/rlimit/container
-controls; no host AppArmor setup or host cgroup delegation is required.
-Optional rendered UI and Pi-Bolt dependencies are covered in
+The CI sandbox is container-contained and fails closed when required
+isolation is unavailable; see
+[docs/rules.md](docs/rules.md#i8-containerized-execution-and-bounded-resources).
+No host AppArmor setup or host cgroup provisioning is required. Optional
+rendered UI and Pi-Bolt dependencies are covered in
 [docs/console.md](docs/console.md) and [docs/testing.md](docs/testing.md).
 
 ## Quick start
@@ -123,19 +127,18 @@ the referenced `0600` `.env` next to it and are never printed.
 `deploy/ah` launches the Rust `ah` binary (`AH_ROOT` overrides the repository
 root). Supported commands are `init`, `add`, `up`, `switch`, `down`, `status`,
 `list`, `config` and `help`; `deploy/ah help` lists the options. The `core`
-profile starts seven containers within 2880 MiB of declared memory limits; the
-`sample` profile enables the database and visual features (eight containers
-within 3136 MiB) for a trusted Linux host with less than 4 GiB RAM. See
-[docs/operations.md](docs/operations.md) and [docs/stacks.md](docs/stacks.md).
+and `sample` profiles render per-service non-money limits into Compose; see
+[docs/operations.md](docs/operations.md) and [docs/stacks.md](docs/stacks.md)
+for layout, limits and optional overrides.
 
 A single monolithic container is not provided because the service boundary is
-also the credential and sandbox isolation boundary; see the
-[small-host resource budget](docs/operations.md#small-host-resource-budget-and-container-layout).
-Optional overrides and manual Compose usage are in
-[docs/operations.md](docs/operations.md).
+also the credential and sandbox isolation boundary; see
+[docs/rules.md](docs/rules.md#i2-secret-custody-and-agent-least-privilege).
+Manual Compose usage is in [docs/operations.md](docs/operations.md).
 
 ## Documentation
 
+- [Canonical rules](docs/rules.md) — single normative source (I1–I12)
 - [Desired architecture](docs/desired-architecture.md) · [Blueprint / roadmap](docs/blueprint.md)
 - [Local operations](docs/operations.md) — tokens, projects, CLI and Compose
 - [Worker execution and recovery](docs/worker.md) · [Pi-Bolt worker](docs/bolt-worker.md)
@@ -152,12 +155,10 @@ Optional overrides and manual Compose usage are in
 
 ## Security
 
-Keep MCP, Console and the model proxy on private networks; use distinct tokens
-per role, project and environment; never give agents host access, Docker
-sockets, GitHub App keys, provider keys or production secrets; use disposable
-data. The baseline Compose shares the read-only source cache, so a read-only
-mount is still readable. Report vulnerabilities privately as described in
-[SECURITY.md](SECURITY.md).
+Security boundaries, secret custody, isolation and safe backup/restore rules
+are summarized in [SECURITY.md](SECURITY.md) and defined in
+[docs/rules.md](docs/rules.md). Report vulnerabilities privately as described
+in [SECURITY.md](SECURITY.md).
 
 ## License
 

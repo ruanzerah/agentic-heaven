@@ -20,9 +20,21 @@ keys live only in the proxy environment or `0600` state in `model-proxy-data`.
   (`MODEL_PROXY_MAX_QUEUE`, `MODEL_PROXY_MAX_QUEUE_BYTES`). Usage is counted
   per project and exposed by `/admin/usage` and `/admin/status` as
   `requests`, `input_tokens`, `output_tokens`, `by_provider` and `by_alias`.
-- Project maps use JSON, for example
-  `MODEL_PROXY_PROJECT_TOKENS='{"alpha":"<random-alpha>"}'` and
-  `MODEL_PROXY_PROJECTS='{"alpha":{"rate_limit_rpm":10,"max_concurrent":2}}'`.
+- Project policy is configured canonically by `MODEL_PROXY_PROJECTS`, a JSON
+  object keyed by project id with an inline `token` and optional limits, for
+  example
+  `MODEL_PROXY_PROJECTS='{"alpha":{"token":"<random-alpha>","rate_limit_rpm":10,"max_concurrent":2}}'`.
+  `deploy/ah add` writes this canonical map into the project-local `0600`
+  `.env` and does not generate `MODEL_PROXY_PROJECT_TOKENS`. When staging an
+  existing `.env`, it migrates legacy token entries into `MODEL_PROXY_PROJECTS`,
+  preserves existing policy keys, and removes the legacy key; malformed maps or
+  conflicting token sources fail closed without modifying the file (conflicts
+  report `invalid project token source`).
+  Legacy `MODEL_PROXY_PROJECT_TOKENS='{"alpha":"<random-alpha>"}'` is accepted
+  by the proxy as a read-only deprecated migration input with a startup warning.
+  It is merged into `MODEL_PROXY_PROJECTS`; a token supplied by both maps for
+  the same project conflicts and fails startup, and malformed maps or invalid,
+  duplicate, admin, or `local` tokens fail closed.
   The admin token, the legacy `local` token and duplicate values cannot be
   used as project tokens. A token must be unique per project; usage files are
   `usage-<project_id>.json` (the legacy anonymous scope uses `usage.json`).
