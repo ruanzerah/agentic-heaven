@@ -18,11 +18,6 @@ use landlock::{Access, AccessFs, BitFlags, CompatLevel, Compatible, Ruleset, Rul
 /// Network restrictions of ABI 4 are not relied upon; seccomp denies networking.
 pub const REQUIRED_LANDLOCK_ABI: u32 = 4;
 
-/// Capability bits from the kernel UAPI (`include/uapi/linux/capability.h`).
-const CAP_KILL: u32 = 5;
-const CAP_SETGID: u32 = 6;
-const CAP_SETUID: u32 = 7;
-
 /// What a launch needs from the host before any untrusted code may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Requirements {
@@ -58,7 +53,8 @@ pub struct SandboxCapabilities {
     pub ruleset_accepted: bool,
     /// The kernel supports seccomp filters.
     pub seccomp_filters: bool,
-    /// Privileges of this process; `None` when `/proc/self/status` is unreadable.
+    /// Privileges of this process; `None` when `/proc/self/status` is
+    /// unreadable or malformed.
     pub privileges: Option<Privileges>,
 }
 
@@ -104,7 +100,10 @@ impl SandboxCapabilities {
         }
         if requirements.identity_drop {
             match self.privileges {
-                None => reasons.push("process privileges are unknown (/proc is unreadable)".into()),
+                None => reasons.push(
+                    "process privileges are unknown (/proc/self/status is unreadable or malformed)"
+                        .into(),
+                ),
                 Some(p) => {
                     if !p.can_setuid || !p.can_setgid {
                         reasons.push(
@@ -163,17 +162,41 @@ fn ruleset_accepted() -> bool {
 }
 
 fn read_privileges() -> Option<Privileges> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    // `Uid:` and `Gid:` list real, effective, saved and filesystem IDs; the
-    // effective ID is the second field.
-    let value = |prefix: &str, field: usize| -> Option<u64> {
+    parse_privileges(&fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// Parses `/proc/<pid>/status`. `Uid:` and `Gid:` are decimal and list the
+/// real, effective, saved and filesystem IDs; the effective ID is the second
+/// field. `CapEff:` is printed by the kernel in hexadecimal. A missing or
+/// malformed field yields `None`, so the caller fails closed.
+fn parse_privileges(status: &str) -> Option<Privileges> {
+    // Bits from the kernel UAPI (`include/uapi/linux/capability.h`).
+    const CAP_KILL: u32 = 5;
+    const CAP_SETGID: u32 = 6;
+    const CAP_SETUID: u32 = 7;
+    // The kernel writes `<key>:\t<value>`; the value never starts with
+    // anything but a single tab.
+    let field = |prefix: &str| -> Option<&str> {
         let rest = status.lines().find_map(|line| line.strip_prefix(prefix))?;
-        rest.split_whitespace().nth(field)?.parse().ok()
+        rest.strip_prefix('\t')
     };
-    let effective = value("CapEff:", 0)?;
+    // `<key>:\t<real>\t<effective>\t<saved>\t<filesystem>`: four tab-separated
+    // decimal fields, each of which must parse.
+    let ids = |prefix: &str| -> Option<u32> {
+        let mut fields = field(prefix)?.split('\t');
+        let mut ids = [0u64; 4];
+        for slot in &mut ids {
+            *slot = fields.next()?.parse().ok()?;
+        }
+        if fields.next().is_some() {
+            return None;
+        }
+        u32::try_from(ids[1]).ok()
+    };
+    let effective = u64::from_str_radix(field("CapEff:")?.trim_end(), 16).ok()?;
     Some(Privileges {
-        euid: u32::try_from(value("Uid:", 1)?).ok()?,
-        egid: u32::try_from(value("Gid:", 1)?).ok()?,
+        euid: ids("Uid:")?,
+        egid: ids("Gid:")?,
         can_setgid: effective & (1 << CAP_SETGID) != 0,
         can_setuid: effective & (1 << CAP_SETUID) != 0,
         can_signal_other_users: effective & (1 << CAP_KILL) != 0,
@@ -295,6 +318,86 @@ mod tests {
             };
             assert!(caps.require(CI_REQUIREMENTS).is_err(), "{privileges:?}");
         }
+    }
+
+    /// Exact kernel layout of a root status, with tab separators.
+    const ROOT_STATUS: &str =
+        "Name:\tbash\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n";
+
+    #[test]
+    fn parses_the_kernel_format_of_a_root_status() {
+        let privileges = parse_privileges(ROOT_STATUS).expect("root status parses");
+        assert_eq!(privileges.euid, 0);
+        assert_eq!(privileges.egid, 0);
+        assert!(privileges.can_setuid);
+        assert!(privileges.can_setgid);
+        assert!(privileges.can_signal_other_users);
+    }
+
+    #[test]
+    fn parses_an_all_zero_capability_set_as_unprivileged() {
+        let privileges = parse_privileges(
+            "Uid:\t1000\t1001\t1000\t1000\nGid:\t100\t101\t100\t100\nCapEff:\t0000000000000000\n",
+        )
+        .expect("status parses");
+        assert_eq!(privileges.euid, 1001);
+        assert_eq!(privileges.egid, 101);
+        assert!(!privileges.can_setuid);
+        assert!(!privileges.can_setgid);
+        assert!(!privileges.can_signal_other_users);
+    }
+
+    /// Hexadecimal digits that are also decimal digits must be read in base
+    /// 16: 0x202 (CAP_DAC_OVERRIDE, CAP_LINUX_IMMUTABLE) has no CAP_SETUID,
+    /// CAP_SETGID or CAP_KILL.
+    #[test]
+    fn reads_capabilities_in_hexadecimal_not_decimal() {
+        let privileges =
+            parse_privileges("Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t0000000000000202\n")
+                .expect("status parses");
+        assert!(!privileges.can_setuid);
+        assert!(!privileges.can_setgid);
+        assert!(!privileges.can_signal_other_users);
+        // The same bits with CAP_SETGID (bit 6), CAP_SETUID (bit 7) and
+        // CAP_KILL (bit 5) set: 0x2e4.
+        let privileges =
+            parse_privileges("Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t00000000000002e4\n")
+                .expect("status parses");
+        assert!(
+            privileges.can_setuid && privileges.can_setgid && privileges.can_signal_other_users
+        );
+    }
+
+    /// A missing or malformed field fails closed instead of guessing.
+    #[test]
+    fn malformed_or_missing_privilege_fields_fail_closed() {
+        for status in [
+            "",
+            "Name:\tbash\n",
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+            "Uid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n",
+            "CapEff:\t000001ffffffffff\nGid:\t0\t0\t0\t0\n",
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t\n",
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\tnot-a-number\n",
+            "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\tzzzzzzzzzzzzzzzz\n",
+            "Uid:\t\t0\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t0000000000000000\n",
+            "Uid:\t0\t4294967296\t0\t0\nGid:\t0\t0\t0\t0\nCapEff:\t0000000000000000\n",
+            "Uid:\t0\t0\t0\t0\nGid:\t0\tx\t0\t0\nCapEff:\t0000000000000000\n",
+        ] {
+            assert!(parse_privileges(status).is_none(), "accepted {status:?}");
+        }
+        let caps = SandboxCapabilities {
+            privileges: None,
+            ..fully_capable(REQUIRED_LANDLOCK_ABI)
+        };
+        let reasons = caps.shortfalls(CI_REQUIREMENTS);
+        assert_eq!(
+            reasons,
+            vec![
+                "process privileges are unknown (/proc/self/status is unreadable or malformed)"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
