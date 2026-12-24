@@ -354,6 +354,7 @@ services:
     build:
       context: ../native
       target: console
+      # Build-time source for compile-time embedding in the console binary.
       additional_contexts:
         ui: ../console/public
     image: agentic-heaven/console:local

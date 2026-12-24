@@ -11,6 +11,8 @@ use infra_services::*;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
+const EMBEDDED_INDEX: &str = include_str!("../../../console/public/index.html");
+
 struct App {
     m: tokio::sync::Mutex<(Mcp, bool)>,
     access: String,
@@ -548,10 +550,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Mcp::configured("CONSOLE", "OWNER_TOKEN")?
     };
+    let index_override = var("CONSOLE_INDEX", "");
+    let html = if index_override.is_empty() {
+        EMBEDDED_INDEX.to_owned()
+    } else {
+        std::fs::read_to_string(&index_override)
+            .map_err(|e| anyhow::anyhow!("read CONSOLE_INDEX {index_override}: {e}"))?
+    };
     let app = Arc::new(App {
         m: tokio::sync::Mutex::new((mcp, false)),
         access,
-        html: std::fs::read_to_string(var("CONSOLE_INDEX", "/app/public/index.html"))?,
+        html,
         workspace,
     });
     let router = Router::new()
