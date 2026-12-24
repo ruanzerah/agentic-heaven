@@ -682,6 +682,7 @@ struct ConsoleOptions {
     access_token: Option<String>,
     project_id_env: Option<String>,
     bind: Option<String>,
+    index_override: Option<PathBuf>,
 }
 
 impl ConsoleOptions {
@@ -693,6 +694,7 @@ impl ConsoleOptions {
             access_token: None,
             project_id_env: Some("default".into()),
             bind: Some("127.0.0.1".into()),
+            index_override: Some(console_index()),
         }
     }
 
@@ -704,7 +706,18 @@ impl ConsoleOptions {
             access_token: None,
             project_id_env: None,
             bind: Some("127.0.0.1".into()),
+            index_override: Some(console_index()),
         }
+    }
+
+    fn without_index_override(mut self) -> Self {
+        self.index_override = None;
+        self
+    }
+
+    fn with_index_override(mut self, path: PathBuf) -> Self {
+        self.index_override = Some(path);
+        self
     }
 
     fn access_token(mut self, token: &str) -> Self {
@@ -741,11 +754,13 @@ async fn start_console(options: ConsoleOptions) -> Console {
         .env("ORCHESTRATOR_MCP_URL", &options.mcp_url)
         .env("CONSOLE_LOG_LEVEL", "error")
         .env("CONSOLE_PORT", "0")
-        .env("CONSOLE_INDEX", console_index())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(index) = &options.index_override {
+        cmd.env("CONSOLE_INDEX", index);
+    }
     if let Some(bind) = &options.bind {
         cmd.env("CONSOLE_BIND", bind);
     }
@@ -1386,6 +1401,52 @@ async fn console_starts_without_control_plane_and_connects_when_available() {
 
     console.close().await;
     mcp.close().await;
+}
+
+#[tokio::test]
+async fn default_embedded_index_matches_source_asset() {
+    let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
+    let console =
+        start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN).without_index_override()).await;
+    let expected = std::fs::read_to_string(console_index()).expect("read source console index");
+
+    let (status, _, body) = fetch_text(&console.base_url, "/").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, expected);
+
+    let (status, _, index_body) = fetch_text(&console.base_url, "/index.html").await;
+    assert_eq!(status, 200);
+    assert_eq!(index_body, expected);
+
+    console.close().await;
+    mcp.close().await;
+}
+
+#[tokio::test]
+async fn console_index_env_overrides_embedded_default() {
+    let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
+    let path = std::env::temp_dir().join(format!(
+        "console-index-override-{}-{}.html",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let override_html = "<!doctype html><title>development override</title>";
+    std::fs::write(&path, override_html).unwrap();
+    let console = start_console(
+        ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN).with_index_override(path.clone()),
+    )
+    .await;
+
+    let (status, _, body) = fetch_text(&console.base_url, "/").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, override_html);
+
+    console.close().await;
+    mcp.close().await;
+    let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]

@@ -1,14 +1,27 @@
 # syntax=docker/dockerfile:1
-# One builder for every native service. No BuildKit cache mounts: they keep
+# Shared native sources and builders. No BuildKit cache mounts: they keep
 # large Cargo target/registry layers outside the image and grow without bound
 # on small hosts. The release profile strips symbols (see Cargo.toml).
-FROM rust:1.100-bookworm AS builder
+FROM rust:1.100-bookworm AS source
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --bins --locked --release \
+
+# Shared builder for binaries that do not need the UI build context.
+FROM source AS builder
+RUN rm src/bin/console.rs \
+    && cargo build --bins --locked --release \
     && mkdir /out \
     && find target/release -maxdepth 1 -type f -executable -exec cp {} /out/ \;
+
+# Console embeds console/public/index.html at compile time via `include_str!`;
+# the `ui` named build context supplies that single source asset. No UI files
+# are copied into the runtime image.
+FROM source AS console-builder
+COPY --from=ui index.html /console/public/index.html
+RUN cargo build --bin console --locked --release \
+    && mkdir /out \
+    && cp target/release/console /out/
 
 FROM debian:bookworm-slim AS base
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates util-linux \
@@ -25,11 +38,8 @@ RUN install -d -m 0700 /state
 COPY --from=builder /out/pm /usr/local/bin/
 ENTRYPOINT ["pm"]
 
-# The UI is supplied by Compose as the named build context `ui`
-# (console/public) so this image context stays small.
 FROM base AS console
-COPY --from=builder /out/console /usr/local/bin/
-COPY --from=ui / /app/public/
+COPY --from=console-builder /out/console /usr/local/bin/
 USER 10001:10001
 ENTRYPOINT ["console"]
 

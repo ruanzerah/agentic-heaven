@@ -1,7 +1,10 @@
 use orchestrator::util::random_hex;
 use serde_json::Value;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
+use std::thread;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_orchestrator")
@@ -14,6 +17,34 @@ fn run(args: &[&str]) -> (bool, String, String) {
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
     )
+}
+
+fn spawn_health_server(status: &'static str) -> (u16, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind health server");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept health probe");
+        let mut request = Vec::new();
+        let mut buf = [0u8; 512];
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        let request = String::from_utf8_lossy(&request).to_string();
+        let body = r#"{"status":"ok"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("write health response");
+        stream.flush().expect("flush health response");
+        request
+    });
+    (port, handle)
 }
 
 #[test]
@@ -150,4 +181,41 @@ fn cli_end_to_end_admin_flow() {
     assert!(err.contains("usage_error"));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn health_command_probes_http_health_without_opening_db() {
+    let tmp = std::env::temp_dir().join(format!(
+        "orch-rs-health-{}-{}",
+        std::process::id(),
+        random_hex(6)
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let db = tmp.join("unused.db");
+    let db_str = db.to_string_lossy().to_string();
+    let (port, handle) = spawn_health_server("200 OK");
+
+    let (ok, out, err) = run(&["--db", &db_str, "health", "--port", &port.to_string()]);
+    assert!(ok, "health failed: {err}");
+    let health: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(health["status"], "ok");
+    assert!(!db.exists(), "health must not create or open the database");
+    let request = handle.join().expect("health server thread");
+    assert!(
+        request.starts_with("GET /health HTTP/1.1\r\n"),
+        "unexpected probe request: {request}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn health_command_fails_on_unhealthy_server() {
+    let (port, handle) = spawn_health_server("500 Internal Server Error");
+
+    let (ok, out, err) = run(&["health", "--port", &port.to_string()]);
+    assert!(!ok, "health must reject a non-200 response");
+    assert!(out.is_empty(), "failed health must not print success JSON");
+    assert!(err.contains("health_error"), "unexpected error: {err}");
+    let _ = handle.join().expect("health server thread");
 }

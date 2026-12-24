@@ -17,7 +17,7 @@ Commands: init | issue-admin-token | issue-worker-token | issue-workspace-operat
           archive-project | backup-db --out-dir DIR | verify-backup --file FILE |\n\
           simulate-restore --file FILE [--work-dir DIR] |\n\
           restore-backup --file FILE [--target DB] [--replace] [--dry-run] |\n\
-          serve | call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |
+          serve | health | call-tool | read-private-notes | complete-ci | merge-pr | push-observed | run-smoke |
           request-review | claim-review | release-review | list-review-tasks |
           enqueue-merge | list-merge-queue | process-merge-queue |\n\
           smoke-run | standup | next-ready | sync-repo |\n\
@@ -288,7 +288,40 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
     Ok(run_cleanup(&options))
 }
 
+fn check_health(host: &str, port: u16) -> Result<(), OrchestratorError> {
+    let health_err = |message: String| OrchestratorError::new("health_error", message, 503);
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let url = format!("http://{host}:{port}/health");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| health_err(format!("client: {e}")))?;
+    client
+        .get(&url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map(|_| ())
+        .map_err(|e| health_err(format!("probe {url}: {e}")))
+}
+
 fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, OrchestratorError> {
+    if cmd == "health" {
+        let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+        let host = opts
+            .get("host")
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let port: u16 = opts
+            .get("port")
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8765);
+        check_health(&host, port)?;
+        return Ok(json!({"status": "ok"}));
+    }
     if cmd == "serve" {
         let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
         let host = opts
