@@ -49,7 +49,7 @@ preserved as capabilities evolve.
 | Secrets and cryptography | Least-privilege secret custody: agents, Console and logs never receive admin, provider or GitHub App credentials; scoped tokens are hashed and role/project-bound; Console keeps its browser token in memory. No post-quantum guarantee is claimed today. | Keep least-privilege secret custody and adopt post-quantum capabilities only with explicit scope, algorithms, migration, interoperability/performance limits and honest residual-risk documentation. |
 | SDLC, security, audit and idempotency | Normative rules I1–I12 cover isolation, custody, fail-closed input, single lease/fencing, idempotent effects, deterministic validation, independent review/SHA-bound merge, bounded resources, backup/restore, versioned profiles/audit, extension safety and repository governance with ten required checks. | Preserve these guarantees in every new capability; no feature removal and no weakening of security, review, merge, audit or ten required checks. |
 
-## Sandbox target and explicit disk-quota blocker
+## Sandbox target and approved quota design
 
 The **current contract** is container-contained CI isolation inside the
 orchestrator container using Bubblewrap namespaces, the seccomp profile,
@@ -65,15 +65,18 @@ cleanup, with no sandbox package, host AppArmor profile, host cgroup
 delegation, mount namespace or user namespace. It must remain fail-closed and
 must never use an unconfined fallback.
 
-**Explicit implementation blocker — per-run disk quota:** without per-run
-tmpfs mounts or an equivalent hard quota mechanism there is no kernel per-run
-aggregate byte or inode quota. Periodic polling of workspace/home/tmp usage is
-an unapproved proposal and is weaker than the current tmpfs quota contract.
-No agent may silently choose, implement or activate weaker polling quotas, and
-no implementation may advertise an exact quota. The owner must explicitly
-approve a quota design or a measured residual-risk contract before activation;
-until then the self-contained backend remains a proposal and the current
-fail-closed Bubblewrap contract stays in force.
+**Approved quota design — one active CI per orchestrator:** only CI execution
+serializes per orchestrator, while other SDLC work continues concurrently. The
+self-contained backend uses static runtime/Compose-provided tmpfs mounts for
+`/workspace`, `/ci-home` and `/tmp` with exact byte (`size`) and inode
+(`nr_inodes`) limits. The serialized lifecycle is acquire lock -> clean ->
+execute -> kill descendants -> clean -> release. Missing or misconfigured
+quota mounts or limits fail closed; there are no per-run mounts, no polling
+quotas and no unconfined fallback. Future parallel CI requires a new approved
+spec and equivalent hard per-run quotas. No agent may substitute weaker
+polling quotas or activate the backend without the prototype and adversarial
+acceptance tests required by the spec. Until then the current fail-closed
+Bubblewrap contract stays in force.
 
 ## Non-negotiable constraints and change control
 
@@ -83,8 +86,9 @@ fail-closed Bubblewrap contract stays in force.
   unconfined production/test fallbacks.
 - Do not include docs, tests, CI, fixtures/mocks or other development artifacts
   in release artifacts.
-- Do not silently choose weaker sandbox disk quotas; the disk-quota decision is
-  an implementation blocker.
+- Do not use weaker polling quotas or per-run mounts in the sandbox, and do not
+  activate the self-contained backend without the required prototype and
+  adversarial acceptance tests.
 - Do not remove features or weaken security, audit, idempotency, review, merge
   or the ten required checks.
 - Before changing architecture, sandbox, Console or release behavior, read

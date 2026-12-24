@@ -15,14 +15,21 @@ Every agent must read [docs/product-vision.md](docs/product-vision.md),
 ([minimal release](docs/specs/minimal-release.md),
 [self-contained sandbox](docs/specs/self-contained-sandbox.md)) before
 changing architecture, sandbox, Console or release behavior. Do not claim
-target capabilities as implemented. Never:
+target capabilities as implemented. The approved self-contained sandbox quota
+design is one active CI per orchestrator with static runtime/Compose-provided
+tmpfs mounts for `/workspace`, `/ci-home` and `/tmp` with exact byte and inode
+limits, serialized as acquire lock -> clean -> execute -> kill descendants ->
+clean -> release; other SDLC work may continue concurrently, and future
+parallel CI requires a new approved spec and equivalent hard per-run quotas.
+Never:
 
 - add mandatory paid-service dependencies;
 - require host AppArmor setup or delegated host-cgroup provisioning;
 - introduce unconfined fallbacks;
 - include docs, tests, CI or development artifacts in release artifacts;
-- silently choose weaker sandbox polling quotas (the disk-quota issue is an
-  explicit implementation blocker);
+- use weaker polling quotas or per-run mounts in the sandbox, or activate the
+  self-contained sandbox without the required prototype and adversarial
+  acceptance tests;
 - remove features or weaken security, audit, idempotency, review/merge or the
   ten required checks.
 
