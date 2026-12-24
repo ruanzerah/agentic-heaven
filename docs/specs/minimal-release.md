@@ -1,6 +1,7 @@
 # Spec Delta: Minimal Release Artifacts — V1
 
-Read-only spec for `/var/tmp/opencode/ah-directives`; no code, network or
+Read-only spec based on immutable source revision
+`ef2d2af695723c7c29bac74e32bc0970d10af605`; no code, network or
 credentials used. Current-tree facts vs `[prototype]` items must build/measure.
 
 ## Objective
