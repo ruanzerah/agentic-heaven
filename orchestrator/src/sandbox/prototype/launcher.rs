@@ -288,17 +288,9 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
 fn run_policy_only(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
     let root = request.config.scratch_root.clone();
     prepare_parents(&root)?;
-    for parent in Scratch::parents(&root) {
-        let entries = fs::read_dir(&parent)
-            .map_err(|e| SandboxError(format!("cannot inspect {}: {e}", parent.display())))?
-            .count();
-        if entries != 0 {
-            return fail(format!(
-                "{} still holds {entries} entr(y/ies) from an earlier run",
-                parent.display()
-            ));
-        }
-    }
+    // Policy validation has no registry, so it cannot attribute entries of the
+    // parent directories; the run works in its own fresh directory and removes
+    // only that one.
     let run = Scratch::under(&root, &format!("policy-{}", random_hex(8)));
     // A separate launcher process is a child subreaper: every descendant the
     // confined command leaves behind, including double-forked ones, becomes
@@ -1814,4 +1806,150 @@ fn report_failure(stage: &str, error: &str) {
     let _ = std::io::stderr().write_all(
         format!("agentic-heaven-sandbox: setup failed at {stage}: {error}\n").as_bytes(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::prototype::test_support::temp_dir;
+
+    /// A helper that never finishes is killed once its wait bound expires.
+    #[test]
+    fn a_stuck_helper_is_killed_after_the_wait_bound() {
+        let pid = unsafe {
+            match libc::fork() {
+                -1 => panic!("fork failed"),
+                0 => loop {
+                    libc::pause();
+                },
+                pid => pid,
+            }
+        };
+        let started = Instant::now();
+        let error = wait_bounded(pid, Duration::from_millis(200)).expect_err("helper never exits");
+        assert!(error.contains("killed"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // The helper is gone and reaped: its PID no longer exists.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "the stuck helper survived"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    /// Nothing is reclaimed from an entry this launcher did not write, for an
+    /// identity outside the range, or for an identity that is now a host account.
+    #[test]
+    fn reclamation_is_limited_to_proven_run_identities() {
+        let root = temp_dir("reclaim-decision");
+        let registry = IdentityRegistry::new(&root, 200000..200003, unsafe {
+            (libc::getuid(), libc::getgid())
+        })
+        .expect("registry");
+        let skip = |reservation: &Reservation, passwd: &[u32]| match reclaim_decision(
+            &registry,
+            reservation,
+            passwd,
+        ) {
+            Reclaim::Skip(reason) => reason,
+            Reclaim::Proceed(uid) => panic!("identity {uid} must not be reclaimed"),
+        };
+        let reason = skip(
+            &Reservation {
+                uid: 200000,
+                proven: false,
+            },
+            &[],
+        );
+        assert!(reason.contains("not written by this launcher"), "{reason}");
+        let reason = skip(
+            &Reservation {
+                uid: 200001,
+                proven: true,
+            },
+            &[200001],
+        );
+        assert!(reason.contains("host account"), "{reason}");
+        let reason = skip(
+            &Reservation {
+                uid: 1000,
+                proven: true,
+            },
+            &[],
+        );
+        assert!(
+            reason.contains("outside the run identity range"),
+            "{reason}"
+        );
+        assert_eq!(
+            reclaim_decision(
+                &registry,
+                &Reservation {
+                    uid: 200002,
+                    proven: true,
+                },
+                &[]
+            ),
+            Reclaim::Proceed(200002)
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scratch_parents_must_be_private_real_directories() {
+        let root = temp_dir("scratch-parents");
+        for parent in Scratch::parents(&root) {
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        prepare_parents(&root).expect("private directories are accepted");
+        // A parent writable by others is refused and left as it is.
+        fs::set_permissions(root.join("workspace"), fs::Permissions::from_mode(0o775)).unwrap();
+        let error = prepare_parents(&root).expect_err("group-writable parent");
+        assert!(
+            error.to_string().contains("writable by group or others"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("workspace"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o775,
+            "the launcher must not change the mode"
+        );
+        // A symbolic link in place of a parent is refused.
+        fs::set_permissions(root.join("workspace"), fs::Permissions::from_mode(0o755)).unwrap();
+        let decoy = temp_dir("scratch-parents-decoy");
+        fs::remove_dir(root.join("tmp")).unwrap();
+        std::os::unix::fs::symlink(&decoy, root.join("tmp")).unwrap();
+        let error = prepare_parents(&root).expect_err("symlinked parent");
+        assert!(error.to_string().contains("real directory"), "{error}");
+        assert!(decoy.read_dir().unwrap().next().is_none());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&decoy).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_reservation_listing_blocks_the_launch() {
+        let root = temp_dir("scratch-foreign");
+        for parent in Scratch::parents(&root) {
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("workspace").join("stray"), b"x").unwrap();
+        let registry = IdentityRegistry::new(&root.join("identities"), 200000..200001, unsafe {
+            (libc::getuid(), libc::getgid())
+        })
+        .expect("registry");
+        let error = require_only_reserved(&root, &registry).expect_err("stray entry");
+        assert!(error.to_string().contains("stray"), "{error}");
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

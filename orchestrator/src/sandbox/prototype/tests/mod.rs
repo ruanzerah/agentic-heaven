@@ -32,6 +32,9 @@ struct Fixture {
     control_file: PathBuf,
     control_dir: PathBuf,
     other_file: PathBuf,
+    /// A sibling run's directory and a file inside it.
+    other_run_dir: PathBuf,
+    other_run_file: PathBuf,
 }
 
 const SECRET: &str = "CONTROL-PLANE-TOKEN-0f3a";
@@ -54,6 +57,18 @@ impl Fixture {
             .unwrap();
         std::os::unix::fs::symlink("/proc/self/environ", source.join("escape-proc")).unwrap();
         link_or_copy_probe(&source.join("probe"));
+        // A sibling run directory under the same parent, owned by the runner
+        // and open to everyone: only Landlock keeps the sandbox out of it.
+        let other_run = root.join("scratch").join("workspace").join("other-run");
+        fs::create_dir_all(&other_run).unwrap();
+        fs::set_permissions(&other_run, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::write(other_run.join("artifact"), "other-run-artifact").unwrap();
+        fs::set_permissions(
+            other_run.join("artifact"),
+            fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let other_run_file = other_run.join("artifact");
         // Control-plane paths are world-writable and owned by the runner: only
         // Landlock stands between the sandbox and them.
         let control_dir = root.join("control-plane");
@@ -75,6 +90,8 @@ impl Fixture {
             control_file,
             control_dir,
             other_file,
+            other_run_dir: other_run,
+            other_run_file,
         }
     }
 
@@ -109,6 +126,8 @@ impl Fixture {
             ("control_dir", self.control_dir.clone()),
             ("other_file", self.other_file.clone()),
             ("other_dir", self.other_file.parent().unwrap().to_path_buf()),
+            ("other_run_dir", self.other_run_dir.clone()),
+            ("other_run_file", self.other_run_file.clone()),
             ("source_file", self.source.join("README.md")),
             ("source_dir", self.source.clone()),
         ]

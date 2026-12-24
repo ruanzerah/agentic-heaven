@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -127,13 +128,19 @@ fn is_sandbox_probe(cmdline: &str) -> bool {
     cmdline.contains("--exact\0sandbox::prototype::tests::probe_entry\0")
 }
 
+/// True when no run directory is left; the fixture's own `other-run` sibling
+/// under the workspace parent is expected.
 fn scratch_is_empty(fixture: &Fixture) -> bool {
     use crate::sandbox::prototype::landlock_policy::Scratch;
     Scratch::parents(&fixture.config.scratch_root)
         .iter()
         .all(|dir| {
             fs::read_dir(dir)
-                .map(|mut entries| entries.next().is_none())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .all(|entry| entry.file_name() == "other-run")
+                })
                 .unwrap_or(false)
         })
 }
@@ -276,6 +283,11 @@ fn control_plane_paths_are_denied_and_the_checkout_is_unchanged() {
         "create_in_other_dir",
         "create_beside_other_file",
         "remove_other_file",
+        "read_other_run_file",
+        "write_other_run_file",
+        "remove_other_run_file",
+        "list_other_run_dir",
+        "create_in_other_run_dir",
         "read_source_file",
         "write_source_file",
         "list_source_dir",
@@ -952,5 +964,114 @@ fn production_launch_fails_closed_without_privileges() {
     assert!(error.to_string().contains("CAP_"), "{error}");
     assert!(!marker.exists(), "the command ran without a sandbox");
     assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
+/// Descendants that leave the run's process group must not outlive the run.
+#[test]
+fn descendants_that_leave_the_process_group_do_not_outlive_the_run() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("leftover-descendants");
+    let token = format!(
+        "ah-leftover-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    // Three ways to escape the process group: a background job, a job in its
+    // own session and a double-forked job that is reparented. Each shell runs
+    // two commands so that it stays alive and keeps the marker in its
+    // command line (a single command would be exec'd and lose it).
+    let script = format!(
+        "sh -c 'sleep 300; : {token}' & setsid sh -c 'sleep 300; : {token}' & \
+         ( sh -c 'sleep 300; : {token}' & ) ; sleep 0.3; echo started"
+    );
+    let outcome = launch_policy_only(&fixture.request(
+        &["/bin/sh".to_string(), "-c".to_string(), script],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect("launch");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    assert!(outcome.logs.contains("started"), "{}", outcome.logs);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && leftover(&token) > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(leftover(&token), 0, "descendants survived the run");
+    assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
+fn leftover(token: &str) -> usize {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            fs::read_to_string(entry.path().join("cmdline"))
+                .map(|cmdline| cmdline.contains(token) && cmdline.contains("sh\0-c\0"))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// A scratch directory replaced by a symbolic link is refused and the link
+/// target is left untouched.
+#[test]
+fn a_symlinked_scratch_directory_is_refused_and_the_target_untouched() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("scratch-symlink");
+    let decoy = std::env::temp_dir().join(format!(
+        "ah-scratch-decoy-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&decoy).unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = fixture.config.scratch_root.join("ci-home");
+    fs::remove_dir(&home).unwrap();
+    std::os::unix::fs::symlink(&decoy, &home).unwrap();
+    let error = launch_policy_only(&fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect_err("a symlinked scratch directory must be refused");
+    assert!(error.to_string().contains("real directory"), "{error}");
+    assert_eq!(
+        fs::symlink_metadata(&decoy).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(decoy.read_dir().unwrap().next().is_none());
+    fs::remove_dir_all(&decoy).unwrap();
+    fixture.cleanup();
+}
+
+/// Scratch directories that other users could write to are refused, and the
+/// launcher never changes their mode.
+#[test]
+fn scratch_directories_writable_by_others_are_refused() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("scratch-open");
+    let home = fixture.config.scratch_root.join("ci-home");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+    let error = launch_policy_only(&fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect_err("a world-writable scratch directory must be refused");
+    assert!(
+        error.to_string().contains("writable by group or others"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777,
+        0o777
+    );
     fixture.cleanup();
 }
