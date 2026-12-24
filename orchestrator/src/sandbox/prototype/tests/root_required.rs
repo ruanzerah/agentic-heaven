@@ -58,10 +58,12 @@ fn reserved_uids(fixture: &Fixture) -> Vec<u32> {
     .collect()
 }
 
-/// After a launch only the identity of that launch stays reserved.
-fn assert_only_reserved(fixture: &Fixture, outcome: &RunOutcome) {
-    let uid = outcome.identity.expect("run identity").0;
-    assert_eq!(reserved_uids(fixture), vec![uid], "unexpected reservations");
+/// After a launch every identity of the fixture is released again.
+fn assert_registry_empty(fixture: &Fixture) {
+    assert!(
+        reserved_uids(fixture).is_empty(),
+        "reservations were not released"
+    );
 }
 
 /// A process that no launcher owns. It is killed and reaped when the guard is
@@ -164,7 +166,10 @@ fn launch_drops_to_a_unique_uid_without_groups_or_capabilities() {
         assert_eq!(uid, gid);
         assert!(!seen.contains(&uid), "UID {uid} was reused by a later run");
         seen.push(uid);
-        assert_eq!(reserved_uids(&fixture), vec![uid]);
+        assert!(
+            reserved_uids(&fixture).is_empty(),
+            "identity {uid} was not released"
+        );
     }
     // A directory the run made private to itself is cleaned by the launcher.
     let outcome = launch(&fixture.request(
@@ -257,9 +262,10 @@ fn launch_denies_cross_run_signals_and_memory_access() {
     assert!(wait_until(Instant::now() + Duration::from_secs(5), || {
         scan_uid_tasks(foreign).unwrap().is_empty()
     }));
-    let mut left = reserved_uids(&fixture);
-    left.sort_unstable();
-    assert_eq!(left, vec![200400, 200401]);
+    // The entry of the foreign identity is the test's own; remove it, then
+    // nothing stays reserved.
+    fs::remove_dir(fixture.config.registry_root.join("200400")).unwrap();
+    assert!(reserved_uids(&fixture).is_empty());
     fixture.cleanup();
 }
 
@@ -281,7 +287,7 @@ fn launch_terminates_reparented_descendants_before_releasing_the_identity() {
         .expect("orphan pid in probe output");
     let deadline = Instant::now() + Duration::from_secs(5);
     let Ok(stat) = fs::read_to_string(format!("/proc/{orphan}/stat")) else {
-        assert_only_reserved(&fixture, &outcome);
+        assert_registry_empty(&fixture);
         fixture.cleanup();
         return;
     };
@@ -293,7 +299,7 @@ fn launch_terminates_reparented_descendants_before_releasing_the_identity() {
         zombie || !wait_until(deadline, || !alive(orphan)),
         "reparented descendant {orphan} survived the run"
     );
-    assert_only_reserved(&fixture, &outcome);
+    assert_registry_empty(&fixture);
     fixture.cleanup();
 }
 
@@ -338,7 +344,7 @@ fn launch_enforces_an_exact_process_limit() {
             wait_until(deadline, || scan_uid_tasks(uid).unwrap().is_empty()),
             "processes of the run survived"
         );
-        assert_only_reserved(&fixture, &outcome);
+        assert_registry_empty(&fixture);
         fixture.cleanup();
     }
 }
@@ -400,7 +406,7 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
         !run.tmp.exists(),
         "run directory of the crashed run survived"
     );
-    assert_only_reserved(&fixture, &outcome);
+    assert_registry_empty(&fixture);
     assert!(scratch_parents_are_empty(&fixture));
     fixture.cleanup();
 }
@@ -551,7 +557,7 @@ fn a_killed_launcher_is_cleaned_up_by_the_next_launch() {
         }),
         "the orphan survived the next launch"
     );
-    assert_only_reserved(&fixture, &outcome);
+    assert_registry_empty(&fixture);
     assert!(scratch_parents_are_empty(&fixture));
     fixture.cleanup();
 }
