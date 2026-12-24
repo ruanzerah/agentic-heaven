@@ -177,3 +177,26 @@ fn probe_entry() {
     };
     probes::run(&name);
 }
+
+/// Launcher process for the parent-death test; started by that test only.
+#[test]
+#[ignore = "helper process for the parent-death test"]
+fn launcher_helper() {
+    let (Ok(root), Ok(token)) = (
+        std::env::var("AH_LAUNCH_ROOT"),
+        std::env::var("AH_LAUNCH_TOKEN"),
+    ) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let mut request = LaunchRequest {
+        config: SandboxConfig::under(&root),
+        limits: Limits::default(),
+        source: root.join("checkout"),
+        command: probe_command(),
+        extra_env: vec![("CI_PROBE".to_string(), "sleep".to_string())],
+        timeout: Duration::from_secs(600),
+    };
+    request.command.push(token);
+    let _ = crate::sandbox::prototype::launcher::launch_policy_only(&request);
+}

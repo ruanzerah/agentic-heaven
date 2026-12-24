@@ -15,12 +15,23 @@ use crate::sandbox::probe::SandboxCapabilities;
 use crate::sandbox::prototype::identity::CiLock;
 use crate::sandbox::prototype::launcher::{launch_policy_only, Limits, RunOutcome};
 
+/// Fails when this host cannot validate the policy: the tests never pass
+/// vacuously. Root runners execute the `root_required` tests instead.
 fn host_supports_policy_validation() -> bool {
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "policy validation needs an unprivileged runner; as root run the root_required tests"
+    );
     let caps = SandboxCapabilities::probe();
-    caps.landlock_abi.is_some_and(|abi| abi >= 4)
+    let supported = caps.landlock_abi.is_some_and(|abi| abi >= 4)
         && caps.ruleset_accepted
-        && caps.seccomp_filters
-        && unsafe { libc::geteuid() } != 0
+        && caps.seccomp_filters;
+    assert!(
+        supported,
+        "this host cannot validate the sandbox policy: {caps:?}"
+    );
+    supported
 }
 
 fn run_probe(fixture: &Fixture, name: &str, limits: Limits) -> RunOutcome {
@@ -110,6 +121,12 @@ fn alive(pid: i32) -> bool {
         .unwrap_or(true)
 }
 
+/// True for a process started by the launcher as the in-sandbox probe. The
+/// arguments are NUL-separated, so unrelated command lines never match.
+fn is_sandbox_probe(cmdline: &str) -> bool {
+    cmdline.contains("--exact\0sandbox::prototype::tests::probe_entry\0")
+}
+
 /// Kills descendants that left the run's process group. The policy-only
 /// launcher cannot reach them (the identity launcher terminates them by UID).
 fn kill_leftover_probes() {
@@ -124,7 +141,7 @@ fn kill_leftover_probes() {
         let Ok(cmdline) = fs::read_to_string(entry.path().join("cmdline")) else {
             continue;
         };
-        if cmdline.contains("probe_entry") {
+        if is_sandbox_probe(&cmdline) {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }
@@ -772,7 +789,7 @@ fn paused_probe_count() -> usize {
                 })
                 .filter(|entry| {
                     fs::read_to_string(entry.path().join("cmdline"))
-                        .map(|cmdline| cmdline.contains("probe_entry"))
+                        .map(|cmdline| is_sandbox_probe(&cmdline))
                         .unwrap_or(false)
                 })
                 .count()
@@ -921,5 +938,60 @@ fn a_checkout_file_larger_than_the_file_limit_fails_closed() {
             .expect_err("the checkout copy exceeds RLIMIT_FSIZE");
     assert!(error.to_string().contains("copy checkout"), "{error}");
     assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
+#[test]
+fn parent_death_kills_the_confined_child() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("parent-death");
+    let token = format!(
+        "ah-pdeath-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let mut helper = std::process::Command::new(std::env::current_exe().unwrap());
+    helper
+        .args([
+            "--exact",
+            "sandbox::prototype::tests::launcher_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AH_LAUNCH_ROOT", &fixture.root)
+        .env("AH_LAUNCH_TOKEN", &token)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut helper = helper.spawn().expect("spawn launcher helper");
+    let confined = || {
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                fs::read_to_string(entry.path().join("cmdline"))
+                    .map(|cmdline| cmdline.contains(&token) && is_sandbox_probe(&cmdline))
+                    .unwrap_or(false)
+            })
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && confined() == 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(confined() >= 1, "the confined child did not start");
+    // The orchestrator dies without any cleanup of its own.
+    helper.kill().expect("kill the launcher helper");
+    helper.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && confined() > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(confined(), 0, "the confined child survived its launcher");
+    kill_leftover_probes();
     fixture.cleanup();
 }

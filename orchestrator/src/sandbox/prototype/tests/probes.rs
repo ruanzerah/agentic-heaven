@@ -105,6 +105,7 @@ pub(super) fn run(name: &str) -> ! {
         "env" => environment(&mut report),
         "rlimits" => rlimits(&mut report),
         "identity" => identity(&mut report),
+        "signal" => signal(&mut report),
         "fork_bomb" => fork_bomb(&mut report),
         "tree" => tree(&mut report),
         "orphan" => orphan(&mut report),
@@ -837,6 +838,62 @@ fn environment(report: &mut Report) {
     );
     let raw = std::env::var("CI_RAW").ok();
     report.insert("ci_raw".into(), raw.unwrap_or_default());
+}
+
+/// Tries to see, signal and read other processes; used for cross-run tests.
+fn signal(report: &mut Report) {
+    let targets: Vec<i32> = std::env::var("CI_TARGET_PIDS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    for pid in targets {
+        let errno_or_ok = |rc: isize| if rc == 0 { 0 } else { errno() };
+        let codes: Vec<String> = unsafe {
+            let local = libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            };
+            let remote = libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            };
+            [
+                errno_or_ok(libc::kill(pid, 0) as isize),
+                errno_or_ok(libc::kill(pid, libc::SIGKILL) as isize),
+                errno_or_ok(libc::kill(pid, libc::SIGSTOP) as isize),
+                errno_or_ok(libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) as isize),
+            ]
+        }
+        .iter()
+        .map(i32::to_string)
+        .collect();
+        report.insert(format!("target_{pid}"), codes.join(","));
+    }
+    let orchestrator: i32 = std::env::var("CI_ORCHESTRATOR_PID")
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or(0);
+    unsafe {
+        report.insert(
+            "orchestrator".into(),
+            (if libc::kill(orchestrator, 0) == 0 {
+                0
+            } else {
+                errno()
+            })
+            .to_string(),
+        );
+    }
+    report.insert("self_kill_ok".into(), {
+        let mut ok = "0";
+        for sig in [0] {
+            if unsafe { libc::kill(libc::getpid(), sig) } != 0 {
+                ok = "no";
+            }
+        }
+        ok.to_string()
+    });
 }
 
 fn rlimits(report: &mut Report) {

@@ -369,7 +369,7 @@ fn kill_identity_tasks(uid: u32) -> Result<(), String> {
 /// Runs `action` in a forked child as the run identity. Needed because the
 /// orchestrator cannot remove files inside directories that the run identity
 /// created with mode 0700.
-fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> Result<(), String> {
+pub(super) fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> Result<(), String> {
     let pid = unsafe {
         match libc::fork() {
             -1 => return Err(format!("cannot fork the cleanup helper: {}", errno())),
