@@ -23,28 +23,43 @@ RUN cargo build --bin console --locked --release \
     && mkdir /out \
     && cp target/release/console /out/
 
+# Shared runtime identity and repository license. Runtime packages are
+# selected per target: compact services must not inherit bash, util-linux,
+# ca-certificates or development files they do not use.
 FROM debian:bookworm-slim AS base
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates util-linux \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 infra && useradd --uid 10001 --gid infra infra \
+RUN groupadd --gid 10001 infra \
+    && useradd --uid 10001 --gid infra infra \
     && install -d -o 10001 -g 10001 -m 0750 /work
+COPY --from=repo LICENSE /usr/share/licenses/agentic-heaven/LICENSE
 
 FROM base AS reviewer
+RUN DEBIAN_FRONTEND=noninteractive apt-get purge -y --allow-remove-essential bash \
+    && rm -rf /usr/share/bash-completion /etc/bash_completion.d /etc/skel/.bash* \
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done
 COPY --from=builder /out/reviewer /usr/local/bin/
 ENTRYPOINT ["reviewer"]
 
 FROM base AS pm
-RUN install -d -m 0700 /state
+RUN DEBIAN_FRONTEND=noninteractive apt-get purge -y --allow-remove-essential bash \
+    && rm -rf /usr/share/bash-completion /etc/bash_completion.d /etc/skel/.bash* \
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done \
+    && install -d -m 0700 /state
 COPY --from=builder /out/pm /usr/local/bin/
 ENTRYPOINT ["pm"]
 
 FROM base AS console
+RUN DEBIAN_FRONTEND=noninteractive apt-get purge -y --allow-remove-essential bash util-linux util-linux-extra \
+    && rm -rf /usr/share/bash-completion /etc/bash_completion.d /etc/skel/.bash* \
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done
 COPY --from=console-builder /out/console /usr/local/bin/
 USER 10001:10001
 ENTRYPOINT ["console"]
 
 FROM base AS proxy
-RUN install -d -o 1000 -g 1000 -m 0700 /data
+RUN DEBIAN_FRONTEND=noninteractive apt-get purge -y --allow-remove-essential bash util-linux util-linux-extra \
+    && rm -rf /usr/share/bash-completion /etc/bash_completion.d /etc/skel/.bash* \
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done \
+    && install -d -o 1000 -g 1000 -m 0700 /data
 COPY --from=builder /out/model-proxy /usr/local/bin/
 USER 1000:1000
 ENTRYPOINT ["model-proxy"]

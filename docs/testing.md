@@ -62,6 +62,17 @@ Local verification is split by component and by end-to-end flow:
   worker drains queued tickets sequentially with distinct
   tickets/branches/commits, isolated volume/display/db checks). It does not
   access GitHub or compile a real product repository.
+- **Release image inventory:** `node e2e/release-inventory.mjs` inspects the
+  filesystem listings of the seven built release images (`orchestrator`,
+  `model-proxy`, `console`, `reviewer`, `pm`, `worker`, `validator`) without
+  running their code, failing on development trees/assets (`tests/`, `e2e/`,
+  `docs/`, `.github`, Cargo files, `target/`, `package-lock.json`, mocks,
+  fixtures, `npm`/`npx`/`yarn`/`corepack`, Node outside the worker,
+  `e2e-fixture` and host `ah`) while preserving distro package copyrights,
+  repository `LICENSE` and required runtime binaries. Offline regression tests
+  for the role rules live in `node --test e2e/release-inventory.test.mjs`.
+  Hosted CI runs the offline tests in `native` and the image inventory in
+  `integration` after `bash e2e/run.sh`, which builds all seven images.
 - **Synthetic two-project Compose acceptance:** `bash e2e/u4e-two-project.sh`
   (Linux, Docker Compose, local images) starts two
   isolated disposable Compose projects: `alpha` with the sample profile and

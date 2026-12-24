@@ -10,6 +10,8 @@ services:
   orchestrator:
     build:
       context: ../orchestrator
+      additional_contexts:
+        repo: ..
     image: agentic-heaven/orchestrator:local
     restart: unless-stopped
     mem_limit: ${AH_ORCHESTRATOR_MEM:-512m}
@@ -83,6 +85,8 @@ services:
     build:
       context: ../native
       target: proxy
+      additional_contexts:
+        repo: ..
     image: agentic-heaven/model-proxy:local
     read_only: true
     mem_limit: ${AH_MODEL_PROXY_MEM:-192m}
@@ -145,6 +149,7 @@ services:
       context: ../worker
       additional_contexts:
         native: ../native
+        repo: ..
     image: agentic-heaven/worker:local
     restart: unless-stopped
     init: true
@@ -204,6 +209,7 @@ services:
       context: ../validator
       additional_contexts:
         native: ../native
+        repo: ..
     image: agentic-heaven/validator:local
     restart: unless-stopped
     init: true
@@ -257,6 +263,8 @@ services:
     build:
       context: ../native
       target: reviewer
+      additional_contexts:
+        repo: ..
     image: agentic-heaven/reviewer:local
     restart: unless-stopped
     init: true
@@ -306,6 +314,8 @@ services:
     build:
       context: ../native
       target: pm
+      additional_contexts:
+        repo: ..
     image: agentic-heaven/pm:local
     restart: unless-stopped
     init: true
@@ -357,6 +367,7 @@ services:
       # Build-time source for compile-time embedding in the console binary.
       additional_contexts:
         ui: ../console/public
+        repo: ..
     image: agentic-heaven/console:local
     restart: unless-stopped
     init: true
