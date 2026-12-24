@@ -2,8 +2,9 @@
 
 > Owner decision (2026-12-21): simplify the worker to **a single
 > agent with a full harness** and a **ticket queue**. This document
-> describes the target; the migration history continues in
-> [`blueprint.md`](blueprint.md).
+> describes the target; the current contract is summarized in
+> [`blueprint.md`](blueprint.md) and migration history and evidence are in
+> [blueprint history](archive/blueprint-history.md).
 
 ## 1. Core idea
 
@@ -221,39 +222,43 @@ exist as a parallel path.
 
 ## 8. Phases and evolution
 
-- **Current/next**: close phase S and phase T to consolidate the single worker
-  with full Pi-Bolt + Durable (resumption without duplicating effects). Local
-  evidence exists for S, T delivery/recovery and U.1–U.2; see the
-  [execution record](blueprint.md#execution-record-rao).
-- **U**: inventory and test full Pi harness parity (tools,
-  commands, hooks, context, sessions, models and reasoning) — Linux-only
-  target. U.1–U.2 have local evidence on the `feat/phase-u-parity` branch.
-- **U.4**: generalization and multiple projects. Configurable profiles, explicit
-  selection, data isolation and a shared queue with one worker. Project-owned
-  stacks declare the project's worker services and endpoints without taking over
-  the platform validator, agents or control plane; see
-  [`stacks.md`](stacks.md).
-  [Acceptance criteria](blueprint.md#phase-u4--generalization-and-multiple-projects).
-  U.4a (profiles), U.4b (registration) and U.4f (project stacks) are merged;
-  the U.4b backup guard, U.4c (isolation) code, U.4d (single queue) code and
-  partial U.4e local evidence merged in PR #26 (`f770f35`) with hosted
-  CI/audit green and a static independent approval.
-  U.4c, U.4d and U.4e remain open for the remaining local acceptance evidence
-  and gaps listed in the [blueprint](blueprint.md#phase-u4--generalization-and-multiple-projects);
-  the Compose E2E and backup/restore exercises use local synthetic fixtures.
-  U.4g is only the
-  [ZeroClaw evaluation](zeroclaw-evaluation.md), with no runtime. Cross-project
-  scheduling and process/context cleanup on project switch remain open in U.4d,
-  and local two-project acceptance remains open in U.4e. External GitHub
-  effect intents and reconciliation are implemented and mock-tested locally.
+Open capabilities, acceptance criteria and remaining gaps are in
+[roadmap.md](roadmap.md); phase checklists, owner decisions, merge status and
+test evidence are preserved in the
+[execution record](archive/blueprint-history.md#execution-record-rao).
+
+- **Current/next**: close phases S and T to consolidate the single worker with
+  full Pi-Bolt + Durable (resumption without duplicating effects), then U Pi
+  parity. Local evidence exists for S, T delivery/recovery and U.1–U.2.
+- **U**: inventory and test full Pi harness parity (tools, commands, hooks,
+  context, sessions, models and reasoning) — Linux-only target. U.1–U.2 have
+  local evidence on the `feat/phase-u-parity` branch.
+- **U.4**: generalization and multiple projects. U.4a (profiles), U.4b
+  (registration) and U.4f (project stacks) are merged; the U.4b backup guard,
+  U.4c (isolation) code, U.4d (single queue) code and partial U.4e local
+  evidence are preserved in history. U.4c, U.4d and U.4e remain open for the
+  remaining local acceptance evidence and gaps in the
+  [U.4 roadmap](roadmap.md#phase-u4--generalization-and-multiple-projects).
+  Project-owned stacks declare the project's worker services and endpoints
+  without taking over the platform validator, agents or control plane; see
+  [`stacks.md`](stacks.md). Cross-project scheduling and process/context cleanup
+  on project switch remain open in U.4d, and local two-project acceptance
+  remains open in U.4e. External GitHub effect intents and reconciliation are
+  implemented and mock-tested locally. U.4g is only the
+  [ZeroClaw evaluation](zeroclaw-evaluation.md), with no runtime.
+- **Self-contained sandbox and minimal release**: target work is specified in
+  [the sandbox spec](specs/self-contained-sandbox.md) and
+  [the minimal release spec](specs/minimal-release.md); the current
+  container-contained Bubblewrap contract remains in force until activation
+  criteria pass.
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
   permissions and rollback.
 - **Y**: specialized tools (web, PDF, browser, LSP).
-- **Z–AE**: Agentic Heaven Workspace Web/PWA, conversations with streaming/attachments, local
-  STT/TTS voice, tracking, management, quarantine import and marketplace.
-- **AF–AN**: provider administration, global fallback, circuit
-  breaker, evaluations, observability, versions, updates, performance and
-  extended E2E.
+- **Z–AE**: Agentic Heaven Workspace Web/PWA, conversations with
+  streaming/attachments, local STT/TTS voice, tracking, management, quarantine
+  import and marketplace.
+- **AF–AN**: provider administration, global fallback, circuit breaker,
+  evaluations, observability, versions, updates, performance and extended E2E.
 - **AO**: optional VPS with HTTPS, backup and restore, keeping independent
   local operation.

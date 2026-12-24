@@ -9,7 +9,7 @@ truth for code.
 The platform targets a trusted operator on Linux. Q (Pi Durable) is the
 default worker runtime; Pi-Bolt is experimental and opt-in. Normative
 guarantees are in [docs/rules.md](docs/rules.md); see also
-[SECURITY.md](SECURITY.md) and the [roadmap](docs/blueprint.md).
+[SECURITY.md](SECURITY.md) and the [roadmap](docs/roadmap.md).
 
 ## What it does
 
@@ -141,7 +141,7 @@ Manual Compose usage is in [docs/operations.md](docs/operations.md).
 - [Canonical rules](docs/rules.md) — single normative source (I1–I12)
 - [Product vision](docs/product-vision.md) — owner north star vs current contract
 - [Minimal release spec](docs/specs/minimal-release.md) · [Self-contained sandbox spec](docs/specs/self-contained-sandbox.md) — proposals; sandbox uses one active CI with exact static tmpfs quotas, pending prototype acceptance
-- [Desired architecture](docs/desired-architecture.md) · [Blueprint / roadmap](docs/blueprint.md)
+- [Desired architecture](docs/desired-architecture.md) · [Current architecture](docs/blueprint.md) · [Roadmap](docs/roadmap.md) · [Blueprint history](docs/archive/blueprint-history.md)
 - [Local operations](docs/operations.md) — tokens, projects, CLI and Compose
 - [Worker execution and recovery](docs/worker.md) · [Pi-Bolt worker](docs/bolt-worker.md)
 - [Queue ordering](docs/u4d-queue.md) · [Single lease](docs/u4d-single-lease.md)
