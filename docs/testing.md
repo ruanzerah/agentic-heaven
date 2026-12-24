@@ -6,9 +6,10 @@ Local verification is split by component and by end-to-end flow:
   MCP/CLI, workspace/CI sandbox, profiles (`phase_u4a.rs`), workspace/backup/
   locking (`phase_u4b*.rs`), proxy/project isolation (`phase_u4c.rs`),
   queue ordering (`phase_u4d.rs`), single lease (`single_lease.rs`),
-  project stacks (`phase_u4f*.rs`), workspace CI/security and artifacts.
-  The sandbox tests require Bubblewrap and a delegated cgroup v2; they fail
-  closed if unavailable.
+  project stacks (`phase_u4f*.rs`), workspace CI/security, artifacts and
+  GitHub external-effect intents/reconciliation (`external_effects.rs`, using
+  a local mock GitHub API and smart-HTTP git server). The sandbox tests require
+  Bubblewrap and a delegated cgroup v2; they fail closed if unavailable.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency
@@ -58,6 +59,22 @@ Local verification is split by component and by end-to-end flow:
   worker drains queued tickets sequentially with distinct
   tickets/branches/commits, isolated volume/display/db checks). It does not
   access GitHub or compile a real product repository.
+- **Synthetic two-project Compose acceptance:** `bash e2e/u4e-two-project.sh`
+  (Linux, Docker Compose, delegated cgroup v2, local images) starts two
+  isolated disposable Compose projects: `alpha` with the sample profile and
+  database/visual overlays, and `beta` with the core profile and base stack
+  only. It proves equal `T-0001` ticket IDs, cross-stack admin/proxy token
+  rejection, disjoint volumes/networks/repositories, absence of `worker-db` in
+  the core stack, persistence across stop/switch/restart, and local SQLite
+  backup/verify/simulate/restore on `alpha`. It prints
+  `E2E_U4E_ISOLATION_OK`, `E2E_CHAT_OK`, `E2E_QUEUE_OK`,
+  `E2E_U4E_SWITCH_OK`, `E2E_U4E_BACKUP_RESTORE_OK` and
+  `E2E_U4E_TWO_PROJECT_OK`, and removes its own containers, volumes, networks,
+  cgroup subpaths and temporary files. It builds the local images by default;
+  set `U4E_TWO_PROJECT_SKIP_BUILD=1` to reuse prebuilt local images. This is
+  local synthetic evidence; it does not replace real two-project deployment,
+  real GitHub/provider credentials, real Bolt/AppArmor or off-host restore
+  acceptance.
 - **Optional Bolt E2E:** set `BOLT_ARCHIVE` to the path printed by
   `bash e2e/bolt-runtime.sh --archive` and optionally
   `BOLT_VARIANT=jit` (default) or `default`. The helper resolves the latest
@@ -65,10 +82,11 @@ Local verification is split by component and by end-to-end flow:
   key fingerprint and Ed25519 signature over `SHA256SUMS`, and checks the
   signed archive SHA-256; no version or hash is pinned. The test mounts the
   archive read-only in temporary workers and expects `E2E_BOLT_OK` after two
-  sequential Bolt RPC sessions. This is local synthetic evidence with the Rust
-  fixture provider/orchestrator/OpenBot; it does not cover hosted CI, real
-  provider billing/TLS, real GitHub, real backup/restore or a two-project
-  acceptance run. Production Compose remains Q by default;
+  sequential Bolt RPC sessions. This is synthetic evidence with the Rust
+  fixture provider/orchestrator/OpenBot; it runs locally and in hosted CI
+  integration, but does not establish real provider billing/TLS, real GitHub,
+  real backup/restore or a two-project acceptance run. Production Compose
+  remains Q by default;
   Bolt requires a local project (no GitHub remote). On Ubuntu AppArmor
   hosts, `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
   deployment setting.
@@ -80,8 +98,13 @@ Local verification is split by component and by end-to-end flow:
   synthetic sentinel data, then removes its own containers, volumes, networks
   and temp directory and prints `U4B_REAL_BACKUP_RESTORE_OK`. The existing
   `e2e/u4b-backup-guard.test.mjs` still covers guard/rejection paths with fake
-  `docker` mocks. This exercise is local synthetic evidence; it does not cover
-  off-host backup copies, real user data or hosted CI.
+  `docker` mocks. `e2e/u4b-backup-restore-real.test.mjs` runs the script offline
+  with a fake `docker`/tool sandbox to verify the `U4B_REAL_ORCHESTRATOR_IMAGE`
+  override, default image, Compose interpolation/equality check and fail-closed
+  behavior. Hosted CI runs this offline fake-`docker` harness; the real
+  Docker/Compose/SQLite exercise above remains local synthetic evidence and is
+  not run by hosted CI. Neither covers off-host backup copies or real user
+  data.
 - **Optional rendered OpenBot test:** described under [OpenBot UI](openbot.md);
   it is separate from the Rust integration suite and does not replace the
   OpenBot HTTP/MCP or Rust tests.

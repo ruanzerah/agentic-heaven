@@ -749,7 +749,9 @@ fn ticket_and_validation_claims_deliver_project_stack() {
                 "ticket_id": t1["ticket_id"],
                 "branch": "feat/t1",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claimed["lease"]["attempt"],
+                "expected_run_id": claimed["run"]["run_id"]
             }),
         )
         .unwrap();

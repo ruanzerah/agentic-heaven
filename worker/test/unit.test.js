@@ -422,6 +422,13 @@ test("mcp mock: post_chat validates expected_run_id, sender and request_id dedup
 
     assert.throws(
       () => mcp.state.callTool("post_chat", {
+        project_id: "default", sender: "agent-1", message: "hello",
+        request_id: "q-chat:no-run",
+      }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.throws(
+      () => mcp.state.callTool("post_chat", {
         ...args, expected_run_id: "RUN-9999", request_id: "q-chat:bad-run",
       }),
       (error) => error.code === "lease_expired",
@@ -454,6 +461,82 @@ test("mcp mock: post_chat validates expected_run_id, sender and request_id dedup
       (error) => error.code === "lease_expired",
     );
     assert.equal(mcp.state.chats.length, 1);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("mcp mock: renew_lease and release_lease require attempt and run fences", async () => {
+  const mcp = await startMcpServer({
+    tickets: [makeTicket({ ticket_id: "T-32" })],
+  });
+  try {
+    const claimed = mcp.state.callTool("claim_ticket", { ticket_id: "T-32" });
+    const lease = mcp.state.leases.get("T-32");
+    const before = structuredClone(lease);
+    assert.throws(
+      () => mcp.state.callTool("renew_lease", { ticket_id: "T-32" }),
+      (error) => error.code === "checkpoint_mismatch",
+    );
+    assert.throws(
+      () => mcp.state.callTool("renew_lease", {
+        ticket_id: "T-32", expected_attempt: claimed.lease.attempt,
+      }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.throws(
+      () => mcp.state.callTool("renew_lease", {
+        ticket_id: "T-32", expected_attempt: claimed.lease.attempt,
+        expected_run_id: "RUN-9999",
+      }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.deepEqual(mcp.state.leases.get("T-32"), before);
+
+    const renewed = mcp.state.callTool("renew_lease", {
+      ticket_id: "T-32",
+      expected_attempt: claimed.lease.attempt,
+      expected_run_id: claimed.run.run_id,
+    });
+    assert.equal(renewed.attempt, claimed.lease.attempt);
+    assert.equal(mcp.state.runs[0].status, "running");
+
+    assert.throws(
+      () => mcp.state.callTool("release_lease", {
+        ticket_id: "T-32", final_status: "failed",
+      }),
+      (error) => error.code === "checkpoint_mismatch",
+    );
+    assert.throws(
+      () => mcp.state.callTool("release_lease", {
+        ticket_id: "T-32", final_status: "failed",
+        expected_attempt: claimed.lease.attempt,
+      }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.throws(
+      () => mcp.state.callTool("release_lease", {
+        ticket_id: "T-32", final_status: "failed",
+        expected_attempt: claimed.lease.attempt,
+        expected_run_id: "RUN-9999",
+      }),
+      (error) => error.code === "lease_expired",
+    );
+    assert.equal(mcp.state.leases.has("T-32"), true);
+    assert.equal(mcp.state.runs[0].status, "running");
+    assert.equal(mcp.state.tickets.get("T-32").status, "in_progress");
+
+    const released = mcp.state.callTool("release_lease", {
+      ticket_id: "T-32",
+      final_status: "failed",
+      expected_attempt: claimed.lease.attempt,
+      expected_run_id: claimed.run.run_id,
+    });
+    assert.equal(released.released, true);
+    assert.equal(released.run_id, claimed.run.run_id);
+    assert.equal(mcp.state.leases.size, 0);
+    assert.equal(mcp.state.runs[0].status, "failed");
+    assert.equal(mcp.state.tickets.get("T-32").status, "ready");
   } finally {
     await mcp.close();
   }

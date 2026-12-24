@@ -1185,3 +1185,163 @@ fn two_projects_scope_idempotency_keys_and_lease_recovery() {
         "old alpha run cannot chat after recovery",
     );
 }
+
+#[test]
+fn chat_replay_after_lease_recovery_returns_original_receipt() {
+    let f = Fixture::new();
+    f.register("alpha", json!({}));
+    f.register("beta", json!({}));
+    let t_a = f.ticket("alpha", "alpha chat recovery", "ready");
+    let t_b = f.ticket("beta", "beta chat scoping", "ready");
+    let worker_a = f.token("alpha", "worker-1", "agent-1", "worker");
+    let worker_b = f.token("beta", "worker-1", "agent-1", "worker");
+
+    let claim_a1 = f.call(
+        &worker_a,
+        "claim_ticket",
+        &json!({
+            "project_id": "alpha",
+            "ticket_id": t_a,
+            "claim_key": "chat-recover-claim-1",
+            "lease_seconds": 300
+        }),
+    );
+    let run_a1 = claim_a1["run"]["run_id"].clone();
+    let request_id = "recover-chat-request-1";
+    let first_args = json!({
+        "project_id": "alpha",
+        "sender": "agent-1",
+        "message": "durable chat message",
+        "expected_run_id": run_a1,
+        "request_id": request_id
+    });
+    let first = f.call(&worker_a, "post_chat", &first_args);
+    assert_eq!(first["project_id"], "alpha");
+    assert_eq!(first["sender"], "agent-1");
+    assert_eq!(first["message"], "durable chat message");
+
+    // Response to the committed post_chat is lost; the lease expires and the
+    // ticket is recovered as a new attempt with a new run_id.
+    {
+        let db = rusqlite::Connection::open(&f.db_path).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE leases SET expires_at = '2000-01-01T00:00:00Z' \
+                 WHERE project_id = 'alpha' AND ticket_id = ?1",
+                rusqlite::params![t_a]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let claim_a2 = f.call(
+        &worker_a,
+        "claim_ticket",
+        &json!({
+            "project_id": "alpha",
+            "ticket_id": t_a,
+            "claim_key": "chat-recover-claim-2",
+            "lease_seconds": 300
+        }),
+    );
+    let run_a2 = claim_a2["run"]["run_id"].clone();
+    assert_ne!(run_a2, run_a1);
+    assert_eq!(claim_a2["run"]["attempt"], 2);
+
+    // The durable child replays the same request_id/message; the supervisor
+    // injects the new active run fence. It must receive the original receipt.
+    let replay_args = json!({
+        "project_id": "alpha",
+        "sender": "agent-1",
+        "message": "durable chat message",
+        "expected_run_id": run_a2,
+        "request_id": request_id
+    });
+    let replay = f.call(&worker_a, "post_chat", &replay_args);
+    assert_eq!(replay, first);
+
+    // Replaying with the old (now inactive) run_id also returns the original
+    // receipt before the active-run check.
+    assert_eq!(f.call(&worker_a, "post_chat", &first_args), first);
+
+    let alpha_messages = f.call(&f.admin, "read_chat", &json!({"project_id": "alpha"}));
+    assert_eq!(alpha_messages.as_array().unwrap().len(), 1);
+    assert_eq!(alpha_messages[0]["message_id"], first["message_id"]);
+
+    // Real argument changes still conflict while project scope remains intact.
+    let changed_message = json!({
+        "project_id": "alpha",
+        "sender": "agent-1",
+        "message": "changed chat message",
+        "expected_run_id": run_a2,
+        "request_id": request_id
+    });
+    assert_error(
+        f.err(&worker_a, "post_chat", &changed_message),
+        "conflict",
+        409,
+        "changed message with same request_id",
+    );
+    // A worker token cannot impersonate another sender, even to probe an
+    // existing request_id; the identity fence is checked before replay.
+    let changed_sender = json!({
+        "project_id": "alpha",
+        "sender": "agent-2",
+        "message": "durable chat message",
+        "request_id": request_id
+    });
+    assert_error(
+        f.err(&worker_a, "post_chat", &changed_sender),
+        "forbidden",
+        403,
+        "changed sender with same request_id",
+    );
+
+    let claim_b = f.call(
+        &worker_b,
+        "claim_ticket",
+        &json!({
+            "project_id": "beta",
+            "ticket_id": t_b,
+            "claim_key": "chat-recover-claim-b",
+            "lease_seconds": 300
+        }),
+    );
+    let run_b = claim_b["run"]["run_id"].clone();
+    let beta_chat = f.call(
+        &worker_b,
+        "post_chat",
+        &json!({
+            "project_id": "beta",
+            "sender": "agent-1",
+            "message": "durable chat message",
+            "expected_run_id": run_b,
+            "request_id": request_id
+        }),
+    );
+    assert_eq!(beta_chat["project_id"], "beta");
+    let beta_messages = f.call(&f.admin, "read_chat", &json!({"project_id": "beta"}));
+    assert_eq!(beta_messages.as_array().unwrap().len(), 1);
+    assert_eq!(beta_messages[0]["message"], "durable chat message");
+    assert_cross_project(
+        f.err(
+            &worker_b,
+            "post_chat",
+            &json!({
+                "project_id": "alpha",
+                "sender": "agent-1",
+                "message": "durable chat message",
+                "expected_run_id": run_a2,
+                "request_id": request_id
+            }),
+        ),
+        "cross-project chat replay",
+    );
+    assert_eq!(
+        f.call(&f.admin, "read_chat", &json!({"project_id": "alpha"}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

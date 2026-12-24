@@ -94,6 +94,20 @@ impl Fixture {
             .unwrap();
         ticket_id
     }
+
+    fn lease_fences(&self, project_id: &str, ticket_id: &str) -> (i64, String) {
+        let conn = self.service.db.connect().unwrap();
+        conn.query_row(
+            "SELECT l.attempt, r.run_id FROM leases l JOIN agent_runs r \
+             ON r.project_id=l.project_id AND r.ticket_id=l.ticket_id \
+             AND r.attempt=l.attempt AND r.agent_id=l.agent_id \
+             AND r.worker_id=l.worker_id AND r.durable_task_id=l.durable_task_id \
+             WHERE l.project_id=?1 AND l.ticket_id=?2 AND r.status='running'",
+            rusqlite::params![project_id, ticket_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
 }
 
 fn git_in(repo: &Path, args: &[&str]) -> String {
@@ -196,6 +210,7 @@ fn open_pr_local_only_marks_github_sync_local_only_and_persists_title() {
     f.register_project("localproj", "");
     let worker = f.token("localproj", "agent-w", "worker");
     let ticket_id = f.ready_ticket(&worker, "localproj");
+    let (attempt, run_id) = f.lease_fences("localproj", &ticket_id);
     let pr = f
         .service
         .call_tool(
@@ -206,7 +221,9 @@ fn open_pr_local_only_marks_github_sync_local_only_and_persists_title() {
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
                 "title": "Local Title",
-                "description": "Local Description"
+                "description": "Local Description",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .expect("open_pr");
@@ -263,11 +280,11 @@ fn check_local_head(bolt: bool) {
         "title": "checkpoint",
         "description": "local",
         "expected_local_head": "a".repeat(40),
-        "expected_attempt": 1
+        "expected_attempt": 1,
+        "expected_run_id": run.clone()
     });
     if bolt {
         args["bolt_checkpoint"] = json!(true);
-        args["expected_run_id"] = run.clone();
     }
     let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
     assert_eq!(err.code, "checkpoint_mismatch");
@@ -301,6 +318,62 @@ fn check_local_head(bolt: bool) {
     );
     let pr = f.service.call_tool(&worker, "open_pr", &args).unwrap();
     assert_eq!(pr["head_sha"], head);
+}
+
+#[test]
+fn open_pr_requires_worker_lease_fences_before_any_mutation() {
+    let f = Fixture::new();
+    f.register_project("localproj", "");
+    let worker = f.token("localproj", "agent-w", "worker");
+    let ticket_id = f.ready_ticket(&worker, "localproj");
+    let (attempt, run_id) = f.lease_fences("localproj", &ticket_id);
+    let base = json!({
+        "project_id": "localproj",
+        "ticket_id": ticket_id,
+        "branch": "feat/T-0001",
+        "title": "fenced q",
+        "description": "local"
+    });
+    let mut cases = Vec::new();
+    cases.push(("unfenced", base.clone(), "checkpoint_mismatch"));
+    let mut missing_attempt = base.clone();
+    missing_attempt["expected_run_id"] = json!(run_id);
+    cases.push(("missing attempt", missing_attempt, "checkpoint_mismatch"));
+    let mut missing_run = base.clone();
+    missing_run["expected_attempt"] = json!(attempt);
+    cases.push(("missing run", missing_run, "checkpoint_mismatch"));
+    let mut stale_attempt = base.clone();
+    stale_attempt["expected_attempt"] = json!(attempt + 1);
+    stale_attempt["expected_run_id"] = json!(run_id);
+    cases.push(("stale attempt", stale_attempt, "checkpoint_mismatch"));
+    let mut stale_run = base;
+    stale_run["expected_attempt"] = json!(attempt);
+    stale_run["expected_run_id"] = json!("stale-run");
+    cases.push(("stale run", stale_run, "lease_expired"));
+    for (label, args, code) in cases {
+        let err = f.service.call_tool(&worker, "open_pr", &args).unwrap_err();
+        assert_eq!(err.code, code, "{label}");
+        assert_eq!(err.status, 409, "{label}");
+        let prs = f
+            .service
+            .call_tool(&f.admin, "list_prs", &json!({"project_id": "localproj"}))
+            .unwrap();
+        assert_eq!(prs, json!([]), "{label}: no PR persisted");
+        let tickets = f
+            .service
+            .call_tool(
+                &f.admin,
+                "get_tickets",
+                &json!({"project_id": "localproj", "filter": {"id": ticket_id}}),
+            )
+            .unwrap();
+        assert_eq!(tickets[0]["status"], "in_progress", "{label}");
+        assert_eq!(
+            f.lease_fences("localproj", &ticket_id),
+            (attempt, run_id.clone()),
+            "{label}: lease remains active on the same run"
+        );
+    }
 }
 
 #[test]
@@ -403,6 +476,21 @@ fn open_pr_q_fence_prevalidates_before_github_and_keeps_checkpoint_rejection() {
         .unwrap_err();
     assert_eq!(err.code, "lease_expired");
     assert_eq!(err.status, 409);
+    for field in ["expected_attempt", "expected_run_id"] {
+        let mut unfenced = args.clone();
+        unfenced.as_object_mut().unwrap().remove(field);
+        let err = f
+            .service
+            .call_tool(&worker, "open_pr", &unfenced)
+            .unwrap_err();
+        assert_eq!(err.code, "checkpoint_mismatch", "missing {field}");
+        assert_eq!(err.status, 409, "missing {field}");
+    }
+    let prs = f
+        .service
+        .call_tool(&f.admin, "list_prs", &json!({"project_id": "ghproj"}))
+        .unwrap();
+    assert_eq!(prs, json!([]));
     let mut checkpoint = args.clone();
     checkpoint["expected_local_head"] = json!("a".repeat(40));
     let err = f
@@ -424,6 +512,7 @@ fn open_pr_with_github_repo_fails_closed_without_credentials() {
     f.register_project("ghproj", "example/project");
     let worker = f.token("ghproj", "agent-w", "worker");
     let ticket_id = f.ready_ticket(&worker, "ghproj");
+    let (attempt, run_id) = f.lease_fences("ghproj", &ticket_id);
     let err = f
         .service
         .call_tool(
@@ -434,7 +523,9 @@ fn open_pr_with_github_repo_fails_closed_without_credentials() {
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
                 "title": "Title",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .unwrap_err();
@@ -467,6 +558,7 @@ fn github_admin_sync_requires_github_repo_and_credentials() {
     f.register_project("localproj2", "");
     let worker = f.token("localproj2", "agent-w", "worker");
     let ticket_id = f.ready_ticket(&worker, "localproj2");
+    let (attempt, run_id) = f.lease_fences("localproj2", &ticket_id);
     let pr = f
         .service
         .call_tool(
@@ -477,7 +569,9 @@ fn github_admin_sync_requires_github_repo_and_credentials() {
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
                 "title": "Title",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .unwrap();
@@ -526,6 +620,7 @@ fn merge_pr_git_rejects_branch_commits_after_review() {
     let worker = f.token("gitproj", "agent-w", "worker");
     let reviewer = f.token("gitproj", "agent-rev", "reviewer");
     let ticket_id = f.ready_ticket(&worker, "gitproj");
+    let (attempt, run_id) = f.lease_fences("gitproj", &ticket_id);
     let pr = f
         .service
         .call_tool(
@@ -536,7 +631,9 @@ fn merge_pr_git_rejects_branch_commits_after_review() {
                 "ticket_id": ticket_id,
                 "branch": "feat/t1",
                 "title": "feat",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .unwrap();

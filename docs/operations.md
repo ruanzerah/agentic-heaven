@@ -127,6 +127,68 @@ $BIN --db "$DB" serve --host 127.0.0.1 --port 8765
 curl -s http://127.0.0.1:8765/health
 ```
 
+### GitHub external effects
+
+For a project with `github_repo`, `open_pr` commits a durable
+`external_effects` row (`status = pending`, `generation` starts at 1) before
+pushing the branch or creating the GitHub PR. Worker calls record the expected
+lease attempt/run fence. Administrative/operator calls that omit those fields
+are not lease-fenced: their effect ID is keyed by `head_sha`, and they rely on
+the same per-branch lock, `generation` checks, ownership checks and active-lease
+deferral during reconciliation. Retrying an intent increments `generation` and
+resets stale remote PR fields. The same local PR transaction that marks the
+ticket `in_review` also marks the effect `applied` and stores the GitHub PR
+number/URL; a failed push or API call leaves the intent pending with
+`last_error`.
+
+External-effect mutations and reconciliation are serialized per
+project/branch with an advisory file lock shared by `serve` and the
+`reconcile-external-effects` CLI. Before any remote mutation (including
+`close_pr`), the reconciler re-reads the effect row and rejects stale snapshots
+unless it is still `pending` at the same `generation`/attempt/run, checks local
+open PRs and other pending/applied effects for conflicting ownership, and
+re-reads the remote PR state, head SHA and branch. Status transitions are
+conditional on `pending` plus the expected generation.
+
+If the lease is lost or the final transaction conflicts after a remote PR was
+created, the server immediately tries to reconcile the effect. The outcomes
+are:
+
+| Situation | Effect status | Remote/local action |
+| --- | --- | --- |
+| Open local PR already references the same GitHub number and branch | `reconciled` | keep local PR |
+| Open local PR on the branch matches or supplies the GitHub number | `reconciled` | adopt number on effect |
+| Local PR row for the same GitHub number is closed/merged or mismatched | not adopted | continue anomaly/orphan handling (an open mismatched PR is `superseded`) |
+| Another applied effect, an actively fenced pending effect, or a newer pending retry owns the branch/head/PR | `superseded` | leave owner and remote PR untouched |
+| Remote PR head advanced or branch changed | `superseded` | no mutation |
+| Remote PR already merged | `failed` | no mutation |
+| Remote PR already closed and not merged | `compensated` | no mutation |
+| No open remote PR found for the intent | `failed` | record `last_error` |
+| Remote PR open at matching head, but any active lease or attempt-bound fence exists | `pending` (deferred) | keep PR for retry |
+| Remote PR open at matching head with no blocking owner/fence | `compensated` | close the PR, then record outcome |
+| Transient `get_pr`/`find_open_pr`/`close_pr` error | `pending` (deferred) | record `last_error`, retry later |
+
+Administrative `open_pr` intents without attempt/run are not lease-fenced, but
+reconciliation still defers closing while a live ticket lease exists so a
+worker can adopt or reuse the branch, and stale snapshots cannot mutate a
+retried intent because status updates require the expected `generation`.
+
+Run reconciliation manually after a crash or ambiguous GitHub response:
+
+```bash
+$BIN --db "$DB" reconcile-external-effects
+$BIN --db "$DB" reconcile-external-effects --project-id default
+```
+
+The command requires the same GitHub App configuration as `github-sync-pr`;
+without credentials it leaves pending rows in `pending` status, records the
+configuration error in `last_error` and reports it in the summary. Stale
+snapshots that changed while reconciliation was in progress are skipped without
+mutating the newer effect. It never force-pushes or closes a PR whose head or
+branch differs from the intent. This reconciliation is implemented and tested
+locally against mock GitHub and smart-HTTP git servers; it does not establish
+real GitHub acceptance.
+
 MCP clients use `POST http://127.0.0.1:8765/mcp` with
 `Authorization: Bearer <token>`. The server holds an exclusive advisory lock
 on `<db>.lock` while it runs; see [Backup and restore](upgrades/u4b.md).
@@ -142,7 +204,8 @@ Bootstrap and operation commands include:
   `simulate-restore --file FILE [--work-dir DIR]`,
   `restore-backup --file FILE [--target DB] [--replace] [--dry-run]`.
 - `serve`, `call-tool`, `tick`, `merge-pr`, `standup`, `next-ready`,
-  `sync-repo`, `run-ci`, `run-smoke`, `cleanup`.
+  `sync-repo`, `run-ci`, `run-smoke`, `cleanup`, `reconcile-external-effects
+  [--project-id PROJECT]`.
 - GitHub/review/merge helpers: `github-sync-pr`, `github-pr-status`,
   `request-review`, `claim-review`, `release-review`, `list-review-tasks`,
   `enqueue-merge`, `list-merge-queue`, `process-merge-queue`, `list-audit`,

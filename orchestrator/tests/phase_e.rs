@@ -182,7 +182,8 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
     let validator2 = f.token("proj", "val-2", "agent-val-2", "validator");
 
     let t1 = f.ticket("proj", "one");
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -199,7 +200,9 @@ fn claim_validation_is_atomic_resumable_and_scoped() {
                 "ticket_id": t1["ticket_id"],
                 "branch": "feat/t1",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -336,7 +339,8 @@ fn merge_gate_enforces_validation_when_required_or_requested() {
     let validator = f.token("proj", "val-1", "agent-val", "validator");
 
     let t1 = f.ticket("proj", "with validation");
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -353,7 +357,9 @@ fn merge_gate_enforces_validation_when_required_or_requested() {
                 "ticket_id": t1["ticket_id"],
                 "branch": "feat/t1",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -490,7 +496,8 @@ fn validator_claim_ownership_and_artifact_binding() {
     let validator2 = f.token("proj", "val-2", "agent-val-2", "validator");
 
     let t1 = f.ticket("proj", "one");
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -507,7 +514,9 @@ fn validator_claim_ownership_and_artifact_binding() {
                 "ticket_id": t1["ticket_id"],
                 "branch": "feat/t1",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();

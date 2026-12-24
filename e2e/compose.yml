@@ -19,6 +19,9 @@ services:
       MODEL_PROXY_ALLOW_INSECURE_HTTP: "1"
       MODEL_PROXY_ADMIN_TOKEN: fixture
       MODEL_PROXY_CATALOG_SYNC_SECS: "0"
+      MODEL_PROXY_PROJECT_TOKENS: ${MODEL_PROXY_PROJECT_TOKENS:-}
+      MODEL_PROXY_PROJECTS: ${MODEL_PROXY_PROJECTS:-}
+      MODEL_PROXY_REQUIRE_PROJECT_TOKEN: ${MODEL_PROXY_REQUIRE_PROJECT_TOKEN:-0}
     depends_on:
       provider:
         condition: service_healthy
@@ -34,8 +37,11 @@ services:
     build:
       context: ../native
       target: fixture
-    image: agentic-heaven/e2e-fixture:local
+    image: ${E2E_FIXTURE_IMAGE:-agentic-heaven/e2e-fixture:local}
     command: ["model"]
+    environment:
+      E2E_FIXTURE_PROJECT_ID: ${E2E_FIXTURE_PROJECT_ID:-default}
+      E2E_FIXTURE_PROFILE: ${E2E_FIXTURE_PROFILE:-sample}
     healthcheck:
       test: ["CMD", "e2e-fixture", "health"]
       interval: 1s

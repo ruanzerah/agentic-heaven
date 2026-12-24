@@ -119,7 +119,11 @@ fn replay_precedes_worker_limit_for_explicit_and_automatic_claims() {
                 &worker,
                 "release_lease",
                 &json!({
-                    "project_id":"proj", "ticket_id":q.tickets[0], "final_status":"completed"
+                    "project_id":"proj",
+                    "ticket_id":q.tickets[0],
+                    "final_status":"completed",
+                    "expected_attempt":first["lease"]["attempt"],
+                    "expected_run_id":first["run"]["run_id"]
                 }),
             )
             .unwrap();

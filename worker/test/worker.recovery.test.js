@@ -469,15 +469,25 @@ if (process.env.WORKER_BIN) {
     const ctx = await setup({ tickets: [makeTicket({ ticket_id })], handler: () => ({ text: "unexpected" }) });
     try {
       const state = ctx.mcp.state;
-      state.callTool("claim_ticket", { ticket_id });
-      state.callTool("release_lease", { ticket_id, final_status: "failed" });
+      const initial = state.callTool("claim_ticket", { ticket_id });
+      state.callTool("release_lease", {
+        ticket_id,
+        final_status: "failed",
+        expected_attempt: initial.lease.attempt,
+        expected_run_id: initial.run.run_id,
+      });
       const job = staleJob(ticket_id, { executor: "q", pr_id: null });
       writeStaleState(ctx.dataDir, job);
       let afterRelease;
       state.claimHook = () => {
         state.claimHook = null;
-        state.callTool("claim_ticket", { ticket_id });
-        state.callTool("release_lease", { ticket_id, final_status: "failed" });
+        const again = state.callTool("claim_ticket", { ticket_id });
+        state.callTool("release_lease", {
+          ticket_id,
+          final_status: "failed",
+          expected_attempt: again.lease.attempt,
+          expected_run_id: again.run.run_id,
+        });
         afterRelease = structuredClone(state.tickets.get(ticket_id));
       };
       const worker = spawnWorker(ctx.env);
@@ -733,7 +743,7 @@ test("recovery: stale post-release state is closed idempotently", async () => {
   }
 });
 
-test("recovery: expired lease with PR already open finalizes run completed and clears state", async () => {
+test("recovery: expired lease with PR already open treats ticket state as released and clears state", async () => {
   const ctx = await setup({
     tickets: [
       makeTicket({
@@ -788,9 +798,11 @@ test("recovery: expired lease with PR already open finalizes run completed and c
     assert.equal(ctx.model.requests.length, 0);
     const releases = ctx.mcp.calls("release_lease");
     assert.equal(releases.length, 1);
-    assert.equal(releases[0].error, null);
-    assert.equal(ctx.mcp.state.leases.size, 0);
-    assert.equal(ctx.mcp.state.runs[0].status, "completed");
+    assert.equal(releases[0].args.expected_attempt, 1);
+    assert.equal(releases[0].args.expected_run_id, "RUN-0001");
+    assert.equal(releases[0].error.code, "lease_expired");
+    assert.equal(ctx.mcp.state.leases.size, 1);
+    assert.equal(ctx.mcp.state.runs[0].status, "running");
     assert.equal(ctx.mcp.state.tickets.get("T-13").status, "in_review");
     assert.equal(readState(ctx.dataDir).job, null);
   } finally {

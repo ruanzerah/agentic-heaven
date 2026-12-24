@@ -165,6 +165,7 @@ fn state_round_trips_atomically_with_private_permissions() {
 struct MockLog {
     calls: Vec<Value>,
     chats: Vec<Value>,
+    prs: Vec<Value>,
     next_chat: u64,
 }
 
@@ -174,6 +175,10 @@ struct Mock {
     repo_path: String,
     stack: Value,
     github_repo: String,
+    open_pr_error: Option<(String, String)>,
+    open_pr_response: Option<Value>,
+    ticket_status: String,
+    expired_lease: bool,
     log: std::sync::Arc<std::sync::Mutex<MockLog>>,
 }
 
@@ -184,11 +189,28 @@ impl Mock {
             repo_path,
             stack,
             github_repo: String::new(),
+            open_pr_error: None,
+            open_pr_response: None,
+            ticket_status: "in_progress".into(),
+            expired_lease: false,
             log: Default::default(),
         }
     }
     fn with_github_repo(mut self, repo: &str) -> Self {
         self.github_repo = repo.into();
+        self
+    }
+    fn with_open_pr_error(mut self, code: &str, message: &str) -> Self {
+        self.open_pr_error = Some((code.into(), message.into()));
+        self
+    }
+    fn with_open_pr_response(mut self, response: Value) -> Self {
+        self.open_pr_response = Some(response);
+        self
+    }
+    fn with_expired_lease(mut self, ticket_status: &str) -> Self {
+        self.ticket_status = ticket_status.into();
+        self.expired_lease = true;
         self
     }
 }
@@ -346,23 +368,71 @@ async fn mcp_handler(State(ctx): State<Mock>, headers: HeaderMap, body: String) 
                         "stack": ctx.stack
                     }]),
                 ),
-                "renew_lease" => tool_ok(&id, lease(&ctx)),
+                "renew_lease" => {
+                    let lease = lease(&ctx);
+                    if args["expected_attempt"] != lease["attempt"] {
+                        tool_err(&id, "checkpoint_mismatch", "attempt mismatch")
+                    } else if args["expected_run_id"] != lease["run_id"] {
+                        tool_err(&id, "lease_expired", "lease run inactive")
+                    } else if ctx.expired_lease {
+                        tool_err(&id, "lease_expired", "lease expired; claim again")
+                    } else {
+                        tool_ok(&id, lease)
+                    }
+                }
                 "post_chat" => post_chat(&ctx, &id, &args),
-                "list_prs" => tool_ok(&id, json!([])),
-                "open_pr" => tool_ok(
+                "list_prs" => tool_ok(&id, json!(ctx.log.lock().unwrap().prs.clone())),
+                "open_pr" => {
+                    let head_ok = args
+                        .get("expected_local_head")
+                        .is_none_or(|head| head == DELIVERY_HEAD);
+                    if args["expected_attempt"] != json!(1)
+                        || args["expected_run_id"] != "run-1"
+                        || !head_ok
+                        || args.get("bolt_checkpoint").is_some()
+                    {
+                        tool_err(&id, "checkpoint_mismatch", "invalid open_pr fence")
+                    } else if let Some((code, message)) = &ctx.open_pr_error {
+                        tool_err(&id, code, message)
+                    } else if let Some(response) = &ctx.open_pr_response {
+                        tool_ok(&id, response.clone())
+                    } else {
+                        let pr = json!({
+                            "project_id": ctx.project_id,
+                            "ticket_id": args["ticket_id"],
+                            "branch": args["branch"],
+                            "author_agent_id": "agent-1",
+                            "pr_id": "PR-1",
+                            "head_sha": DELIVERY_HEAD,
+                            "status": "open"
+                        });
+                        ctx.log.lock().unwrap().prs.push(pr.clone());
+                        tool_ok(&id, pr)
+                    }
+                }
+                "get_tickets" => tool_ok(
                     &id,
-                    json!({
+                    json!([{
                         "project_id": ctx.project_id,
-                        "ticket_id": args["ticket_id"],
-                        "branch": args["branch"],
-                        "author_agent_id": "agent-1",
-                        "pr_id": "PR-1",
-                        "head_sha": DELIVERY_HEAD,
-                        "status": "open"
-                    }),
+                        "ticket_id": "T-1",
+                        "title": "Test ticket",
+                        "description": "Implement the test ticket.",
+                        "status": ctx.ticket_status,
+                        "attempts": 1,
+                        "assignee": "agent-1"
+                    }]),
                 ),
                 "release_lease" => {
-                    tool_ok(&id, json!({"released": true, "ticket_status": "ready"}))
+                    let lease = lease(&ctx);
+                    if args["expected_attempt"] != lease["attempt"] {
+                        tool_err(&id, "checkpoint_mismatch", "attempt mismatch")
+                    } else if args["expected_run_id"] != lease["run_id"] {
+                        tool_err(&id, "lease_expired", "lease run inactive")
+                    } else if ctx.expired_lease {
+                        tool_err(&id, "lease_expired", "lease run inactive")
+                    } else {
+                        tool_ok(&id, json!({"released": true, "ticket_status": "ready"}))
+                    }
                 }
                 _ => tool_err(&id, "not_found", &format!("unexpected tool: {name}")),
             }
@@ -794,6 +864,202 @@ async fn q_delivery_omits_local_head_for_github_linked_project() {
     assert!(open.get("bolt_checkpoint").is_none(), "args: {open}");
 }
 
+const Q_CHILD_OPEN_PR_SCRIPT: &str = r#"let buffer = "";
+const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    const msg = JSON.parse(line);
+    if (msg.type === "open") {
+      reply({type:"opened",checkoutDir:"/tmp/checkout",reused:false});
+    } else if (msg.type === "run") {
+      reply({type:"mcp_call",id:1,name:"post_chat",args:{
+        message:"progress",request_id:"q-chat:1111111111111111"
+      }});
+    } else if (msg.type === "mcp_response") {
+      if (msg.id === 1) {
+        if (!msg.ok) process.exit(4);
+        reply({type:"mcp_call",id:2,name:"open_pr",args:{
+          title:"Explicit title",description:"Explicit description"
+        }});
+      } else if (msg.id === 2) {
+        if (!msg.ok) process.exit(5);
+        reply({type:"result",result:{status:"done",answer:"done",commitError:null,commitHead:"__HEAD__"}});
+      }
+    } else if (msg.type === "close" || msg.type === "abort") {
+      process.exit(0);
+    }
+  }
+});
+"#;
+
+async fn run_q_child_open_pr(configure: impl FnOnce(Mock) -> Mock) -> (Vec<Value>, Value, Output) {
+    let tmp = TempDir::new("q-child-open-pr");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("workspace")).unwrap();
+    fs::write(
+        root.join("src/agent-child.js"),
+        Q_CHILD_OPEN_PR_SCRIPT.replace("__HEAD__", DELIVERY_HEAD),
+    )
+    .unwrap();
+    let mock = configure(Mock::new(
+        "default",
+        root.to_string_lossy().into_owned(),
+        json!({}),
+    ));
+    let log = mock.log.clone();
+    let (port, server) = start_mock(mock).await;
+    let out = run_worker_in(root, &worker_env(root, port)).await;
+    server.abort();
+    let state = load(
+        &root.join("data/state.json"),
+        json!({"version":1,"job":null,"pending_claim":null}),
+    )
+    .unwrap();
+    let calls = log.lock().unwrap().calls.clone();
+    (calls, state, out)
+}
+
+#[tokio::test]
+async fn q_child_open_pr_renews_and_sends_current_lease_fences() {
+    let (calls, state, out) = run_q_child_open_pr(|mock| mock).await;
+    assert!(
+        out.status.success(),
+        "worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(state["job"].is_null(), "state: {state}");
+    let post_index = calls
+        .iter()
+        .position(|call| call["name"] == "post_chat")
+        .expect("post_chat");
+    assert_eq!(calls[post_index - 1]["name"], "renew_lease");
+    let open_calls: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call["name"] == "open_pr")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(open_calls.len(), 1, "calls: {calls:?}");
+    let open_index = open_calls[0];
+    assert!(post_index < open_index, "calls: {calls:?}");
+    assert_eq!(calls[open_index - 1]["name"], "renew_lease");
+    let renew = &calls[open_index - 1]["args"];
+    assert_eq!(renew["expected_attempt"], 1);
+    assert_eq!(renew["expected_run_id"], "run-1");
+    let open = &calls[open_index]["args"];
+    assert_eq!(open["expected_attempt"], 1);
+    assert_eq!(open["expected_run_id"], "run-1");
+    assert_eq!(open["title"], "Explicit title");
+    assert_eq!(open["description"], "Explicit description");
+    assert!(open.get("expected_local_head").is_none(), "args: {open}");
+    assert!(open.get("bolt_checkpoint").is_none(), "args: {open}");
+    let release_index = calls
+        .iter()
+        .position(|call| call["name"] == "release_lease")
+        .expect("release_lease");
+    assert!(open_index < release_index, "calls: {calls:?}");
+    assert_eq!(calls[release_index]["args"]["final_status"], "completed");
+}
+
+#[tokio::test]
+async fn q_child_open_pr_rejects_mismatched_identity_or_head_without_mutation() {
+    let good = json!({
+        "project_id": "default",
+        "ticket_id": "T-1",
+        "branch": "feat/T-1-attempt-1",
+        "author_agent_id": "agent-1",
+        "pr_id": "PR-1",
+        "head_sha": DELIVERY_HEAD,
+        "status": "open"
+    });
+    for (key, value) in [
+        ("project_id", json!("other")),
+        ("ticket_id", json!("T-2")),
+        ("branch", json!("feat/other")),
+        ("author_agent_id", json!("other-agent")),
+        ("status", json!("closed")),
+        ("pr_id", json!("")),
+        ("head_sha", json!("abc")),
+        ("head_sha", json!("0".repeat(40))),
+        ("head_sha", json!("A".repeat(40))),
+    ] {
+        let mut bad = good.clone();
+        bad[key] = value.clone();
+        let (calls, state, out) = run_q_child_open_pr(|mock| mock.with_open_pr_response(bad)).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{key}={value}: worker unexpectedly succeeded"
+        );
+        assert!(
+            stderr.contains("reconciliation required"),
+            "{key}={value}: {stderr}"
+        );
+        assert!(
+            !state["job"].is_null(),
+            "{key}={value}: state was cleared: {state}"
+        );
+        assert!(
+            state["job"]["pr_id"].is_null(),
+            "{key}={value}: pr_id persisted: {:?}",
+            state["job"]
+        );
+        assert!(
+            state["job"].get("q_opened_head").is_none(),
+            "{key}={value}: q_opened_head persisted: {:?}",
+            state["job"]
+        );
+        let open_calls: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["name"] == "open_pr")
+            .collect();
+        assert_eq!(open_calls.len(), 1, "{key}={value}: {calls:?}");
+        assert_eq!(open_calls[0]["args"]["expected_attempt"], 1);
+        assert_eq!(open_calls[0]["args"]["expected_run_id"], "run-1");
+        assert!(
+            calls.iter().all(|call| call["name"] != "release_lease"),
+            "{key}={value}: release_lease called: {calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn q_child_open_pr_maps_checkpoint_and_stale_lease_errors_to_reconciliation() {
+    for (code, message) in [
+        ("checkpoint_mismatch", "local checkpoint diverged"),
+        ("lease_expired", "lease run inactive"),
+    ] {
+        let (calls, state, out) =
+            run_q_child_open_pr(|mock| mock.with_open_pr_error(code, message)).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{code}: worker unexpectedly succeeded"
+        );
+        assert!(
+            stderr.contains("reconciliation required"),
+            "{code}: {stderr}"
+        );
+        assert!(!state["job"].is_null(), "{code}: state was cleared");
+        assert!(state["job"]["pr_id"].is_null(), "{code}: pr_id persisted");
+        assert!(
+            state["job"].get("q_opened_head").is_none(),
+            "{code}: q_opened_head persisted"
+        );
+        assert!(
+            calls.iter().all(|call| call["name"] != "release_lease"),
+            "{code}: release_lease called: {calls:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn child_env_forwards_only_safe_declared_stack_endpoints() {
     let reserved_paths = [
@@ -947,6 +1213,77 @@ async fn custom_config_reaches_child_and_normalizes_proxy_url() {
     assert_eq!(config["modelContextWindow"], 64_000);
     assert_eq!(config["modelMaxTokens"], 2_048);
     assert_eq!(config["modelProxyUrl"], "http://proxy:4000/api/v1");
+}
+
+#[tokio::test]
+async fn recovery_release_expired_lease_confirms_ticket_state_with_fences() {
+    let tmp = TempDir::new("expired-release");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("workspace")).unwrap();
+    let mock = Mock::new("default", root.to_string_lossy().into_owned(), json!({}))
+        .with_expired_lease("in_review");
+    let log = mock.log.clone();
+    let mut expired_lease = lease(&mock);
+    expired_lease["expires_at"] = json!((chrono::Utc::now() - chrono::Duration::seconds(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let state_file = root.join("data/state.json");
+    save(
+        &state_file,
+        &json!({
+            "version": 1,
+            "pending_claim": null,
+            "job": {
+                "executor": "q",
+                "project_id": "default",
+                "worker_id": "worker-1",
+                "agent_id": "agent-1",
+                "ticket_id": "T-1",
+                "durable_task_id": "default/T-1/attempt-1",
+                "attempt": 1,
+                "run_id": "run-1",
+                "lease": expired_lease,
+                "lease_expires_at": expired_lease["expires_at"]
+            }
+        }),
+    )
+    .unwrap();
+    let (port, server) = start_mock(mock).await;
+    let out = run_worker_in(root, &worker_env(root, port)).await;
+    server.abort();
+    assert!(
+        out.status.success(),
+        "worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = log.lock().unwrap().calls.clone();
+    let renew = calls
+        .iter()
+        .find(|call| call["name"] == "renew_lease")
+        .expect("renew_lease");
+    assert_eq!(renew["args"]["expected_attempt"], 1);
+    assert_eq!(renew["args"]["expected_run_id"], "run-1");
+    let release = calls
+        .iter()
+        .find(|call| call["name"] == "release_lease")
+        .expect("release_lease");
+    assert_eq!(release["args"]["expected_attempt"], 1);
+    assert_eq!(release["args"]["expected_run_id"], "run-1");
+    assert_eq!(release["args"]["final_status"], "completed");
+    let tickets_calls = calls
+        .iter()
+        .filter(|call| call["name"] == "get_tickets")
+        .count();
+    assert_eq!(
+        tickets_calls, 2,
+        "release fallback must confirm ticket state after lease_expired: {calls:?}"
+    );
+    assert!(load(
+        &state_file,
+        json!({"version":1,"job":null,"pending_claim":null}),
+    )
+    .unwrap()["job"]
+        .is_null());
 }
 
 #[derive(Clone)]
@@ -1273,9 +1610,7 @@ async fn switch_mcp_handler(
             let p = state.projects.get_mut(&project_id).unwrap();
             if !p.lease_active
                 || args["expected_attempt"] != json!(p.attempt)
-                || args
-                    .get("expected_run_id")
-                    .is_some_and(|v| v != &json!(p.run_id))
+                || args["expected_run_id"] != json!(p.run_id)
             {
                 tool_err(&id, "not_found", "lease not found")
             } else {

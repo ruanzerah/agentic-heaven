@@ -120,9 +120,11 @@ a lease and delivers the next step.
   `ready` and rejoins the queue at the tail; on crash or expired lease, the old
   run is abandoned and the lease removed, keeping the ticket `in_progress`
   claimable by `claim_ticket`.
-- Cross-project scheduling, guaranteed process/context cleanup when one
-  physical worker switches projects, and reconciliation of external effects
-  after lease loss remain open in U.4d.
+- Cross-project scheduling and guaranteed process/context cleanup when one
+  physical worker switches projects remain open in U.4d. External GitHub
+  effects use fence-bound durable intents with orphan-PR compensation and a
+  local reconciler (see [operations](operations.md#github-external-effects));
+  real GitHub acceptance remains open.
 
 ### 4.2 Execution in the worker
 
@@ -231,12 +233,18 @@ exist as a parallel path.
   [`stacks.md`](stacks.md).
   [Acceptance criteria](blueprint.md#phase-u4--generalization-and-multiple-projects).
   U.4a (profiles), U.4b (registration) and U.4f (project stacks) are merged;
-  U.4c (isolation), U.4d (single queue) and U.4e (acceptance) have local evidence
-  on `test/u4e-integrated`, not merged or hosted-CI validated; U.4g is only the
+  the U.4b backup guard, U.4c (isolation) code, U.4d (single queue) code and
+  partial U.4e local evidence merged in PR #26 (`f770f35`) with hosted
+  CI/audit green and a static independent approval.
+  U.4c, U.4d and U.4e remain open because real two-project Compose acceptance,
+  real Bolt loss/recovery/charges, real provider billing/TLS, real GitHub
+  evidence and off-host real-data restore are not established; the Compose E2E
+  and backup/restore remain synthetic evidence. U.4g is only the
   [ZeroClaw evaluation](zeroclaw-evaluation.md), with no runtime. Cross-project
-  scheduling, process/context cleanup on project switch and reconciliation after
-  lease loss remain open in U.4d, and the full two-project acceptance remains
-  open in U.4e.
+  scheduling and process/context cleanup on project switch remain open in U.4d,
+  and the full two-project acceptance remains open in U.4e. External GitHub
+  effect intents and reconciliation are implemented and mock-tested locally,
+  without real GitHub validation.
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
   permissions and rollback.

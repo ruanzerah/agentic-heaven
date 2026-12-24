@@ -144,7 +144,8 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
             }),
         )
         .unwrap();
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -161,7 +162,9 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
                 "ticket_id": ticket["ticket_id"],
                 "branch": "feat/t1",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -257,7 +260,8 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
         .service
         .authenticate(Some(&other_validator_token))
         .unwrap();
-    f.service
+    let other_claim = f
+        .service
         .call_tool(
             &other_worker,
             "claim_ticket",
@@ -274,7 +278,9 @@ fn claim_validation_exports_trusted_checkout_source_not_worktree() {
             "open_pr",
             &json!({
                 "project_id": "other", "ticket_id": other_ticket["ticket_id"],
-                "branch": "feat/x", "title": "P", "description": "d"
+                "branch": "feat/x", "title": "P", "description": "d",
+                "expected_attempt": other_claim["lease"]["attempt"],
+                "expected_run_id": other_claim["run"]["run_id"]
             }),
         )
         .unwrap();
