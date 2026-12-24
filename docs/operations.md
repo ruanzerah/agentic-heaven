@@ -182,12 +182,15 @@ $BIN --db "$DB" reconcile-external-effects --project-id default
 
 The command requires the same GitHub App configuration as `github-sync-pr`;
 without credentials it leaves pending rows in `pending` status, records the
-configuration error in `last_error` and reports it in the summary. Stale
-snapshots that changed while reconciliation was in progress are skipped without
-mutating the newer effect. It never force-pushes or closes a PR whose head or
-branch differs from the intent. This reconciliation is implemented and tested
-locally against mock GitHub and smart-HTTP git servers; it does not establish
-real GitHub acceptance.
+configuration error in `last_error` and reports it in the summary. The summary
+counts each examined row as `reconciled`, `compensated`, `superseded`, `skipped`,
+`failed` or `pending` (with `errors` for pending failures). Stale snapshots that
+changed while reconciliation was in progress are counted as `skipped` without
+mutating the newer effect. Equal-timestamp administrative retries use the
+lexicographically larger effect ID as the newer intent. Reconciliation never
+force-pushes or closes a PR whose head or branch differs from the intent. This
+reconciliation is implemented and tested locally against mock GitHub and
+smart-HTTP git servers; it does not establish real GitHub acceptance.
 
 MCP clients use `POST http://127.0.0.1:8765/mcp` with
 `Authorization: Bearer <token>`. The server holds an exclusive advisory lock

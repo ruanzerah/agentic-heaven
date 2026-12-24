@@ -1245,6 +1245,7 @@ fn reconcile_skips_stale_admin_snapshot_after_same_effect_retry() {
 
     assert_eq!(summary["examined"], 1);
     assert_eq!(summary["compensated"], 0);
+    assert_eq!(summary["skipped"], 1);
     assert_eq!(summary["pending"], 0);
     let (status, generation) = f.effect_status_generation(&effect_id);
     assert_eq!(status, "applied");
@@ -1522,6 +1523,7 @@ fn reconcile_skips_stale_snapshot_after_worker_same_effect_retry() {
 
     assert_eq!(summary["examined"], 1);
     assert_eq!(summary["compensated"], 0);
+    assert_eq!(summary["skipped"], 1);
     assert_eq!(summary["pending"], 0);
     let (status, generation) = f.effect_status_generation(&effect_id);
     assert_eq!(status, "applied");
@@ -1576,4 +1578,65 @@ fn reconcile_supersedes_stale_effect_while_parallel_fenced_effect_pending() {
     assert!(!f._api.requests().iter().any(|r| {
         r.method == "PATCH" && r.path == "/repos/o/r/pulls/10" && r.body.contains("\"closed\"")
     }));
+}
+
+#[test]
+fn reconcile_same_timestamp_admin_intents_use_effect_id_as_tie_breaker() {
+    let _guard = setup_env_lock();
+    let f = Fixture::new(vec![], false, None);
+    f.add_remote_pr(10, "feat/T-0001", &f.head_sha);
+    f.insert_effect(
+        "fx-a-older-id",
+        &f.ticket_id,
+        "feat/T-0001",
+        None,
+        "",
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+    f.insert_effect(
+        "fx-b-newer-id",
+        &f.ticket_id,
+        "feat/T-0001",
+        None,
+        "",
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+    f.service
+        .call_tool(
+            &f.worker,
+            "release_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": f.ticket_id,
+                "final_status": "failed",
+                "expected_attempt": 1,
+                "expected_run_id": f.run_id,
+            }),
+        )
+        .expect("release lease");
+
+    let summary = f.service.reconcile_external_effects(Some("proj")).unwrap();
+
+    assert_eq!(summary["examined"], 2);
+    assert_eq!(summary["superseded"], 1);
+    assert_eq!(summary["compensated"], 1);
+    assert_eq!(summary["failed"], 0);
+    assert_eq!(summary["pending"], 0);
+    assert_eq!(f.effect_status_generation("fx-a-older-id").0, "superseded");
+    assert_eq!(f.effect_status_generation("fx-b-newer-id").0, "compensated");
+    assert_eq!(f._api.pr(10).unwrap().state, "closed");
+    assert_eq!(
+        f._api
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PATCH"
+                && r.path == "/repos/o/r/pulls/10"
+                && r.body.contains("\"closed\""))
+            .count(),
+        1
+    );
 }
