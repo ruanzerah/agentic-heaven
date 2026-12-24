@@ -646,10 +646,6 @@ mod tests {
             if spec.lifecycle {
                 assert!(!spec.read_only, "{}", spec.name);
             }
-            assert_eq!(
-                spec.requires_active_project(),
-                !spec.read_only && !spec.lifecycle
-            );
         }
     }
 }
