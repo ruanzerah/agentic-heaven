@@ -139,6 +139,8 @@ Manual Compose usage is in [docs/operations.md](docs/operations.md).
 ## Documentation
 
 - [Canonical rules](docs/rules.md) — single normative source (I1–I12)
+- [Product vision](docs/product-vision.md) — owner north star vs current contract
+- [Minimal release spec](docs/specs/minimal-release.md) · [Self-contained sandbox spec](docs/specs/self-contained-sandbox.md) — proposals; sandbox blocked on the disk-quota decision
 - [Desired architecture](docs/desired-architecture.md) · [Blueprint / roadmap](docs/blueprint.md)
 - [Local operations](docs/operations.md) — tokens, projects, CLI and Compose
 - [Worker execution and recovery](docs/worker.md) · [Pi-Bolt worker](docs/bolt-worker.md)

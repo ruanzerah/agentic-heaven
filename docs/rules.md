@@ -20,6 +20,16 @@ requirements:
 Non-money resource limits and fail-closed isolation remain required. See
 [I8](#i8-containerized-execution-and-bounded-resources).
 
+## Product vision and specifications
+
+The owner's north star and the separation between the current contract and
+target capabilities are in [product vision](product-vision.md). Implementation
+proposals are in [minimal release](specs/minimal-release.md) and
+[self-contained sandbox](specs/self-contained-sandbox.md); they do not replace
+the invariants below until implemented and reviewed. The self-contained
+sandbox's per-run disk-quota contract is an explicit implementation blocker:
+no agent may silently choose or activate weaker polling quotas.
+
 ## I1. Project and tenant isolation
 
 Every domain row and call is scoped by immutable `project_id` and role.
@@ -137,8 +147,10 @@ The CI sandbox runs inside the orchestrator container using Bubblewrap
 namespaces, the seccomp profile in `deploy/`, process/rlimit/container
 controls and tmpfs quotas, failing closed if required isolation is
 unavailable. No host AppArmor setup or host cgroup delegation is required.
-See [sandbox R.2](sandbox-r2.md), [operations](operations.md),
-[testing](testing.md).
+The proposed [self-contained sandbox](specs/self-contained-sandbox.md) is
+target work, not the current runtime; its per-run disk-quota decision remains
+an explicit implementation blocker. See [sandbox R.2](sandbox-r2.md),
+[operations](operations.md), [testing](testing.md).
 
 ## I9. Backup, restore and destructive-operation safety
 
@@ -208,6 +220,8 @@ verified before approval. See [AGENTS.md](../AGENTS.md), [CI](ci.md),
 
 ## Related documentation
 
+- [Product vision](product-vision.md) — north star vs current contract
+- [Minimal release](specs/minimal-release.md) · [Self-contained sandbox](specs/self-contained-sandbox.md)
 - [Local operations](operations.md) — tokens, projects, host CLI and Compose
 - [Worker](worker.md) · [Queue](u4d-queue.md) · [Single lease](u4d-single-lease.md)
 - [Desired architecture](desired-architecture.md) · [Roadmap and history](blueprint.md)
