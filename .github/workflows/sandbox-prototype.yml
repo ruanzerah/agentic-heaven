@@ -50,11 +50,12 @@ jobs:
         # that tests ran and none failed or was skipped.
         run: |
           set -o pipefail
-          log="$(mktemp)"
-          sudo -E env PATH="$PATH" CARGO_TARGET_DIR="$ROOT_TARGET_DIR" \
-            cargo test --locked --lib sandbox::prototype::tests::root_required \
-            -- --ignored --test-threads=1 2>&1 | tee "$log"
-          python3 - "$log" <<'PY'
+          run_root_tests() {
+            filter="$1"
+            log="$(mktemp)"
+            sudo -E env PATH="$PATH" CARGO_TARGET_DIR="$ROOT_TARGET_DIR" \
+              cargo test --locked --lib "$filter" -- --ignored --test-threads=1 2>&1 | tee "$log"
+            python3 - "$log" <<'PY'
           import re
           import sys
 
@@ -69,3 +70,6 @@ jobs:
               sys.exit(f"root-required tests did not all run and pass: {results[0]}")
           print(f"root-required tests: {passed} passed, {failed} failed, {ignored} ignored")
           PY
+          }
+          run_root_tests sandbox::prototype::tests::root_required
+          run_root_tests sandbox::prototype::identity::tests
