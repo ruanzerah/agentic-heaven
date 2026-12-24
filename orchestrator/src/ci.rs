@@ -337,7 +337,7 @@ fn target_ci_uid() -> u32 {
     }
 }
 
-fn count_uid_tasks(uid: u32) -> u64 {
+pub(crate) fn count_uid_tasks(uid: u32) -> u64 {
     let mut count = 0u64;
     let Ok(entries) = fs::read_dir("/proc") else {
         return 0;
