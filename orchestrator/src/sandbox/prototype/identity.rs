@@ -478,6 +478,14 @@ mod tests {
         (root, registry)
     }
 
+    /// Reserves an identity without consulting the host's process table, so
+    /// logic tests do not depend on processes another test or suite left
+    /// behind. Tests of the host checks call `allocate()` or `allocate_with`
+    /// directly.
+    fn reserve(registry: &IdentityRegistry) -> Result<Identity, String> {
+        registry.allocate_with(&|_| Ok(0), &|| Ok(Vec::new()))
+    }
+
     fn no_tasks(_: u32) -> Result<u64, String> {
         Ok(0)
     }
@@ -543,7 +551,7 @@ mod tests {
         let (root, registry) = registry(200000..200003);
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let id = registry.allocate().expect("identity");
+            let id = reserve(&registry).expect("identity");
             assert_eq!(id.uid, id.gid);
             assert!(seen.iter().all(|uid: &u32| *uid != id.uid), "pair reused");
             assert!(
@@ -559,15 +567,15 @@ mod tests {
     #[test]
     fn exhaustion_fails_closed_and_never_reuses_a_live_pair() {
         let (root, registry) = registry(200000..200002);
-        let first = registry.allocate().expect("first");
-        let second = registry.allocate().expect("second");
-        let blocked = registry.allocate().expect_err("range is exhausted");
+        let first = reserve(&registry).expect("first");
+        let second = reserve(&registry).expect("second");
+        let blocked = reserve(&registry).expect_err("range is exhausted");
         assert!(blocked.contains("exhausted"), "{blocked}");
         assert_eq!(reserved(&registry).len(), 2);
         assert!(reserved(&registry).contains(&first.uid));
         assert!(reserved(&registry).contains(&second.uid));
         registry.release(first.clone()).expect("release");
-        let reused = registry.allocate().expect("released pair is reusable");
+        let reused = reserve(&registry).expect("released pair is reusable");
         assert_eq!(reused.uid, first.uid);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -575,7 +583,7 @@ mod tests {
     #[test]
     fn release_refuses_while_tasks_of_the_identity_are_alive() {
         let (root, registry) = registry(200000..200001);
-        let id = registry.allocate().expect("identity");
+        let id = reserve(&registry).expect("identity");
         let error = registry
             .release_with(id.clone(), &|_| Ok(1))
             .expect_err("live tasks must block release");
@@ -593,7 +601,7 @@ mod tests {
     #[test]
     fn an_unknown_task_count_fails_closed() {
         let (root, registry) = registry(200000..200001);
-        let id = registry.allocate().expect("identity");
+        let id = reserve(&registry).expect("identity");
         let unknown = |_: u32| Err("cannot list /proc".to_string());
         let error = registry
             .release_with(id, &unknown)
@@ -632,7 +640,7 @@ mod tests {
         let (root, registry) = registry(200000..200001);
         // A stale reservation, as left by an orchestrator that died.
         fs::create_dir(root.join("200000")).unwrap();
-        let blocked = registry.allocate().expect_err("reserved identity");
+        let blocked = reserve(&registry).expect_err("reserved identity");
         assert!(blocked.contains("exhausted"), "{blocked}");
         assert!(root.join("200000").exists(), "the reservation must stay");
         fs::remove_dir_all(&root).unwrap();
@@ -641,7 +649,7 @@ mod tests {
     #[test]
     fn only_reservations_written_by_the_launcher_are_proven() {
         let (root, registry) = registry(200000..200003);
-        let own = registry.allocate().expect("identity");
+        let own = reserve(&registry).expect("identity");
         // An entry without the marker file.
         fs::create_dir(root.join("200001")).unwrap();
         // An entry whose marker names another identity.
@@ -715,7 +723,7 @@ mod tests {
     #[test]
     fn drop_reservation_removes_only_the_reservation() {
         let (root, registry) = registry(200000..200001);
-        let identity = registry.allocate().expect("identity");
+        let identity = reserve(&registry).expect("identity");
         let entry = root.join(identity.uid.to_string());
         // Content the launcher never writes: the entry is not ours to remove.
         let stray = entry.join("stray");
@@ -740,7 +748,7 @@ mod tests {
     #[test]
     fn drop_reservation_fails_closed_while_the_task_count_is_unknown() {
         let (root, registry) = registry(200000..200001);
-        let identity = registry.allocate().expect("identity");
+        let identity = reserve(&registry).expect("identity");
         let unknown = |_: u32| Err::<u64, _>("cannot list /proc".to_string());
         let error = registry
             .drop_reservation_with(identity.uid, &unknown)
@@ -765,7 +773,7 @@ mod tests {
     fn drop_reservation_refuses_identities_outside_the_configured_range() {
         let caller = unsafe { (libc::getuid(), libc::getgid()) };
         let (root, wide) = registry(200000..200003);
-        let identity = wide.allocate().expect("identity");
+        let identity = reserve(&wide).expect("identity");
         // A registry configured with a narrower range does not own that pair,
         // even though the entry carries the launcher's marker.
         let narrow = IdentityRegistry::new(&root, 200001..200003, caller).expect("registry");
@@ -826,7 +834,7 @@ mod tests {
     #[test]
     fn a_reservation_writable_by_others_is_not_proven() {
         let (root, registry) = registry(200000..200001);
-        let identity = registry.allocate().expect("identity");
+        let identity = reserve(&registry).expect("identity");
         // Another user could then replace the marker inside the entry.
         fs::set_permissions(root.join("200000"), fs::Permissions::from_mode(0o775)).unwrap();
         assert!(!registry.is_proven(identity.uid).unwrap());
@@ -849,7 +857,7 @@ mod tests {
     #[test]
     fn reservations_ignore_names_that_are_not_canonical_identity_numbers() {
         let (root, registry) = registry(200000..200002);
-        let identity = registry.allocate().expect("identity");
+        let identity = reserve(&registry).expect("identity");
         // Each of these parses as `identity.uid`, but none names its entry.
         for name in ["0200000", "+200000", "200000 "] {
             let foreign = root.join(name);
@@ -1087,7 +1095,7 @@ mod tests {
     fn an_entry_owned_by_another_user_is_never_reclaimed() {
         require_root();
         let (root, registry) = registry(200000..200001);
-        let identity = registry.allocate().expect("identity");
+        let identity = reserve(&registry).expect("identity");
         let entry = root.join(identity.uid.to_string());
         let marker = entry.join(MARKER_FILE);
         let path = std::ffi::CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
