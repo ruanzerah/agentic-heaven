@@ -24,18 +24,20 @@
 //!   reports errors. That copy allocates memory in a forked copy of a possibly
 //!   multi-threaded process. It is bounded by `RLIMIT_FSIZE`, `RLIMIT_NOFILE`
 //!   and a depth limit, and the gate handshake bounds the parent's wait.
-//! * **Parent death.** `PR_SET_PDEATHSIG` covers the direct child only. If the
-//!   orchestrator dies, descendants that were already reparented keep running,
-//!   confined, until the next launch reclaims their identity. If the
-//!   orchestrator never returns they stay; the service supervisor must restart
-//!   it. The launcher does not make the orchestrator a child subreaper.
+//! * **Parent death.** The launcher process dies with the process that
+//!   started it and the confined child dies with the launcher: its
+//!   parent-death signal is armed again after the identity drop, because the
+//!   kernel clears it on a credential change. Descendants that were already
+//!   reparented when the launcher died keep running, confined, until the next
+//!   launch reclaims their identity; if the orchestrator never returns they
+//!   stay, so the service supervisor must restart it.
 //! * **Disk.** No byte or inode quota is enforced here; the next slice adds
 //!   static tmpfs mounts with exact limits.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -367,13 +369,17 @@ fn gid_is_host_group(gid: u32, groups: &[u32]) -> bool {
 fn host_group_gids() -> Result<Vec<u32>, SandboxError> {
     let group = fs::read_to_string("/etc/group")
         .map_err(|e| SandboxError(format!("cannot read /etc/group to check host groups: {e}")))?;
+    Ok(parse_group_gids(&group))
+}
+
+fn parse_group_gids(group: &str) -> Vec<u32> {
     let mut gids: Vec<u32> = group
         .lines()
         .filter_map(|line| line.split(':').nth(2)?.parse().ok())
         .collect();
     gids.sort_unstable();
     gids.dedup();
-    Ok(gids)
+    gids
 }
 
 /// No disk byte or inode quota is enforced by this prototype; the next slice
@@ -1087,6 +1093,8 @@ struct ChildFds {
     stderr: RawFd,
     gate_read: RawFd,
     ready_write: RawFd,
+    /// Read end of the checkout stream.
+    checkout_read: RawFd,
 }
 
 /// Parent-side descriptors.
@@ -1095,6 +1103,8 @@ struct ParentFds {
     stderr: RawFd,
     gate_write: RawFd,
     ready_read: RawFd,
+    /// PID of the process that streams the checkout.
+    sender: libc::pid_t,
 }
 
 fn make_pipe() -> io::Result<(RawFd, RawFd)> {
@@ -1155,12 +1165,34 @@ fn spawn(
     let (stderr_read, stderr_write) = make_pipe().map_err(|_| "cannot create stderr pipe")?;
     let (gate_read, gate_write) = make_pipe().map_err(|_| "cannot create gate pipe")?;
     let (ready_read, ready_write) = make_pipe().map_err(|_| "cannot create ready pipe")?;
+    // The checkout is streamed by a sender that reads it with the launcher's
+    // privileges; the child receives it after the identity drop.
+    let (checkout_read, checkout_write) = make_pipe().map_err(|_| "cannot create checkout pipe")?;
+    let sender = match start_checkout_sender(&request.source, checkout_write, checkout_read) {
+        Ok(sender) => sender,
+        Err(error) => {
+            close_fds(&[
+                stdout_read,
+                stderr_read,
+                gate_write,
+                ready_read,
+                stdout_write,
+                stderr_write,
+                gate_read,
+                ready_write,
+                checkout_read,
+                checkout_write,
+            ]);
+            return Err(error);
+        }
+    };
     let context = ChildContext {
         fds: ChildFds {
             stdout: stdout_write,
             stderr: stderr_write,
             gate_read,
             ready_write,
+            checkout_read,
         },
         request,
         run,
@@ -1184,6 +1216,8 @@ fn spawn(
                     stderr_write,
                     gate_read,
                     ready_write,
+                    checkout_read,
+                    checkout_write,
                 ]);
                 return fail(format!("cannot fork the CI child: {}", errno()));
             }
@@ -1194,7 +1228,14 @@ fn spawn(
     drop(ruleset);
     // Only the child keeps its ends of the pipes; the parent must not hold them
     // open, or it would never see the end of the child's output.
-    close_fds(&[stdout_write, stderr_write, gate_read, ready_write]);
+    close_fds(&[
+        stdout_write,
+        stderr_write,
+        gate_read,
+        ready_write,
+        checkout_read,
+        checkout_write,
+    ]);
     Ok((
         pid,
         ParentFds {
@@ -1202,6 +1243,7 @@ fn spawn(
             stderr: stderr_read,
             gate_write,
             ready_read,
+            sender,
         },
     ))
 }
@@ -1276,17 +1318,25 @@ fn execute(
             return Err(error);
         }
     };
+    let ParentFds {
+        stdout,
+        stderr,
+        gate_write,
+        ready_read,
+        sender,
+    } = fds;
     let HeldPipes {
         out,
         err,
         mut gate_write,
         mut ready_read,
-    } = match HeldPipes::new(fds) {
+    } = match HeldPipes::new(stdout, stderr, gate_write, ready_read) {
         Ok(pipes) => pipes,
         Err(error) => {
             ci::kill_process_tree(pid as u32);
             ci::kill_process_group(pid as u32);
             reap(pid);
+            reap(sender);
             return Err(error);
         }
     };
@@ -1300,12 +1350,21 @@ fn execute(
             ci::kill_process_tree(pid as u32);
             ci::kill_process_group(pid as u32);
             reap(pid);
+            // The child is gone, so the sender sees the end of the pipe.
+            let _ = wait_bounded(sender, HELPER_TIMEOUT);
             let logs = drain_now(&mut [&mut out, &mut err]);
             return fail(format!(
                 "the sandbox could not be established before exec: {}",
                 tail(&logs, 512)
             ));
         }
+    }
+    // The child has received the whole checkout; the sender must have
+    // finished cleanly.
+    if wait_bounded(sender, HELPER_TIMEOUT).unwrap_or(-1) != 0 {
+        ci::kill_process_tree(pid as u32);
+        reap(pid);
+        return fail("the checkout could not be streamed to the child");
     }
     if let Err(error) = verify_child(pid, identity) {
         ci::kill_process_tree(pid as u32);
@@ -1360,14 +1419,19 @@ struct HeldPipes {
 }
 
 impl HeldPipes {
-    fn new(fds: ParentFds) -> Result<Self, SandboxError> {
-        let out = ci::PipeSlot::new(fds.stdout).map_err(|e| SandboxError(e.to_string()))?;
-        let err = ci::PipeSlot::new(fds.stderr).map_err(|e| SandboxError(e.to_string()))?;
+    fn new(
+        stdout: RawFd,
+        stderr: RawFd,
+        gate_write: RawFd,
+        ready_read: RawFd,
+    ) -> Result<Self, SandboxError> {
+        let out = ci::PipeSlot::new(stdout).map_err(|e| SandboxError(e.to_string()))?;
+        let err = ci::PipeSlot::new(stderr).map_err(|e| SandboxError(e.to_string()))?;
         Ok(Self {
             out,
             err,
-            gate_write: HeldFd(Some(fds.gate_write)),
-            ready_read: HeldFd(Some(fds.ready_read)),
+            gate_write: HeldFd(Some(gate_write)),
+            ready_read: HeldFd(Some(ready_read)),
         })
     }
 }
@@ -1661,10 +1725,19 @@ fn child_main(context: ChildContext) -> ! {
     } = context;
     let setup = || -> Result<(), (&'static str, io::Error)> {
         child_reset_signals().map_err(|e| ("reset signals", e))?;
-        child_new_session(parent_pid).map_err(|e| ("new session", e))?;
+        child_new_session().map_err(|e| ("new session", e))?;
+        arm_parent_death(parent_pid).map_err(|e| ("parent-death signal", e))?;
         child_stdio(&fds).map_err(|e| ("stdio", e))?;
-        child_close_others(&[0, 1, 2, fds.gate_read, fds.ready_write, ruleset_fd])
-            .map_err(|e| ("close inherited descriptors", e))?;
+        child_close_others(&[
+            0,
+            1,
+            2,
+            fds.gate_read,
+            fds.ready_write,
+            ruleset_fd,
+            fds.checkout_read,
+        ])
+        .map_err(|e| ("close inherited descriptors", e))?;
         child_rlimits(request.limits, nproc).map_err(|e| ("resource limits", e))?;
         match mode {
             Mode::UniqueIdentity => {
@@ -1677,16 +1750,20 @@ fn child_main(context: ChildContext) -> ! {
                 child_unprivileged().map_err(|e| ("unprivileged policy validation", e))?;
             }
         }
+        // Changing credentials clears the parent-death signal; arm it again and
+        // confirm it, so the run dies with the launcher.
+        arm_parent_death(parent_pid).map_err(|e| ("parent-death signal after identity", e))?;
         // `RLIMIT_FSIZE` also bounds the trusted copy; a too-large checkout
         // must be reported, not kill the child silently with SIGXFSZ.
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         }
-        let copied = child_copy_checkout(&request.source, &run.workspace);
+        let copied = receive_checkout(&mut RawFdIo(fds.checkout_read), &run.workspace);
         unsafe {
+            libc::close(fds.checkout_read);
             libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
         }
-        copied.map_err(|e| ("copy checkout", e))?;
+        copied.map_err(|e| ("receive checkout", e))?;
         std::env::set_current_dir(&run.workspace).map_err(|e| ("working directory", e))?;
         // The address-space limit comes last: until here the child still runs
         // the launcher's own (larger) address space and the copy may need
@@ -1718,16 +1795,28 @@ fn child_reset_signals() -> io::Result<()> {
     Ok(())
 }
 
-fn child_new_session(parent_pid: libc::pid_t) -> io::Result<()> {
+fn child_new_session() -> io::Result<()> {
+    // Own session and process group, so the run can be signalled as a whole.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(errno());
+    }
+    Ok(())
+}
+
+/// Backstop for the death of the launcher: the kernel kills this process
+/// when the launcher exits. Must be the last credential-related step: the
+/// kernel clears the parent-death signal whenever the credentials change,
+/// so it is armed again after the identity drop.
+fn arm_parent_death(parent_pid: libc::pid_t) -> io::Result<()> {
     unsafe {
-        // Own session and process group, so the run can be signalled as a whole.
-        if libc::setsid() == -1 {
-            return Err(errno());
-        }
-        // Second backstop when the orchestrator dies: the kernel kills this
-        // process when the thread that created it exits.
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
             return Err(errno());
+        }
+        let mut armed: libc::c_int = 0;
+        if libc::prctl(libc::PR_GET_PDEATHSIG, &mut armed as *mut _, 0, 0, 0) != 0
+            || armed != libc::SIGKILL
+        {
+            return Err(io::Error::other("parent-death signal is not armed"));
         }
         if libc::getppid() != parent_pid {
             return Err(io::Error::new(io::ErrorKind::NotFound, "parent exited"));
@@ -1930,35 +2019,274 @@ fn child_unprivileged() -> io::Result<()> {
     Ok(())
 }
 
-/// Copies the read-only checkout into the scratch area as the run identity, so
-/// the run owns its copy and the original stays untouched.
-fn child_copy_checkout(source: &Path, destination: &Path) -> io::Result<()> {
-    fn copy_tree(source: &Path, destination: &Path, depth: u32) -> io::Result<()> {
-        if depth > 64 {
+// ---------------------------------------------------------------------------
+// Checkout transfer
+// ---------------------------------------------------------------------------
+
+/// Wire format of the checkout stream, sent by the launcher and received by
+/// the child. Little-endian.
+///
+/// ```text
+/// u8   kind: 0 end | 1 file | 2 directory | 3 end of directory | 4 symlink
+/// for 1, 2 and 4: u32 name length, name bytes
+/// for 2: u32 mode
+/// for 1: u32 mode, u64 content length, content
+/// for 4: u32 target length, target bytes
+/// ```
+///
+/// The launcher reads the read-only checkout with its own privileges and
+/// streams it through a pipe; the child receives it after dropping to the run
+/// identity and creates every entry as that identity. The run therefore owns
+/// its copy, the source never has to be readable by a run UID, and the source
+/// is never opened by confined code.
+const KIND_END: u8 = 0;
+const KIND_FILE: u8 = 1;
+const KIND_DIR: u8 = 2;
+const KIND_DIR_END: u8 = 3;
+const KIND_SYMLINK: u8 = 4;
+const CHECKOUT_DEPTH_LIMIT: u32 = 64;
+
+/// Forks a sender that streams `source` to the write end of the checkout
+/// pipe and returns its PID. The sender closes the read end first: it
+/// inherits it, and a write would never see the end of the pipe while its own
+/// copy is open.
+fn start_checkout_sender(
+    source: &Path,
+    write_fd: RawFd,
+    read_fd: RawFd,
+) -> Result<libc::pid_t, SandboxError> {
+    let pid = unsafe {
+        match libc::fork() {
+            -1 => return fail(format!("cannot fork the checkout sender: {}", errno())),
+            0 => {
+                libc::close(read_fd);
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                libc::_exit(if send_checkout(source, write_fd).is_ok() {
+                    0
+                } else {
+                    1
+                });
+            }
+            pid => pid,
+        }
+    };
+    Ok(pid)
+}
+
+fn put_u32(out: &mut impl Write, value: u32) -> io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn put_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn put_bytes(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    put_u32(
+        out,
+        u32::try_from(bytes.len()).map_err(|_| io::Error::other("entry too large"))?,
+    )?;
+    out.write_all(bytes)
+}
+
+/// Name of a checkout entry, as raw bytes for the stream.
+fn entry_name(name: &std::ffi::OsStr) -> io::Result<&[u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::other("checkout entry has an unsafe name"));
+    }
+    Ok(bytes)
+}
+
+/// Sends the checkout: directories are bracketed by an end marker so the
+/// receiver needs no look-ahead. Anything but files, directories and symbolic
+/// links is refused.
+fn send_checkout(source: &Path, fd: RawFd) -> io::Result<()> {
+    fn walk(dir: &Path, out: &mut impl Write, depth: u32) -> io::Result<()> {
+        if depth > CHECKOUT_DEPTH_LIMIT {
             return Err(io::Error::other("checkout too deep"));
         }
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
             let kind = entry.file_type()?;
-            let from = entry.path();
-            let to = destination.join(entry.file_name());
+            let file_name = entry.file_name();
+            let name = entry_name(&file_name)?;
+            let path = entry.path();
             if kind.is_symlink() {
-                let target = fs::read_link(&from)?;
-                std::os::unix::fs::symlink(target, &to)?;
+                out.write_all(&[KIND_SYMLINK])?;
+                put_bytes(out, name)?;
+                let target = fs::read_link(&path)?;
+                put_bytes(
+                    out,
+                    std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()),
+                )?;
             } else if kind.is_dir() {
-                fs::create_dir(&to)?;
-                copy_tree(&from, &to, depth + 1)?;
+                out.write_all(&[KIND_DIR])?;
+                put_bytes(out, name)?;
+                put_u32(
+                    out,
+                    fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+                )?;
+                walk(&path, out, depth + 1)?;
+                out.write_all(&[KIND_DIR_END])?;
             } else if kind.is_file() {
-                fs::copy(&from, &to)?;
-                let mode = fs::metadata(&from)?.permissions().mode() & 0o777;
-                fs::set_permissions(&to, fs::Permissions::from_mode(mode))?;
+                out.write_all(&[KIND_FILE])?;
+                put_bytes(out, name)?;
+                put_u32(
+                    out,
+                    fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+                )?;
+                let mut file = fs::File::open(&path)?;
+                put_u64(out, file.metadata()?.len())?;
+                io::copy(&mut file, out)?;
             } else {
-                return Err(io::Error::other("checkout contains a special file"));
+                return Err(io::Error::other(format!(
+                    "checkout contains a special file: {}",
+                    path.display()
+                )));
             }
         }
         Ok(())
     }
-    copy_tree(source, destination, 0)
+    let mut writer = io::BufWriter::new(RawFdIo(fd));
+    walk(source, &mut writer, 0)?;
+    writer.write_all(&[KIND_END])?;
+    writer.flush()
+}
+
+/// A raw descriptor that reads or writes in a loop; it never closes the
+/// descriptor.
+struct RawFdIo(RawFd);
+
+impl Read for RawFdIo {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = unsafe { libc::read(self.0, buffer.as_mut_ptr() as *mut _, buffer.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = errno();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Write for RawFdIo {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        loop {
+            let n = unsafe { libc::write(self.0, buffer.as_ptr() as *const _, buffer.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = errno();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CheckoutReader<R: Read> {
+    fd: R,
+}
+
+impl<R: Read> CheckoutReader<R> {
+    fn byte(&mut self) -> io::Result<u8> {
+        let mut buffer = [0u8; 1];
+        self.fd.read_exact(&mut buffer)?;
+        Ok(buffer[0])
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let mut buffer = [0u8; 4];
+        self.fd.read_exact(&mut buffer)?;
+        Ok(u32::from_le_bytes(buffer))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        let mut buffer = [0u8; 8];
+        self.fd.read_exact(&mut buffer)?;
+        Ok(u64::from_le_bytes(buffer))
+    }
+
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()?;
+        if len > 64 * 1024 * 1024 {
+            return Err(io::Error::other("checkout entry name or link too large"));
+        }
+        let mut buffer = vec![0u8; len as usize];
+        self.fd.read_exact(&mut buffer)?;
+        Ok(buffer)
+    }
+}
+
+/// Creates the received entries below `destination` as the calling identity.
+/// A stream that ends before its end marker, or that names an unsafe entry,
+/// is an error; nothing is then executed.
+fn receive_checkout(fd: &mut impl Read, destination: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+    fn entry<R: Read>(reader: &mut CheckoutReader<R>, base: &Path, depth: u32) -> io::Result<bool> {
+        if depth > CHECKOUT_DEPTH_LIMIT {
+            return Err(io::Error::other("checkout too deep"));
+        }
+        let path;
+        match reader.byte()? {
+            KIND_END => return Ok(false),
+            KIND_DIR_END => return Ok(false),
+            KIND_DIR => {
+                path = base.join(std::ffi::OsString::from_vec(safe_entry(reader.bytes()?)?));
+                create_dir_exact(&path, reader.u32()?)?;
+                while entry(reader, &path, depth + 1)? {}
+            }
+            KIND_FILE => {
+                path = base.join(std::ffi::OsString::from_vec(safe_entry(reader.bytes()?)?));
+                let mode = reader.u32()?;
+                let len = reader.u64()?;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                let mut remaining = len;
+                let mut buffer = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let want = remaining.min(buffer.len() as u64) as usize;
+                    reader.fd.read_exact(&mut buffer[..want])?;
+                    file.write_all(&buffer[..want])?;
+                    remaining -= want as u64;
+                }
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            }
+            KIND_SYMLINK => {
+                path = base.join(std::ffi::OsString::from_vec(safe_entry(reader.bytes()?)?));
+                // Links are created as they are; inside the sandbox the kernel
+                // resolves them and Landlock decides what they may reach.
+                let target = reader.bytes()?;
+                std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &path)?;
+            }
+            other => return Err(io::Error::other(format!("unknown checkout entry {other}"))),
+        }
+        Ok(true)
+    }
+    let mut reader = CheckoutReader { fd };
+    while entry(&mut reader, destination, 0)? {}
+    Ok(())
+}
+
+/// The name of a received entry must be safe as well; the sender is trusted,
+/// the check is free.
+fn safe_entry(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::other("checkout entry has an unsafe name"));
+    }
+    Ok(bytes)
 }
 
 /// Applies `no_new_privs`, the Landlock ruleset prepared before the fork and
@@ -2285,5 +2613,160 @@ mod tests {
         let error = require_only_reserved(&root, &registry).expect_err("stray entry");
         assert!(error.to_string().contains("stray"), "{error}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A launcher that stops answering is not waited for forever: the reply
+    /// read gives up at its deadline.
+    #[test]
+    fn the_reply_read_stops_at_its_deadline() {
+        let (read, write) = make_pipe().unwrap();
+        let writer = unsafe {
+            match libc::fork() {
+                -1 => panic!("fork failed"),
+                0 => {
+                    libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                    let _ = write_all(write, b"status=ok\n");
+                    loop {
+                        libc::pause();
+                    }
+                }
+                pid => pid,
+            }
+        };
+        close_fds(&[write]);
+        let started = Instant::now();
+        let error = read_until(read, Instant::now() + Duration::from_millis(200))
+            .expect_err("a silent writer must hit the deadline");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        unsafe {
+            libc::kill(writer, libc::SIGKILL);
+        }
+        // The writer is reaped; it did not exit on its own.
+        assert_ne!(wait_bounded(writer, Duration::from_secs(5)), Ok(0));
+        close_fds(&[read]);
+    }
+
+    /// Directories above the sandbox must be real, owned by root or the
+    /// launcher, and not writable by others unless they are sticky.
+    #[test]
+    fn sandbox_ancestors_must_be_private_or_sticky_directories() {
+        let base = temp_dir("ancestors");
+        let private = base.join("a").join("b");
+        fs::create_dir_all(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        validate_ancestors(&private).expect("private ancestors are accepted");
+
+        let open = base.join("open");
+        fs::create_dir_all(open.join("state")).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let error = validate_ancestors(&open.join("state"))
+            .expect_err("a directory writable by others is refused");
+        assert!(error.to_string().contains("sticky"), "{error}");
+
+        let sticky = base.join("sticky");
+        fs::create_dir_all(sticky.join("state")).unwrap();
+        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777)).unwrap();
+        validate_ancestors(&sticky.join("state")).expect("sticky directories are accepted");
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let error = validate_ancestors(&link).expect_err("a symbolic link is refused");
+        assert!(error.to_string().contains("real directory"), "{error}");
+        assert!(
+            error.to_string().contains("link"),
+            "the link itself must be named: {error}"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A GID that belongs to a host group is never used as a run group.
+    #[test]
+    fn a_group_of_the_host_is_never_used_as_a_run_group() {
+        let groups = vec![0, 100, 10001];
+        assert!(gid_is_host_group(100, &groups));
+        assert!(!gid_is_host_group(200000, &groups));
+        // Every GID named in /etc/group counts, with or without members.
+        let parsed = parse_group_gids("root:x:0:\ninfra:x:10001:user\nrunners:x:200000:\n");
+        assert_eq!(parsed, vec![0, 10001, 200000]);
+        let real = host_group_gids().expect("/etc/group is readable");
+        assert!(real.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
+    }
+
+    /// The checkout stream reproduces files, modes, directories and links.
+    #[test]
+    fn the_checkout_stream_round_trips_a_checkout() {
+        let source = temp_dir("checkout-send");
+        fs::create_dir_all(source.join("src/deep")).unwrap();
+        fs::write(source.join("README.md"), b"checkout-readme\n").unwrap();
+        fs::set_permissions(source.join("README.md"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(source.join("src/deep/main.rs"), b"fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink("../README.md", source.join("link")).unwrap();
+        let destination = temp_dir("checkout-receive");
+        let (read, write) = make_pipe().unwrap();
+        let sender = start_checkout_sender(&source, write, read).expect("start sender");
+        close_fds(&[write]);
+        let received = receive_checkout(&mut RawFdIo(read), &destination);
+        let sent = wait_bounded(sender, HELPER_TIMEOUT);
+        assert_eq!(sent, Ok(0), "the sender finished cleanly");
+        received.expect("the checkout was received");
+        close_fds(&[read]);
+        assert_eq!(
+            fs::read_to_string(destination.join("README.md")).unwrap(),
+            "checkout-readme\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(destination.join("README.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("src/deep/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+        assert_eq!(
+            fs::read_link(destination.join("link")).unwrap(),
+            std::path::PathBuf::from("../README.md")
+        );
+        fs::remove_dir_all(&source).unwrap();
+        fs::remove_dir_all(&destination).unwrap();
+    }
+
+    /// A checkout with a special file is refused, and a stream that ends
+    /// early is never treated as complete.
+    #[test]
+    fn incomplete_or_unsupported_checkouts_are_refused() {
+        let source = temp_dir("checkout-special");
+        fs::create_dir_all(&source).unwrap();
+        let fifo =
+            std::ffi::CString::new(source.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::mknodat(libc::AT_FDCWD, fifo.as_ptr(), libc::S_IFIFO | 0o600, 0) },
+            0
+        );
+        let (read, write) = make_pipe().unwrap();
+        let sender = start_checkout_sender(&source, write, read).expect("start sender");
+        close_fds(&[write]);
+        let received = receive_checkout(&mut RawFdIo(read), &temp_dir("unused"));
+        let sent = wait_bounded(sender, HELPER_TIMEOUT);
+        close_fds(&[read]);
+        assert!(received.is_err(), "a special file was accepted");
+        assert_ne!(sent, Ok(0), "the sender must report the failure");
+
+        // Declares a 16-byte file but delivers 4 and ends.
+        let destination = temp_dir("checkout-truncated");
+        let mut truncated = vec![KIND_FILE];
+        truncated.extend_from_slice(&4u32.to_le_bytes());
+        truncated.extend_from_slice(b"note");
+        truncated.extend_from_slice(&0o644u32.to_le_bytes());
+        truncated.extend_from_slice(&16u64.to_le_bytes());
+        truncated.extend_from_slice(b"abcd");
+        let received = receive_checkout(&mut &truncated[..], &destination);
+        assert!(received.is_err(), "a truncated stream was accepted");
+        fs::remove_dir_all(&source).unwrap();
+        fs::remove_dir_all(&destination).unwrap();
     }
 }

@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::{parse, status, Fixture, ENOSPC};
@@ -883,7 +884,7 @@ fn a_checkout_file_larger_than_the_file_limit_fails_closed() {
     let error =
         launch_policy_only(&fixture.probe_request("rlimits", Duration::from_secs(30), limits))
             .expect_err("the checkout copy exceeds RLIMIT_FSIZE");
-    assert!(error.to_string().contains("copy checkout"), "{error}");
+    assert!(error.to_string().contains("receive checkout"), "{error}");
     assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }
@@ -1072,5 +1073,43 @@ fn scratch_directories_writable_by_others_are_refused() {
         fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777,
         0o777
     );
+    fixture.cleanup();
+}
+
+/// A launch that fails before the run is forked must not touch other
+/// children of the caller.
+#[test]
+fn a_failed_spawn_leaves_the_callers_other_children_alive() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("spawn-failure");
+    // An unrelated child of the test process, as an orchestrator would have.
+    let unrelated = Command::new("/bin/sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn an unrelated process");
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut unrelated = Reap(unrelated);
+    let mut request = fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    );
+    // A NUL byte makes the command impossible to execute.
+    request.command = vec!["/bin/sh\0".to_string()];
+    let error = launch_policy_only(&request).expect_err("a NUL command cannot run");
+    assert!(error.to_string().contains("NUL"), "{error}");
+    assert!(
+        unrelated.0.try_wait().unwrap().is_none(),
+        "the failed launch killed an unrelated child"
+    );
+    assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }

@@ -247,6 +247,13 @@ fn identity_launcher_helper() {
         extra_env: vec![("CI_PROBE".to_string(), "orphan".to_string())],
         timeout: Duration::from_secs(600),
     };
+    // `AH_LAUNCH_COMMAND=sleep` runs a plain process that leaves no
+    // descendant; anything else runs the orphan probe.
+    let mut request = request;
+    if std::env::var("AH_LAUNCH_COMMAND").as_deref() == Ok("sleep") {
+        request.command = vec!["/bin/sleep".to_string(), "300".to_string()];
+        request.extra_env.clear();
+    }
     let _ = crate::sandbox::prototype::launcher::launch(&request);
 }
 

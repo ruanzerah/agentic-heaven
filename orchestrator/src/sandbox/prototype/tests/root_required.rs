@@ -23,6 +23,8 @@ use crate::sandbox::prototype::launcher::create_run_dirs;
 use crate::sandbox::prototype::launcher::{
     launch, launch_policy_only, LaunchRequest, Limits, RunOutcome,
 };
+use sha2::{Digest, Sha256};
+use std::path::Path;
 
 const EPERM: &str = "1";
 
@@ -286,17 +288,15 @@ fn launch_terminates_reparented_descendants_before_releasing_the_identity() {
         .and_then(|pid| pid.parse().ok())
         .expect("orphan pid in probe output");
     let deadline = Instant::now() + Duration::from_secs(5);
-    let Ok(stat) = fs::read_to_string(format!("/proc/{orphan}/stat")) else {
+    if fs::read_to_string(format!("/proc/{orphan}/stat")).is_err() {
         assert_registry_empty(&fixture);
         fixture.cleanup();
         return;
     };
-    let zombie = stat
-        .rsplit_once(')')
-        .map(|(_, rest)| rest.starts_with(" Z"))
-        .unwrap_or(true);
+    // The descendant must be gone (a zombie counts as gone) before the
+    // identity is released.
     assert!(
-        zombie || !wait_until(deadline, || !alive(orphan)),
+        wait_until(deadline, || !alive(orphan)),
         "reparented descendant {orphan} survived the run"
     );
     assert_registry_empty(&fixture);
@@ -658,4 +658,178 @@ fn release_refuses_while_a_task_of_the_identity_is_alive() {
         .unwrap_or_else(|error| panic!("release after the task is gone ({tasks:?}): {error}"));
     assert!(registry.reservations().unwrap().is_empty());
     fixture.cleanup();
+}
+
+/// The launcher dies while a run without descendants is executing: the whole
+/// run ends with it, without a new launch, because the child's parent-death
+/// signal is armed again after the identity drop.
+#[test]
+#[ignore = "requires root: parent-death signal after the identity drop"]
+fn a_killed_launcher_ends_the_run_without_a_new_launch() {
+    require_root();
+    let fixture = Fixture::new("root-parent-death");
+    let mut helper = Command::new(std::env::current_exe().unwrap());
+    helper
+        .args([
+            "--exact",
+            "sandbox::prototype::tests::identity_launcher_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AH_LAUNCH_ROOT", &fixture.root)
+        .env("AH_LAUNCH_COMMAND", "sleep")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut helper = helper.spawn().expect("spawn launcher helper");
+    let registry = IdentityRegistry::new(
+        &fixture.config.registry_root,
+        fixture.config.id_range.clone(),
+        (0, 0),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let uid = loop {
+        if let Some(uid) = registry
+            .reservations()
+            .unwrap_or_default()
+            .first()
+            .map(|r| r.uid)
+        {
+            if scan_uid_tasks(uid).map(|t| !t.is_empty()).unwrap_or(false) {
+                break uid;
+            }
+        }
+        assert!(Instant::now() < deadline, "the run never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The orchestrator dies without cleanup.
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(10), || {
+            scan_uid_tasks(uid).unwrap().is_empty()
+        }),
+        "the run survived its launcher"
+    );
+    // The identity stays reserved until the next launch reclaims it; that
+    // launch succeeds and leaves nothing behind.
+    let outcome = launch(&fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect("the next launch reclaims the identity");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    assert_registry_empty(&fixture);
+    assert!(scratch_parents_are_empty(&fixture));
+    fixture.cleanup();
+}
+
+/// A spawn failure in identity mode must not touch a process of another
+/// identity that is a child of the caller.
+#[test]
+#[ignore = "requires root: spawn-failure cleanup scope"]
+fn a_failed_spawn_in_identity_mode_leaves_other_processes_alive() {
+    require_root();
+    let mut fixture = Fixture::new("root-spawn-failure");
+    fixture.config.id_range = 200500..200502;
+    let foreign = 200500;
+    let mut unrelated = leak_process_as(&fixture, foreign);
+    // A command with a NUL byte cannot be executed, so the launch fails before
+    // anything is forked for the run.
+    let request = LaunchRequest {
+        config: fixture.config.clone(),
+        limits: Limits::default(),
+        source: fixture.source.clone(),
+        command: vec!["/bin/sh\0".to_string()],
+        extra_env: Vec::new(),
+        timeout: Duration::from_secs(20),
+    };
+    let error = launch(&request).expect_err("a NUL command cannot run");
+    assert!(error.to_string().contains("NUL"), "{error}");
+    assert!(
+        alive(unrelated.id()),
+        "the spawn failure killed an unrelated process"
+    );
+    unrelated.stop();
+    assert!(scratch_parents_are_empty(&fixture));
+    assert_eq!(reserved_uids(&fixture), vec![foreign]);
+    fixture.cleanup();
+}
+
+/// The checkout is read by the launcher, not by the run: a source tree that
+/// the run identity cannot read is still copied, and the run cannot read the
+/// original.
+#[test]
+#[ignore = "requires root: checkout transfer"]
+fn the_checkout_is_copied_without_the_run_reading_the_source() {
+    require_root();
+    let fixture = Fixture::new("root-checkout");
+    // Only root may enter the source tree.
+    fs::set_permissions(&fixture.source, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        fixture.source.join("README.md"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let before = digest_tree(&fixture.source);
+    let outcome = run(
+        &fixture,
+        "scratch",
+        Limits::default(),
+        Duration::from_secs(60),
+    );
+    let report = parse(&outcome.logs);
+    assert_eq!(
+        report.get("source_copy"),
+        Some(&"checkout-readme".to_string())
+    );
+    assert_eq!(
+        digest_tree(&fixture.source),
+        before,
+        "the source was modified"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&fixture.source)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "the source permissions were relaxed"
+    );
+    assert_registry_empty(&fixture);
+    assert!(scratch_parents_are_empty(&fixture));
+    fixture.cleanup();
+}
+
+fn digest_tree(path: &Path) -> Vec<(String, String)> {
+    fn walk(path: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(path).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let sub = entry.path();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                out.push((
+                    name,
+                    format!("link:{}", fs::read_link(&sub).unwrap().display()),
+                ));
+            } else if kind.is_dir() {
+                out.push((name.clone(), "dir".into()));
+                walk(&sub, &format!("{name}/"), out);
+            } else {
+                out.push((
+                    name,
+                    format!("{:x}", Sha256::digest(fs::read(&sub).unwrap())),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(path, "", &mut out);
+    out
 }
