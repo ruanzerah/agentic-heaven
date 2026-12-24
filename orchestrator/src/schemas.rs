@@ -219,8 +219,10 @@ fn profile_command_schema() -> Value {
 }
 
 fn profile_tool_list_schema() -> Value {
-    let mut known: Vec<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-    known.extend(PM_TOOL_NAMES.iter().map(|s| s.to_string()));
+    let known: Vec<&str> = crate::tools::TOOL_SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .collect();
     json!({
         "type": "array",
         "maxItems": 128,
@@ -306,7 +308,8 @@ fn profile_ref_schema() -> Value {
     })
 }
 
-/// Strict JSON schema (additionalProperties: false) for each MCP tool.
+/// Strict JSON schema (additionalProperties: false) for each registered MCP
+/// tool; `None` for any other name.
 pub fn schema_for(name: &str) -> Option<Value> {
     let schema = match name {
         "register_project" => json!({
