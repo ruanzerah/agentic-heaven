@@ -92,6 +92,20 @@ impl Fixture {
     }
 }
 
+fn lease_fences(service: &OrchestratorService, project_id: &str, ticket_id: &str) -> (i64, String) {
+    let conn = service.db.connect().unwrap();
+    conn.query_row(
+        "SELECT l.attempt, r.run_id FROM leases l JOIN agent_runs r \
+         ON r.project_id=l.project_id AND r.ticket_id=l.ticket_id \
+         AND r.attempt=l.attempt AND r.agent_id=l.agent_id \
+         AND r.worker_id=l.worker_id AND r.durable_task_id=l.durable_task_id \
+         WHERE l.project_id=?1 AND l.ticket_id=?2 AND r.status='running'",
+        rusqlite::params![project_id, ticket_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
 fn open_pr(
     f: &Fixture,
     ctx: &AuthContext,
@@ -99,6 +113,7 @@ fn open_pr(
     ticket_id: &str,
     branch: &str,
 ) -> Value {
+    let (attempt, run_id) = lease_fences(&f.service, project_id, ticket_id);
     f.service
         .call_tool(
             ctx,
@@ -108,7 +123,9 @@ fn open_pr(
                 "ticket_id": ticket_id,
                 "branch": branch,
                 "title": format!("PR {ticket_id}"),
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .expect("open_pr")

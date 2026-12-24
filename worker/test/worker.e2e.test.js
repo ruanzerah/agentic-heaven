@@ -1624,6 +1624,11 @@ test("e2e: explicit open_pr commits, post_chat uses agent sender and finalizer d
     assert.equal(pr.branch, "feat/T-2-attempt-1");
     assert.match(pr.head_sha, /^[0-9a-f]{40}$/);
     assert.equal(ctx.mcp.calls("open_pr").length, 1);
+    const openPr = ctx.mcp.calls("open_pr")[0].args;
+    assert.equal(openPr.expected_attempt, ctx.mcp.state.runs[0].attempt);
+    assert.equal(openPr.expected_run_id, ctx.mcp.state.runs[0].run_id);
+    assert.equal("expected_local_head" in openPr, false);
+    assert.equal("bolt_checkpoint" in openPr, false);
 
     assert.equal(ctx.mcp.state.chats.length, 1);
     assert.equal(ctx.mcp.state.chats[0].sender, "agent-1");

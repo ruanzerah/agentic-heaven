@@ -751,16 +751,49 @@ impl Worker {
                                     }
                                 }
                             }
+                        } else if name == "open_pr" {
+                            let run_id = text(j, "run_id").to_owned();
+                            ensure!(!run_id.is_empty(), Reconciliation);
+                            let lease = match self.renew(m, j).await {
+                                Ok(v) => v,
+                                Err(e) if e.0 == "checkpoint_mismatch" => {
+                                    return Err(Reconciliation.into())
+                                }
+                                Err(e) => return Err(e.into()),
+                            };
+                            self.accept_renewal(j, lease)?;
+                            self.persist(j)?;
+                            args["expected_attempt"] = j["lease"]["attempt"].clone();
+                            args["expected_run_id"] = json!(run_id);
+                            match m.call("open_pr", args).await {
+                                Ok(v) => {
+                                    if checked_child_open_pr(j, &v).is_err() {
+                                        return Err(Reconciliation.into());
+                                    }
+                                    // Q commits again after an explicit open, even on a clean tree.
+                                    // Keep the server's original head alongside its PR ID.
+                                    j["pr_id"] = v["pr_id"].clone();
+                                    j["q_opened_head"] = v["head_sha"].clone();
+                                    self.persist(j)?;
+                                    json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":v})
+                                }
+                                Err(e) if e.auth() => return Err(e.into()),
+                                Err(e) if e.0 == "lease_expired" => {
+                                    if e.1 == "lease expired; claim again" {
+                                        return Err(e.into());
+                                    }
+                                    return Err(Reconciliation.into());
+                                }
+                                Err(e) if e.0 == "checkpoint_mismatch" => {
+                                    return Err(Reconciliation.into())
+                                }
+                                Err(e) => {
+                                    json!({"type":"mcp_response","id":msg["id"],"ok":false,"error":{"name":"McpToolError","code":e.0,"message":e.1}})
+                                }
+                            }
                         } else {
                             match m.call(name, args).await {
                                 Ok(v) => {
-                                    if name == "open_pr" {
-                                        // Q commits again after an explicit open, even on a clean tree.
-                                        // Keep the server's original head alongside its PR ID.
-                                        j["pr_id"] = v["pr_id"].clone();
-                                        j["q_opened_head"] = v["head_sha"].clone();
-                                        self.persist(j)?
-                                    }
                                     json!({"type":"mcp_response","id":msg["id"],"ok":true,"result":v})
                                 }
                                 Err(e) if e.auth() => return Err(e.into()),
@@ -1088,6 +1121,26 @@ fn q_pr_head(j: &Value) -> Result<&str, Failure> {
         return Err(pr_mismatch());
     }
     Ok(head)
+}
+
+fn checked_child_open_pr(j: &Value, pr: &Value) -> Result<String, Failure> {
+    let pr_id = text(pr, "pr_id");
+    let head = text(pr, "head_sha");
+    let valid_head = head.len() == 40
+        && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !head.bytes().all(|b| b == b'0');
+    if pr["project_id"] != j["project_id"]
+        || pr["ticket_id"] != j["ticket_id"]
+        || pr["branch"] != j["branch"]
+        || pr["author_agent_id"] != j["agent_id"]
+        || pr["status"] != "open"
+        || pr_id.trim().is_empty()
+        || (!j["pr_id"].is_null() && j["pr_id"] != pr["pr_id"])
+        || !valid_head
+    {
+        return Err(pr_mismatch());
+    }
+    Ok(pr_id.into())
 }
 
 fn checked_pr(j: &Value, pr: &Value) -> Result<String, Failure> {

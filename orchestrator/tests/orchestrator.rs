@@ -395,7 +395,17 @@ fn full_cycle_with_stale_review_dismissal() {
     let ticket = create_ticket(&h, &h.a_ctx, "project-a", "Implement feature");
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     set_status(&h, &h.admin, "project-a", &ticket_id, "ready").unwrap();
-    set_status(&h, &h.a_ctx, "project-a", &ticket_id, "in_progress").unwrap();
+    let claim = h
+        .service
+        .call_tool(
+            &h.a_ctx,
+            "claim_ticket",
+            &json!({
+                "project_id": "project-a",
+                "ticket_id": ticket_id
+            }),
+        )
+        .unwrap();
     let pr = h
         .service
         .call_tool(
@@ -406,7 +416,9 @@ fn full_cycle_with_stale_review_dismissal() {
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
                 "title": "Feature",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -523,7 +535,17 @@ fn conflict_requires_rebase_and_rereview() {
     let ticket = create_ticket(&h, &h.a_ctx, "project-a", "conflict");
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
     set_status(&h, &h.admin, "project-a", &ticket_id, "ready").unwrap();
-    set_status(&h, &h.a_ctx, "project-a", &ticket_id, "in_progress").unwrap();
+    let claim = h
+        .service
+        .call_tool(
+            &h.a_ctx,
+            "claim_ticket",
+            &json!({
+                "project_id": "project-a",
+                "ticket_id": ticket_id
+            }),
+        )
+        .unwrap();
     let pr = h
         .service
         .call_tool(
@@ -534,7 +556,9 @@ fn conflict_requires_rebase_and_rereview() {
                 "ticket_id": ticket_id,
                 "branch": "feat/T-0001",
                 "title": "Feature",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();

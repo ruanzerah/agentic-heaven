@@ -381,7 +381,9 @@ fn core_default_works_with_empty_linux_repo_without_game_profile() {
                 "ticket_id": ticket["ticket_id"],
                 "branch": "feat/core",
                 "title": "Core change",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -660,7 +662,9 @@ fn selected_approved_profile_supersedes_pr_and_project_config_and_restricts_perm
                 "ticket_id": ticket["ticket_id"],
                 "branch": "feat/restricted",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -1010,7 +1014,8 @@ fn request_validation_requires_phases_in_selected_profile() {
 
     let worker = f.token("proj", "w-1", "agent-w", "worker");
     let ticket = f.ticket("proj", "ticket");
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -1027,7 +1032,9 @@ fn request_validation_requires_phases_in_selected_profile() {
                 "ticket_id": ticket["ticket_id"],
                 "branch": "feat/no-validation",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();
@@ -1068,7 +1075,8 @@ fn claim_validation_rejects_pending_validation_when_selected_profile_has_no_phas
     let worker = f.token("proj", "w-1", "agent-w", "worker");
     let validator = f.token("proj", "val-1", "agent-val", "validator");
     let ticket = f.ticket("proj", "pending validation");
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -1085,7 +1093,9 @@ fn claim_validation_rejects_pending_validation_when_selected_profile_has_no_phas
                 "ticket_id": ticket["ticket_id"],
                 "branch": "feat/pending-validation",
                 "title": "PR",
-                "description": "d"
+                "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();

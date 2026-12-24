@@ -509,6 +509,16 @@ export async function startMcpServer(options = {}) {
     if (state.openPrFailWith) {
       throw new MockToolFailure(state.openPrFailWith.code, state.openPrFailWith.message);
     }
+    if (
+      !Number.isInteger(args.expected_attempt) ||
+      typeof args.expected_run_id !== "string" ||
+      args.expected_run_id === ""
+    ) {
+      throw new MockToolFailure(
+        "checkpoint_mismatch",
+        "open_pr requires expected_attempt and expected_run_id",
+      );
+    }
     const ticket = state.tickets.get(args.ticket_id);
     if (!ticket) throw new MockToolFailure("not_found", `ticket ${args.ticket_id} does not exist`);
     if (!["in_progress", "changes_requested"].includes(ticket.status)) {

@@ -159,7 +159,7 @@ fallback for the next attempt.
 | Context files and skills | `AGENTS.md` and `.pi/skills` from the checkout | Tests cover removed external or global instruction/skill and neutralization of prompt override. |
 | Sessions | One new session per attempt; JSONL history outside the checkout | `--session-dir` pins `$HOME/sessions` even with `.pi/settings.json`; history is diagnostic and is not used as a receipt nor resumed (phase T). |
 | Reasoning | `low`, `medium`, `high` | Rust requires `get_state` with `agentic-heaven` provider, alias, level and zero messages before the prompt; tests check `reasoning_effort` in the proxy. |
-| `open_pr`, `post_chat`, `list_prs` | Mediated by the Rust supervisor | Lease/attempt, sender and project fixed by Rust; transactional receipts and recovery after crash tested. |
+| `open_pr`, `post_chat`, `list_prs` | Mediated by the Rust supervisor | Lease/attempt, sender and project fixed by Rust; explicit Q child `open_pr` renews first, injects current lease fences and validates the receipt identity/head before persisting, while worker `open_pr` rejects missing or stale fences; transactional receipts and recovery after crash tested. |
 | Extension commands (`/...`) | Not exposed in the worker | The supervisor sends a fixed prompt; there is no interactive command channel and Q also does not expose commands. The owner decided on 2026-12-21 to keep the omission equal to Q; the phase U lab validates runtime commands. |
 
 Owner decisions on 2026-12-21: the Bolt JIT reference budget is in

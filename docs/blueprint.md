@@ -614,10 +614,17 @@ and existing PR references. Deliver in verifiable steps:
     author, non-empty/known open PR ID), re-lists once after a conflict or
     `invalid_state` (including the `in_review` race), and returns
     `checkpoint_mismatch` without releasing the job, checkpoint or attempt
-    when the PR is missing, ambiguous, foreign or divergent. Bolt retains its
-    `release_intent` replay, lease verification and `checkpoint_mismatch`
-    path. Local Rust/Node suites cover the replay, rejection and receipt
-    cases. A Compose E2E exercised the integrated stack with the real
+    when the PR is missing, ambiguous, foreign or divergent. Explicit Q child
+    `open_pr` renews and persists current lease fences
+    (`expected_attempt`/`expected_run_id`) before opening and validates the
+    receipt project, ticket, branch, author, open status, known non-empty PR ID
+    and non-zero 40-hex head before persisting `pr_id`/`q_opened_head`; a
+    mismatch requires reconciliation without releasing the lease. Worker
+    `open_pr` calls without both lease fences, or with stale attempt/run, are
+    rejected with `checkpoint_mismatch` (409) before ticket or GitHub
+    mutation. Bolt retains its `release_intent` replay, lease verification and
+    `checkpoint_mismatch` path. Local Rust/Node suites cover the replay,
+    rejection and receipt cases. A Compose E2E exercised the integrated stack with the real
     Pi-Bolt v1.6.0 JIT binary and the synthetic Rust fixture provider,
     orchestrator and OpenBot locally and in hosted CI; it remains synthetic
     evidence and does not cover real provider billing/TLS, real GitHub or Bolt

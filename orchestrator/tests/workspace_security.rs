@@ -158,6 +158,20 @@ impl Fixture {
         (ticket_id, worker)
     }
 
+    fn lease_fences(&self, ticket_id: &str) -> (i64, String) {
+        let conn = self.service.db.connect().unwrap();
+        conn.query_row(
+            "SELECT l.attempt, r.run_id FROM leases l JOIN agent_runs r \
+             ON r.project_id=l.project_id AND r.ticket_id=l.ticket_id \
+             AND r.attempt=l.attempt AND r.agent_id=l.agent_id \
+             AND r.worker_id=l.worker_id AND r.durable_task_id=l.durable_task_id \
+             WHERE l.project_id='default' AND l.ticket_id=?1 AND r.status='running'",
+            rusqlite::params![ticket_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
     fn make_malicious_worktree(&self, agent_id: &str, branch: &str) -> (PathBuf, String) {
         let wt = self
             .workspace
@@ -271,6 +285,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
         "resolve_branch must not read the agent worktree"
     );
 
+    let (attempt, run_id) = f.lease_fences(&ticket_a);
     let pr = f
         .service
         .call_tool(
@@ -281,7 +296,9 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
                 "ticket_id": ticket_a,
                 "branch": "feat/sec-worktree",
                 "title": "PR A",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .unwrap();
@@ -362,6 +379,7 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
     assert!(!resolved.0.contains("worktrees"));
     f.assert_no_markers("resolve_branch bundle");
 
+    let (attempt, run_id) = f.lease_fences(&ticket_b);
     let pr_b = f
         .service
         .call_tool(
@@ -372,7 +390,9 @@ fn orchestrator_never_executes_git_in_agent_writable_worktree() {
                 "ticket_id": ticket_b,
                 "branch": "feat/sec-bundle",
                 "title": "PR B",
-                "description": "desc"
+                "description": "desc",
+                "expected_attempt": attempt,
+                "expected_run_id": run_id
             }),
         )
         .unwrap();

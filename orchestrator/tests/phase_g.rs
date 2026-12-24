@@ -549,7 +549,8 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
     // Creates a technically approved PR and requests human approval.
     let ticket = f.ticket(&f.admin, "proj", "pr", json!({"status": "ready"}));
     let ticket_id = ticket["ticket_id"].as_str().unwrap().to_string();
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -563,7 +564,9 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
             "open_pr",
             &json!({
                 "project_id": "proj", "ticket_id": ticket_id,
-                "branch": "feat/owner", "title": "PR owner", "description": "d"
+                "branch": "feat/owner", "title": "PR owner", "description": "d",
+                "expected_attempt": claim["lease"]["attempt"],
+                "expected_run_id": claim["run"]["run_id"]
             }),
         )
         .unwrap();

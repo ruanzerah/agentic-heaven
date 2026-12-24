@@ -80,10 +80,12 @@ impl Fixture {
         let worker = self.token(project, "worker-1", "agent-1", "worker");
         let ticket = self.ticket(project, "ready");
         let mut args = json!({"project_id": project, "ticket_id": ticket});
-        self.call(&worker, "claim_ticket", &args);
+        let claim = self.call(&worker, "claim_ticket", &args);
         args["branch"] = json!(format!("feat/{project}"));
         args["title"] = json!(project);
         args["description"] = json!("isolation");
+        args["expected_attempt"] = claim["lease"]["attempt"].clone();
+        args["expected_run_id"] = claim["run"]["run_id"].clone();
         let pr = self.call(&worker, "open_pr", &args);
         let id = pr["pr_id"].as_str().unwrap();
         let push = self
@@ -693,7 +695,8 @@ fn review_and_pr_tools_enforce_role_and_project_scope() {
     let beta_reviewer = f.token("beta", "r-2", "agent-br", "reviewer");
 
     let ticket_id = f.ticket("alpha", "ready");
-    f.service
+    let claim = f
+        .service
         .call_tool(
             &worker,
             "claim_ticket",
@@ -705,7 +708,9 @@ fn review_and_pr_tools_enforce_role_and_project_scope() {
         "ticket_id": ticket_id,
         "branch": "feat/isolation",
         "title": "isolation",
-        "description": "desc"
+        "description": "desc",
+        "expected_attempt": claim["lease"]["attempt"],
+        "expected_run_id": claim["run"]["run_id"]
     });
     for ctx in [&reviewer, &validator] {
         let err = f.service.call_tool(ctx, "open_pr", &pr_args).unwrap_err();

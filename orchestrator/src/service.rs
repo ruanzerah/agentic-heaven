@@ -816,11 +816,14 @@ fn validate_open_pr_fence(
     expected_run: Option<&str>,
     checkpoint: bool,
 ) -> Result<(), OrchestratorError> {
+    let mismatch =
+        || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
+    if ctx.role == "worker" && (attempt.is_none() || expected_run.is_none()) {
+        return Err(mismatch());
+    }
     let Some(attempt) = attempt else {
         return Ok(());
     };
-    let mismatch =
-        || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
     let worker = ctx.worker_id.as_deref().unwrap_or(&ctx.agent_id);
     let owned: bool = conn
         .query_row(
@@ -4225,7 +4228,8 @@ impl OrchestratorService {
         let mismatch =
             || OrchestratorError::new("checkpoint_mismatch", "local checkpoint diverged", 409);
         let bolt = args["bolt_checkpoint"] == true;
-        if (checkpoint.is_some() && attempt.is_none())
+        if (ctx.role == "worker" && (attempt.is_none() || expected_run.is_none()))
+            || (checkpoint.is_some() && attempt.is_none())
             || (expected_run.is_some() && attempt.is_none())
             || (bolt && (checkpoint.is_none() || expected_run.is_none()))
         {
