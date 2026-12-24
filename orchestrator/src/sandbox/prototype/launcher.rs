@@ -333,6 +333,10 @@ fn reclaim_identity(
 
 /// Terminates every task running under `uid` and waits for them to go away.
 fn kill_identity_tasks(uid: u32) -> Result<(), String> {
+    // The launcher must never signal tasks of its own identity.
+    if uid == unsafe { libc::getuid() } || uid < super::identity::MIN_RUN_ID {
+        return Err(format!("refusing to signal tasks of identity {uid}"));
+    }
     for pid in tasks_of_uid(uid) {
         // ESRCH: the task exited between the scan and the signal.
         if unsafe { libc::kill(pid, libc::SIGKILL) } != 0
