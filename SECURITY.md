@@ -14,11 +14,18 @@ This summary points to the canonical guarantees in
 - **Scope and secrets (I1, I2):** assume a trusted operator on Linux and keep
   MCP, Console and model-proxy on private networks. Use distinct tokens per
   role, project and environment and a separate model-proxy project token per
-  project. Tokens are stored as hashes and are rotatable and revocable; never
-  put them in URLs, logs or committed files. The model-proxy admin token and
-  provider keys live only in the proxy environment or its `0600` state; the
-  orchestrator owns GitHub App credentials. Never pass provider or GitHub App
-  credentials to agents. Console keeps its token in memory only.
+  project. Worker role tokens and workspace-operator tokens are stored as
+  hashes, but a token grants every operation allowed to its role and project;
+  rotate or revoke leaked tokens promptly. Workspace-operator tokens rotate
+  and revoke by `operator_id`; worker role tokens rotate by reissuing the same
+  `(project_id, worker_id)` and are revoked for all workers when a project is
+  archived (per-worker revocation is not exposed). Never put tokens in URLs,
+  logs or committed files. The model-proxy admin token and provider keys live
+  only in the proxy environment or its `0600` state; the orchestrator owns
+  GitHub App credentials. Never pass admin, provider or GitHub App credentials
+  to agents. Console receives only its scoped orchestrator token
+  (workspace-operator or legacy fixed-project owner token); its browser UI
+  keeps the access token in memory and sends it only in headers.
 - **Project separation (I1):** projects from different owners require separate
   installations, credentials, networks, volumes and caches. Do not use the
   stack as a public service for multiple clients.
@@ -31,7 +38,10 @@ This summary points to the canonical guarantees in
   repository code, but does not build, start or isolate stack containers;
   deployment must enforce the validated descriptor without exposing the host.
   The baseline Compose shares the read-only source cache between agents and
-  validator; a read-only mount is still readable. Read-only roots, dropped
+  validator; a read-only mount is still readable. Use the optional
+  [project cache](docs/upgrades/u4c-cache.md) override only where its
+  pre-seeded `repos/<project_id>` subpath layout and Engine/Compose support
+  for volume subpaths and `!override` are in place. Read-only roots, dropped
   capabilities, internal networks and log labels reduce risk but are not a
   boundary between mutually untrusted projects.
 - **Validation and CI (I6, I8):** validation is deterministic, independent of
@@ -43,9 +53,12 @@ This summary points to the canonical guarantees in
 - **Backup and restore (I9):** SQLite backups and manifests can contain
   tickets, hashed tokens, private notes, audit data and project state. Restrict
   access and verify provenance before restoring. `verify-backup` and
-  `simulate-restore` never open the live database; restore apply takes the
-  service lock or requires the orchestrator stopped and preserves a
-  pre-restore copy before atomic replacement. Volume replacement is
+  `simulate-restore` never open the live database; restore apply acquires the
+  same non-blocking advisory lock on `<db>.lock` as `serve` and fails while
+  the service or another restore runs, holds an exclusive SQLite lock on an
+  existing target, preserves a pre-restore copy and uses atomic replacement
+  with WAL/sidecar cleanup; the Compose helper additionally requires the
+  orchestrator container to be stopped. Volume replacement is
   destructive, legacy-only, requires all confirmation flags and does not
   verify archive provenance. Never use `docker compose down -v`. Local backup
   and restore are required; copying backups off-host is optional.

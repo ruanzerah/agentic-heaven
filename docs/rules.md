@@ -31,22 +31,27 @@ networks, volumes and caches. Console is a stateless operator adapter:
 stopping it does not affect the control plane, tickets or git. The Console
 web UI may edit project metadata and request read-only stack rediscovery, but
 cannot edit host configuration, `.env` secrets, resource limits or Docker
-lifecycle. Role, workspace operator and project tokens are stored as hashes,
-are rotatable and revocable, and grant only their role and project scope.
-See [operations](operations.md), [console](console.md).
+lifecycle. Worker role tokens and workspace-operator tokens are stored as
+hashes. A token grants every operation allowed to its role and project, so
+rotate or revoke leaked tokens promptly. Workspace-operator tokens rotate and
+revoke by `operator_id`; worker role tokens rotate by reissuing the same
+`(project_id, worker_id)` and are revoked for all workers when a project is
+archived (per-worker revocation is not exposed). See [operations](operations.md),
+[console](console.md).
 
 ## I2. Secret custody and agent least privilege
 
 Provider keys live only in the model-proxy environment or its `0600` state.
 GitHub App credentials live only in the control plane (orchestrator).
-Admin, operator and provider secrets are never passed to agents, logs,
-prompts, artifacts or Console. Agents receive a closed, sanitized
-environment; no Docker socket or host access; no GitHub App, provider or
-workspace credentials; and run as UID/GID `10001`. Only the supervisor holds
-the worker's scoped MCP token. Console keeps its access token in memory and
-sends it only in headers, never query strings. See [security](../SECURITY.md),
-[desired architecture](desired-architecture.md),
-[model proxy](model-proxy.md).
+Admin, provider, GitHub App and other host credentials are never passed to
+agents, logs, prompts, artifacts or Console. Console receives only its scoped
+orchestrator token (workspace-operator or legacy fixed-project owner token);
+its browser UI keeps the access token in memory and sends it only in headers,
+never query strings. Agents receive a closed, sanitized environment; no
+Docker socket or host access; no GitHub App, provider or workspace
+credentials; and run as UID/GID `10001`. Only the supervisor holds the
+worker's scoped MCP token. See [security](../SECURITY.md),
+[desired architecture](desired-architecture.md), [model proxy](model-proxy.md).
 
 ## I3. Fail-closed untrusted input and stack boundary
 
@@ -61,10 +66,15 @@ descriptor without exposing the host or other projects; the platform does not
 build, start or isolate stack containers itself. Worker harness tools and
 resources (code tools, Code Mode, project MCP, commands, hooks, context and
 skills, sessions and reasoning) stay confined to the checkout; symlink or
-external-path escapes, global instructions and post-delivery reads are
-rejected, and project MCP configuration runs under the agent's UID without
-platform credentials. See [stacks](stacks.md), [profiles](profiles.md),
-[operations](operations.md), [desired architecture](desired-architecture.md).
+external-path escapes and global instructions are rejected, and project MCP
+configuration runs under the agent's UID without platform credentials. In
+Pi-Bolt, once `open_pr` starts, mutating tools, bash, `tool_search` and
+project MCP tool/resource calls are blocked; confined `read`, `ls`, `find`,
+`grep`, `codemode` and supervisor PR/chat tools remain available, with nested
+Code Mode inheriting the same filter. See [stacks](stacks.md),
+[profiles](profiles.md), [operations](operations.md),
+[desired architecture](desired-architecture.md),
+[Pi-Bolt worker](bolt-worker.md).
 
 ## I4. Serialized work, single lease and fencing
 
@@ -134,9 +144,12 @@ See [sandbox R.2](sandbox-r2.md), [operations](operations.md),
 
 SQLite backup is online-safe and produces a verifiable manifest with size,
 hash, schema, integrity and row counts. Verify and restore simulation never
-open the live database. Restore apply takes the service lock or requires the
-orchestrator stopped, preserves a pre-restore copy, and uses atomic rename
-with WAL/sidecar cleanup. Volume replacement is legacy-only, destructive and
+open the live database. Restore apply acquires the same non-blocking
+advisory lock on `<db>.lock` as `serve` (failing while the service or another
+restore runs), holds an exclusive SQLite lock on an existing target, preserves
+a pre-restore copy, and uses atomic rename with WAL/sidecar cleanup; the
+Compose helper additionally requires the orchestrator container to be
+stopped. Volume replacement is legacy-only, destructive and
 opt-in with all confirmation flags plus fail-closed inventory checks. Never
 use `docker compose down -v` for cleanup. Backup files and manifests are
 access-restricted because they can contain tickets, hashed tokens, notes,
