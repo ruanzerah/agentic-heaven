@@ -288,39 +288,149 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
     Ok(run_cleanup(&options))
 }
 
-fn check_health(host: &str, port: u16) -> Result<(), OrchestratorError> {
+fn parse_health_port(opts: &HashMap<String, String>) -> Result<u16, OrchestratorError> {
+    let Some(raw) = opts.get("port") else {
+        return Ok(8765);
+    };
+    match raw.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(usage_err(format!(
+            "invalid --port: {raw} (expected 1-65535)"
+        ))),
+    }
+}
+
+fn check_health(
+    host: &str,
+    port: u16,
+    path: &str,
+    method: &str,
+    token: Option<&str>,
+    body_json: Option<&str>,
+    timeout_secs: u64,
+    output: &str,
+) -> Result<Value, OrchestratorError> {
     let health_err = |message: String| OrchestratorError::new("health_error", message, 503);
+    if !path.starts_with('/') {
+        return Err(usage_err(format!(
+            "invalid --path: {path} (must start with /)"
+        )));
+    }
+    let method = match method.to_ascii_uppercase().as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        other => {
+            return Err(usage_err(format!(
+                "invalid --method: {other} (expected GET or POST)"
+            )))
+        }
+    };
+    if body_json.is_some() && method == reqwest::Method::GET {
+        return Err(usage_err("--body-json requires --method POST"));
+    }
+    let output = match output {
+        "health" | "status" | "body" => output,
+        other => {
+            return Err(usage_err(format!(
+                "invalid --output: {other} (expected health, status or body)"
+            )))
+        }
+    };
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    let url = format!("http://{host}:{port}/health");
+    let url = format!("http://{host}:{port}{path}");
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| health_err(format!("client: {e}")))?;
-    client
-        .get(&url)
+    let mut request = client.request(method, &url);
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body_json {
+        serde_json::from_str::<Value>(body)
+            .map_err(|e| usage_err(format!("invalid --body-json: {e}")))?;
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+    }
+    let response = request
         .send()
-        .and_then(|response| response.error_for_status())
-        .map(|_| ())
-        .map_err(|e| health_err(format!("probe {url}: {e}")))
+        .map_err(|e| health_err(format!("probe {url}: {e}")))?;
+    let status = response.status();
+    match output {
+        "status" => Ok(json!(status.as_u16())),
+        "body" => {
+            let body = response
+                .text()
+                .map_err(|e| health_err(format!("probe {url}: {e}")))?;
+            Ok(serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body)))
+        }
+        _ => {
+            response
+                .error_for_status()
+                .map_err(|e| health_err(format!("probe {url}: {e}")))?;
+            Ok(json!({"status": "ok"}))
+        }
+    }
 }
 
 fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, OrchestratorError> {
     if cmd == "health" {
         let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;
+        for key in opts.keys() {
+            if !matches!(
+                key.as_str(),
+                "host"
+                    | "port"
+                    | "path"
+                    | "method"
+                    | "token"
+                    | "body-json"
+                    | "timeout-secs"
+                    | "output"
+            ) {
+                return Err(usage_err(format!("unknown option for health: --{key}")));
+            }
+        }
         let host = opts
             .get("host")
             .cloned()
             .unwrap_or_else(|| "127.0.0.1".to_string());
-        let port: u16 = opts
-            .get("port")
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(8765);
-        check_health(&host, port)?;
-        return Ok(json!({"status": "ok"}));
+        let port = parse_health_port(&opts)?;
+        let path = opts
+            .get("path")
+            .cloned()
+            .unwrap_or_else(|| "/health".to_string());
+        let method = opts
+            .get("method")
+            .cloned()
+            .unwrap_or_else(|| "GET".to_string());
+        let timeout_secs = match opts.get("timeout-secs") {
+            None => 2,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(secs) if secs > 0 => secs,
+                _ => {
+                    return Err(usage_err(format!(
+                        "invalid --timeout-secs: {raw} (expected a positive integer)"
+                    )))
+                }
+            },
+        };
+        let output = opts.get("output").map(String::as_str).unwrap_or("health");
+        return check_health(
+            &host,
+            port,
+            &path,
+            &method,
+            opts.get("token").map(String::as_str),
+            opts.get("body-json").map(String::as_str),
+            timeout_secs,
+            output,
+        );
     }
     if cmd == "serve" {
         let (opts, _) = parse_opts(args, &[]).map_err(usage_err)?;

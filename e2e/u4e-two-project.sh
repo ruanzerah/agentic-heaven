@@ -25,7 +25,7 @@ assert() {
   fi
 }
 
-for command in docker jq openssl curl; do
+for command in docker jq openssl; do
   command -v "$command" >/dev/null || die "missing required command: $command"
 done
 
@@ -258,17 +258,16 @@ assert "beta First ticket is T-0001" jq -e '
 
 proxy_status() {
   local stack=$1 token=${2:-}
+  local args=(
+    --host model-proxy --port 4000
+    --path /v1/chat/completions --method POST
+    --body-json '{"model":"worker-fast","messages":[{"role":"user","content":"ping"}]}'
+    --timeout-secs 10 --output status
+  )
   if [[ -n $token ]]; then
-    stack_dc "$stack" exec -T orchestrator curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-      -X POST http://model-proxy:4000/v1/chat/completions \
-      -H 'Content-Type: application/json' -H "Authorization: Bearer $token" \
-      -d '{"model":"worker-fast","messages":[{"role":"user","content":"ping"}]}'
-  else
-    stack_dc "$stack" exec -T orchestrator curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-      -X POST http://model-proxy:4000/v1/chat/completions \
-      -H 'Content-Type: application/json' \
-      -d '{"model":"worker-fast","messages":[{"role":"user","content":"ping"}]}'
+    args+=(--token "$token")
   fi
+  stack_orch "$stack" health "${args[@]}"
 }
 
 assert_isolation() {
@@ -307,10 +306,11 @@ assert_isolation() {
   assert "beta proxy rejects alpha token" test "$(proxy_status beta "$ALPHA_PROXY_TOKEN")" = 401
   assert "beta proxy rejects missing token" test "$(proxy_status beta "")" = 401
 
-  mcp_cross="$(stack_dc beta exec -T orchestrator curl -sS --max-time 10 -X POST \
-    http://orchestrator:8765/mcp \
-    -H "Authorization: Bearer $admin_alpha" -H 'Content-Type: application/json' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')"
+  mcp_cross="$(stack_orch beta health \
+    --host orchestrator --port 8765 --path /mcp --method POST \
+    --token "$admin_alpha" \
+    --body-json '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+    --timeout-secs 10 --output body)"
   assert "beta orchestrator rejects alpha admin token" jq -e '.error.code == -32001' <<<"$mcp_cross"
   echo "E2E_U4E_ISOLATION_OK"
 }

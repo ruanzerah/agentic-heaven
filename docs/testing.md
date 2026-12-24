@@ -73,7 +73,10 @@ Local verification is split by component and by end-to-end flow:
   `E2E_U4E_ISOLATION_OK`, `E2E_CHAT_OK`, `E2E_QUEUE_OK`,
   `E2E_U4E_SWITCH_OK`, `E2E_U4E_BACKUP_RESTORE_OK` and
   `E2E_U4E_TWO_PROJECT_OK`, and removes its own containers, volumes, networks
-  and temporary files. It builds the local images by default; set
+  and temporary files. Inside the containers it uses the native
+  `orchestrator health` command for proxy-status and cross-stack MCP
+  authorization probes, so the production orchestrator image needs no `curl`.
+  It builds the local images by default; set
   `U4E_TWO_PROJECT_SKIP_BUILD=1` to reuse prebuilt local images. This is local
   synthetic evidence with the fixture provider and synthetic repository; it
   does not use external providers or GitHub.

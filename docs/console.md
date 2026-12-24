@@ -10,6 +10,13 @@ domain state; stopping it does not affect the control plane, tickets or git.
   and mutations return `X-Console-Project`. Legacy mode uses `OWNER_TOKEN`
   and `CONSOLE_PROJECT_ID`; a token for one fixed project is rejected with
   401 by another fixed-project instance.
+- **UI asset:** `console/public/index.html` is embedded into the `console`
+  binary at compile time; release images contain only the binary. For local UI
+  iteration, set `CONSOLE_INDEX=/path/to/index.html` to read that file at
+  startup instead of the embedded copy (an unset or empty value keeps the
+  embedded default). The optional rendered harness sets
+  `CONSOLE_INDEX=/app/public/index.html` so its read-only mount exercises the
+  source file without rebuilding.
 - **UI behavior:** the Workspace UI selects, creates, edits and archives
   projects, shows a persistent active-project banner, uses native `<dialog>`
   confirmations for ticket promotion, approval decisions and project
