@@ -2691,8 +2691,8 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     assert_eq!(
         core_names,
         vec![
-            "model-proxy",
             "console",
+            "model-proxy",
             "orchestrator",
             "pm",
             "reviewer",
@@ -2768,8 +2768,8 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     assert_eq!(
         sample_names,
         vec![
-            "model-proxy",
             "console",
+            "model-proxy",
             "orchestrator",
             "pm",
             "reviewer",

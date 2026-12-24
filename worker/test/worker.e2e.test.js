@@ -902,8 +902,7 @@ wait
     fs.mkdirSync(dir);
     const seed = path.join(dir, "seed.json");
     fs.writeFileSync(seed, JSON.stringify({
-      providers: [{ id: "fixture", base_url: ctx.model.url, api_key: "fixture",
-        pricing: { input_per_million: 1, output_per_million: 1 } }],
+      providers: [{ id: "fixture", base_url: ctx.model.url, api_key: "fixture" }],
       aliases: { "worker-fast": ["fixture/worker-fast"] },
     }));
     const proxy = spawn(process.env.PROXY_BIN, [], {
@@ -924,7 +923,7 @@ wait
   }
 
   if (process.env.PROXY_BIN) {
-    test("Q: required project token bills both turns to default", async t => {
+    test("Q: required project token records both turns to default", async t => {
       const ctx = await setup({ handler: body => messagesHaveToolResult(body)
         ? { text: "done" }
         : { toolCalls: [{ name: "write", arguments: { path: "ok", content: "Q" } }] } });
@@ -934,14 +933,16 @@ wait
         assert.equal((await worker.exited).code, 0, worker.stderr);
         assert.equal(ctx.mcp.state.prs.length, 1);
         assert.deepEqual(ctx.model.requests.map(r => r.auth), ["Bearer fixture", "Bearer fixture"]);
-        const billed = usage();
-        assert.equal(billed.requests, 2);
-        assert.ok(billed.cost_usd > 0);
+        const recorded = usage();
+        assert.equal(recorded.requests, 2);
+        assert.equal(recorded.cost_usd, undefined);
+        assert.equal(recorded.budget_reserved_usd, undefined);
+        assert.ok(recorded.by_provider.fixture.requests >= 2);
         const legacyPath = path.join(ctx.tmp, "proxy", "usage.json");
         if (fs.existsSync(legacyPath)) {
           const legacy = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
           assert.equal(legacy.requests, 0);
-          assert.equal(legacy.cost_usd, 0);
+          assert.equal(legacy.cost_usd, undefined);
         }
       } finally { await ctx.cleanup(); }
     });
@@ -981,10 +982,11 @@ wait
       assert.equal((await first.exited).code, 1, first.stderr);
       const job = JSON.parse(fs.readFileSync(path.join(ctx.dataDir, "state.json"))).job;
       assert.match(job.bolt_commit.head, /^[0-9a-f]{40}$/);
-      const billed = usage?.();
+      const recorded = usage?.();
       if (usage) {
-        assert.equal(billed.requests, 2);
-        assert.ok(billed.cost_usd > 0);
+        assert.equal(recorded.requests, 2);
+        assert.equal(recorded.cost_usd, undefined);
+        assert.equal(recorded.budget_reserved_usd, undefined);
       }
       assert.equal(ctx.mcp.state.prs.length, 0);
       fs.unlinkSync(blocker);
@@ -998,7 +1000,7 @@ wait
       assert.equal((await next.exited).code, 0, next.stderr);
       assert.equal(ctx.mcp.state.prs.length, 1);
       assert.equal(ctx.mcp.state.prs[0].head_sha, job.bolt_commit.head);
-      if (usage) assert.deepEqual(usage(), billed);
+      if (usage) assert.deepEqual(usage(), recorded);
       assert.equal(ctx.model.requests.length, 2);
       assert.equal(ctx.mcp.state.runs.length, 1);
     } finally { await ctx.cleanup(); }
