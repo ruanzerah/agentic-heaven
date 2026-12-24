@@ -4555,7 +4555,8 @@ impl OrchestratorService {
                     conn.execute(
                         "UPDATE external_effects SET status = 'pending', agent_id = ?3, worker_id = ?4, \
                          branch = ?5, base_branch = ?6, expected_attempt = ?7, expected_run_id = ?8, \
-                         github_repo = ?9, head_sha = ?10, last_error = '', updated_at = ?11 \
+                         github_repo = ?9, head_sha = ?10, pr_number = NULL, pr_url = '', \
+                         last_error = '', updated_at = ?11 \
                          WHERE project_id = ?1 AND effect_id = ?2",
                         params![
                             project_id,

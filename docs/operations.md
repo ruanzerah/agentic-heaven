@@ -152,7 +152,8 @@ $BIN --db "$DB" reconcile-external-effects --project-id default
 ```
 
 The command requires the same GitHub App configuration as `github-sync-pr`;
-without credentials it leaves pending rows untouched and reports errors. It
+without credentials it leaves pending rows in `pending` status, records the
+configuration error in `last_error` and reports it in the summary. It
 never force-pushes or closes a PR whose head differs from the intent. This
 reconciliation is implemented and tested locally against mock GitHub and
 smart-HTTP git servers; it does not establish real GitHub acceptance.
