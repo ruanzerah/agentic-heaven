@@ -56,12 +56,14 @@ impl Gateway {
     }
 }
 
-fn projects(admin: &str) -> Result<HashMap<String, Policy>> {
+fn projects(admin: &str) -> Result<(HashMap<String, Policy>, bool)> {
     let parse = |name| -> Result<serde_json::Map<String, Value>> {
         serde_json::from_str(&var(name, "{}")).map_err(|_| anyhow::anyhow!("invalid project map"))
     };
     let mut entries = parse("MODEL_PROXY_PROJECTS")?;
-    for (id, token) in parse("MODEL_PROXY_PROJECT_TOKENS")? {
+    let legacy_tokens = parse("MODEL_PROXY_PROJECT_TOKENS")?;
+    let has_legacy_tokens = !legacy_tokens.is_empty();
+    for (id, token) in legacy_tokens {
         let policy = entries.entry(id).or_insert_with(|| json!({}));
         ensure!(
             policy.is_object() && policy.get("token").is_none(),
@@ -110,7 +112,7 @@ fn projects(admin: &str) -> Result<HashMap<String, Policy>> {
             },
         );
     }
-    Ok(result)
+    Ok((result, has_legacy_tokens))
 }
 
 fn matches_token(headers: &HeaderMap, expected: &str) -> bool {
@@ -763,7 +765,7 @@ fn load_gateway() -> Result<App> {
         "invalid catalog"
     );
     let admin = var("MODEL_PROXY_ADMIN_TOKEN", "");
-    let projects = projects(&admin)?;
+    let (projects, has_legacy_tokens) = projects(&admin)?;
     let require_project_token = match std::env::var("MODEL_PROXY_REQUIRE_PROJECT_TOKEN").as_deref()
     {
         Err(std::env::VarError::NotPresent) | Ok("0") => false,
@@ -791,7 +793,7 @@ fn load_gateway() -> Result<App> {
             },
         );
     }
-    Ok(Arc::new(Gateway {
+    let gateway = Arc::new(Gateway {
         dir,
         admin,
         projects,
@@ -814,7 +816,13 @@ fn load_gateway() -> Result<App> {
             states,
         }),
         syncing: AsyncMutex::new(()),
-    }))
+    });
+    if has_legacy_tokens {
+        eprintln!(
+            "warning: MODEL_PROXY_PROJECT_TOKENS is deprecated; configure project tokens in MODEL_PROXY_PROJECTS instead"
+        );
+    }
+    Ok(gateway)
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {

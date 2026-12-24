@@ -1013,7 +1013,9 @@ pub fn read_project_env(project_dir: &str, config: &Config) -> Result<EnvInfo> {
 
 pub fn initial_env_text(config: &Config, generated: &HashMap<String, String>) -> String {
     let g = |k: &str| generated.get(k).cloned().unwrap_or_default();
-    let project_map = json!({ config.project_id.clone(): g("MODEL_PROXY_PROJECT_TOKEN") });
+    let project_map = json!({
+        config.project_id.clone(): {"token": g("MODEL_PROXY_PROJECT_TOKEN")}
+    });
     let map_str = serde_json::to_string(&project_map).unwrap_or_else(|_| "{}".to_string());
     let mut lines: Vec<String> = vec![
         "# Project-local secrets for Agentic Heaven (0600, ignored by git).".into(),
@@ -1021,7 +1023,7 @@ pub fn initial_env_text(config: &Config, generated: &HashMap<String, String>) ->
         format!("# project_id={}", config.project_id),
         format!("MODEL_PROXY_ADMIN_TOKEN={}", g("MODEL_PROXY_ADMIN_TOKEN")),
         format!("CONSOLE_ACCESS_TOKEN={}", g("CONSOLE_ACCESS_TOKEN")),
-        format!("MODEL_PROXY_PROJECT_TOKENS={}", map_str),
+        format!("MODEL_PROXY_PROJECTS={}", map_str),
         format!(
             "WORKER_MODEL_PROXY_TOKEN={}",
             g("MODEL_PROXY_PROJECT_TOKEN")
@@ -1178,7 +1180,8 @@ pub fn stage_env_file(
         text = set_env_line(&text, "WORKER_DB_PASSWORD", &secret);
         values.insert("WORKER_DB_PASSWORD".to_string(), secret);
     }
-    let mut project_tokens: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let has_legacy_map = values.contains_key("MODEL_PROXY_PROJECT_TOKENS");
+    let mut legacy_tokens: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     if let Some(raw) = values.get("MODEL_PROXY_PROJECT_TOKENS") {
         if !raw.is_empty() {
             let parsed: serde_json::Value = match serde_json::from_str(raw) {
@@ -1186,28 +1189,71 @@ pub fn stage_env_file(
                 Err(_) => return fail("MODEL_PROXY_PROJECT_TOKENS must be a JSON object"),
             };
             match parsed {
-                serde_json::Value::Object(m) => project_tokens = m,
+                serde_json::Value::Object(m) => legacy_tokens = m,
                 _ => return fail("MODEL_PROXY_PROJECT_TOKENS must be a JSON object"),
             }
         }
     }
-    let needs_entry = match project_tokens.get(&config.project_id) {
-        None => true,
-        Some(v) => !js_truthy(v),
+    let mut project_policies: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    if let Some(raw) = values.get("MODEL_PROXY_PROJECTS") {
+        if !raw.is_empty() {
+            let parsed: serde_json::Value = match serde_json::from_str(raw) {
+                Ok(v) => v,
+                Err(_) => return fail("MODEL_PROXY_PROJECTS must be a JSON object"),
+            };
+            match parsed {
+                serde_json::Value::Object(m) => project_policies = m,
+                _ => return fail("MODEL_PROXY_PROJECTS must be a JSON object"),
+            }
+        }
+    }
+    let mut canonical_changed = false;
+    for (id, token) in legacy_tokens {
+        let policy = project_policies
+            .entry(id)
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let valid_target = policy
+            .as_object()
+            .is_some_and(|object| !object.contains_key("token"));
+        if !valid_target {
+            return fail("invalid project token source");
+        }
+        if let Some(object) = policy.as_object_mut() {
+            object.insert("token".into(), token);
+        }
+        canonical_changed = true;
+    }
+    let current_has_token = match project_policies.get(&config.project_id) {
+        None => false,
+        Some(serde_json::Value::Object(policy)) => {
+            policy.get("token").map(js_truthy).unwrap_or(false)
+        }
+        Some(_) => return fail("invalid project policy"),
     };
-    if needs_entry {
+    if !current_has_token {
         let worker_token = values
             .get("WORKER_MODEL_PROXY_TOKEN")
             .cloned()
             .unwrap_or_default();
-        project_tokens.insert(
-            config.project_id.clone(),
-            serde_json::Value::String(worker_token),
-        );
-        let serialized = serde_json::to_string(&serde_json::Value::Object(project_tokens))
+        let policy = project_policies
+            .entry(config.project_id.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let object = match policy {
+            serde_json::Value::Object(object) => object,
+            _ => return fail("invalid project policy"),
+        };
+        object.insert("token".into(), serde_json::Value::String(worker_token));
+        canonical_changed = true;
+    }
+    if canonical_changed {
+        let serialized = serde_json::to_string(&serde_json::Value::Object(project_policies))
             .unwrap_or_else(|_| "{}".to_string());
-        text = set_env_line(&text, "MODEL_PROXY_PROJECT_TOKENS", &serialized);
-        values.insert("MODEL_PROXY_PROJECT_TOKENS".to_string(), serialized);
+        text = set_env_line(&text, "MODEL_PROXY_PROJECTS", &serialized);
+        values.insert("MODEL_PROXY_PROJECTS".to_string(), serialized);
+    }
+    if has_legacy_map {
+        text = remove_env_line(&text, "MODEL_PROXY_PROJECT_TOKENS");
+        values.remove("MODEL_PROXY_PROJECT_TOKENS");
     }
     let forced: HashSet<String> = force_keys.iter().cloned().collect();
     for (key, value) in updates {
@@ -1339,6 +1385,15 @@ pub fn ensure_env_file(
 ) -> Result<EnvEnsure> {
     let mut staged = stage_env_file(project_dir, config, updates, force, force_keys)?;
     commit_staged_env(&mut staged)
+}
+
+fn remove_env_line(text: &str, key: &str) -> String {
+    let prefix = format!("{}=", key);
+    js_split_lines(text)
+        .into_iter()
+        .filter(|line| !line.starts_with(&prefix))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn set_env_line(text: &str, key: &str, value: &str) -> String {

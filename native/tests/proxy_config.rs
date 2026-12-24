@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
 use std::{
+    io::{BufRead, BufReader, Read},
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -78,6 +80,105 @@ fn reject_raw(tokens: &str, policies: &str, extra: &[(&str, &str)], expected_err
 
 fn reject(tokens: Value, policies: Value) {
     reject_raw(&json_env(&tokens), &json_env(&policies), &[], None);
+}
+
+fn start_proxy_and_capture(
+    tokens: Option<&str>,
+    policies: Option<&str>,
+    extra: &[(&str, &str)],
+) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("proxy-config-start-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let seed = dir.join("seed.json");
+    std::fs::write(&seed, r#"{"providers":[],"aliases":{}}"#).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_model-proxy"));
+    command
+        .env_clear()
+        .env("MODEL_PROXY_CONFIG_FILE", &seed)
+        .env("MODEL_PROXY_DATA_DIR", &dir)
+        .env("MODEL_PROXY_BIND", "127.0.0.1")
+        .env("MODEL_PROXY_PORT", "0")
+        .env("MODEL_PROXY_CATALOG_SYNC_SECS", "0")
+        .env("MODEL_PROXY_ADMIN_TOKEN", "fixture-admin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(tokens) = tokens {
+        command.env("MODEL_PROXY_PROJECT_TOKENS", tokens);
+    }
+    if let Some(policies) = policies {
+        command.env("MODEL_PROXY_PROJECTS", policies);
+    }
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send((read, line));
+    });
+    let (read, line) = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok((Ok(_), line)) => (true, line),
+        Ok((Err(_), line)) => (false, line),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("proxy did not start listening within 5s");
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        read && line.starts_with("http://"),
+        "unexpected stdout: {line:?}, stderr: {stderr:?}"
+    );
+    (line, stderr)
+}
+
+#[test]
+fn legacy_project_token_map_still_starts_with_deprecation_warning() {
+    let (_, stderr) =
+        start_proxy_and_capture(Some(r#"{"alpha":"legacy-fixture-token"}"#), Some("{}"), &[]);
+    assert!(stderr.contains("MODEL_PROXY_PROJECT_TOKENS is deprecated"));
+    assert!(stderr.contains("MODEL_PROXY_PROJECTS"));
+    assert!(!stderr.contains("legacy-fixture-token"));
+}
+
+#[test]
+fn canonical_project_map_starts_without_legacy_deprecation_warning() {
+    let (_, stderr) = start_proxy_and_capture(
+        None,
+        Some(r#"{"alpha":{"token":"canonical-fixture-token"}}"#),
+        &[],
+    );
+    assert!(!stderr.contains("deprecated"));
+    assert!(!stderr.contains("canonical-fixture-token"));
+}
+
+#[test]
+fn canonical_project_map_rejects_duplicate_tokens() {
+    reject_raw(
+        "{}",
+        &json!({
+            "alpha": {"token": "duplicate-fixture-token"},
+            "beta": {"token": "duplicate-fixture-token"},
+        })
+        .to_string(),
+        &[],
+        None,
+    );
 }
 
 #[test]
