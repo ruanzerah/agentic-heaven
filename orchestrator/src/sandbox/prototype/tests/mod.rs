@@ -49,7 +49,7 @@ impl Fixture {
         fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::os::unix::fs::symlink(root.join("control-plane/token"), source.join("escape-abs"))
             .unwrap();
-        std::os::unix::fs::symlink("../control-plane/token", source.join("escape-rel")).unwrap();
+        std::os::unix::fs::symlink("../../control-plane/token", source.join("escape-rel")).unwrap();
         std::os::unix::fs::symlink("/proc/self/environ", source.join("escape-proc")).unwrap();
         link_or_copy_probe(&source.join("probe"));
         // Control-plane paths are world-writable and owned by the runner: only
@@ -104,29 +104,19 @@ impl Fixture {
     }
 
     /// Paths outside the allowlist, passed to the probes.
-    fn paths(&self) -> Vec<(String, String)> {
-        vec![
-            (
-                "control_file".into(),
-                self.control_file.to_string_lossy().into_owned(),
-            ),
-            (
-                "control_dir".into(),
-                self.control_dir.to_string_lossy().into_owned(),
-            ),
-            (
-                "other_file".into(),
-                self.other_file.to_string_lossy().into_owned(),
-            ),
-            (
-                "source_file".into(),
-                self.source.join("README.md").to_string_lossy().into_owned(),
-            ),
-            (
-                "source_dir".into(),
-                self.source.to_string_lossy().into_owned(),
-            ),
+    /// Paths outside the allowlist, as a JSON object for the probes.
+    fn paths(&self) -> BTreeMap<String, String> {
+        [
+            ("control_file", self.control_file.clone()),
+            ("control_dir", self.control_dir.clone()),
+            ("other_file", self.other_file.clone()),
+            ("other_dir", self.other_file.parent().unwrap().to_path_buf()),
+            ("source_file", self.source.join("README.md")),
+            ("source_dir", self.source.clone()),
         ]
+        .into_iter()
+        .map(|(key, path)| (key.to_string(), path.to_string_lossy().into_owned()))
+        .collect()
     }
 
     fn cleanup(&self) {

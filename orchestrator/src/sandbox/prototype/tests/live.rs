@@ -4,10 +4,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::time::Duration;
+use std::net::TcpListener;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use super::{parse, status, Fixture};
+use super::{parse, status, Fixture, ENOSPC};
+use crate::ci::MAX_LOG_BYTES;
 use crate::sandbox::probe::SandboxCapabilities;
+use crate::sandbox::prototype::identity::CiLock;
 use crate::sandbox::prototype::launcher::{launch_policy_only, Limits, RunOutcome};
 
 fn host_supports_policy_validation() -> bool {
@@ -19,7 +24,16 @@ fn host_supports_policy_validation() -> bool {
 }
 
 fn run_probe(fixture: &Fixture, name: &str, limits: Limits) -> RunOutcome {
-    let mut request = fixture.probe_request(name, Duration::from_secs(60), limits);
+    run_probe_with_timeout(fixture, name, limits, Duration::from_secs(60))
+}
+
+fn run_probe_with_timeout(
+    fixture: &Fixture,
+    name: &str,
+    limits: Limits,
+    timeout: Duration,
+) -> RunOutcome {
+    let mut request = fixture.probe_request(name, timeout, limits);
     request.extra_env.push((
         "CI_PROBE_PATHS".to_string(),
         serde_json::to_string(&fixture.paths()).unwrap(),
@@ -38,11 +52,103 @@ fn report(outcome: &RunOutcome, name: &str) -> BTreeMap<String, String> {
     report
 }
 
+/// Value of a probe key, with the full output on failure.
+fn value<'a>(report: &'a BTreeMap<String, String>, key: &str, logs: &str) -> &'a str {
+    report
+        .get(key)
+        .map(String::as_str)
+        .unwrap_or_else(|| panic!("probe {key} missing; output: {logs}"))
+}
+
+/// Asserts that a probe failed (neither `ok` nor errno 0) and returns its value.
+fn denied<'a>(report: &'a BTreeMap<String, String>, key: &str, logs: &str) -> &'a str {
+    let value = value(report, key, logs);
+    assert_ne!(value, "ok", "{key} was permitted; output: {logs}");
+    assert_ne!(value, "0", "{key} was permitted; output: {logs}");
+    value
+}
+
+/// Content digest of a directory tree: names, kinds and file contents.
+fn digest_tree(path: &Path) -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+    fn walk(path: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(path).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let sub = entry.path();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                out.push((
+                    name,
+                    format!("link:{}", fs::read_link(&sub).unwrap().display()),
+                ));
+            } else if kind.is_dir() {
+                out.push((name.clone(), "dir".into()));
+                walk(&sub, &format!("{name}/"), out);
+            } else {
+                out.push((
+                    name,
+                    format!("{:x}", Sha256::digest(fs::read(&sub).unwrap())),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(path, "", &mut out);
+    out
+}
+
+/// True while a process exists and is not a zombie awaiting reaping.
+fn alive(pid: i32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    !stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.starts_with(" Z"))
+        .unwrap_or(true)
+}
+
+/// Kills descendants that left the run's process group. The policy-only
+/// launcher cannot reach them (the identity launcher terminates them by UID).
+fn kill_leftover_probes() {
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = fs::read_to_string(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline.contains("probe_entry") {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn scratch_is_empty(fixture: &Fixture) -> bool {
+    use crate::sandbox::prototype::landlock_policy::Scratch;
+    Scratch::new(&fixture.config.scratch_root)
+        .dirs()
+        .iter()
+        .all(|dir| {
+            fs::read_dir(dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false)
+        })
+}
+
 #[test]
 fn policy_only_launch_refuses_a_privileged_runner() {
     if !host_supports_policy_validation() {
         // Root runners must use the identity launcher; policy-only validation
-        // refuses them. This test can only assert something as non-root.
+        // refuses them. Only non-root runners can observe an accepted launch.
         assert!(unsafe { libc::geteuid() } == 0);
         return;
     }
@@ -79,9 +185,68 @@ fn toolchain_can_be_read_and_executed() {
     assert_eq!(report.get("sh_fork"), Some(&"0:nested".to_string()));
     assert_eq!(status(&report, "true_on_path"), 0);
     assert_eq!(report.get("os_release"), Some(&"ok".to_string()));
+    assert_eq!(report.get("passwd"), Some(&"ok".to_string()));
+    assert!(status(&report, "python_thread") == 0, "{}", outcome.logs);
+    fixture.cleanup();
+}
+
+#[test]
+fn scratch_area_accepts_the_runs_own_writes() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("scratch");
+    let outcome = run_probe(&fixture, "scratch", Limits::default());
+    let report = report(&outcome, "scratch");
+    let home = fixture.config.scratch_root.join("ci-home");
+    let tmp = fixture.config.scratch_root.join("tmp");
+    let workspace = fixture.config.scratch_root.join("workspace");
     assert_eq!(
-        report.get("passwd"),
-        Some(&"ok".to_string()),
+        value(&report, "cwd", &outcome.logs),
+        workspace.to_str().unwrap()
+    );
+    assert_eq!(
+        value(&report, "home", &outcome.logs),
+        home.to_str().unwrap()
+    );
+    assert_eq!(value(&report, "tmp", &outcome.logs), tmp.to_str().unwrap());
+    for label in ["workspace", "home", "tmp"] {
+        for action in [
+            "write", "read", "append", "truncate", "mkdir", "rename", "remove", "rmdir",
+        ] {
+            let key = format!("{action}_{label}");
+            assert_eq!(
+                value(&report, &key, &outcome.logs),
+                "ok",
+                "{key}: {}",
+                outcome.logs
+            );
+        }
+    }
+    for key in [
+        "rename_workspace_to_tmp",
+        "symlink",
+        "hardlink",
+        "fifo",
+        "source_copy",
+        "source_dir",
+    ] {
+        let expected = if key == "source_copy" {
+            "checkout-readme"
+        } else {
+            "ok"
+        };
+        assert_eq!(
+            value(&report, key, &outcome.logs),
+            expected,
+            "{key}: {}",
+            outcome.logs
+        );
+    }
+    // Device nodes cannot be created even in the run's own scratch area.
+    assert_eq!(
+        value(&report, "mknod_device", &outcome.logs),
+        "1",
         "{}",
         outcome.logs
     );
@@ -89,29 +254,672 @@ fn toolchain_can_be_read_and_executed() {
 }
 
 #[test]
-fn production_launch_fails_closed_without_privileges() {
-    if unsafe { libc::geteuid() } == 0 {
-        // Root runners execute the identity tests instead.
+fn control_plane_paths_are_denied_and_the_checkout_is_unchanged() {
+    if !host_supports_policy_validation() {
         return;
     }
-    let fixture = Fixture::new("no-privileges");
-    let marker = fixture.scratch().join("ci-home").join("marker");
-    let request = fixture.request(
+    let fixture = Fixture::new("denied-paths");
+    let before = digest_tree(&fixture.source);
+    let outcome = run_probe(&fixture, "denied_paths", Limits::default());
+    let report = report(&outcome, "denied_paths");
+    // Paths owned by the runner and open to everyone: only Landlock refuses.
+    for key in [
+        "read_control_file",
+        "write_control_file",
+        "list_control_dir",
+        "create_in_control_dir",
+        "create_beside_control_file",
+        "remove_control_file",
+        "read_other_file",
+        "write_other_file",
+        "list_other_dir",
+        "create_in_other_dir",
+        "create_beside_other_file",
+        "remove_other_file",
+        "read_source_file",
+        "write_source_file",
+        "list_source_dir",
+        "create_in_source_dir",
+        "create_beside_source_file",
+        "remove_source_file",
+        "read_proc_environ",
+        "list_proc_environ",
+        "read_proc_status",
+        "list_proc_status",
+        "read_proc_1_cmdline",
+        "list_proc_fd",
+        "read_sys_version",
+        "read_etc_shadow",
+        "read_root",
+        "list_root",
+        "read_home",
+        "list_home",
+        "list_run",
+        "list_var_log",
+        "list_var_lib",
+        "list_slash",
+        "create_etc",
+        "create_usr",
+        "create_proc",
+        "create_sys",
+        "create_slash",
+        "create_var",
+    ] {
+        denied(&report, key, &outcome.logs);
+    }
+    // The toolchain and configuration remain readable; `etc_shadow` is refused
+    // by the kernel's permission bits as well.
+    // The toolchain and configuration stay readable.
+    assert_eq!(value(&report, "list_usr", &outcome.logs), "ok");
+    assert_eq!(value(&report, "list_etc", &outcome.logs), "ok");
+    assert_eq!(
+        fs::read_to_string(&fixture.control_file).unwrap(),
+        super::SECRET
+    );
+    assert_eq!(
+        digest_tree(&fixture.source),
+        before,
+        "the checkout was modified"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn symlinks_hardlinks_and_renames_cannot_escape() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("escape");
+    let outcome = run_probe(&fixture, "escape", Limits::default());
+    let report = report(&outcome, "escape");
+    assert_eq!(
+        value(&report, "symlink_readlink", &outcome.logs),
+        format!("ok:{}", fixture.control_file.display()),
+        "{}",
+        outcome.logs
+    );
+    for key in [
+        "symlink_absolute",
+        "symlink_relative",
+        "symlink_proc",
+        "write_through_symlink",
+        "hardlink_out_in",
+        "hardlink_in_out",
+        "rename_out_in",
+        "rename_in_out",
+        "rename_other_file",
+        "copy_control_file",
+        "write_through_dir_symlink",
+    ] {
+        let code = denied(&report, key, &outcome.logs);
+        // EACCES from Landlock, EXDEV for cross-hierarchy links and renames.
+        assert!(
+            ["13", "1", "18"].contains(&code),
+            "{key}: unexpected errno {code}"
+        );
+    }
+    assert_eq!(value(&report, "stolen_exists", &outcome.logs), "no");
+    // Known limit of Landlock: it does not restrict metadata operations. In
+    // policy-only validation the child shares the runner's UID and therefore
+    // owns the control-plane file, so chmod and utime succeed. The identity
+    // launcher closes this gap because the run owns nothing outside its
+    // scratch area; the root-required tests assert that.
+    assert_eq!(value(&report, "chmod_control_file", &outcome.logs), "ok");
+    assert_eq!(value(&report, "utime_control_file", &outcome.logs), "ok");
+    assert_eq!(value(&report, "mkdir_deep", &outcome.logs), "ok");
+    assert_eq!(
+        fs::read_to_string(&fixture.control_file).unwrap(),
+        super::SECRET
+    );
+    assert!(
+        fs::read_dir(&fixture.control_dir).unwrap().count() == 1,
+        "the sandbox left entries in the control-plane directory"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn only_inert_devices_are_openable() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("devices");
+    let outcome = run_probe(&fixture, "devices", Limits::default());
+    let report = report(&outcome, "devices");
+    for key in ["null_write", "zero_read", "urandom_read", "random_read"] {
+        assert_eq!(
+            value(&report, key, &outcome.logs),
+            "ok",
+            "{key}: {}",
+            outcome.logs
+        );
+    }
+    // The device accepts ioctls; TIOCGWINSZ is simply not one it answers.
+    assert!(
+        ["0", "25"].contains(&value(&report, "null_ioctl", &outcome.logs)),
+        "{}",
+        outcome.logs
+    );
+    assert_eq!(
+        value(&report, "full_write", &outcome.logs),
+        ENOSPC,
+        "{}",
+        outcome.logs
+    );
+    for key in [
+        "open_mem",
+        "open_kmsg",
+        "open_tty",
+        "open_console",
+        "open_ptmx",
+        "open_shm",
+        "list_shm",
+        "open_mqueue",
+        "list_mqueue",
+        "open_fd",
+        "list_fd",
+        "open_root",
+        "list_root",
+    ] {
+        denied(&report, key, &outcome.logs);
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn network_is_denied_for_every_socket_family() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    // A service is listening on loopback; the sandbox must not reach it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new("network");
+    let outcome = run_probe(&fixture, "network", Limits::default());
+    let report = report(&outcome, "network");
+    for key in [
+        "socket_inet_stream",
+        "socket_inet_dgram",
+        "socket_inet6_stream",
+        "socket_unix_stream",
+        "socket_unix_dgram",
+        "socket_packet",
+        "socket_netlink_route",
+        "socket_raw",
+        "socketpair",
+        "connect_stdio",
+        "bind_stdio",
+    ] {
+        assert_eq!(
+            denied(&report, key, &outcome.logs),
+            "1",
+            "{key}: {}",
+            outcome.logs
+        );
+    }
+    assert!(
+        value(&report, "dns_lookup", &outcome.logs).starts_with("error:"),
+        "{}",
+        outcome.logs
+    );
+    assert!(
+        value(&report, "loopback_connect", &outcome.logs).starts_with("error:"),
+        "{}",
+        outcome.logs
+    );
+    assert_ne!(value(&report, "http_get", &outcome.logs), "rc:0");
+    drop(listener);
+    fixture.cleanup();
+}
+
+#[test]
+fn kernel_bypass_interfaces_are_denied_but_processes_still_work() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("bypass");
+    let outcome = run_probe(&fixture, "bypass", Limits::default());
+    let report = report(&outcome, "bypass");
+    // `clone3` reports ENOSYS so that libc falls back to the checked `clone`.
+    assert_eq!(
+        value(&report, "clone3", &outcome.logs),
+        "38",
+        "{}",
+        outcome.logs
+    );
+    for key in [
+        "ptrace_traceme",
+        "process_vm_readv",
+        "process_vm_writev",
+        "pidfd_getfd",
+        "pidfd_open",
+        "kcmp",
+        "unshare_zero",
+        "setns",
+        "clone_userns",
+        "io_uring_setup",
+        "userfaultfd",
+        "keyctl",
+        "perf_event_open",
+        "mount",
+        "bpf",
+        "open_by_handle_at",
+    ] {
+        assert_eq!(
+            denied(&report, key, &outcome.logs),
+            "1",
+            "{key}: {}",
+            outcome.logs
+        );
+    }
+    // Ordinary process creation keeps working: fork, threads and posix_spawn.
+    assert!(
+        value(&report, "fork", &outcome.logs).ends_with(":7"),
+        "{}",
+        outcome.logs
+    );
+    assert_eq!(
+        value(&report, "thread", &outcome.logs),
+        "42",
+        "{}",
+        outcome.logs
+    );
+    assert_eq!(status(&report, "posix_spawn"), 0, "{}", outcome.logs);
+    assert_eq!(status(&report, "vfork_exec"), 0, "{}", outcome.logs);
+    fixture.cleanup();
+}
+
+#[test]
+fn inherited_descriptors_are_closed() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    // Descriptors the orchestrator would hold: sockets, pipes and files.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unix_path = std::env::temp_dir().join(format!(
+        "ah-sandbox-unix-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let unix = std::os::unix::net::UnixListener::bind(&unix_path).unwrap();
+    let secret = fs::File::open(std::path::Path::new("/etc/passwd")).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(fs::File::open("/etc/os-release").unwrap());
+    }
+    let fixture = Fixture::new("fd-table");
+    let outcome = run_probe(&fixture, "fd_table", Limits::default());
+    let report = report(&outcome, "fd_table");
+    assert_eq!(
+        value(&report, "open_fds", &outcome.logs),
+        "0,1,2",
+        "{}",
+        outcome.logs
+    );
+    denied(&report, "proc_fd_listing", &outcome.logs);
+    assert!(listener.as_raw_fd() > 2 && unix.as_raw_fd() > 2 && secret.as_raw_fd() > 2);
+    drop((listener, unix, secret, held));
+    let _ = fs::remove_file(unix_path);
+    fixture.cleanup();
+}
+
+#[test]
+fn environment_is_sanitized() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("environment");
+    let mut request = fixture.probe_request("env", Duration::from_secs(30), Limits::default());
+    request
+        .extra_env
+        .push(("CI_RAW".to_string(), "ci-value".to_string()));
+    request
+        .extra_env
+        .push(("PROJECT_ID".to_string(), "project-1".to_string()));
+    let outcome = launch_policy_only(&request).expect("launch");
+    let report = report(&outcome, "environment");
+    let keys: Vec<&str> = value(&report, "keys", &outcome.logs).split(',').collect();
+    for required in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "CI_PROBE",
+        "CI_ALLOWED",
+        "CI_RAW",
+        "PROJECT_ID",
+    ] {
+        assert!(keys.contains(&required), "{required} missing: {keys:?}");
+    }
+    for key in &keys {
+        assert!(
+            ["PATH", "LANG", "LC_ALL", "TERM", "HOME", "TMPDIR"].contains(key)
+                || key.starts_with("CI_")
+                || *key == "PROJECT_ID",
+            "unexpected environment key {key}"
+        );
+    }
+    assert!(
+        !outcome.logs.contains("operator-secret"),
+        "{}",
+        outcome.logs
+    );
+    assert_eq!(value(&report, "ci_raw", &outcome.logs), "ci-value");
+    assert!(!value(&report, "path", &outcome.logs).is_empty());
+    fixture.cleanup();
+}
+
+#[test]
+fn resource_limits_are_applied() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("rlimits");
+    // The address-space limit must leave room for the probe binary itself.
+    let limits = Limits {
+        memory_mb: 2048,
+        cpu_secs: 7,
+        max_processes: 16,
+        max_file_mb: 256,
+        max_files: 64,
+    };
+    let outcome = run_probe(&fixture, "rlimits", limits);
+    let report = report(&outcome, "rlimits");
+    let mb: u64 = 1024 * 1024;
+    assert_eq!(value(&report, "rlimit_core", &outcome.logs), "0/0");
+    assert_eq!(
+        value(&report, "rlimit_as", &outcome.logs),
+        format!("{}/{}", 2048 * mb, 2048 * mb)
+    );
+    assert_eq!(value(&report, "rlimit_cpu", &outcome.logs), "7/8");
+    assert_eq!(
+        value(&report, "rlimit_fsize", &outcome.logs),
+        format!("{}/{}", 256 * mb, 256 * mb)
+    );
+    assert_eq!(value(&report, "rlimit_nofile", &outcome.logs), "64/64");
+    let nproc: u64 = value(&report, "rlimit_nproc", &outcome.logs)
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(nproc >= 16, "NPROC {nproc}");
+    fixture.cleanup();
+}
+
+#[test]
+fn logs_are_bounded() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("logs");
+    let outcome = run_probe(&fixture, "log_flood", Limits::default());
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "{}",
+        &outcome.logs[..outcome.logs.len().min(300)]
+    );
+    assert!(
+        outcome.logs.len() <= MAX_LOG_BYTES,
+        "{}",
+        outcome.logs.len()
+    );
+    assert!(
+        outcome.logs.len() > MAX_LOG_BYTES / 2,
+        "{}",
+        outcome.logs.len()
+    );
+    assert!(outcome.logs.contains("0123456789abcdef"));
+    fixture.cleanup();
+}
+
+#[test]
+fn timeout_terminates_the_whole_process_tree() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("timeout");
+    let started = Instant::now();
+    let outcome =
+        run_probe_with_timeout(&fixture, "tree", Limits::default(), Duration::from_secs(1));
+    assert!(outcome.timed_out, "{}", outcome.logs);
+    assert_eq!(outcome.exit_code, 124);
+    assert!(outcome.logs.contains("TIMEOUT"), "{}", outcome.logs);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let children: Vec<i32> = parse(&outcome.logs)
+        .get("children")
+        .map(|v| v.split(',').filter_map(|p| p.parse().ok()).collect())
+        .unwrap_or_default();
+    assert_eq!(children.len(), 3, "{}", outcome.logs);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for pid in children {
+        while Instant::now() < deadline && alive(pid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid), "descendant {pid} survived the timeout");
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn cpu_watchdog_stops_a_busy_run() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("cpu");
+    let limits = Limits {
+        cpu_secs: 1,
+        ..Limits::default()
+    };
+    let started = Instant::now();
+    let outcome = run_probe(&fixture, "cpu_spin", limits);
+    assert!(outcome.cpu_exceeded, "{}", outcome.logs);
+    assert_eq!(outcome.exit_code, 137);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(!outcome.timed_out);
+    fixture.cleanup();
+}
+
+#[test]
+fn fork_bomb_is_bounded_and_cleaned() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("fork-bomb");
+    let limits = Limits {
+        max_processes: 16,
+        ..Limits::default()
+    };
+    let outcome = run_probe(&fixture, "fork_bomb", limits);
+    let report = report(&outcome, "fork_bomb");
+    let forks: u64 = value(&report, "forks", &outcome.logs).parse().unwrap();
+    assert!(forks <= 16, "{forks} processes exceeded the limit");
+    assert!(forks > 0, "{}", outcome.logs);
+    assert_eq!(value(&report, "fork_errno", &outcome.logs), "11", "EAGAIN");
+    // Limit of policy-only validation: the children called setsid, so the
+    // process-group kill does not reach them and, without a per-run UID, the
+    // launcher cannot signal them by identity. The root-required tests prove
+    // that the identity launcher removes them; here the test cleans up itself.
+    kill_leftover_probes();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && paused_probe_count() > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        paused_probe_count(),
+        0,
+        "leftover processes survived cleanup"
+    );
+    fixture.cleanup();
+}
+
+fn paused_probe_count() -> usize {
+    fs::read_dir("/proc")
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.parse::<u32>().is_ok())
+                })
+                .filter(|entry| {
+                    fs::read_to_string(entry.path().join("cmdline"))
+                        .map(|cmdline| cmdline.contains("probe_entry"))
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn scratch_is_clean_and_the_lock_is_released_after_a_run() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("clean-after-run");
+    let marker = fixture.config.scratch_root.join("tmp").join("marker");
+    let outcome = launch_policy_only(&fixture.request(
         &[
             "/bin/sh".to_string(),
             "-c".to_string(),
-            format!("touch {}", marker.display()),
+            format!("echo x > {}", marker.display()),
+        ],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect("launch");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    assert!(scratch_is_empty(&fixture));
+    assert!(!marker.exists());
+    // The lock is free again: another run can start at once.
+    let again = launch_policy_only(&fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    ));
+    assert!(again.is_ok(), "{again:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_busy_ci_lock_fails_closed() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("lock-busy");
+    let held = CiLock::acquire(&fixture.config.lock_path, Duration::ZERO).expect("hold lock");
+    let mut request = fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(5),
+        Limits::default(),
+    );
+    request.config.max_lock_wait = Duration::from_millis(100);
+    let error = launch_policy_only(&request).expect_err("lock is held");
+    assert!(error.to_string().contains("busy"), "{error}");
+    assert!(scratch_is_empty(&fixture));
+    drop(held);
+    fixture.cleanup();
+}
+
+#[test]
+fn invalid_requests_fail_closed() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("invalid");
+    let mut missing_source = fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(5),
+        Limits::default(),
+    );
+    missing_source.source = fixture.root.join("absent");
+    assert!(launch_policy_only(&missing_source).is_err());
+    let mut inside_scratch = fixture.request(
+        &["/bin/true".to_string()],
+        Duration::from_secs(5),
+        Limits::default(),
+    );
+    inside_scratch.source = fixture.config.scratch_root.join("workspace");
+    assert!(launch_policy_only(&inside_scratch).is_err());
+    // A missing executable is reported, not replaced by a shell.
+    let missing_command = launch_policy_only(&fixture.request(
+        &["/nonexistent/tool".to_string()],
+        Duration::from_secs(5),
+        Limits::default(),
+    ))
+    .expect("launch");
+    assert_eq!(missing_command.exit_code, 127, "{}", missing_command.logs);
+    assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
+#[test]
+fn one_active_run_per_scratch_root() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("one-active-run");
+    let first = fixture.request(
+        &[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "date +%s%N; sleep 1; date +%s%N".to_string(),
         ],
         Duration::from_secs(20),
         Limits::default(),
     );
+    let second = fixture.request(
+        &["/bin/date".to_string(), "+%s%N".to_string()],
+        Duration::from_secs(20),
+        Limits::default(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = launch_policy_only(&first).map(|outcome| tx.send(outcome.logs).unwrap());
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    let outcome = launch_policy_only(&second).expect("second run");
+    let first_logs = rx.recv().unwrap();
+    let stamps = |logs: &str| -> Vec<u128> {
+        logs.lines()
+            .filter_map(|line| line.trim().parse::<u128>().ok())
+            .collect()
+    };
+    let first = stamps(&first_logs);
+    let second = stamps(&outcome.logs);
+    assert_eq!(first.len(), 2, "{first_logs}");
+    assert_eq!(second.len(), 1, "{}", outcome.logs);
+    // The second run only started after the first one had finished.
+    assert!(
+        second[0] >= first[1],
+        "runs overlapped: first {first:?}, second {second:?}"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn a_checkout_file_larger_than_the_file_limit_fails_closed() {
+    if !host_supports_policy_validation() {
+        return;
+    }
+    let fixture = Fixture::new("file-limit");
+    let limits = Limits {
+        max_file_mb: 1,
+        ..Limits::default()
+    };
     let error =
-        crate::sandbox::prototype::launcher::launch(&request).expect_err("needs privileges");
-    assert!(error.to_string().contains("CAP_"), "{error}");
-    assert!(!marker.exists(), "the command ran without a sandbox");
-    assert!(fs::read_dir(fixture.scratch().join("workspace"))
-        .unwrap()
-        .next()
-        .is_none());
+        launch_policy_only(&fixture.probe_request("rlimits", Duration::from_secs(30), limits))
+            .expect_err("the checkout copy exceeds RLIMIT_FSIZE");
+    assert!(error.to_string().contains("copy checkout"), "{error}");
+    assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }

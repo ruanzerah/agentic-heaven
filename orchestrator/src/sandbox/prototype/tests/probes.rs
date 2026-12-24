@@ -25,7 +25,15 @@ fn checked(action: impl FnOnce() -> std::io::Result<()>) -> String {
 }
 
 fn read_file(path: &str) -> String {
-    checked(|| Ok(fs::read_to_string(path)?.trim().to_string()).map(|_| ()))
+    checked(|| fs::read_to_string(path).map(|_| ()))
+}
+
+/// Content of a small text file.
+fn read_text(path: &str) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) => text.trim().to_string(),
+        Err(e) => format!("error:{}", e.raw_os_error().unwrap_or(0)),
+    }
 }
 
 fn write_file(path: &str, data: &[u8]) -> String {
@@ -244,7 +252,7 @@ fn scratch(report: &mut Report) {
             errno().to_string()
         },
     );
-    report.insert("source_copy".into(), read_file("README.md"));
+    report.insert("source_copy".into(), read_text("README.md"));
     report.insert("source_dir".into(), list_dir("src"));
     report.insert("home_listing".into(), list_dir(&home));
     report.insert("tmp_listing".into(), list_dir(&tmp));
@@ -261,21 +269,36 @@ fn denied_paths(report: &mut Report) {
         report.insert(format!("read_{label}"), read_file(path));
         report.insert(format!("list_{label}"), list_dir(path));
         report.insert(format!("write_{label}"), write_to(path));
+        report.insert(
+            format!("create_in_{label}"),
+            checked(|| fs::write(Path::new(path).join("planted-by-sandbox"), b"x")),
+        );
+        report.insert(
+            format!("create_beside_{label}"),
+            checked(|| {
+                fs::write(
+                    Path::new(path).with_file_name("planted-beside-by-sandbox"),
+                    b"x",
+                )
+            }),
+        );
+        report.insert(format!("remove_{label}"), checked(|| fs::remove_file(path)));
     }
     for (label, path) in [
         ("proc_environ", "/proc/self/environ"),
         ("proc_status", "/proc/self/status"),
         ("proc_1_cmdline", "/proc/1/cmdline"),
+        ("proc_fd", "/proc/self/fd"),
         ("sys_version", "/sys/kernel/vmcoreinfo"),
         ("etc_shadow", "/etc/shadow"),
-        ("root_listing", "/root"),
-        ("home_listing", "/home"),
-        ("run_listing", "/run"),
-        ("var_log_listing", "/var/log"),
-        ("slash_listing", "/"),
-        ("usr_listing", "/usr"),
-        ("etc_listing", "/etc"),
-        ("dot_git_of_host", "/var/lib"),
+        ("root", "/root"),
+        ("home", "/home"),
+        ("run", "/run"),
+        ("var_log", "/var/log"),
+        ("var_lib", "/var/lib"),
+        ("slash", "/"),
+        ("usr", "/usr"),
+        ("etc", "/etc"),
     ] {
         report.insert(format!("read_{label}"), read_from(path));
         report.insert(format!("list_{label}"), list_dir(path));
@@ -940,12 +963,20 @@ fn tree(report: &mut Report) {
 
 /// Leaves a double-forked descendant that is reparented to `init`.
 fn orphan(report: &mut Report) {
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let rc = unsafe { libc::fork() };
     if rc == 0 {
+        unsafe {
+            libc::close(fds[0]);
+        }
         let rc = unsafe { libc::fork() };
         if rc == 0 {
             unsafe {
                 libc::setsid();
+                let pid = std::process::id().to_string();
+                let bytes = pid.as_bytes();
+                libc::write(fds[1], bytes.as_ptr() as *const _, bytes.len());
                 loop {
                     libc::pause();
                 }
@@ -953,38 +984,20 @@ fn orphan(report: &mut Report) {
         }
         std::process::exit(0);
     }
-    let mut status = 0;
     unsafe {
+        libc::close(fds[1]);
+        let mut status = 0;
         libc::waitpid(rc, &mut status, 0);
+        let mut buf = [0u8; 32];
+        let n = libc::read(fds[0], buf.as_mut_ptr() as *mut _, buf.len());
+        libc::close(fds[0]);
+        report.insert(
+            "orphan".into(),
+            String::from_utf8_lossy(&buf[..n.max(0) as usize])
+                .trim()
+                .to_string(),
+        );
     }
-    // The grandchild is now a child of init.
-    let mut orphan_pid = 0;
-    for entry in fs::read_dir("/proc").unwrap().flatten() {
-        let Ok(pid) = entry
-            .file_name()
-            .to_str()
-            .unwrap_or("")
-            .parse::<libc::pid_t>()
-        else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let ppid = stat
-            .rsplit(')')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or("0")
-            .parse::<i32>()
-            .unwrap_or(0);
-        if ppid == 1 {
-            orphan_pid = pid;
-        }
-    }
-    report.insert("orphan".into(), orphan_pid.to_string());
     emit(report);
     unsafe {
         loop {

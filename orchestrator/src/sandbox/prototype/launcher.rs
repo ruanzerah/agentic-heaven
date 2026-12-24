@@ -668,7 +668,7 @@ fn execute(
             return fail(format!("run processes could not be terminated: {error}"));
         }
     }
-    let logs = bounded_logs(&out, &err);
+    let logs = bounded_logs(&out, &err, &monitor, request.timeout, request.limits);
     Ok(RunOutcome {
         exit_code: monitor.exit_code,
         timed_out: monitor.timed_out,
@@ -823,9 +823,30 @@ fn tail(text: &str, max: usize) -> String {
     text[len.saturating_sub(max)..].to_string()
 }
 
-fn bounded_logs(out: &ci::PipeSlot, err: &ci::PipeSlot) -> String {
+fn bounded_logs(
+    out: &ci::PipeSlot,
+    err: &ci::PipeSlot,
+    monitor: &MonitorResult,
+    timeout: Duration,
+    limits: Limits,
+) -> String {
     let mut logs = String::from_utf8_lossy(&out.buf).into_owned();
     logs.push_str(&String::from_utf8_lossy(&err.buf));
+    if monitor.timed_out {
+        logs.push_str(&format!("\nTIMEOUT after {}s", timeout.as_secs()));
+    }
+    if monitor.memory_exceeded {
+        logs.push_str(&format!(
+            "\nRESOURCE LIMIT EXCEEDED (memory > {} MB); sandbox terminated",
+            limits.memory_mb
+        ));
+    }
+    if monitor.cpu_exceeded {
+        logs.push_str(&format!(
+            "\nRESOURCE LIMIT EXCEEDED (cpu > {}s); sandbox terminated",
+            limits.cpu_secs
+        ));
+    }
     ci::truncate_tail(logs)
 }
 
@@ -866,11 +887,17 @@ fn monitor_run(
             let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             let now = Instant::now();
             if rc == pid {
-                result.exit_code = if libc::WIFEXITED(status) {
-                    libc::WEXITSTATUS(status)
+                if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGXCPU {
+                    // `RLIMIT_CPU` fired before the watchdog sampled the limit.
+                    result.cpu_exceeded = true;
+                    result.exit_code = 137;
                 } else {
-                    -1
-                };
+                    result.exit_code = if libc::WIFEXITED(status) {
+                        libc::WEXITSTATUS(status)
+                    } else {
+                        -1
+                    };
+                }
                 exited = true;
                 ci::kill_process_group(pid as u32);
                 drain_deadline = Some(now + Duration::from_millis(300));
@@ -979,8 +1006,16 @@ fn child_main(context: ChildContext) -> ! {
                 child_unprivileged().map_err(|e| ("unprivileged policy validation", e))?;
             }
         }
-        child_copy_checkout(&request.source, &scratch.workspace)
-            .map_err(|e| ("copy checkout", e))?;
+        // `RLIMIT_FSIZE` also bounds the trusted copy; a too-large checkout
+        // must be reported, not kill the child silently with SIGXFSZ.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        let copied = child_copy_checkout(&request.source, &scratch.workspace);
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+        }
+        copied.map_err(|e| ("copy checkout", e))?;
         std::env::set_current_dir(&scratch.workspace).map_err(|e| ("working directory", e))?;
         // Built here, after the descriptor cleanup, so the ruleset descriptor is
         // the child's own and closes with it.
