@@ -25,7 +25,8 @@ RUN apt-get update \
     && chmod 0755 /work /artifacts \
     && chown root:root /workspace-src \
     && chmod 0555 /workspace-src \
-    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done \
+    && rm -rf /usr/share/gtk-doc
 
 WORKDIR /app
 COPY --from=supervisor /validator /usr/local/bin/validator

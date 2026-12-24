@@ -42,7 +42,7 @@ const REQUIRED = {
   orchestrator: [
     "usr/local/bin/orchestrator", "usr/bin/bash", "usr/bin/bwrap", "usr/bin/git",
     "usr/bin/setpriv", "usr/bin/mount", "usr/bin/cp",
-    "etc/ssl/certs/ca-certificates.crt",
+    "etc/ssl/certs/ca-certificates.crt", "usr/share/licenses/agentic-heaven/LICENSE",
   ],
   "model-proxy": ["usr/local/bin/model-proxy", "usr/share/licenses/agentic-heaven/LICENSE"],
   console: ["usr/local/bin/console", "usr/share/licenses/agentic-heaven/LICENSE"],
@@ -64,34 +64,72 @@ const REQUIRED = {
 };
 
 const TOOL_SEGMENTS = new Set(["npm", "npx", "yarn", "corepack"]);
-const LEAK_SEGMENTS = new Set([
-  "doc", "test", "example", "examples", "mock", "fixture",
-  "__tests__", "__mocks__", "__fixtures__", "browser-test",
-  "system-test", "coverage",
-]);
+// Development names are matched as whole words inside every path segment so
+// `test-utils`, `docs-old`, `__tests__` and `my-fixtures` are rejected too.
+const LEAK_SEGMENT = /(?:^|[-_.])(?:docs?|tests?|mocks?|fixtures?|examples?|e2e|coverage)(?:$|[-_.])/i;
 const LEAK_BASENAME = [
-  /\.(test|spec)\./,
-  /^test\.[^/]+$/,
-  /^test-[^/]+$/,
-  /^mock[-.]/,
-  /[-.]mock\.[^/]+$/,
-  /^fixture[-.]/,
-  /[-.]fixture\.[^/]+$/,
-  /^browser-test-runner\./,
-  /^test\.install\./,
+  /\.(?:test|spec)\./i,
+  /^browser-test-runner\./i,
 ];
+// Explicit exceptions for distro runtime files whose package paths contain
+// development-looking words (Python stdlib, Boost headers, Perl/CMake,
+// coreutils test(1), libphysfs test_physfs, Debian doc-base metadata).
+const SYSTEM_LEAK_ALLOW = [
+  /^usr\/bin\/test$/,
+  /^usr\/bin\/test_physfs$/,
+  /^usr\/include\/boost(?:\/|$)/,
+  /^usr\/include\/openssl\/self_test\.h$/,
+  /^usr\/lib\/python\d+(?:\.\d+)?\/test(?:\/|$)/,
+  /^usr\/lib\/python\d+(?:\.\d+)?\/unittest(?:\/|$)/,
+  /^usr\/lib\/python\d+(?:\.\d+)?\/lib-dynload\/_ctypes_test\.[^/]+$/,
+  /^usr\/lib\/systemd\/network\/[^/]+\.network\.example$/,
+  /^usr\/lib\/[^/]+\/libhwy_test\.so(?:\.[^/]*)?$/,
+  /^usr\/share\/perl(?:\/|$)/,
+  /^usr\/share\/perl5(?:\/|$)/,
+  /^usr\/share\/cmake-[^/]+(?:\/|$)/,
+  /^usr\/share\/doc-base(?:\/|$)/,
+  /^usr\/share\/doc(?:\/|$)/,
+];
+const REQUIRED_EXECUTABLE = new Set([
+  "usr/local/bin/orchestrator", "usr/local/bin/model-proxy",
+  "usr/local/bin/console", "usr/local/bin/reviewer", "usr/local/bin/pm",
+  "usr/local/bin/worker", "usr/local/bin/worker-start", "usr/local/bin/node",
+  "usr/local/bin/validator", "app/bin/visual-harness.sh",
+  "app/bin/validator-screenshot", "usr/bin/bash", "usr/bin/bwrap",
+  "usr/bin/git", "usr/bin/setpriv", "usr/bin/mount", "usr/bin/cp",
+]);
+
+function normalizePath(raw) {
+  let p = String(raw ?? "").trim();
+  while (p.startsWith("./")) p = p.slice(2);
+  while (p.startsWith("/")) p = p.slice(1);
+  return p;
+}
 
 export function normalizeInventory(rawPaths) {
   const list = Array.isArray(rawPaths) ? rawPaths : String(rawPaths).split(/\r?\n/);
   const out = [];
   for (const raw of list) {
-    let p = String(raw).trim();
-    if (!p) continue;
-    while (p.startsWith("./")) p = p.slice(2);
-    while (p.startsWith("/")) p = p.slice(1);
+    const value = raw && typeof raw === "object" ? raw.path : raw;
+    const p = normalizePath(value);
     if (p) out.push(p);
   }
   return out;
+}
+
+function normalizeEntries(rawPaths) {
+  const list = Array.isArray(rawPaths) ? rawPaths : String(rawPaths).split(/\r?\n/);
+  const entries = [];
+  for (const raw of list) {
+    if (raw && typeof raw === "object") {
+      const p = normalizePath(raw.path);
+      if (p) entries.push({ ...raw, path: p });
+    } else {
+      const p = normalizePath(raw);
+      if (p) entries.push({ path: p });
+    }
+  }
+  return entries;
 }
 
 const hasSegment = (segments, value) => segments.includes(value);
@@ -99,14 +137,98 @@ const hasDir = (p, name) => new RegExp(`(^|/)${name}(/|$)`).test(p);
 const isDir = p => p.endsWith("/");
 const cleanPath = p => (p.endsWith("/") ? p.slice(0, -1) : p);
 const basename = p => cleanPath(p).split("/").pop() ?? "";
+const isSystemLeakAllowed = p => SYSTEM_LEAK_ALLOW.some(rx => rx.test(p));
 
-function checkGlobal(role, p, segments, base, add) {
+function pathLeak(clean) {
+  if (isSystemLeakAllowed(clean)) return null;
+  for (const segment of clean.split("/").filter(Boolean)) {
+    if (LEAK_SEGMENT.test(segment)) return segment;
+    if (LEAK_BASENAME.some(rx => rx.test(segment))) return segment;
+  }
+  return null;
+}
+
+function parseMode(perm) {
+  if (typeof perm === "number") return perm;
+  const text = String(perm ?? "");
+  if (/^[0-7]{3,4}$/.test(text)) return Number.parseInt(text, 8);
+  if (text.length < 9) return 0;
+  let mode = 0;
+  for (let i = 0; i < 9; i += 1) {
+    const c = text[i];
+    const kind = i % 3;
+    if ((kind === 0 && c === "r") || (kind === 1 && c === "w") ||
+        (kind === 2 && (c === "x" || c === "s" || c === "t"))) {
+      mode |= 1 << (8 - i);
+    }
+  }
+  return mode;
+}
+
+function entryType(entry) {
+  const type = entry.type;
+  if (type === undefined || type === null) return undefined;
+  if (type === "-" || type === "f" || type === "file" || type === "regular") return "file";
+  if (type === "d" || type === "dir" || type === "directory") return "dir";
+  if (type === "l" || type === "symlink") return "symlink";
+  if (type === "h" || type === "hardlink") return "hardlink";
+  return String(type);
+}
+
+const TAR_LINE = /^(\S{10}\S*)\s+\S+\s+\S+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s(.*)$/;
+
+export function parseTarListing(output) {
+  const entries = [];
+  for (const line of String(output).split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const match = TAR_LINE.exec(line);
+    if (!match) throw new Error(`unparseable tar listing line: ${line.slice(0, 120)}`);
+    const typeChar = match[1][0];
+    const mode = parseMode(match[1].slice(1, 10));
+    let entryPath = match[2];
+    let linkname;
+    if (typeChar === "l") {
+      const index = entryPath.indexOf(" -> ");
+      if (index < 0) throw new Error(`symlink entry without target: ${line.slice(0, 120)}`);
+      linkname = entryPath.slice(index + 4);
+      entryPath = entryPath.slice(0, index);
+    } else if (typeChar === "h") {
+      const marker = " link to ";
+      const index = entryPath.indexOf(marker);
+      if (index >= 0) {
+        linkname = entryPath.slice(index + marker.length);
+        entryPath = entryPath.slice(0, index);
+      }
+    }
+    const type = { "-": "file", d: "dir", l: "symlink", h: "hardlink" }[typeChar] ?? typeChar;
+    entries.push({ path: entryPath, type, mode, linkname });
+  }
+  return entries;
+}
+
+function linkTarget(entry) {
+  return entry.linkname ?? entry.link ?? entry.target;
+}
+
+function resolvesTo(entry, expected, byPath) {
+  const target = linkTarget(entry);
+  if (!target) return false;
+  let resolved;
+  if (String(target).startsWith("/")) {
+    resolved = normalizePath(target);
+  } else {
+    const dir = path.posix.dirname(cleanPath(entry.path));
+    resolved = path.posix.normalize(path.posix.join(dir, target));
+  }
+  return cleanPath(resolved) === expected && byPath.has(expected);
+}
+
+function checkGlobal(role, entry, p, segments, base, add) {
+  const leakSegment = pathLeak(cleanPath(p));
+  if (leakSegment) {
+    add(p, `development asset segment (${leakSegment}) is not allowed in release images`);
+  }
   if (hasDir(p, "\\.github")) add(p, "repository CI configuration (.github) is not a release asset");
-  if (hasDir(p, "docs")) add(p, "documentation tree (docs/) is not a release asset");
-  if (hasDir(p, "tests")) add(p, "test tree (tests/) is not a release asset");
-  if (hasSegment(segments, "mocks")) add(p, "mock tree (mocks/) is not a release asset");
-  if (hasSegment(segments, "fixtures")) add(p, "fixture tree (fixtures/) is not a release asset");
-  if (hasDir(p, "e2e")) add(p, "end-to-end tree (e2e/) is not a release asset");
   if (/^Cargo\.[^/]+$/.test(base)) add(p, "Cargo build configuration is not a release asset");
   if (/(^|\/)target\//.test(p)) add(p, "Rust target/ build tree is not a release asset");
   if (base === "package-lock.json" || base === ".package-lock.json") {
@@ -133,12 +255,32 @@ function checkGlobal(role, p, segments, base, add) {
   if (p.startsWith("usr/local/bin/") && !isDir(p)) {
     if (!LOCAL_BIN[role].includes(base)) add(p, `unexpected /usr/local/bin entry for ${role}`);
   }
-  if (p.startsWith("usr/share/doc/")) {
-    const rest = cleanPath(p).slice("usr/share/doc/".length).split("/").filter(Boolean);
-    const topLevel = rest.length <= 1;
-    const copyright = rest.length === 2 && rest[1] === "copyright";
-    if (!topLevel && !copyright) {
-      add(p, "only distro package copyrights may remain under /usr/share/doc");
+  if (p === "usr/share/doc" || p === "usr/share/doc/" || p.startsWith("usr/share/doc/")) {
+    const clean = cleanPath(p);
+    const rest = clean.slice("usr/share/doc/".length).split("/").filter(Boolean);
+    const type = entryType(entry);
+    if (clean === "usr/share/doc") {
+      // The /usr/share/doc directory entry itself is allowed.
+    } else if (rest.length === 0 || (rest.length === 1 && (isDir(p) || type === "dir"))) {
+      // A package directory entry at depth one.
+    } else if (rest.length === 1 && type === "symlink") {
+      const target = linkTarget(entry);
+      const targetPath = target && String(target).startsWith("/")
+        ? normalizePath(target)
+        : path.posix.normalize(path.posix.join("usr/share/doc", String(target ?? "")));
+      if (!target || targetPath.split("/").length !== 4 ||
+          !targetPath.startsWith("usr/share/doc/")) {
+        add(p, "only package directory entries and copyright files may remain under /usr/share/doc");
+      }
+    } else if (rest.length === 2 && rest[1] === "copyright" && !isDir(p) &&
+               (type === undefined || type === "file")) {
+      // A distro package copyright file at depth two.
+    } else {
+      add(p, "only distro package directories and copyright files may remain under /usr/share/doc");
+    }
+    if (rest.length === 2 && rest[1] === "copyright" && type !== undefined &&
+        type !== "file") {
+      add(p, "distro package copyright entries must be regular files");
     }
   }
   if (p.startsWith("usr/local/include/node") || p.startsWith("usr/local/share/doc/node") ||
@@ -175,14 +317,40 @@ function checkApp(role, p, segments, base, add) {
   } else {
     add(p, `${role} image must not contain an /app payload`);
   }
-  for (const seg of segments) {
-    if (LEAK_SEGMENTS.has(seg)) {
-      add(p, `development asset segment (${seg}) is not allowed in release images`);
+}
+
+function validateRequiredEntry(required, entry, byPath, add) {
+  const type = entryType(entry);
+  const hasMetadata = entry.type !== undefined || entry.mode !== undefined;
+  if (!hasMetadata) return;
+  if (required === "usr/local/bin/nodejs") {
+    if (type === "symlink") {
+      const target = byPath.get("usr/local/bin/node");
+      const targetType = target ? entryType(target) : undefined;
+      if (!resolvesTo(entry, "usr/local/bin/node", byPath) || targetType !== "file" ||
+          (parseMode(target.mode) & 0o001) === 0) {
+        add(required, "required nodejs symlink must resolve to executable usr/local/bin/node");
+      }
       return;
     }
+    if (type !== "file" || (parseMode(entry.mode) & 0o001) === 0) {
+      add(required, "required nodejs must be an executable regular file or symlink to node");
+    }
+    return;
   }
-  if (LEAK_BASENAME.some(rx => rx.test(base))) {
-    add(p, "test/mock/fixture development file is not allowed in release images");
+  if (type === "symlink") {
+    add(required, "required release asset must be a regular file, not a symlink");
+    return;
+  }
+  if (type !== "file") {
+    add(required, `required release asset must be a regular file, found ${type ?? "unknown"}`);
+    return;
+  }
+  const mode = parseMode(entry.mode);
+  if (REQUIRED_EXECUTABLE.has(required)) {
+    if ((mode & 0o001) === 0) add(required, "required executable lacks execute permission");
+  } else if ((mode & 0o004) === 0) {
+    add(required, "required readable file lacks read permission");
   }
 }
 
@@ -190,67 +358,146 @@ export function checkInventory(role, rawPaths) {
   if (!Object.prototype.hasOwnProperty.call(RELEASE_IMAGES, role)) {
     throw new Error(`unknown release role: ${role}`);
   }
-  const paths = normalizeInventory(rawPaths);
-  const pathSet = new Set(paths);
+  const entries = normalizeEntries(rawPaths);
+  const byPath = new Map();
+  for (const entry of entries) {
+    const clean = cleanPath(entry.path);
+    if (!byPath.has(clean)) byPath.set(clean, entry);
+  }
+  const paths = entries.map(entry => entry.path);
   const violations = [];
   const add = (p, reason) => violations.push(`${p}: ${reason}`);
-  for (const p of paths) {
+  for (const entry of entries) {
+    const p = entry.path;
     const clean = cleanPath(p);
     const segments = clean.split("/").filter(Boolean);
     const base = basename(p);
-    checkGlobal(role, p, segments, base, add);
+    checkGlobal(role, entry, p, segments, base, add);
     checkApp(role, p, segments, base, add);
   }
   for (const required of REQUIRED[role]) {
-    if (!pathSet.has(required)) add(required, "missing required release file");
+    const entry = byPath.get(required);
+    if (!entry) add(required, "missing required release file");
+    else validateRequiredEntry(required, entry, byPath, add);
   }
-  if (!paths.some(p => /^usr\/share\/doc\/[^/]+\/copyright$/.test(p))) {
+  if (!paths.some(p => /^usr\/share\/doc\/[^/]+\/copyright$/.test(cleanPath(p)))) {
     add("usr/share/doc/*/copyright", "missing distro package copyright files");
   }
   const repoLicense = "usr/share/licenses/agentic-heaven/LICENSE";
-  if (!pathSet.has(repoLicense)) add(repoLicense, "missing repository LICENSE");
-  if (role === "worker" && !pathSet.has("usr/local/LICENSE")) {
+  if (!byPath.has(repoLicense)) add(repoLicense, "missing repository LICENSE");
+  if (role === "worker" && !byPath.has("usr/local/LICENSE")) {
     add("usr/local/LICENSE", "missing Node/LICENSE file");
   }
-  return { role, entries: paths.length, violations };
+  return { role, entries: entries.length, violations };
 }
 
-function listImage(image) {
+function removeContainer(spawnImpl, id) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    let rm;
+    try {
+      rm = spawnImpl("docker", ["rm", "-f", id], { stdio: "ignore" });
+    } catch {
+      finish();
+      return;
+    }
+    rm.on("error", finish);
+    rm.on("close", finish);
+  });
+}
+
+function exportListing(spawnImpl, id, image) {
   return new Promise((resolve, reject) => {
-    const create = spawn("docker", ["create", image], { stdio: ["ignore", "pipe", "pipe"] });
+    let settled = false;
+    const fail = error => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    let exp;
+    let tar;
+    try {
+      exp = spawnImpl("docker", ["export", id], { stdio: ["ignore", "pipe", "pipe"] });
+      tar = spawnImpl("tar", ["-tvf", "-"], { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (error) {
+      fail(error);
+      return;
+    }
+    let out = "";
+    let err = "";
+    let tarErr = "";
+    let expDone = false;
+    let tarDone = false;
+    exp.stderr.on("data", chunk => { err += chunk; });
+    tar.stderr.on("data", chunk => { tarErr += chunk; });
+    tar.stdout.on("data", chunk => { out += chunk; });
+    exp.stdout.pipe(tar.stdin);
+    const maybeFinish = () => {
+      if (settled || !expDone || !tarDone) return;
+      if (exp.exitCode !== 0 || tar.exitCode !== 0) {
+        fail(new Error(`list ${image}: ${(err || tarErr).trim() || "command failed"}`));
+        return;
+      }
+      try {
+        settled = true;
+        resolve(parseTarListing(out));
+      } catch (error) {
+        settled = true;
+        reject(error);
+      }
+    };
+    exp.on("error", error => {
+      try { tar.kill?.(); } catch {}
+      fail(error);
+    });
+    tar.on("error", error => {
+      try { exp.kill?.(); } catch {}
+      fail(error);
+    });
+    exp.on("close", code => { exp.exitCode = code; expDone = true; maybeFinish(); });
+    tar.on("close", code => { tar.exitCode = code; tarDone = true; maybeFinish(); });
+  });
+}
+
+export function listImage(image, spawnImpl = spawn) {
+  return new Promise((resolve, reject) => {
+    let create;
+    try {
+      create = spawnImpl("docker", ["create", image], { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      reject(error);
+      return;
+    }
     let cid = "";
     let createErr = "";
     create.stdout.on("data", chunk => { cid += chunk; });
     create.stderr.on("data", chunk => { createErr += chunk; });
     create.on("error", reject);
-    create.on("close", code => {
-      if (code !== 0) return reject(new Error(`docker create ${image}: ${createErr.trim()}`));
+    create.on("close", async code => {
+      if (code !== 0) {
+        reject(new Error(`docker create ${image}: ${createErr.trim()}`));
+        return;
+      }
       const id = cid.trim();
-      if (!/^[0-9a-f]{12,64}$/.test(id)) return reject(new Error(`invalid container id for ${image}`));
-      const exp = spawn("docker", ["export", id], { stdio: ["ignore", "pipe", "pipe"] });
-      const tar = spawn("tar", ["-tf", "-"], { stdio: ["pipe", "pipe", "pipe"] });
-      let out = "";
-      let err = "";
-      let tarErr = "";
-      exp.stderr.on("data", chunk => { err += chunk; });
-      tar.stderr.on("data", chunk => { tarErr += chunk; });
-      exp.stdout.pipe(tar.stdin);
-      tar.stdout.on("data", chunk => { out += chunk; });
-      let done = 0;
-      const finish = () => {
-        done += 1;
-        if (done < 2) return;
-        spawn("docker", ["rm", "-f", id], { stdio: "ignore" }).on("close", () => {
-          if (exp.exitCode !== 0 || tar.exitCode !== 0) {
-            return reject(new Error(`list ${image}: ${(err || tarErr).trim() || "command failed"}`));
-          }
-          resolve(out.split(/\r?\n/).filter(Boolean));
-        });
-      };
-      exp.on("error", reject);
-      tar.on("error", reject);
-      exp.on("close", finish);
-      tar.on("close", finish);
+      if (!/^[0-9a-f]{12,64}$/.test(id)) {
+        reject(new Error(`invalid container id for ${image}`));
+        return;
+      }
+      let result;
+      let failure;
+      try {
+        result = await exportListing(spawnImpl, id, image);
+      } catch (error) {
+        failure = error;
+      }
+      await removeContainer(spawnImpl, id);
+      if (failure) reject(failure);
+      else resolve(result);
     });
   });
 }

@@ -24,8 +24,11 @@ RUN cargo build --bin console --locked --release \
     && cp target/release/console /out/
 
 # Shared runtime identity and repository license. Runtime packages are
-# selected per target: compact services must not inherit bash, util-linux,
-# ca-certificates or development files they do not use.
+# selected per target: console and model-proxy purge bash and util-linux,
+# reviewer and pm purge bash but keep util-linux for setpriv, and
+# orchestrator/worker/validator retain the bash/git/util-linux/ca-certificates
+# combinations their runtime needs. Development files are purged everywhere
+# except distro package copyrights.
 FROM debian:bookworm-slim AS base
 RUN groupadd --gid 10001 infra \
     && useradd --uid 10001 --gid infra infra \
