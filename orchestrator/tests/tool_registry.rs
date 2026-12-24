@@ -8,7 +8,6 @@
 //! fails here.
 
 use orchestrator::mcp::McpServer;
-use orchestrator::schemas::schema_for;
 use orchestrator::service::{AuthContext, OrchestratorService};
 use orchestrator::tools::tool_spec;
 use orchestrator::util::random_hex;
@@ -399,7 +398,7 @@ fn table_covers_every_listed_tool_exactly_once() {
     assert_eq!(unique.len(), names.len(), "duplicate tool in the table");
     assert_eq!(names.len(), 50);
     for name in &names {
-        assert!(schema_for(name).is_some(), "{name} has no schema");
+        tool_spec(name).expect("tool of the table has no spec");
     }
 }
 
@@ -430,7 +429,11 @@ fn tools_list_matches_the_table_for_every_role() {
                 !tool["description"].as_str().unwrap_or("").is_empty(),
                 "{name} has no description"
             );
-            assert_eq!(tool["inputSchema"], schema_for(name).unwrap(), "{name}");
+            assert_eq!(
+                tool["inputSchema"],
+                tool_spec(name).unwrap().input_schema(),
+                "{name}"
+            );
         }
     }
 }
@@ -528,7 +531,7 @@ fn archived_projects_keep_read_only_tools_and_gate_mutations() {
                 continue;
             }
             let ctx = if role == "pm" { &pm } else { &f.token(role) };
-            let args = valid_args(&schema_for(tool.name).unwrap(), "old");
+            let args = valid_args(&tool_spec(tool.name).unwrap().input_schema(), "old");
             let result = f.service.call_tool(&ctx, tool.name, &args);
             let gated = match &result {
                 Ok(_) => false,
@@ -618,7 +621,7 @@ fn unknown_tools_are_neither_listed_nor_dispatchable() {
     assert!(!listed.iter().any(|name| name == "read_private_notes"));
     let names: Vec<String> = table().iter().map(|tool| tool.name.to_string()).collect();
     assert!(!names.iter().any(|name| name == "read_private_notes"));
-    assert!(schema_for("read_private_notes").is_none());
+    assert!(tool_spec("read_private_notes").is_none());
     for role in ROLES {
         let ctx = f.token(role);
         let result =

@@ -1,10 +1,16 @@
 //! Declarative registry of MCP tool metadata.
 //!
 //! [`TOOL_SPECS`] is the single source for a tool's name, description,
-//! listing and static access metadata. `tools/list`, the profile permission
-//! schema and the static role/admin/read-only checks read from it. Input
-//! schemas stay in [`crate::schemas::schema_for`], the handlers and their
+//! listing, input schema and static access metadata. `tools/list`, the
+//! profile permission schema, argument validation and the static
+//! role/admin/read-only checks read from it. The handlers and their
 //! per-tool domain checks stay in `call_tool`.
+
+use crate::schemas::{
+    model_policy_schema, profile_ref_schema, profile_schema, validation_config_schema,
+    BRANCH_PATTERN, CLAIM_KEY_PATTERN, LOCAL_HEAD_PATTERN, PROJECT_PATTERN,
+};
+use serde_json::{json, Value};
 
 /// How a tool appears in the MCP `tools/list` response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,12 +53,20 @@ pub struct ToolSpec {
     /// The only non-admin roles allowed to call the tool, compared after
     /// `workspace_operator` is treated as `owner`. Empty means no restriction.
     pub exclusive_roles: &'static [&'static str],
+    /// Builds the strict input schema of the tool's arguments, as listed in
+    /// `tools/list` and enforced by [`crate::schemas::validate_tool`].
+    input_schema: fn() -> Value,
 }
 
 impl ToolSpec {
     /// Whether a call with a `project_id` requires an active project.
     pub fn requires_active_project(&self) -> bool {
         !self.read_only && !self.lifecycle
+    }
+
+    /// The tool's input schema.
+    pub fn input_schema(&self) -> Value {
+        (self.input_schema)()
     }
 }
 
@@ -67,6 +81,24 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: true,
         closed_surface: &["workspace_operator"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "repo_path", "ci_config", "smoke_test_cmd", "required_approvals"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "repo_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "ci_config": {"type": "object"},
+                "smoke_test_cmd": {"type": "string", "maxLength": 4096},
+                "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},
+                "ticket_ready_mode": {"enum": ["auto", "manual"]},
+                "human_approval_required": {"type": "boolean"},
+                "github_repo": {"type": "string", "maxLength": 200},
+                "model_policy": model_policy_schema(),
+                "validation_config": validation_config_schema(),
+                "auto_merge": {"type": "boolean"}
+            }
+        }),
     },
     ToolSpec {
         name: "list_projects",
@@ -77,6 +109,13 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "status": {"enum": ["active", "archived"]}
+            }
+        }),
     },
     ToolSpec {
         name: "get_project",
@@ -87,6 +126,14 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN}
+            }
+        }),
     },
     ToolSpec {
         name: "update_project",
@@ -97,6 +144,25 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: true,
         closed_surface: &["workspace_operator"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "repo_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "ci_config": {"type": "object"},
+                "smoke_test_cmd": {"type": "string", "maxLength": 4096},
+                "required_approvals": {"type": "integer", "minimum": 1, "maximum": 5},
+                "ticket_ready_mode": {"enum": ["auto", "manual"]},
+                "human_approval_required": {"type": "boolean"},
+                "github_repo": {"type": "string", "maxLength": 200},
+                "model_policy": model_policy_schema(),
+                "validation_config": validation_config_schema(),
+                "auto_merge": {"type": "boolean"},
+                "refresh_stack": {"type": "boolean"}
+            }
+        }),
     },
     ToolSpec {
         name: "archive_project",
@@ -107,6 +173,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: true,
         closed_surface: &["workspace_operator"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "confirm_project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "confirm_project_id": {"type": "string", "pattern": PROJECT_PATTERN}
+            }
+        }),
     },
     ToolSpec {
         name: "register_profile",
@@ -117,6 +192,17 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version", "profile"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000},
+                "profile": profile_schema()
+            }
+        }),
     },
     ToolSpec {
         name: "list_profiles",
@@ -127,6 +213,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "status": {"enum": ["pending", "approved", "archived"]}
+            }
+        }),
     },
     ToolSpec {
         name: "get_profile",
@@ -137,6 +233,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
     },
     ToolSpec {
         name: "approve_profile",
@@ -147,6 +253,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
     },
     ToolSpec {
         name: "select_project_profile",
@@ -157,6 +273,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
     },
     ToolSpec {
         name: "archive_profile",
@@ -167,6 +293,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "profile_id", "version"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "profile_id": profile_ref_schema(),
+                "version": {"type": "integer", "minimum": 1, "maximum": 100000}
+            }
+        }),
     },
     ToolSpec {
         name: "create_ticket",
@@ -177,6 +313,40 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "payload"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                },
+                "payload": {
+                    "type": "object",
+                    "required": ["type", "title", "description", "acceptance_criteria", "depends_on"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "type": {"enum": ["feature", "refactor", "bugfix", "removal", "hardening"]},
+                        "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                        "description": {"type": "string", "maxLength": 20000},
+                        "target_files": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "contracts": {"type": "object"},
+                        "acceptance_criteria": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                            "maxItems": 100
+                        },
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "status": {"enum": ["backlog", "ready"]},
+                        "difficulty": {"enum": ["easy", "normal", "hard"]},
+                        "priority": {"enum": ["low", "medium", "high", "urgent"]}
+                    }
+                }
+            }
+        }),
     },
     ToolSpec {
         name: "get_tickets",
@@ -187,6 +357,23 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "filter": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "status": {"type": "string"},
+                        "assignee": {"type": "string"},
+                        "id": {"type": "string"}
+                    }
+                }
+            }
+        }),
     },
     ToolSpec {
         name: "update_ticket",
@@ -197,6 +384,39 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &["pm"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "changes"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                },
+                "changes": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "type": {"enum": ["feature", "refactor", "bugfix", "removal", "hardening"]},
+                        "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                        "description": {"type": "string", "maxLength": 20000},
+                        "target_files": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "contracts": {"type": "object"},
+                        "acceptance_criteria": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                            "maxItems": 100
+                        },
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
+                        "difficulty": {"enum": ["easy", "normal", "hard"]},
+                        "priority": {"enum": ["low", "medium", "high", "urgent"]}
+                    }
+                }
+            }
+        }),
     },
     ToolSpec {
         name: "update_ticket_status",
@@ -207,6 +427,21 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "status": {"enum": ["backlog", "ready", "in_progress", "in_review", "changes_requested", "blocked", "done"]},
+                "reason": {"type": "string", "maxLength": 4000},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                }
+            }
+        }),
     },
     ToolSpec {
         name: "read_chat",
@@ -217,6 +452,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "since_id": {"type": "integer", "minimum": 0}
+            }
+        }),
     },
     ToolSpec {
         name: "post_chat",
@@ -227,6 +471,21 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "sender", "message"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "sender": {"type": "string", "maxLength": 128},
+                "message": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                }
+            }
+        }),
     },
     ToolSpec {
         name: "open_pr",
@@ -237,6 +496,22 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["worker"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "branch", "title", "description"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "branch": {"type": "string", "pattern": BRANCH_PATTERN},
+                "expected_local_head": {"type": "string", "pattern": LOCAL_HEAD_PATTERN},
+                "bolt_checkpoint": {"type": "boolean"},
+                "expected_attempt": {"type": "integer", "minimum": 1},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "title": {"type": "string", "maxLength": 300},
+                "description": {"type": "string", "maxLength": 20000}
+            }
+        }),
     },
     ToolSpec {
         name: "list_prs",
@@ -247,6 +522,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "status": {"enum": ["open", "merged", "closed"]}
+            }
+        }),
     },
     ToolSpec {
         name: "get_pr_diff",
@@ -257,6 +541,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"}
+            }
+        }),
     },
     ToolSpec {
         name: "wait_for_ci",
@@ -267,6 +560,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"}
+            }
+        }),
     },
     ToolSpec {
         name: "review_pr",
@@ -277,6 +579,32 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["reviewer"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id", "reviewer_id", "decision", "comments"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "decision": {"enum": ["approve", "request_changes"]},
+                "review_task_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "comments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["file", "line", "issue"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "file": {"type": "string"},
+                            "line": {"type": "integer", "minimum": 1},
+                            "issue": {"type": "string", "minLength": 1}
+                        }
+                    },
+                    "maxItems": 500
+                }
+            }
+        }),
     },
     ToolSpec {
         name: "log_private_note",
@@ -287,6 +615,17 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "agent_id", "turn_phase", "note"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "agent_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "turn_phase": {"type": "string", "minLength": 1, "maxLength": 128},
+                "note": {"type": "string", "minLength": 2, "maxLength": 4000}
+            }
+        }),
     },
     ToolSpec {
         name: "claim_ticket",
@@ -297,6 +636,20 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["worker"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "dependentRequired": {"expected_previous_attempt": ["ticket_id", "claim_key"]},
+            "additionalProperties": false,
+            "properties": {
+                "expected_previous_attempt": {"type": "integer", "minimum": 1},
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+                "durable_task_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "claim_key": {"type": "string", "minLength": 8, "maxLength": 200, "pattern": CLAIM_KEY_PATTERN}
+            }
+        }),
     },
     ToolSpec {
         name: "renew_lease",
@@ -307,6 +660,19 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["worker"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+                "expected_attempt": {"type": "integer", "minimum": 1},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "begin_bolt": {"type": "boolean"}
+            }
+        }),
     },
     ToolSpec {
         name: "release_lease",
@@ -317,6 +683,23 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["worker"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "final_status": {"enum": ["completed", "failed"]},
+                "expected_attempt": {"type": "integer", "minimum": 1},
+                "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "request_id": {
+                    "type": "string", "minLength": 8, "maxLength": 200,
+                    "pattern": CLAIM_KEY_PATTERN
+                },
+                "note": {"type": "string", "maxLength": 4000}
+            }
+        }),
     },
     ToolSpec {
         name: "list_agent_runs",
@@ -327,6 +710,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "status": {"enum": ["running", "completed", "failed", "abandoned"]}
+            }
+        }),
     },
     ToolSpec {
         name: "request_approval",
@@ -337,6 +730,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1}
+            }
+        }),
     },
     ToolSpec {
         name: "list_approvals",
@@ -347,6 +749,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "status": {"enum": ["pending", "approved", "rejected", "stale"]},
+                "pr_id": {"type": "string"}
+            }
+        }),
     },
     ToolSpec {
         name: "decide_approval",
@@ -357,6 +769,22 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["workspace_operator", "owner"],
         exclusive_roles: &["owner"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "approval_ids", "decision"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "approval_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                },
+                "decision": {"enum": ["approve", "reject"]},
+                "note": {"type": "string", "maxLength": 4000}
+            }
+        }),
     },
     ToolSpec {
         name: "request_validation",
@@ -367,6 +795,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1}
+            }
+        }),
     },
     ToolSpec {
         name: "claim_validation",
@@ -377,6 +814,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["validator"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "validation_id": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        }),
     },
     ToolSpec {
         name: "record_validation",
@@ -387,6 +833,36 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["validator"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "validation_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "validation_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "status": {"enum": ["pending", "running", "pass", "fail"]},
+                "phases": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "status"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "status": {"enum": ["pending", "running", "pass", "fail", "skip"]},
+                            "summary": {"type": "string", "maxLength": 4000},
+                            "artifacts": {
+                                "type": "array",
+                                "maxItems": 100,
+                                "items": {"type": "string", "maxLength": 200}
+                            }
+                        }
+                    }
+                },
+                "summary": {"type": "string", "maxLength": 8000}
+            }
+        }),
     },
     ToolSpec {
         name: "list_validations",
@@ -397,6 +873,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string"},
+                "status": {"enum": ["pending", "running", "pass", "fail"]}
+            }
+        }),
     },
     ToolSpec {
         name: "register_artifact",
@@ -407,6 +893,21 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["validator"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "ticket_id", "kind", "path"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "validation_id": {"type": "string", "maxLength": 64},
+                "kind": {"type": "string", "minLength": 1, "maxLength": 64},
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "mime": {"type": "string", "maxLength": 128},
+                "metadata": {"type": "object"}
+            }
+        }),
     },
     ToolSpec {
         name: "list_artifacts",
@@ -417,6 +918,18 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "pr_id": {"type": "string"},
+                "validation_id": {"type": "string"},
+                "kind": {"type": "string"}
+            }
+        }),
     },
     ToolSpec {
         name: "read_artifact",
@@ -427,6 +940,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &["pm", "owner"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "artifact_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "artifact_id": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        }),
     },
     ToolSpec {
         name: "record_decision",
@@ -437,6 +959,24 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "role", "stage", "model_alias", "effort", "rule_applied"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string", "maxLength": 64},
+                "agent_id": {"type": "string", "maxLength": 128},
+                "role": {"type": "string", "minLength": 1, "maxLength": 64},
+                "stage": {"type": "string", "minLength": 1, "maxLength": 64},
+                "model_alias": {"type": "string", "minLength": 1, "maxLength": 128},
+                "effort": {"type": "string", "minLength": 1, "maxLength": 32},
+                "rule_applied": {"type": "string", "minLength": 1, "maxLength": 256},
+                "context_policy": {"type": "string", "maxLength": 64},
+                "fallback_alias": {"type": "string", "maxLength": 128},
+                "details": {"type": "object"}
+            }
+        }),
     },
     ToolSpec {
         name: "list_decisions",
@@ -447,6 +987,17 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "ticket_id": {"type": "string"},
+                "role": {"type": "string"},
+                "stage": {"type": "string"}
+            }
+        }),
     },
     ToolSpec {
         name: "select_model",
@@ -457,6 +1008,30 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "role"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "role": {"enum": ["worker", "reviewer", "validator", "pm"]},
+                "stage": {"type": "string", "maxLength": 64},
+                "ticket_id": {"type": "string", "maxLength": 64},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "difficulty": {"enum": ["easy", "normal", "hard"]},
+                "attempts": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "failures": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "diff_lines": {"type": "integer", "minimum": 0, "maximum": 100000000},
+                "diff_files": {"type": "integer", "minimum": 0, "maximum": 1000000},
+                "areas": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                },
+                "visual_validation": {"type": "boolean"},
+                "manual_override": {"type": "string", "minLength": 1, "maxLength": 160}
+            }
+        }),
     },
     ToolSpec {
         name: "request_review",
@@ -467,6 +1042,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        }),
     },
     ToolSpec {
         name: "claim_review",
@@ -477,6 +1061,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["reviewer"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "review_task_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600}
+            }
+        }),
     },
     ToolSpec {
         name: "release_review",
@@ -487,6 +1081,17 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &["reviewer"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "review_task_id", "status"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "review_task_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "status": {"enum": ["pending", "failed"]},
+                "reason": {"type": "string", "maxLength": 2000}
+            }
+        }),
     },
     ToolSpec {
         name: "list_review_tasks",
@@ -497,6 +1102,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "status": {"enum": ["pending", "claimed", "completed", "failed", "stale"]}
+            }
+        }),
     },
     ToolSpec {
         name: "enqueue_merge",
@@ -507,6 +1122,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "pr_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "minLength": 1, "maxLength": 64}
+            }
+        }),
     },
     ToolSpec {
         name: "list_merge_queue",
@@ -517,6 +1141,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm", "workspace_operator", "owner"],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "pr_id": {"type": "string", "maxLength": 64},
+                "status": {"enum": ["queued", "processing", "merged", "blocked", "stale", "cancelled"]}
+            }
+        }),
     },
     ToolSpec {
         name: "process_merge_queue",
@@ -527,6 +1161,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &[],
         exclusive_roles: &[],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+            }
+        }),
     },
     ToolSpec {
         name: "list_files",
@@ -537,6 +1180,16 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &["pm"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "path": {"type": "string", "maxLength": 4096},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000}
+            }
+        }),
     },
     ToolSpec {
         name: "read_file",
@@ -547,6 +1200,15 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &["pm"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "path"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "path": {"type": "string", "minLength": 1, "maxLength": 4096}
+            }
+        }),
     },
     ToolSpec {
         name: "search_code",
@@ -557,6 +1219,17 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
         lifecycle: false,
         closed_surface: &["pm"],
         exclusive_roles: &["pm"],
+        input_schema: || json!({
+            "type": "object",
+            "required": ["project_id", "query"],
+            "additionalProperties": false,
+            "properties": {
+                "project_id": {"type": "string", "pattern": PROJECT_PATTERN},
+                "query": {"type": "string", "minLength": 1, "maxLength": 300},
+                "path": {"type": "string", "maxLength": 4096},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+            }
+        }),
     },
 
 ];
@@ -597,11 +1270,6 @@ mod tests {
         for spec in TOOL_SPECS {
             assert!(tool_spec(spec.name).is_some());
             assert!(!spec.description.is_empty(), "{}", spec.name);
-            assert!(
-                crate::schemas::schema_for(spec.name).is_some(),
-                "{} has no schema",
-                spec.name
-            );
         }
     }
 

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::schemas::schema_for;
 use crate::service::OrchestratorService;
 use crate::tools::listed_tools;
 use crate::util::dumps;
@@ -107,7 +106,7 @@ impl McpServer {
                         json!({
                             "name": spec.name,
                             "description": spec.description,
-                            "inputSchema": schema_for(spec.name).unwrap_or_else(|| json!({"type": "object"})),
+                            "inputSchema": spec.input_schema(),
                         })
                     })
                     .collect();
