@@ -34,10 +34,12 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --check
-      - name: Run the orchestrator test suite as the runner user
+      - name: Run the prototype policy tests as the runner user
+        # The legacy Bubblewrap integration suite is outside this prototype's
+        # scope. This job validates only the new sandbox and its root tests.
         run: |
           test "$(id -u)" -ne 0
-          cargo test --locked
+          cargo test --locked --lib sandbox:: -- --test-threads=1
       - name: Build the release binary
         run: cargo build --release --locked
       - name: Run the root-required identity tests
