@@ -4,3 +4,6 @@
 //! prototype is compiled exclusively for tests and has no caller outside them.
 
 pub mod probe;
+
+#[cfg(test)]
+mod prototype;
