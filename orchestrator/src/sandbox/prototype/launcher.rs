@@ -631,8 +631,8 @@ fn execute(
     match ready {
         Ok(true) => {}
         Ok(false) | Err(_) => {
-            let _ = ci::kill_process_tree(pid as u32);
-            let _ = ci::kill_process_group(pid as u32);
+            ci::kill_process_tree(pid as u32);
+            ci::kill_process_group(pid as u32);
             reap(pid);
             let logs = drain_now(&mut [&mut out, &mut err]);
             return fail(format!(
@@ -642,15 +642,15 @@ fn execute(
         }
     }
     if let Err(error) = verify_child(pid, identity) {
-        let _ = ci::kill_process_tree(pid as u32);
-        let _ = ci::kill_process_group(pid as u32);
+        ci::kill_process_tree(pid as u32);
+        ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("confined child failed verification: {error}"));
     }
     // Release the child: it closes the gate and execs the command.
     if unsafe { libc::write(gate_write.raw(), b"g".as_ptr() as *const _, 1) } != 1 {
-        let _ = ci::kill_process_tree(pid as u32);
-        let _ = ci::kill_process_group(pid as u32);
+        ci::kill_process_tree(pid as u32);
+        ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("cannot release the CI child: {}", errno()));
     }
@@ -1071,7 +1071,7 @@ fn child_new_session(parent_pid: libc::pid_t) -> io::Result<()> {
 /// stdin reads from `/dev/null`; stdout and stderr go to the parent's pipes.
 fn child_stdio(fds: &ChildFds) -> io::Result<()> {
     unsafe {
-        let null = libc::open(b"/dev/null\0".as_ptr() as *const _, libc::O_RDONLY);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
         if null < 0 {
             return Err(errno());
         }
@@ -1117,8 +1117,7 @@ fn child_close_others(keep: &[RawFd]) -> io::Result<()> {
     };
     let mut previous = 2u32;
     for fd in &sorted {
-        let fd =
-            u32::try_from(*fd).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fd"))?;
+        let fd = u32::try_from(*fd).map_err(|_| io::Error::other("fd"))?;
         close_range(previous + 1, fd.saturating_sub(1))?;
         previous = fd;
     }
@@ -1136,10 +1135,9 @@ fn child_close_others(keep: &[RawFd]) -> io::Result<()> {
         }
         let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if rc >= 0 || errno().raw_os_error() != Some(libc::EBADF) {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("descriptor {fd} survived the close"),
-            ));
+            return Err(io::Error::other(format!(
+                "descriptor {fd} survived the close"
+            )));
         }
     }
     Ok(())
@@ -1259,10 +1257,7 @@ fn child_unprivileged() -> io::Result<()> {
 fn child_copy_checkout(source: &Path, destination: &Path) -> io::Result<()> {
     fn copy_tree(source: &Path, destination: &Path, depth: u32) -> io::Result<()> {
         if depth > 64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkout too deep",
-            ));
+            return Err(io::Error::other("checkout too deep"));
         }
         for entry in fs::read_dir(source)? {
             let entry = entry?;
@@ -1280,10 +1275,7 @@ fn child_copy_checkout(source: &Path, destination: &Path) -> io::Result<()> {
                 let mode = fs::metadata(&from)?.permissions().mode() & 0o777;
                 fs::set_permissions(&to, fs::Permissions::from_mode(mode))?;
             } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "checkout contains a special file",
-                ));
+                return Err(io::Error::other("checkout contains a special file"));
             }
         }
         Ok(())
@@ -1306,16 +1298,10 @@ fn child_confine(ruleset: landlock::RulesetCreated, fprog: &libc::sock_fprog) ->
         }
         if libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) != libc::SECCOMP_MODE_FILTER as libc::c_int
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "seccomp filter not active",
-            ));
+            return Err(io::Error::other("seccomp filter not active"));
         }
         if libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "no_new_privs not active",
-            ));
+            return Err(io::Error::other("no_new_privs not active"));
         }
     }
     Ok(())

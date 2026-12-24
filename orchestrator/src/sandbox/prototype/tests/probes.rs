@@ -885,15 +885,6 @@ fn signal(report: &mut Report) {
             .to_string(),
         );
     }
-    report.insert("self_kill_ok".into(), {
-        let mut ok = "0";
-        for sig in [0] {
-            if unsafe { libc::kill(libc::getpid(), sig) } != 0 {
-                ok = "no";
-            }
-        }
-        ok.to_string()
-    });
 }
 
 fn rlimits(report: &mut Report) {
