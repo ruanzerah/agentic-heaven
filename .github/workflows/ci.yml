@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - run: node --test e2e/verify-pr-ci.test.mjs e2e/dependency-review.test.mjs e2e/bolt-runtime.test.mjs e2e/proxy-compose.test.mjs e2e/u4b-backup-restore-real.test.mjs
+      - run: node --test e2e/verify-pr-ci.test.mjs e2e/dependency-review.test.mjs e2e/bolt-runtime.test.mjs e2e/proxy-compose.test.mjs e2e/u4b-backup-restore-real.test.mjs e2e/release-inventory.test.mjs
       - run: cargo test --locked --manifest-path native/Cargo.toml
       - run: cargo build --locked --manifest-path native/Cargo.toml
       - run: npm --prefix worker ci --ignore-scripts --no-audit --no-fund
@@ -57,6 +57,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - name: Verify nested bubblewrap mounts before building the stack
         run: bash e2e/verify-bwrap.sh
       - name: Q through merge, single-worker queue, then latest signed Bolt RPC
@@ -73,6 +76,8 @@ jobs:
             test ! -e /app/src/main.js
             node --check /app/src/agent-child.js
           '
+      - name: Verify release image inventories
+        run: node e2e/release-inventory.mjs
 
   orchestrator:
     if: *ready

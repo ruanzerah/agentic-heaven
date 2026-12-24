@@ -15,7 +15,9 @@ RUN apt-get update \
     && useradd --create-home --uid 10001 --gid infra infra \
     && mkdir -p /data /data/workspace \
     && chown root:infra /data /data/workspace \
-    && chmod 0770 /data /data/workspace
+    && chmod 0770 /data /data/workspace \
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done
+COPY --from=repo LICENSE /usr/share/licenses/agentic-heaven/LICENSE
 COPY --from=builder /build/target/release/orchestrator /usr/local/bin/orchestrator
 USER infra
 ENV ORCHESTRATOR_DB=/data/orchestrator.db \

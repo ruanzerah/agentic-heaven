@@ -15,7 +15,7 @@ FROM debian:bookworm-slim
 # XFCE (xfwm4) + scrot for visual scenarios.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      bash build-essential ca-certificates cmake curl dbus fonts-dejavu-core git \
+      bash build-essential ca-certificates cmake dbus fonts-dejavu-core git \
       lua5.1 pkg-config python3 scrot util-linux x11-utils xfwm4 xdotool xvfb \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 infra \
@@ -24,10 +24,12 @@ RUN apt-get update \
     && chown 10001:10001 /app /work /artifacts \
     && chmod 0755 /work /artifacts \
     && chown root:root /workspace-src \
-    && chmod 0555 /workspace-src
+    && chmod 0555 /workspace-src \
+    && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done
 
 WORKDIR /app
 COPY --from=supervisor /validator /usr/local/bin/validator
+COPY --from=repo LICENSE /usr/share/licenses/agentic-heaven/LICENSE
 COPY bin ./bin
 RUN chmod 0755 /app/bin/visual-harness.sh /app/bin/validator-screenshot
 RUN git config --file /etc/validator.gitconfig safe.directory '*'

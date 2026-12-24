@@ -37,6 +37,8 @@ services:
     build:
       context: ../native
       target: fixture
+      additional_contexts:
+        repo: ..
     image: ${E2E_FIXTURE_IMAGE:-agentic-heaven/e2e-fixture:local}
     command: ["model"]
     environment:
