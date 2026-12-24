@@ -3,7 +3,7 @@
 //! All GitHub and git traffic uses local mock servers; no network access.
 
 use orchestrator::service::{AuthContext, OrchestratorService};
-use orchestrator::util::random_hex;
+use orchestrator::util::{random_hex, sha256_hex};
 use orchestrator::workspace::WorkspaceManager;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -205,24 +205,32 @@ impl MockGitHub {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let Some((method, target, _headers, body)) = read_http_request(&mut stream)
-                        else {
-                            continue;
-                        };
-                        let body_text = String::from_utf8_lossy(&body).to_string();
-                        let (path, _query) = target.split_once('?').unwrap_or((&target, ""));
-                        if let Some(hook) = hook.as_ref() {
-                            hook(&method, path);
-                        }
-                        let mut st = state_thread.lock().unwrap();
-                        st.requests.push(RecordedRequest {
-                            method: method.clone(),
-                            path: target.clone(),
-                            body: body_text.clone(),
+                        // Handle each connection concurrently so a test hook can
+                        // block one request (reconciler) while another thread
+                        // (open_pr retry) completes GitHub calls.
+                        let state_conn = Arc::clone(&state_thread);
+                        let hook_conn = hook.clone();
+                        thread::spawn(move || {
+                            let Some((method, target, _headers, body)) =
+                                read_http_request(&mut stream)
+                            else {
+                                return;
+                            };
+                            let body_text = String::from_utf8_lossy(&body).to_string();
+                            let (path, _query) = target.split_once('?').unwrap_or((&target, ""));
+                            if let Some(hook) = hook_conn.as_ref() {
+                                hook(&method, path);
+                            }
+                            let mut st = state_conn.lock().unwrap();
+                            st.requests.push(RecordedRequest {
+                                method: method.clone(),
+                                path: target.clone(),
+                                body: body_text.clone(),
+                            });
+                            let response = Self::route(&mut st, &method, path, &body_text);
+                            drop(st);
+                            write_http_json(&mut stream, response.0, &response.1);
                         });
-                        let response = Self::route(&mut st, &method, path, &body_text);
-                        drop(st);
-                        write_http_json(&mut stream, response.0, &response.1);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -679,6 +687,65 @@ impl Fixture {
         let conn = rusqlite::Connection::open(&self.db_path).unwrap();
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
+
+    fn add_remote_pr(&self, number: i64, branch: &str, head_sha: &str) {
+        let mut st = self._api.state.lock().unwrap();
+        st.prs.push(RemotePr {
+            number,
+            branch: branch.to_string(),
+            head_sha: head_sha.to_string(),
+            state: "open".into(),
+            merged: false,
+            html_url: format!("https://github.com/o/r/pull/{number}"),
+            title: "existing".into(),
+        });
+        st.next_number = st.next_number.max(number + 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_effect(
+        &self,
+        effect_id: &str,
+        ticket_id: &str,
+        branch: &str,
+        attempt: Option<i64>,
+        run_id: &str,
+        head_sha: &str,
+        pr_number: Option<i64>,
+        status: &str,
+    ) {
+        let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO external_effects(project_id, effect_id, kind, ticket_id, agent_id, \
+             worker_id, branch, base_branch, expected_attempt, expected_run_id, status, \
+             github_repo, head_sha, pr_number, pr_url, last_error, created_at, updated_at) \
+             VALUES('proj', ?1, 'github_open_pr', ?2, 'agent-w', 'agent-w', ?3, 'main', ?4, ?5, ?6, \
+             'o/r', ?7, ?8, '', '', ?9, ?9)",
+            rusqlite::params![
+                effect_id,
+                ticket_id,
+                branch,
+                attempt,
+                run_id,
+                status,
+                head_sha,
+                pr_number,
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    fn effect_status_generation(&self, effect_id: &str) -> (String, i64) {
+        let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+        conn.query_row(
+            "SELECT status, generation FROM external_effects WHERE project_id='proj' AND effect_id=?1",
+            [effect_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
 }
 
 fn setup_env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1008,4 +1075,505 @@ fn reconcile_external_effects_handles_fence_adoption_and_anomalies() {
     assert_eq!(again["examined"], 1);
     assert_eq!(again["pending"], 1);
     assert_eq!(again["compensated"], 0);
+}
+
+fn block_get_pr_hook(
+    number: i64,
+) -> (
+    ApiHook,
+    std::sync::mpsc::Receiver<()>,
+    Arc<(Mutex<bool>, Condvar)>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let held = Arc::new(AtomicBool::new(false));
+    let gate_hook = Arc::clone(&gate);
+    let target = format!("/repos/o/r/pulls/{number}");
+    let hook: ApiHook = Arc::new(move |method, path| {
+        if method == "GET" && path == target && !held.swap(true, Ordering::SeqCst) {
+            let _ = tx.send(());
+            let (lock, cv) = &*gate_hook;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        }
+    });
+    (hook, rx, gate)
+}
+
+fn release_blocked_get(gate: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, cv) = &**gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+#[test]
+fn reconcile_does_not_close_pr_reused_by_second_attempt() {
+    let _guard = setup_env_lock();
+    let (hook, reached, gate) = block_get_pr_hook(10);
+    let f = Fixture::new(vec![], false, Some(hook));
+    f.add_remote_pr(10, "feat/T-0001", &f.head_sha);
+    f.insert_effect(
+        "stale-e1",
+        &f.ticket_id,
+        "feat/T-0001",
+        Some(1),
+        &f.run_id,
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+
+    let summary = thread::scope(|scope| {
+        let reconciler = scope.spawn(|| f.service.reconcile_external_effects(Some("proj")));
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reconciler reached get_pr");
+        f.service
+            .call_tool(
+                &f.worker,
+                "release_lease",
+                &json!({
+                    "project_id": "proj",
+                    "ticket_id": f.ticket_id,
+                    "final_status": "failed",
+                    "expected_attempt": 1,
+                    "expected_run_id": f.run_id,
+                }),
+            )
+            .expect("release attempt 1");
+        let claimed = f
+            .service
+            .call_tool(
+                &f.worker,
+                "claim_ticket",
+                &json!({"project_id": "proj", "ticket_id": f.ticket_id}),
+            )
+            .expect("claim attempt 2");
+        let attempt = claimed["lease"]["attempt"].as_i64().unwrap();
+        assert_eq!(attempt, 2);
+        let run_id = claimed["run"]["run_id"].as_str().unwrap().to_string();
+        let pr = f
+            .service
+            .call_tool(
+                &f.worker,
+                "open_pr",
+                &json!({
+                    "project_id": "proj",
+                    "ticket_id": f.ticket_id,
+                    "branch": "feat/T-0001",
+                    "title": "retry",
+                    "description": "retry",
+                    "expected_attempt": attempt,
+                    "expected_run_id": run_id,
+                }),
+            )
+            .expect("second attempt open_pr");
+        assert_eq!(pr["github_pr_number"], 10);
+        release_blocked_get(&gate);
+        reconciler.join().unwrap().unwrap()
+    });
+
+    assert_eq!(summary["compensated"], 0);
+    let (e1_status, _) = f.effect_status_generation("stale-e1");
+    assert_eq!(e1_status, "superseded");
+    let applied: Vec<_> = f
+        .effect_rows()
+        .into_iter()
+        .filter(|(_, status, pr, _, _)| status == "applied" && *pr == Some(10))
+        .collect();
+    assert_eq!(applied.len(), 1, "second attempt effect should be applied");
+    let local = f.count(
+        "SELECT COUNT(*) FROM prs WHERE project_id='proj' AND branch='feat/T-0001' \
+         AND status='open' AND github_pr_number=10",
+    );
+    assert_eq!(local, 1);
+    assert_eq!(f._api.pr(10).unwrap().state, "open");
+    assert!(!f._api.requests().iter().any(|r| {
+        r.method == "PATCH" && r.path == "/repos/o/r/pulls/10" && r.body.contains("\"closed\"")
+    }));
+}
+
+#[test]
+fn reconcile_skips_stale_admin_snapshot_after_same_effect_retry() {
+    let _guard = setup_env_lock();
+    let (hook, reached, gate) = block_get_pr_hook(10);
+    let f = Fixture::new(vec![], false, Some(hook));
+    f.add_remote_pr(10, "feat/T-0001", &f.head_sha);
+    let effect_id = format!(
+        "gh-open-pr:{}",
+        sha256_hex(&format!(
+            "proj\n{}\nfeat/T-0001\nhead:{}",
+            f.ticket_id, f.head_sha
+        ))
+    );
+    f.insert_effect(
+        &effect_id,
+        &f.ticket_id,
+        "feat/T-0001",
+        None,
+        "",
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+
+    let summary = thread::scope(|scope| {
+        let reconciler = scope.spawn(|| f.service.reconcile_external_effects(Some("proj")));
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reconciler reached get_pr");
+        let pr = f
+            .service
+            .call_tool(
+                &f.admin,
+                "open_pr",
+                &json!({
+                    "project_id": "proj",
+                    "ticket_id": f.ticket_id,
+                    "branch": "feat/T-0001",
+                    "title": "admin retry",
+                    "description": "admin retry",
+                }),
+            )
+            .expect("admin retry");
+        assert_eq!(pr["github_pr_number"], 10);
+        release_blocked_get(&gate);
+        reconciler.join().unwrap().unwrap()
+    });
+
+    assert_eq!(summary["examined"], 1);
+    assert_eq!(summary["compensated"], 0);
+    assert_eq!(summary["pending"], 0);
+    let (status, generation) = f.effect_status_generation(&effect_id);
+    assert_eq!(status, "applied");
+    assert_eq!(generation, 2);
+    assert_eq!(f._api.pr(10).unwrap().state, "open");
+    assert!(!f._api.requests().iter().any(|r| {
+        r.method == "PATCH" && r.path == "/repos/o/r/pulls/10" && r.body.contains("\"closed\"")
+    }));
+}
+
+#[test]
+fn reconcile_does_not_close_pr_owned_by_parallel_applied_effect() {
+    let _guard = setup_env_lock();
+    let f = Fixture::new(vec![], false, None);
+    f.add_remote_pr(10, "feat/T-0001", &f.head_sha);
+    f.insert_effect(
+        "stale-e1",
+        &f.ticket_id,
+        "feat/T-0001",
+        Some(1),
+        &f.run_id,
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+    f.insert_effect(
+        "live-e2",
+        &f.ticket_id,
+        "feat/T-0001",
+        Some(1),
+        &f.run_id,
+        &f.head_sha,
+        Some(10),
+        "applied",
+    );
+    {
+        let conn = rusqlite::Connection::open(&f.db_path).unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, \
+             title, description, head_sha, diff_text, status, ci_status, merge_conflict, \
+             github_pr_number, github_pr_url, created_at, updated_at) \
+             VALUES('proj', 'PR-e2', ?1, 'agent-w', 'feat/T-0001', 'main', 't', 'd', ?2, '', \
+             'open', 'pending', 0, 10, 'https://github.com/o/r/pull/10', ?3, ?3)",
+            rusqlite::params![&f.ticket_id, &f.head_sha, now],
+        )
+        .unwrap();
+    }
+    let summary = f.service.reconcile_external_effects(Some("proj")).unwrap();
+    assert_eq!(summary["compensated"], 0);
+    assert_eq!(summary["superseded"], 1);
+    assert_eq!(f.effect_status_generation("stale-e1").0, "superseded");
+    assert_eq!(f.effect_status_generation("live-e2").0, "applied");
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM prs WHERE pr_id='PR-e2' AND status='open'"),
+        1
+    );
+    assert_eq!(f._api.pr(10).unwrap().state, "open");
+    assert!(!f._api.requests().iter().any(|r| {
+        r.method == "PATCH" && r.path == "/repos/o/r/pulls/10" && r.body.contains("\"closed\"")
+    }));
+}
+
+#[test]
+fn reconcile_does_not_adopt_closed_local_pr_row() {
+    let _guard = setup_env_lock();
+    let f = Fixture::new(vec![], false, None);
+    f.add_remote_pr(20, "feat/T-0001", &f.head_sha);
+    f.insert_effect(
+        "e-closed-local",
+        &f.ticket_id,
+        "feat/T-0001",
+        None,
+        "",
+        &f.head_sha,
+        Some(20),
+        "pending",
+    );
+    {
+        let conn = rusqlite::Connection::open(&f.db_path).unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO prs(project_id, pr_id, ticket_id, author_agent_id, branch, base_branch, \
+             title, description, head_sha, diff_text, status, ci_status, merge_conflict, \
+             github_pr_number, github_pr_url, created_at, updated_at) \
+             VALUES('proj', 'PR-old', ?1, 'agent-w', 'feat/T-0001', 'main', 't', 'd', ?2, '', \
+             'closed', 'pending', 0, 20, 'https://github.com/o/r/pull/20', ?3, ?3)",
+            rusqlite::params![&f.ticket_id, &f.head_sha, now],
+        )
+        .unwrap();
+    }
+    f.service
+        .call_tool(
+            &f.worker,
+            "release_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": f.ticket_id,
+                "final_status": "failed",
+                "expected_attempt": 1,
+                "expected_run_id": f.run_id,
+            }),
+        )
+        .expect("release lease");
+    let summary = f.service.reconcile_external_effects(Some("proj")).unwrap();
+    assert_eq!(summary["reconciled"], 0);
+    assert_eq!(summary["compensated"], 1);
+    assert_eq!(
+        f.effect_status_generation("e-closed-local").0,
+        "compensated"
+    );
+    assert_eq!(f._api.pr(20).unwrap().state, "closed");
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM prs WHERE pr_id='PR-old' AND status='closed'"),
+        1
+    );
+}
+
+#[test]
+fn admin_open_pr_without_attempt_records_head_fence_and_applies() {
+    let _guard = setup_env_lock();
+    let f = Fixture::new(vec![], false, None);
+    let pr = f
+        .service
+        .call_tool(
+            &f.admin,
+            "open_pr",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": f.ticket_id,
+                "branch": "feat/T-0001",
+                "title": "admin",
+                "description": "admin",
+            }),
+        )
+        .expect("admin open_pr");
+    assert_eq!(pr["github_pr_number"], 1);
+    assert_eq!(pr["github_sync"]["status"], "synced");
+    let rows = f.effect_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "applied");
+    assert_eq!(rows[0].2, Some(1));
+    assert_eq!(
+        f.count(
+            "SELECT COUNT(*) FROM external_effects WHERE project_id='proj' \
+             AND expected_attempt IS NULL AND expected_run_id=''"
+        ),
+        1
+    );
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM prs WHERE project_id='proj' AND status='open' AND github_pr_number=1"),
+        1
+    );
+}
+
+#[test]
+fn admin_open_pr_without_attempt_compensates_after_final_tx_failure() {
+    let _guard = setup_env_lock();
+    let hook: ApiHook = Arc::new(|method, path| {
+        if method == "POST" && path == "/repos/o/r/pulls" {
+            let workspace = std::env::var("ORCHESTRATOR_WORKSPACE_ROOT").unwrap_or_default();
+            let db_path = Path::new(&workspace)
+                .parent()
+                .map(|p| p.join("orchestrator.db"))
+                .unwrap_or_default();
+            if let Ok(conn) = rusqlite::Connection::open(db_path) {
+                let _ = conn.busy_timeout(Duration::from_secs(5));
+                let _ = conn.execute(
+                    "UPDATE tickets SET status='ready' WHERE project_id='proj' AND status='in_progress'",
+                    [],
+                );
+            }
+        }
+    });
+    let f = Fixture::new(vec![], false, Some(hook));
+    let err = f
+        .service
+        .call_tool(
+            &f.admin,
+            "open_pr",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": f.ticket_id,
+                "branch": "feat/T-0001",
+                "title": "admin",
+                "description": "admin",
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_state");
+    let rows = f.effect_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "pending");
+    assert_eq!(rows[0].2, Some(1));
+    assert_eq!(f._api.pr(1).unwrap().state, "open");
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM prs WHERE project_id='proj'"),
+        0
+    );
+    assert!(rows[0].4.contains("active fence still owns"));
+
+    f.service
+        .call_tool(
+            &f.worker,
+            "release_lease",
+            &json!({
+                "project_id": "proj",
+                "ticket_id": f.ticket_id,
+                "final_status": "failed",
+                "expected_attempt": 1,
+                "expected_run_id": f.run_id,
+            }),
+        )
+        .expect("release lease");
+    let summary = f.service.reconcile_external_effects(Some("proj")).unwrap();
+    assert_eq!(summary["compensated"], 1);
+    let rows = f.effect_rows();
+    assert_eq!(rows[0].1, "compensated");
+    assert_eq!(rows[0].2, Some(1));
+    assert_eq!(f._api.pr(1).unwrap().state, "closed");
+    assert!(f._api.requests().iter().any(|r| {
+        r.method == "PATCH" && r.path == "/repos/o/r/pulls/1" && r.body.contains("\"closed\"")
+    }));
+}
+
+#[test]
+fn reconcile_skips_stale_snapshot_after_worker_same_effect_retry() {
+    let _guard = setup_env_lock();
+    let (hook, reached, gate) = block_get_pr_hook(10);
+    let f = Fixture::new(vec![], false, Some(hook));
+    f.add_remote_pr(10, "feat/T-0001", &f.head_sha);
+    let effect_id = format!(
+        "gh-open-pr:{}",
+        sha256_hex(&format!(
+            "proj\n{}\nfeat/T-0001\nattempt:1:run:{}",
+            f.ticket_id, f.run_id
+        ))
+    );
+    f.insert_effect(
+        &effect_id,
+        &f.ticket_id,
+        "feat/T-0001",
+        Some(1),
+        &f.run_id,
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+
+    let summary = thread::scope(|scope| {
+        let reconciler = scope.spawn(|| f.service.reconcile_external_effects(Some("proj")));
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reconciler reached get_pr");
+        let pr = f
+            .service
+            .call_tool(
+                &f.worker,
+                "open_pr",
+                &json!({
+                    "project_id": "proj",
+                    "ticket_id": f.ticket_id,
+                    "branch": "feat/T-0001",
+                    "title": "retry same attempt",
+                    "description": "retry same attempt",
+                    "expected_attempt": 1,
+                    "expected_run_id": f.run_id,
+                }),
+            )
+            .expect("worker retry same effect");
+        assert_eq!(pr["github_pr_number"], 10);
+        release_blocked_get(&gate);
+        reconciler.join().unwrap().unwrap()
+    });
+
+    assert_eq!(summary["examined"], 1);
+    assert_eq!(summary["compensated"], 0);
+    assert_eq!(summary["pending"], 0);
+    let (status, generation) = f.effect_status_generation(&effect_id);
+    assert_eq!(status, "applied");
+    assert_eq!(generation, 2);
+    assert_eq!(
+        f.count(
+            "SELECT COUNT(*) FROM prs WHERE project_id='proj' AND branch='feat/T-0001' \
+             AND status='open' AND github_pr_number=10"
+        ),
+        1
+    );
+    assert_eq!(f._api.pr(10).unwrap().state, "open");
+    assert!(!f._api.requests().iter().any(|r| {
+        r.method == "PATCH" && r.path == "/repos/o/r/pulls/10" && r.body.contains("\"closed\"")
+    }));
+}
+
+#[test]
+fn reconcile_supersedes_stale_effect_while_parallel_fenced_effect_pending() {
+    let _guard = setup_env_lock();
+    let f = Fixture::new(vec![], false, None);
+    f.add_remote_pr(10, "feat/T-0001", &f.head_sha);
+    f.insert_effect(
+        "stale-e1",
+        &f.ticket_id,
+        "feat/T-0001",
+        Some(1),
+        "old-run",
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+    f.insert_effect(
+        "live-e2",
+        &f.ticket_id,
+        "feat/T-0001",
+        Some(1),
+        &f.run_id,
+        &f.head_sha,
+        Some(10),
+        "pending",
+    );
+
+    let summary = f.service.reconcile_external_effects(Some("proj")).unwrap();
+
+    assert_eq!(summary["compensated"], 0);
+    assert_eq!(summary["superseded"], 1);
+    assert_eq!(summary["pending"], 1);
+    assert_eq!(f.effect_status_generation("stale-e1").0, "superseded");
+    assert_eq!(f.effect_status_generation("live-e2").0, "pending");
+    assert_eq!(f._api.pr(10).unwrap().state, "open");
+    assert!(!f._api.requests().iter().any(|r| {
+        r.method == "PATCH" && r.path == "/repos/o/r/pulls/10" && r.body.contains("\"closed\"")
+    }));
 }

@@ -131,6 +131,12 @@ impl Database {
             "args_hash",
             "TEXT NOT NULL DEFAULT ''",
         )?;
+        add_column_if_missing(
+            &conn,
+            "external_effects",
+            "generation",
+            "INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1)",
+        )?;
         Ok(())
     }
 

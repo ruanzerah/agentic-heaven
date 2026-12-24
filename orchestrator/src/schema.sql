@@ -471,6 +471,7 @@ CREATE TABLE IF NOT EXISTS external_effects (
   expected_attempt INTEGER,
   expected_run_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL CHECK (status IN ('pending','applied','reconciled','compensated','superseded','failed')),
+  generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
   github_repo TEXT NOT NULL DEFAULT '',
   head_sha TEXT NOT NULL DEFAULT '',
   pr_number INTEGER,
