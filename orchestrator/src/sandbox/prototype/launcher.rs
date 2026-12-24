@@ -11,7 +11,8 @@
 //! -> the parent verifies the child's identity and confinement before releasing
 //! it -> monitor with timeout, memory/CPU watchdog and bounded logs -> kill the
 //! whole run -> clean the scratch area as the run identity -> release the
-//! identity and the lock.
+//! lock. The identity stays reserved until the next launch reclaims it, so
+//! sequential runs never share a UID.
 //!
 //! [`launch_policy_only`] exists for isolated Landlock/seccomp policy
 //! validation on hosts without privileges. It is not a sandbox.
@@ -46,8 +47,8 @@ use crate::ci;
 use crate::sandbox::probe::{Privileges, Requirements, SandboxCapabilities, CI_REQUIREMENTS};
 
 use super::identity::{
-    passwd_uids, require_private_dir, scan_uid_tasks, uid_task_count, CiLock, Identity,
-    IdentityRegistry, Reservation, DEFAULT_ID_RANGE,
+    passwd_uids, require_private_dir, scan_uid_tasks, CiLock, Identity, IdentityRegistry,
+    Reservation, DEFAULT_ID_RANGE,
 };
 use super::landlock_policy::{self, Scratch};
 use super::seccomp::SyscallFilter;
@@ -846,8 +847,14 @@ fn remove_run_dirs(run: &Scratch) -> io::Result<()> {
     Ok(())
 }
 
-/// After the run: no task of the identity may remain, the run directories must
-/// be gone, and only then is the pair released.
+/// After the run: no task of the identity may remain and the run directories
+/// must be gone.
+///
+/// The reservation itself is kept until the next launch reclaims it. A run
+/// therefore never receives the identity of the run that just finished, which
+/// keeps UIDs unique across sequential runs; the next launch drops the old,
+/// task-free reservation before it allocates. The identity stays reserved
+/// longer than the spec's lifecycle requires, never shorter.
 fn cleanup_identity(
     identity: &Identity,
     run: &Scratch,
@@ -856,7 +863,15 @@ fn cleanup_identity(
     kill_identity_tasks(identity.uid, registry)?;
     run_as_identity(identity.uid, &|| clean_run_contents(run))?;
     remove_run_dirs(run).map_err(|e| e.to_string())?;
-    registry.release_with(identity.clone(), &uid_task_count)
+    match scan_uid_tasks(identity.uid) {
+        Ok(tasks) if tasks.is_empty() => Ok(()),
+        Ok(tasks) => Err(format!(
+            "identity {} still has {} task(s) after cleanup",
+            identity.uid,
+            tasks.len()
+        )),
+        Err(e) => Err(format!("identity {}: {e}", identity.uid)),
+    }
 }
 
 // ---------------------------------------------------------------------------

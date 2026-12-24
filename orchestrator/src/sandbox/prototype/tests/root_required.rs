@@ -43,12 +43,25 @@ fn run(fixture: &Fixture, name: &str, limits: Limits, timeout: Duration) -> RunO
     launch(&request).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
-fn registry_is_empty(fixture: &Fixture) -> bool {
-    IdentityRegistry::new(&fixture.config.registry_root, 200000..201024, unsafe {
-        (libc::getuid(), libc::getgid())
-    })
-    .and_then(|registry| Ok(registry.reservations()?.is_empty()))
-    .unwrap_or(true)
+/// Identities still reserved for this fixture.
+fn reserved_uids(fixture: &Fixture) -> Vec<u32> {
+    IdentityRegistry::new(
+        &fixture.config.registry_root,
+        fixture.config.id_range.clone(),
+        unsafe { (libc::getuid(), libc::getgid()) },
+    )
+    .expect("registry")
+    .reservations()
+    .expect("reservations")
+    .into_iter()
+    .map(|r| r.uid)
+    .collect()
+}
+
+/// After a launch only the identity of that launch stays reserved.
+fn assert_only_reserved(fixture: &Fixture, outcome: &RunOutcome) {
+    let uid = outcome.identity.expect("run identity").0;
+    assert_eq!(reserved_uids(fixture), vec![uid], "unexpected reservations");
 }
 
 /// A process that no launcher owns. It is killed and reaped when the guard is
@@ -151,7 +164,7 @@ fn launch_drops_to_a_unique_uid_without_groups_or_capabilities() {
         assert_eq!(uid, gid);
         assert!(!seen.contains(&uid), "UID {uid} was reused by a later run");
         seen.push(uid);
-        assert!(registry_is_empty(&fixture));
+        assert_eq!(reserved_uids(&fixture), vec![uid]);
     }
     // A directory the run made private to itself is cleaned by the launcher.
     let outcome = launch(&fixture.request(
@@ -180,77 +193,43 @@ fn launch_drops_to_a_unique_uid_without_groups_or_capabilities() {
 #[ignore = "requires root: cross-run isolation depends on unique UIDs"]
 fn launch_denies_cross_run_signals_and_memory_access() {
     require_root();
-    let fixture = Fixture::new("root-cross-run");
-    let config = fixture.config.clone();
-    let source = fixture.source.clone();
-    let paths = serde_json::to_string(&fixture.paths()).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    // Run A stays alive in its own session until its timeout.
-    std::thread::spawn(move || {
-        let request = LaunchRequest {
-            config,
-            limits: Limits::default(),
-            source,
-            command: vec![
-                "./probe".to_string(),
-                "--exact".to_string(),
-                "sandbox::prototype::tests::probe_entry".into(),
-                "--ignored".into(),
-                "--nocapture".into(),
-                "--test-threads=1".into(),
-            ],
-            extra_env: vec![
-                ("CI_PROBE".to_string(), "tree".to_string()),
-                ("CI_PROBE_PATHS".to_string(), paths),
-            ],
-            timeout: Duration::from_secs(8),
-        };
-        let _ = tx.send(launch(&request));
-    });
-    let uid = {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let registry =
-            IdentityRegistry::new(&fixture.config.registry_root, 200000..201024, (0, 0)).unwrap();
-        loop {
-            match rx.try_recv() {
-                Ok(Err(error)) => panic!("run A failed to start: {error}"),
-                Ok(Ok(outcome)) => panic!("run A ended too early: {outcome:?}"),
-                Err(_) => {}
-            }
-            if let Some(uid) = registry.reservations().unwrap().first().map(|r| r.uid) {
-                break uid;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "run A did not reserve an identity"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    assert!(
-        wait_until(deadline, || scan_uid_tasks(uid).unwrap().len() >= 4),
-        "run A did not start its children: {:?}",
-        scan_uid_tasks(uid).unwrap()
-    );
-    let targets: Vec<String> = scan_uid_tasks(uid)
-        .unwrap()
-        .iter()
-        .map(|pid| pid.to_string())
-        .collect();
+    let mut fixture = Fixture::new("root-cross-run");
+    // A range no other test uses. The launcher runs one CI at a time and
+    // reclaims identities it reserved itself, so two of its own runs never
+    // coexist. What can coexist with a run is a process under an identity the
+    // launcher did not reserve (here: an entry without its marker): the run
+    // must not be able to see, signal or read it, and the launcher must leave
+    // it alone.
+    fixture.config.id_range = 200400..200402;
+    let foreign = 200400;
+    let mut leaked = leak_process_as(&fixture, foreign);
+    let targets: Vec<i32> = scan_uid_tasks(foreign).unwrap();
+    assert!(!targets.is_empty(), "the foreign identity has no process");
     let mut request = fixture.probe_request("signal", Duration::from_secs(30), Limits::default());
-    request
-        .extra_env
-        .push(("CI_TARGET_PIDS".to_string(), targets.join(",")));
+    request.extra_env.push((
+        "CI_TARGET_PIDS".to_string(),
+        targets
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    ));
     request.extra_env.push((
         "CI_ORCHESTRATOR_PID".to_string(),
         std::process::id().to_string(),
     ));
-    let outcome = launch(&request).expect("run B");
+    let outcome = launch(&request).expect("the new run");
     assert!(outcome.passed(), "{}", outcome.logs);
+    assert_eq!(outcome.identity, Some((200401, 200401)));
+    assert!(
+        outcome.logs.contains("not written by this launcher"),
+        "the foreign identity must be left untouched: {}",
+        outcome.logs
+    );
     let report = parse(&outcome.logs);
     for key in report.keys().filter(|k| k.starts_with("target_")) {
-        // probe, signal and memory access: all EPERM (the processes exist).
+        // probe, SIGKILL, SIGSTOP and process_vm_readv: all EPERM, because the
+        // processes exist and belong to another identity.
         assert_eq!(
             report.get(key).map(String::as_str),
             Some("1,1,1,1"),
@@ -258,21 +237,29 @@ fn launch_denies_cross_run_signals_and_memory_access() {
             outcome.logs
         );
     }
-    assert!(
-        report.keys().filter(|k| k.starts_with("target_")).count() >= 6,
+    assert_eq!(
+        report.keys().filter(|k| k.starts_with("target_")).count(),
+        targets.len()
+    );
+    assert_eq!(
+        report.get("orchestrator"),
+        Some(&"1".to_string()),
         "{}",
         outcome.logs
     );
+    // The foreign process is untouched; only the new run's reservation remains
+    // next to the foreign entry.
     assert!(
-        report.get("orchestrator") == Some(&"1".to_string()),
-        "{}",
-        outcome.logs
+        alive(leaked.id()),
+        "the new run signalled the foreign process"
     );
-    // Run A was untouched by run B and ended by its own timeout.
-    let outcome_a = rx.recv().unwrap().expect("run A ended with a launch error");
-    assert!(outcome_a.timed_out, "{}", outcome_a.logs);
-    assert_eq!(outcome_a.identity, Some((uid, uid)));
-    assert!(registry_is_empty(&fixture));
+    leaked.stop();
+    assert!(wait_until(Instant::now() + Duration::from_secs(5), || {
+        scan_uid_tasks(foreign).unwrap().is_empty()
+    }));
+    let mut left = reserved_uids(&fixture);
+    left.sort_unstable();
+    assert_eq!(left, vec![200400, 200401]);
     fixture.cleanup();
 }
 
@@ -294,7 +281,7 @@ fn launch_terminates_reparented_descendants_before_releasing_the_identity() {
         .expect("orphan pid in probe output");
     let deadline = Instant::now() + Duration::from_secs(5);
     let Ok(stat) = fs::read_to_string(format!("/proc/{orphan}/stat")) else {
-        assert!(registry_is_empty(&fixture));
+        assert_only_reserved(&fixture, &outcome);
         fixture.cleanup();
         return;
     };
@@ -306,7 +293,7 @@ fn launch_terminates_reparented_descendants_before_releasing_the_identity() {
         zombie || !wait_until(deadline, || !alive(orphan)),
         "reparented descendant {orphan} survived the run"
     );
-    assert!(registry_is_empty(&fixture));
+    assert_only_reserved(&fixture, &outcome);
     fixture.cleanup();
 }
 
@@ -325,29 +312,35 @@ fn alive(pid: i32) -> bool {
 #[ignore = "requires root: exact RLIMIT_NPROC needs a per-run UID"]
 fn launch_enforces_an_exact_process_limit() {
     require_root();
-    let fixture = Fixture::new("root-nproc");
-    let limits = Limits {
-        max_processes: 8,
-        ..Limits::default()
-    };
-    let outcome = run(&fixture, "fork_bomb", limits, Duration::from_secs(60));
-    assert_eq!(outcome.exit_code, 0, "{}", outcome.logs);
-    let report = parse(&outcome.logs);
-    assert_eq!(
-        report.get("forks"),
-        Some(&"7".to_string()),
-        "{}",
-        outcome.logs
-    );
-    assert_eq!(report.get("fork_errno"), Some(&"11".to_string()));
-    let (uid, _) = outcome.identity.expect("run identity");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    assert!(
-        wait_until(deadline, || scan_uid_tasks(uid).unwrap().is_empty()),
-        "processes of the run survived"
-    );
-    assert!(registry_is_empty(&fixture));
-    fixture.cleanup();
+    // The probe binary is the test harness: besides its main thread it runs
+    // the probe on a second thread, so a fresh run owns two tasks before it
+    // forks. RLIMIT_NPROC counts tasks, so the run can create exactly
+    // `limit - 2` children. Two limits show the relation is exact.
+    for (max_processes, expected) in [(8u64, 6u64), (12, 10)] {
+        let fixture = Fixture::new("root-nproc");
+        let limits = Limits {
+            max_processes,
+            ..Limits::default()
+        };
+        let outcome = run(&fixture, "fork_bomb", limits, Duration::from_secs(60));
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.logs);
+        let report = parse(&outcome.logs);
+        assert_eq!(
+            report.get("forks"),
+            Some(&expected.to_string()),
+            "limit {max_processes}: {}",
+            outcome.logs
+        );
+        assert_eq!(report.get("fork_errno"), Some(&"11".to_string()));
+        let (uid, _) = outcome.identity.expect("run identity");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            wait_until(deadline, || scan_uid_tasks(uid).unwrap().is_empty()),
+            "processes of the run survived"
+        );
+        assert_only_reserved(&fixture, &outcome);
+        fixture.cleanup();
+    }
 }
 
 /// A reservation with the launcher's marker, a leaked process and stale files
@@ -407,7 +400,7 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
         !run.tmp.exists(),
         "run directory of the crashed run survived"
     );
-    assert!(registry_is_empty(&fixture));
+    assert_only_reserved(&fixture, &outcome);
     assert!(scratch_parents_are_empty(&fixture));
     fixture.cleanup();
 }
@@ -558,7 +551,7 @@ fn a_killed_launcher_is_cleaned_up_by_the_next_launch() {
         }),
         "the orphan survived the next launch"
     );
-    assert!(registry_is_empty(&fixture));
+    assert_only_reserved(&fixture, &outcome);
     assert!(scratch_parents_are_empty(&fixture));
     fixture.cleanup();
 }
@@ -642,7 +635,7 @@ fn release_refuses_while_a_task_of_the_identity_is_alive() {
     let error = registry
         .release(identity.clone())
         .expect_err("live task must block release");
-    assert!(error.contains("live tasks"), "{error}");
+    assert!(error.contains("live task"), "{error}");
     assert!(registry
         .reservations()
         .unwrap()
