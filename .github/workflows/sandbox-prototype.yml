@@ -1,0 +1,69 @@
+name: Sandbox prototype
+
+# Runs the self-contained sandbox prototype tests. Production code is not
+# changed by this workflow: it validates the test-only Landlock, seccomp and
+# unique-identity launcher and fails when any of its tests fail.
+
+on:
+  pull_request:
+    branches: [refactor/container-contained-no-budgets]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: sandbox-prototype-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox-prototype:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: orchestrator
+    steps:
+      - name: Checkout ${{ github.sha }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run the orchestrator test suite as the runner user
+        run: |
+          test "$(id -u)" -ne 0
+          cargo test --locked
+      - name: Build the release binary
+        run: cargo build --release --locked
+      - name: Run the root-required identity tests
+        env:
+          ROOT_TARGET_DIR: ${{ runner.temp }}/sandbox-prototype-root-target
+        # The tests are ignored by default because they need root. Running
+        # them with --ignored is not enough: the summary line must also show
+        # that tests ran and none failed or was skipped.
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          sudo -E env PATH="$PATH" CARGO_TARGET_DIR="$ROOT_TARGET_DIR" \
+            cargo test --locked --lib sandbox::prototype::tests::root_required \
+            -- --ignored --test-threads=1 2>&1 | tee "$log"
+          python3 - "$log" <<'PY'
+          import re
+          import sys
+
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          results = re.findall(
+              r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored;", text
+          )
+          if len(results) != 1:
+              sys.exit(f"expected exactly one test summary, found {len(results)}")
+          status, passed, failed, ignored = results[0]
+          if status != "ok" or int(passed) == 0 or int(failed) != 0 or int(ignored) != 0:
+              sys.exit(f"root-required tests did not all run and pass: {results[0]}")
+          print(f"root-required tests: {passed} passed, {failed} failed, {ignored} ignored")
+          PY
