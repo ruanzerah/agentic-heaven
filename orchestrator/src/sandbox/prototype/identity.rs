@@ -36,7 +36,6 @@ const MARKER_FILE: &str = "run-identity";
 pub(super) struct Identity {
     pub uid: u32,
     pub gid: u32,
-    entry: PathBuf,
 }
 
 /// A registry entry inside the configured range.
@@ -142,11 +141,7 @@ impl IdentityRegistry {
                         // is never reused and is not reclaimed automatically.
                         return Err(format!("cannot record run identity {uid}: {e}"));
                     }
-                    return Ok(Identity {
-                        uid,
-                        gid: uid,
-                        entry,
-                    });
+                    return Ok(Identity { uid, gid: uid });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("cannot reserve run identity {uid}: {e}")),
@@ -165,22 +160,9 @@ impl IdentityRegistry {
         identity: Identity,
         live_tasks: TaskCount<'_>,
     ) -> Result<(), String> {
-        match live_tasks(identity.uid) {
-            Ok(0) => {}
-            Ok(n) => {
-                return Err(format!(
-                    "identity {} still has {n} live task(s); it stays reserved",
-                    identity.uid
-                ))
-            }
-            Err(e) => {
-                return Err(format!(
-                    "identity {} cannot be released: task count unknown ({e})",
-                    identity.uid
-                ))
-            }
-        }
-        remove_reservation(&identity.entry, identity.uid)
+        self.require_allowed(identity.uid)?;
+        require_no_live_tasks(identity.uid, live_tasks)?;
+        self.remove_reservation(identity.uid)
     }
 
     /// Releases a pair using the kernel's task table.
@@ -198,7 +180,16 @@ impl IdentityRegistry {
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot read identity registry: {e}"))?;
             let name = entry.file_name();
-            let Some(uid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            // Only the entry named after the identity is its reservation; a
+            // name such as `0200000` parses as 200000 but belongs to nobody.
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            let Some(uid) = text
+                .parse::<u32>()
+                .ok()
+                .filter(|uid| uid.to_string() == text)
+            else {
                 continue;
             };
             if self.range.contains(&uid) {
@@ -213,13 +204,17 @@ impl IdentityRegistry {
     }
 
     /// True only when the entry is a real directory with the launcher's marker
-    /// file, both owned by the launcher.
+    /// file, both owned by the launcher and closed to other users.
     pub(super) fn is_proven(&self, uid: u32) -> Result<bool, String> {
         let owner = unsafe { libc::getuid() };
         let entry = self.entry(uid);
         let meta = fs::symlink_metadata(&entry)
             .map_err(|e| format!("cannot inspect identity reservation {uid}: {e}"))?;
         if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != owner {
+            return Ok(false);
+        }
+        // Other users must not be able to replace the marker inside the entry.
+        if meta.permissions().mode() & 0o022 != 0 {
             return Ok(false);
         }
         let marker = entry.join(MARKER_FILE);
@@ -239,27 +234,97 @@ impl IdentityRegistry {
     /// Drops a reservation that no live task uses, without running anything
     /// as that identity. Used after the scratch of a crashed run was cleaned.
     pub(super) fn drop_reservation(&self, uid: u32) -> Result<(), String> {
-        match uid_task_count(uid) {
-            Ok(0) => {}
-            Ok(n) => return Err(format!("identity {uid} is still in use by {n} task(s)")),
-            Err(e) => return Err(format!("identity {uid} cannot be dropped: {e}")),
+        self.drop_reservation_with(uid, &uid_task_count)
+    }
+
+    /// [`Self::drop_reservation`] with the task count supplied by the caller.
+    pub(super) fn drop_reservation_with(
+        &self,
+        uid: u32,
+        live_tasks: TaskCount<'_>,
+    ) -> Result<(), String> {
+        // The range is a fixed rule: it is checked before anything is read
+        // from the system, so a forbidden identity is refused for that reason.
+        self.require_allowed(uid)?;
+        require_no_live_tasks(uid, live_tasks)?;
+        self.remove_reservation(uid)
+    }
+
+    /// Refuses an identity the registry may never hand out.
+    fn require_allowed(&self, uid: u32) -> Result<(), String> {
+        if self.allows(uid) {
+            return Ok(());
         }
-        remove_reservation(&self.entry(uid), uid)
+        Err(format!(
+            "identity {uid} is outside the run identity range; its entry is left untouched"
+        ))
+    }
+
+    /// Removes the reservation of `uid`. Nothing is removed for an entry this
+    /// launcher did not write; an entry that is already gone is fine.
+    fn remove_reservation(&self, uid: u32) -> Result<(), String> {
+        let entry = self.entry(uid);
+        match fs::symlink_metadata(&entry) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("cannot inspect identity reservation {uid}: {e}")),
+            Ok(_) => {}
+        }
+        if !self.is_proven(uid)? {
+            return Err(format!(
+                "entry {uid} was not written by this launcher; it is left untouched"
+            ));
+        }
+        // The reservation is a directory holding only the marker. Anything
+        // else in it was not put there by the launcher and stays.
+        let mut foreign = None;
+        for child in fs::read_dir(&entry)
+            .map_err(|e| format!("cannot read identity reservation {uid}: {e}"))?
+        {
+            let child =
+                child.map_err(|e| format!("cannot read identity reservation {uid}: {e}"))?;
+            let name = child.file_name();
+            if name != MARKER_FILE {
+                foreign = Some(name.to_string_lossy().into_owned());
+                break;
+            }
+        }
+        if let Some(name) = foreign {
+            return Err(format!(
+                "identity reservation {uid} still holds {name}; it is left untouched"
+            ));
+        }
+        match fs::remove_file(entry.join(MARKER_FILE)) {
+            Ok(()) => {}
+            // Removed between the listing above and now: nothing of ours is left.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "identity reservation {uid} lost its marker; it is left untouched"
+                ))
+            }
+            Err(e) => return Err(format!("cannot remove marker of identity {uid}: {e}")),
+        }
+        match fs::remove_dir(&entry) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Put the marker back so the entry stays reclaimable.
+                let _ = fs::write(entry.join(MARKER_FILE), marker_content(uid));
+                Err(format!("cannot release identity {uid}: {e}"))
+            }
+        }
     }
 }
 
-/// Removes the marker file and then the reservation directory, which must hold
-/// nothing else.
-fn remove_reservation(entry: &Path, uid: u32) -> Result<(), String> {
-    match fs::remove_file(entry.join(MARKER_FILE)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot remove marker of identity {uid}: {e}")),
-    }
-    match fs::remove_dir(entry) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("cannot release identity {uid}: {e}")),
+/// A pair is released only on a confirmed count of zero; an unknown count is
+/// never read as "no tasks".
+fn require_no_live_tasks(uid: u32, live_tasks: TaskCount<'_>) -> Result<(), String> {
+    match live_tasks(uid) {
+        Ok(0) => Ok(()),
+        Ok(n) => Err(format!(
+            "identity {uid} still has {n} live task(s); it stays reserved"
+        )),
+        Err(e) => Err(format!(
+            "identity {uid} cannot be released: task count unknown ({e})"
+        )),
     }
 }
 
@@ -307,10 +372,17 @@ pub(super) fn passwd_uids() -> Result<Vec<u32>, String> {
 /// is being inspected is skipped; any other failure to read the process table
 /// is an error, because "no tasks found" must never mean "could not look".
 pub(super) fn scan_uid_tasks(uid: u32) -> Result<Vec<i32>, String> {
-    let entries = fs::read_dir("/proc").map_err(|e| format!("cannot list /proc: {e}"))?;
+    scan_tasks_in(Path::new("/proc"), uid)
+}
+
+/// [`scan_uid_tasks`] over a process table at `proc_root`, so the failure
+/// paths can be exercised without breaking the real `/proc`.
+fn scan_tasks_in(proc_root: &Path, uid: u32) -> Result<Vec<i32>, String> {
+    let entries =
+        fs::read_dir(proc_root).map_err(|e| format!("cannot list {}: {e}", proc_root.display()))?;
     let mut tasks = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read /proc: {e}"))?;
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", proc_root.display()))?;
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
             continue;
@@ -318,14 +390,19 @@ pub(super) fn scan_uid_tasks(uid: u32) -> Result<Vec<i32>, String> {
         let status = match fs::read_to_string(entry.path().join("status")) {
             Ok(status) => status,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("cannot read /proc/{pid}/status: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read {}/{pid}/status: {e}",
+                    proc_root.display()
+                ))
+            }
         };
         let real_uid = status
             .lines()
             .find_map(|line| line.strip_prefix("Uid:"))
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|uid| uid.parse::<u32>().ok())
-            .ok_or_else(|| format!("/proc/{pid}/status has no real UID"))?;
+            .ok_or_else(|| format!("{}/{pid}/status has no real UID", proc_root.display()))?;
         if real_uid == uid {
             tasks.push(pid);
         }
@@ -364,13 +441,10 @@ impl CiLock {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .map_err(|e| format!("cannot open CI lock: {e}"))?;
-        // `O_NOFOLLOW` refuses a symbolic link in place of the lock file.
-        if file
-            .metadata()
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
+        // `O_NOFOLLOW` refuses a symbolic link in place of the lock file; the
+        // open descriptor is then checked for what it really is.
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
             return Err("CI lock must be a regular file".to_string());
         }
         let deadline = Instant::now() + max_wait;
@@ -641,11 +715,401 @@ mod tests {
     #[test]
     fn drop_reservation_removes_only_the_reservation() {
         let (root, registry) = registry(200000..200001);
-        fs::create_dir(root.join("200000")).unwrap();
-        // This process is not running under that UID, so it may be dropped.
-        registry.drop_reservation(200000).expect("drop");
-        assert!(!root.join("200000").exists());
-        registry.drop_reservation(200000).expect("absent is fine");
+        let identity = registry.allocate().expect("identity");
+        let entry = root.join(identity.uid.to_string());
+        // Content the launcher never writes: the entry is not ours to remove.
+        let stray = entry.join("stray");
+        fs::write(&stray, b"x").unwrap();
+        let error = registry
+            .drop_reservation(identity.uid)
+            .expect_err("a reservation with foreign content is kept");
+        assert!(error.contains("stray"), "{error}");
+        assert!(
+            registry.is_proven(identity.uid).unwrap(),
+            "a failed removal must not leave the entry without its marker"
+        );
+        fs::remove_file(&stray).unwrap();
+        registry.drop_reservation(identity.uid).expect("drop");
+        assert!(!entry.exists());
+        registry
+            .drop_reservation(identity.uid)
+            .expect("an absent reservation is fine");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn drop_reservation_fails_closed_while_the_task_count_is_unknown() {
+        let (root, registry) = registry(200000..200001);
+        let identity = registry.allocate().expect("identity");
+        let unknown = |_: u32| Err::<u64, _>("cannot list /proc".to_string());
+        let error = registry
+            .drop_reservation_with(identity.uid, &unknown)
+            .expect_err("an unknown task count must block the removal");
+        assert!(error.contains("unknown"), "{error}");
+        let error = registry
+            .drop_reservation_with(identity.uid, &|_| Ok(2))
+            .expect_err("live tasks must block the removal");
+        assert!(error.contains("2 live task"), "{error}");
+        assert!(
+            registry.is_proven(identity.uid).unwrap(),
+            "the reservation must stay"
+        );
+        registry
+            .drop_reservation_with(identity.uid, &no_tasks)
+            .expect("no tasks: removed");
+        assert!(registry.reservations().unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn drop_reservation_refuses_identities_outside_the_configured_range() {
+        let caller = unsafe { (libc::getuid(), libc::getgid()) };
+        let (root, wide) = registry(200000..200003);
+        let identity = wide.allocate().expect("identity");
+        // A registry configured with a narrower range does not own that pair,
+        // even though the entry carries the launcher's marker.
+        let narrow = IdentityRegistry::new(&root, 200001..200003, caller).expect("registry");
+        assert!(narrow.reservations().unwrap().is_empty());
+        for uid in [identity.uid, 0, 1, 999, caller.0, u32::MAX] {
+            let error = narrow
+                .drop_reservation(uid)
+                .expect_err("identity outside the range");
+            assert!(
+                error.contains("outside the run identity range"),
+                "{uid}: {error}"
+            );
+        }
+        assert!(root.join(identity.uid.to_string()).is_dir());
+        // Only a registry whose range contains the pair releases it.
+        wide.release(identity)
+            .expect("the owning registry releases");
+        assert!(wide.reservations().unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn drop_reservation_refuses_entries_the_launcher_did_not_write() {
+        let (root, registry) = registry(200000..200001);
+        let entry = root.join("200000");
+        // No marker at all.
+        fs::create_dir(&entry).unwrap();
+        let error = registry
+            .drop_reservation(200000)
+            .expect_err("entry without marker");
+        assert!(error.contains("not written by this launcher"), "{error}");
+        // A marker that names another identity.
+        fs::write(entry.join(MARKER_FILE), marker_content(200001)).unwrap();
+        let error = registry
+            .drop_reservation(200000)
+            .expect_err("marker of another identity");
+        assert!(error.contains("not written by this launcher"), "{error}");
+        // A marker that is a symbolic link to a valid one.
+        let outside = temp_dir("identity-marker");
+        let valid = outside.join("valid");
+        fs::write(&valid, marker_content(200000)).unwrap();
+        fs::remove_file(entry.join(MARKER_FILE)).unwrap();
+        std::os::unix::fs::symlink(&valid, entry.join(MARKER_FILE)).unwrap();
+        let error = registry
+            .drop_reservation(200000)
+            .expect_err("symbolic link as marker");
+        assert!(error.contains("not written by this launcher"), "{error}");
+        assert!(valid.exists(), "the link target was not touched");
+        // The launcher's own marker makes it ours again.
+        fs::remove_file(entry.join(MARKER_FILE)).unwrap();
+        fs::write(entry.join(MARKER_FILE), marker_content(200000)).unwrap();
+        registry.drop_reservation(200000).expect("own entry");
+        assert!(!entry.exists());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn a_reservation_writable_by_others_is_not_proven() {
+        let (root, registry) = registry(200000..200001);
+        let identity = registry.allocate().expect("identity");
+        // Another user could then replace the marker inside the entry.
+        fs::set_permissions(root.join("200000"), fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!registry.is_proven(identity.uid).unwrap());
+        assert_eq!(
+            registry.reservations().unwrap(),
+            vec![Reservation {
+                uid: identity.uid,
+                proven: false
+            }]
+        );
+        let error = registry
+            .drop_reservation(identity.uid)
+            .expect_err("writable entry");
+        assert!(error.contains("not written by this launcher"), "{error}");
+        fs::set_permissions(root.join("200000"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(registry.is_proven(identity.uid).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reservations_ignore_names_that_are_not_canonical_identity_numbers() {
+        let (root, registry) = registry(200000..200002);
+        let identity = registry.allocate().expect("identity");
+        // Each of these parses as `identity.uid`, but none names its entry.
+        for name in ["0200000", "+200000", "200000 "] {
+            let foreign = root.join(name);
+            fs::create_dir(&foreign).unwrap();
+            fs::write(foreign.join(MARKER_FILE), marker_content(identity.uid)).unwrap();
+        }
+        assert_eq!(
+            reserved(&registry),
+            vec![identity.uid],
+            "only the entry named after the identity is a reservation"
+        );
+        // The foreign entries are left alone.
+        assert!(root.join("0200000").join(MARKER_FILE).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A stand-in for `/proc`: one directory per process, each holding the
+    /// process status or nothing (the process left while being inspected).
+    fn fake_proc(label: &str, processes: &[(i32, &str)]) -> PathBuf {
+        let root = temp_dir(label);
+        for (pid, status) in processes {
+            let dir = root.join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            if !status.is_empty() {
+                fs::write(dir.join("status"), status).unwrap();
+            }
+        }
+        root
+    }
+
+    fn status_of(uid: u32) -> String {
+        format!("Name:\tprobe\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t0\t0\t0\t0\n")
+    }
+
+    #[test]
+    fn scan_reports_every_task_of_the_identity_and_nothing_else() {
+        let proc = fake_proc(
+            "proc-complete",
+            &[
+                (1, &status_of(0)),
+                (2, &status_of(200000)),
+                (3, &status_of(200001)),
+                (4, &status_of(200000)),
+            ],
+        );
+        // `/proc` also holds entries that are not processes.
+        fs::create_dir(proc.join("self")).unwrap();
+        fs::write(proc.join("cpuinfo"), "processors\n").unwrap();
+        let mut tasks = scan_tasks_in(&proc, 200000).expect("scan");
+        tasks.sort_unstable();
+        assert_eq!(tasks, vec![2, 4]);
+        assert!(scan_tasks_in(&proc, 200002).unwrap().is_empty());
+        fs::remove_dir_all(&proc).unwrap();
+    }
+
+    /// An unreadable process table is an error, never an empty task list.
+    #[test]
+    fn scan_fails_closed_when_the_process_table_cannot_be_read() {
+        let missing = temp_dir("proc-missing");
+        // `temp_dir` creates the directory; the scan needs it gone.
+        fs::remove_dir(&missing).unwrap();
+        let error = scan_tasks_in(&missing, 200000).expect_err("missing /proc");
+        assert!(error.contains("cannot list"), "{error}");
+
+        // A status that cannot be read (here: a directory in its place).
+        let first = fake_proc("proc-status-unreadable", &[(7, "")]);
+        fs::create_dir(first.join("7").join("status")).unwrap();
+        let error = scan_tasks_in(&first, 200000).expect_err("unreadable status");
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains("/7/status"), "{error}");
+
+        // A status that carries no real UID.
+        let second = fake_proc("proc-status-malformed", &[(8, "Name:\tbroken\n")]);
+        let error = scan_tasks_in(&second, 200000).expect_err("malformed status");
+        assert!(error.contains("no real UID"), "{error}");
+
+        // One unreadable process makes the whole answer unknown.
+        let third = fake_proc(
+            "proc-partial",
+            &[(9, &status_of(200000)), (10, "Name:\tbroken\n")],
+        );
+        let error = scan_tasks_in(&third, 200000).expect_err("partial scan");
+        assert!(error.contains("/10/status"), "{error}");
+
+        // A process that left while being inspected is skipped, not an error.
+        let proc = fake_proc(
+            "proc-vanished",
+            &[(11, ""), (12, &status_of(200000)), (13, &status_of(7))],
+        );
+        assert_eq!(scan_tasks_in(&proc, 200000).unwrap(), vec![12]);
+        for proc in [first, second, third, proc] {
+            fs::remove_dir_all(&proc).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_scan_of_the_real_process_table_finds_the_callers_own_tasks() {
+        let me = unsafe { libc::getuid() };
+        // The test process itself runs under the caller's identity, so a
+        // correct scan of `/proc` can never report it as having no tasks.
+        let tasks = scan_uid_tasks(me).expect("scan /proc");
+        assert!(
+            tasks.contains(&(std::process::id() as i32)),
+            "the test process was not found under UID {me}"
+        );
+        assert!(uid_task_count(me).unwrap() >= 1);
+    }
+
+    #[test]
+    fn an_identity_with_live_tasks_is_never_allocated() {
+        let (root, registry) = registry(200000..200002);
+        let me = unsafe { libc::getuid() };
+        // Every candidate is reported with the real count of a live identity.
+        let error = registry
+            .allocate_with(&|_| uid_task_count(me), &no_accounts)
+            .expect_err("a live identity must not be allocated");
+        assert!(error.contains("exhausted"), "{error}");
+        assert!(registry.reservations().unwrap().is_empty());
+        // Only the first candidate is live: the next free pair is taken.
+        let (other_root, other) = super::tests::registry(200000..200003);
+        let identity = other
+            .allocate_with(&|uid| Ok(u64::from(uid == 200000)), &no_accounts)
+            .expect("identity");
+        assert_eq!(identity.uid, 200001);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&other_root).unwrap();
+    }
+
+    // The tests below change the identity of a child process and therefore
+    // need a root test runner. They fail (not skip) without root. Run them
+    // with:
+    //
+    // ```text
+    // sudo -E env PATH="$PATH" cargo test --locked --lib \
+    //   sandbox::prototype::identity::tests -- --ignored --test-threads=1
+    // ```
+
+    fn require_root() {
+        assert_eq!(
+            unsafe { libc::geteuid() },
+            0,
+            "this test requires a root test runner"
+        );
+    }
+
+    /// Starts a process under `uid` that no launcher owns, as a crashed
+    /// orchestrator leaves it.
+    fn leak_task_as(uid: u32) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sleep");
+        child
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            child.pre_exec(move || {
+                if libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setgid(uid) != 0
+                    || libc::setuid(uid) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        child.spawn().expect("spawn the leaked process")
+    }
+
+    fn wait_until(deadline: Instant, condition: impl Fn() -> bool) -> bool {
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    /// A stale reservation of an identity that still runs tasks, as a crash
+    /// leaves it: nothing is dropped while the tasks are alive, and the pair
+    /// is reusable once they are gone.
+    #[test]
+    #[ignore = "requires root: sets the UID of a child process"]
+    fn a_stale_reservation_is_dropped_only_after_its_tasks_are_gone() {
+        require_root();
+        let caller = unsafe { (libc::getuid(), libc::getgid()) };
+        let (root, registry) = registry(200000..200003);
+        let mut leaked = leak_task_as(200000);
+        assert!(
+            wait_until(Instant::now() + Duration::from_secs(5), || {
+                scan_uid_tasks(200000).is_ok_and(|tasks| !tasks.is_empty())
+            }),
+            "the leaked process did not start"
+        );
+        // Allocation never hands out the identity the leaked process uses.
+        let fresh = registry.allocate().expect("identity");
+        assert_eq!(fresh.uid, 200001);
+
+        // The crashed orchestrator reserved 200000 before its process leaked.
+        let stale = IdentityRegistry::new(&root, 200000..200001, caller).expect("registry");
+        let stale_identity = stale
+            .allocate_with(&no_tasks, &passwd_uids)
+            .expect("stale reservation");
+        assert_eq!(stale_identity.uid, 200000);
+        let error = stale
+            .drop_reservation(200000)
+            .expect_err("live tasks must block the removal");
+        assert!(error.contains("live task"), "{error}");
+        assert!(
+            stale.is_proven(200000).unwrap(),
+            "the reservation must stay"
+        );
+
+        let _ = leaked.kill();
+        let _ = leaked.wait();
+        assert!(wait_until(Instant::now() + Duration::from_secs(5), || {
+            scan_uid_tasks(200000).is_ok_and(|tasks| tasks.is_empty())
+        }));
+        stale
+            .drop_reservation(200000)
+            .expect("no tasks left: the stale reservation is reclaimed");
+        assert!(stale.reservations().unwrap().is_empty());
+        // The reclaimed pair is handed out again, and only now.
+        let reused = registry.allocate().expect("identity");
+        assert_eq!(reused.uid, 200000);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An entry planted with a valid marker but owned by another user is not
+    /// ours: it is neither listed as proven nor removed.
+    #[test]
+    #[ignore = "requires root: changes the owner of a registry entry"]
+    fn an_entry_owned_by_another_user_is_never_reclaimed() {
+        require_root();
+        let (root, registry) = registry(200000..200001);
+        let identity = registry.allocate().expect("identity");
+        let entry = root.join(identity.uid.to_string());
+        let marker = entry.join(MARKER_FILE);
+        let path = std::ffi::CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(path.as_ptr(), 1, 1) }, 0);
+        let marker_path = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(marker_path.as_ptr(), 1, 1) }, 0);
+        assert!(!registry.is_proven(identity.uid).unwrap());
+        assert_eq!(
+            registry.reservations().unwrap(),
+            vec![Reservation {
+                uid: identity.uid,
+                proven: false
+            }]
+        );
+        let error = registry
+            .drop_reservation(identity.uid)
+            .expect_err("a foreign entry is kept");
+        assert!(error.contains("not written by this launcher"), "{error}");
+        assert!(marker.is_file(), "the foreign entry was modified");
+        // Restore the owner so the shared test directory can be removed.
+        assert_eq!(unsafe { libc::chown(path.as_ptr(), 0, 0) }, 0);
+        assert_eq!(unsafe { libc::chown(marker_path.as_ptr(), 0, 0) }, 0);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -671,6 +1135,36 @@ mod tests {
         let error = CiLock::acquire(&link, Duration::ZERO).expect_err("symlink refused");
         assert!(error.contains("cannot open CI lock"), "{error}");
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "do not lock");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ci_lock_refuses_a_dangling_symbolic_link_without_creating_its_target() {
+        let base = temp_dir("ci-lock-dangling");
+        let target = base.join("target");
+        std::os::unix::fs::symlink(&target, base.join("ci.lock")).unwrap();
+        let error = CiLock::acquire(&base.join("ci.lock"), Duration::ZERO)
+            .expect_err("dangling symlink refused");
+        assert!(error.contains("cannot open CI lock"), "{error}");
+        assert!(!target.exists(), "the lock created a file through the link");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ci_lock_refuses_everything_but_a_regular_file() {
+        let base = temp_dir("ci-lock-regular");
+        // A directory is refused by the open itself.
+        let dir = base.join("ci.lock");
+        fs::create_dir(&dir).unwrap();
+        CiLock::acquire(&dir, Duration::ZERO).expect_err("directory refused");
+        assert!(dir.is_dir(), "the directory was replaced");
+        // A FIFO can be opened for reading and writing, so only the check on
+        // the opened descriptor refuses it.
+        let fifo = base.join("ci.fifo");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let error = CiLock::acquire(&fifo, Duration::ZERO).expect_err("FIFO refused");
+        assert!(error.contains("regular file"), "{error}");
         fs::remove_dir_all(&base).unwrap();
     }
 
