@@ -27,8 +27,14 @@ target capabilities are in [product vision](product-vision.md). Implementation
 proposals are in [minimal release](specs/minimal-release.md) and
 [self-contained sandbox](specs/self-contained-sandbox.md); they do not replace
 the invariants below until implemented and reviewed. The self-contained
-sandbox's per-run disk-quota contract is an explicit implementation blocker:
-no agent may silently choose or activate weaker polling quotas.
+sandbox's owner-approved quota design serializes only CI execution per
+orchestrator (one active CI) while other SDLC work continues concurrently,
+uses static runtime/Compose-provided tmpfs mounts for workspace/home/tmp with
+exact byte and inode limits, and follows acquire lock -> clean -> execute ->
+kill descendants -> clean -> release. Future parallel CI requires a new
+approved spec and equivalent hard per-run quotas. No agent may substitute
+weaker polling quotas, per-run mounts or unconfined fallbacks, and activation
+requires the prototype and adversarial acceptance tests.
 
 ## I1. Project and tenant isolation
 
@@ -148,8 +154,13 @@ namespaces, the seccomp profile in `deploy/`, process/rlimit/container
 controls and tmpfs quotas, failing closed if required isolation is
 unavailable. No host AppArmor setup or host cgroup delegation is required.
 The proposed [self-contained sandbox](specs/self-contained-sandbox.md) is
-target work, not the current runtime; its per-run disk-quota decision remains
-an explicit implementation blocker. See [sandbox R.2](sandbox-r2.md),
+target work, not the current runtime; its owner-approved quota design uses one
+active CI per orchestrator with static tmpfs byte/inode limits and a serialized
+acquire-clean-execute-kill-clean-release lifecycle, with exact quota mount
+fail-closed checks. Weaker polling quotas, per-run mounts and unconfined
+fallbacks are forbidden, and prototype and adversarial acceptance tests are
+required before activation; future parallel CI requires a new approved spec and
+equivalent hard per-run quotas. See [sandbox R.2](sandbox-r2.md),
 [operations](operations.md), [testing](testing.md).
 
 ## I9. Backup, restore and destructive-operation safety
