@@ -7,6 +7,7 @@ pub mod errors;
 pub mod github;
 pub mod mcp;
 pub mod rule_engine;
+pub mod sandbox;
 pub mod schemas;
 pub mod service;
 pub mod stack;
