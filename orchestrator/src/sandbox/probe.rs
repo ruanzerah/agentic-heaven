@@ -147,7 +147,7 @@ fn landlock_abi() -> Option<u32> {
             LANDLOCK_CREATE_RULESET_VERSION,
         )
     };
-    u32::try_from(i64::from(version)).ok()
+    u32::try_from(version).ok()
 }
 
 fn ruleset_accepted() -> bool {
