@@ -29,7 +29,8 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
       node_modules/@types/node/test \
       node_modules/@types/node/test.d.ts \
       node_modules/undici-types/mock-*.d.ts \
-      node_modules/@protobufjs/*/tests
+      node_modules/@protobufjs/*/tests \
+    && find node_modules -type d -name .history -prune -exec rm -rf -- {} +
 
 FROM node:26-bookworm-slim
 
@@ -48,9 +49,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && rm -rf /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/yarn /usr/local/bin/corepack \
       /usr/local/bin/docker-entrypoint.sh /usr/local/lib/node_modules /root/.npm \
-      /usr/local/include/node /usr/local/share/doc/node /usr/local/share/man \
+      /usr/local/include/node /usr/local/share/doc /usr/local/share/man \
       /usr/local/CHANGELOG.md /usr/local/README.md \
-      /usr/share/bash-completion /etc/bash_completion.d \
+      /usr/share/bash-completion /etc/bash_completion.d /usr/share/gtk-doc \
     && for d in /usr/share/doc/*/; do for f in "$d"* "$d".[!.]*; do [ "${f##*/}" = copyright ] || rm -rf -- "$f"; done; done \
     && groupadd --gid 10001 infra \
     && useradd --create-home --uid 10001 --gid infra --shell /bin/bash infra \

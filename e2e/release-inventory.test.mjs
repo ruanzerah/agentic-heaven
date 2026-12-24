@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+
 import {
   RELEASE_IMAGES,
   checkInventory,
+  listImage,
   normalizeInventory,
+  parseTarListing,
 } from "./release-inventory.mjs";
 
 const common = [
@@ -72,10 +77,33 @@ const valid = {
   ],
 };
 
+const EXECUTABLE = new Set([
+  "usr/local/bin/orchestrator", "usr/local/bin/model-proxy",
+  "usr/local/bin/console", "usr/local/bin/reviewer", "usr/local/bin/pm",
+  "usr/local/bin/worker", "usr/local/bin/worker-start", "usr/local/bin/node",
+  "usr/local/bin/nodejs", "usr/local/bin/validator",
+  "app/bin/visual-harness.sh", "app/bin/validator-screenshot",
+  "usr/bin/bash", "usr/bin/bwrap", "usr/bin/git", "usr/bin/setpriv",
+  "usr/bin/mount", "usr/bin/cp",
+]);
+
+function makeEntry(raw) {
+  if (raw && typeof raw === "object") return raw;
+  const isDir = raw.endsWith("/");
+  const clean = raw.replace(/\/$/, "");
+  return {
+    path: raw,
+    type: isDir ? "dir" : "file",
+    mode: isDir ? 0o755 : EXECUTABLE.has(clean) ? 0o755 : 0o644,
+  };
+}
+
 function violations(role, extra = [], remove = []) {
   const removed = new Set(remove);
-  const paths = [...valid[role], ...extra].filter(path => !removed.has(path));
-  return checkInventory(role, paths).violations;
+  const entries = [...valid[role], ...extra]
+    .map(makeEntry)
+    .filter(entry => !removed.has(entry.path) && !removed.has(entry.path.replace(/\/$/, "")));
+  return checkInventory(role, entries).violations;
 }
 
 test("the release image map covers every shipped service", () => {
@@ -97,7 +125,7 @@ test("leading slashes and dot paths are normalized", () => {
 
 test("valid inventories pass for every release role", () => {
   for (const role of Object.keys(valid)) {
-    assert.deepEqual(checkInventory(role, valid[role]).violations, [], role);
+    assert.deepEqual(checkInventory(role, valid[role].map(makeEntry)).violations, [], role);
   }
 });
 
@@ -122,9 +150,18 @@ test("development trees and build configuration are rejected everywhere", () => 
     "app/node_modules/pkg/browser-test/test.js",
     "app/node_modules/pkg/mock-client.js",
     "app/node_modules/pkg/fixture-data.json",
+    "app/node_modules/pkg/test-utils/index.js",
+    "app/node_modules/pkg/docs-old/index.js",
+    "app/node_modules/pkg/my-fixtures/index.js",
     "usr/share/doc/git/contrib/coccinelle/tests/",
+    "usr/share/pkg/doc/guide.md",
+    "usr/share/pkg/__tests__/index.js",
     "usr/share/pkg/mocks/client.js",
     "usr/share/pkg/fixtures/data.json",
+    "usr/share/pkg/test-utils/index.js",
+    "usr/share/pkg/docs-old/guide.md",
+    "usr/include/docs/guide.md",
+    "usr/lib/python3.11/site-packages/test-utils/index.js",
   ];
   for (const role of Object.keys(valid)) {
     for (const leak of leaks) {
@@ -169,9 +206,18 @@ test("non-release binaries are rejected everywhere", () => {
 test("OS/runtime files are distinguished from development leakage", () => {
   const osOnly = [
     "usr/share/icons/Adwaita/cursors/target",
+    "usr/bin/test",
+    "usr/bin/test_physfs",
     "usr/lib/python3.11/test/support.py",
     "usr/lib/python3.11/unittest/mock.py",
+    "usr/lib/python3.11/lib-dynload/_ctypes_test.cpython-311-x86_64-linux-gnu.so",
     "usr/include/boost/test/tree/fixture.hpp",
+    "usr/include/openssl/self_test.h",
+    "usr/lib/systemd/network/80-ethernet.network.example",
+    "usr/lib/x86_64-linux-gnu/libhwy_test.so.1",
+    "usr/share/perl/5.36.0/Test/Simple.pm",
+    "usr/share/cmake-3.25/Help/prop_test/COST.rst",
+    "usr/share/doc-base/base-passwd.users-and-groups",
     "usr/lib/x86_64-linux-gnu/libcurl-gnutls.so.4",
   ];
   for (const role of Object.keys(valid)) {
@@ -217,6 +263,109 @@ test("role-specific runtime requirements are enforced", () => {
   assert.ok(violations("worker", [], ["app/src/durable.js"]).some(m => m.includes("durable.js")));
   assert.ok(violations("validator", [], ["app/bin/visual-harness.sh"]).some(m => m.includes("visual-harness.sh")));
   assert.ok(violations("validator", ["usr/local/bin/node"]).some(m => m.includes("Node")));
+});
+
+test("/usr/share/doc allows only package directories and copyright files", () => {
+  for (const role of Object.keys(valid)) {
+    for (const leak of ["usr/share/doc/guide.md", "usr/share/doc/NEWS"]) {
+      assert.ok(violations(role, [leak]).some(m => m.includes(leak) && m.includes("/usr/share/doc")),
+        `${role} should reject top-level ${leak}`);
+    }
+    assert.ok(violations(role, ["usr/share/doc/base-files/NEWS"])
+      .some(m => m.includes("base-files/NEWS")), `${role} should reject nested doc files`);
+    assert.deepEqual(violations(role, ["usr/share/doc/base-files/"]), [], role);
+    assert.deepEqual(violations(role, [
+      { path: "usr/share/doc/libgcc-s1", type: "symlink", mode: 0o777, linkname: "gcc-12-base" },
+    ]), [], role);
+    assert.ok(violations(role, [
+      { path: "usr/share/doc/libgcc-s1", type: "symlink", mode: 0o777, linkname: "../../../etc/passwd" },
+    ]).some(m => m.includes("libgcc-s1")), `${role} should reject doc symlink escaping /usr/share/doc`);
+  }
+});
+
+test("required assets are validated through tar metadata", () => {
+  const replace = (role, target, overrides) => checkInventory(role, valid[role].map(makeEntry)
+    .map(entry => entry.path === target ? { ...entry, ...overrides } : entry)).violations;
+
+  assert.ok(replace("orchestrator", "usr/local/bin/orchestrator", { mode: 0o644 })
+    .some(m => m.includes("orchestrator") && m.includes("execute")));
+  assert.ok(replace("orchestrator", "usr/local/bin/orchestrator", { type: "dir" })
+    .some(m => m.includes("orchestrator") && m.includes("regular file")));
+  assert.ok(replace("orchestrator", "usr/local/bin/orchestrator", {
+    type: "symlink", linkname: "orchestrator.real",
+  }).some(m => m.includes("orchestrator") && m.includes("symlink")));
+  assert.ok(replace("orchestrator", "usr/share/licenses/agentic-heaven/LICENSE", { mode: 0o600 })
+    .some(m => m.includes("LICENSE") && m.includes("read")));
+  assert.ok(replace("validator", "app/bin/visual-harness.sh", { mode: 0o644 })
+    .some(m => m.includes("visual-harness.sh") && m.includes("execute")));
+
+  const worker = valid.worker.map(makeEntry);
+  const nodejs = worker.findIndex(entry => entry.path === "usr/local/bin/nodejs");
+  worker[nodejs] = {
+    path: "usr/local/bin/nodejs", type: "symlink", mode: 0o777, linkname: "/usr/local/bin/node",
+  };
+  assert.deepEqual(checkInventory("worker", worker).violations, []);
+  worker[nodejs] = {
+    path: "usr/local/bin/nodejs", type: "symlink", mode: 0o777, linkname: "/usr/local/bin/missing",
+  };
+  assert.ok(checkInventory("worker", worker).violations
+    .some(m => m.includes("nodejs") && m.includes("symlink")));
+
+  const parsed = parseTarListing([
+    "-rwxr-xr-x 0/0 10 2026-01-01 00:00 usr/local/bin/worker",
+    "lrwxrwxrwx 0/0 0 2026-01-01 00:00 usr/local/bin/nodejs -> /usr/local/bin/node",
+  ].join("\n"));
+  assert.deepEqual(parsed, [
+    { path: "usr/local/bin/worker", type: "file", mode: 0o755, linkname: undefined },
+    { path: "usr/local/bin/nodejs", type: "symlink", mode: 0o777, linkname: "/usr/local/bin/node" },
+  ]);
+});
+
+test("docker containers are removed when export or tar fails", async () => {
+  const makeFakeSpawn = (failure, calls) => (cmd, args) => {
+    calls.push([cmd, ...args]);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.exitCode = null;
+    child.kill = () => {};
+    const run = fn => setImmediate(fn);
+    if (cmd === "docker" && args[0] === "create") {
+      run(() => {
+        child.stdout.write("0123456789ab\n");
+        child.emit("close", 0);
+      });
+    } else if (cmd === "docker" && args[0] === "export") {
+      if (failure === "export") {
+        child.stderr.write("export failed");
+        run(() => child.emit("error", new Error("export failed")));
+      } else if (failure === "export-exit") {
+        child.stderr.write("export exit");
+        run(() => child.emit("close", 1));
+      } else run(() => child.emit("close", 0));
+    } else if (cmd === "tar") {
+      if (failure === "tar") run(() => child.emit("error", new Error("tar failed")));
+      else if (failure === "tar-exit") {
+        child.stderr.write("tar exit");
+        run(() => child.emit("close", 2));
+      } else run(() => child.emit("close", 0));
+    } else if (cmd === "docker" && args[0] === "rm") {
+      run(() => child.emit("close", 0));
+    }
+    return child;
+  };
+
+  for (const failure of ["export", "tar", "export-exit", "tar-exit"]) {
+    const calls = [];
+    await assert.rejects(listImage("agentic-heaven/test:local", makeFakeSpawn(failure, calls)),
+      /failed|exit/);
+    assert.deepEqual(calls.at(-1), ["docker", "rm", "-f", "0123456789ab"], failure);
+  }
+
+  const calls = [];
+  assert.deepEqual(await listImage("agentic-heaven/test:local", makeFakeSpawn("success", calls)), []);
+  assert.deepEqual(calls.at(-1), ["docker", "rm", "-f", "0123456789ab"], "success");
 });
 
 test("unknown roles fail closed", () => {
