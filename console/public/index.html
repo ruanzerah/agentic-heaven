@@ -348,65 +348,228 @@
     </div>
   </form>
 </dialog>
+<script id="console-state">
+(() => {
+  "use strict";
+  const SELECTED_PROJECT_KEY = "console.selectedProjectId";
+
+  function createConsoleState(options = {}) {
+    const fetchImpl = options.fetchImpl || ((path, init) => fetch(path, init));
+    const storage = options.storage !== undefined
+      ? options.storage
+      : (typeof localStorage !== "undefined" ? localStorage : null);
+    const onUnauthorized = typeof options.onUnauthorized === "function" ? options.onUnauthorized : () => {};
+    let epochController = new AbortController();
+    const state = {
+      token: "",
+      currentView: "chat",
+      workspaceMode: false,
+      selectedProjectId: null,
+      selectedProjectStatus: null,
+      knownProjects: [],
+      editingProjectId: null,
+      chatMessages: [],
+      chatSince: 0,
+      lastRequestId: null,
+      requestEpoch: 0,
+      booted: false,
+    };
+
+    state.storedProjectId = () => {
+      try { return storage?.getItem(SELECTED_PROJECT_KEY) || null; } catch { return null; }
+    };
+    state.persistProjectId = (id) => {
+      try {
+        if (!storage) return;
+        if (id) storage.setItem(SELECTED_PROJECT_KEY, id);
+        else storage.removeItem(SELECTED_PROJECT_KEY);
+      } catch {}
+    };
+    state.setToken = (value) => {
+      state.token = typeof value === "string" ? value.trim() : "";
+      return state.token;
+    };
+    state.logout = () => {
+      state.token = "";
+      onUnauthorized({ reason: "logout" });
+    };
+    state.withProject = (path) => {
+      if (!state.workspaceMode || !state.selectedProjectId) return path;
+      return `${path}${path.includes("?") ? "&" : "?"}project_id=${encodeURIComponent(state.selectedProjectId)}`;
+    };
+    state.withProjectBody = (body = {}) => {
+      if (!state.workspaceMode || !state.selectedProjectId) return body;
+      return { ...body, project_id: state.selectedProjectId };
+    };
+    state.isArchivedSelected = () => {
+      return Boolean(state.selectedProjectId) && state.selectedProjectStatus === "archived";
+    };
+    state.canMutateDomain = () => {
+      return Boolean(state.selectedProjectId) && state.selectedProjectStatus === "active";
+    };
+    state.beginEpoch = () => {
+      state.requestEpoch += 1;
+      epochController.abort();
+      epochController = new AbortController();
+      return state.requestEpoch;
+    };
+    state.isCurrent = (epoch) => epoch === state.requestEpoch;
+    state.signal = () => epochController.signal;
+    state.authHeaders = (extra = {}) => {
+      const headers = { ...extra };
+      if (state.token) headers.authorization = `Bearer ${state.token}`;
+      return headers;
+    };
+    state.requestHeaders = (options = {}) => {
+      const headers = { accept: "application/json", ...(options.headers || {}) };
+      if (state.token) headers.authorization = `Bearer ${state.token}`;
+      if (options.body !== undefined) headers["content-type"] = "application/json";
+      return headers;
+    };
+    state.api = async (path, options = {}) => {
+      const headers = state.requestHeaders(options);
+      let response;
+      try {
+        response = await fetchImpl(path, {
+          ...options,
+          headers,
+          signal: options.signal ?? epochController.signal,
+          body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        });
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          const aborted = new Error("Request cancelled");
+          aborted.aborted = true;
+          throw aborted;
+        }
+        throw new Error("Network failure: control plane/Console unreachable");
+      }
+      const text = await response.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = { error: { message: text } }; }
+      if (!response.ok) {
+        if (response.status === 401) {
+          state.token = "";
+          onUnauthorized({ reason: "unauthorized", path, status: response.status });
+        }
+        const message = data?.error?.message || `HTTP ${response.status}`;
+        const error = new Error(message);
+        error.code = data?.error?.code;
+        error.status = response.status;
+        throw error;
+      }
+      return data;
+    };
+    state.loadResource = async ({ path, options, onSuccess, onError } = {}) => {
+      const epoch = state.requestEpoch;
+      try {
+        const requestPath = typeof path === "function" ? path() : path;
+        const requestOptions = typeof options === "function" ? options() : options;
+        const data = await state.api(requestPath, requestOptions);
+        if (!state.isCurrent(epoch)) return null;
+        if (typeof onSuccess === "function") await onSuccess(data, epoch);
+        return data;
+      } catch (error) {
+        if (error?.aborted || !state.isCurrent(epoch)) return null;
+        if (typeof onError === "function") await onError(error, epoch);
+        return null;
+      }
+    };
+    state.selectProject = async (projectId, statusHint, hooks = {}) => {
+      if (!state.workspaceMode && state.selectedProjectId && projectId !== state.selectedProjectId) return;
+      const project = state.knownProjects.find((p) => p.project_id === projectId);
+      state.selectedProjectId = projectId;
+      state.selectedProjectStatus = statusHint || project?.status || "active";
+      state.persistProjectId(projectId);
+      const epoch = state.beginEpoch();
+      state.editingProjectId = null;
+      state.chatMessages.length = 0;
+      state.chatSince = 0;
+      state.lastRequestId = null;
+      if (hooks.onReset) hooks.onReset();
+      if (hooks.onProjectChange) hooks.onProjectChange();
+      if (!state.workspaceMode) {
+        if (hooks.onLoadView) hooks.onLoadView();
+        return;
+      }
+      try {
+        const projectData = await state.api(state.withProject("/api/project"));
+        if (!state.isCurrent(epoch)) return;
+        state.selectedProjectStatus = projectData?.status || state.selectedProjectStatus;
+        const known = state.knownProjects.find((p) => p.project_id === state.selectedProjectId);
+        if (known && projectData?.status) known.status = projectData.status;
+        if (hooks.onProjectChange) hooks.onProjectChange();
+      } catch (error) {
+        if (error.aborted || !state.isCurrent(epoch)) return;
+        if (error.status === 401) return;
+        if (error.status === 404) {
+          state.selectedProjectId = null;
+          state.selectedProjectStatus = null;
+          state.persistProjectId(null);
+          if (hooks.onProjectChange) hooks.onProjectChange();
+          const active = state.knownProjects.find((p) => (p.status || "active") === "active");
+          if (active) return state.selectProject(active.project_id, active.status || "active", hooks);
+          return;
+        }
+      }
+      if (hooks.onLoadView) hooks.onLoadView();
+    };
+    state.completeProjectCreate = async ({
+      epoch = state.requestEpoch,
+      fallbackId,
+      createRequest,
+      afterCreate,
+      refreshProjects,
+      selectProject = state.selectProject,
+      onAnnounce,
+    } = {}) => {
+      const created = await createRequest();
+      if (!state.isCurrent(epoch)) return null;
+      if (afterCreate) await afterCreate(created);
+      if (refreshProjects) await refreshProjects();
+      if (!state.isCurrent(epoch)) return null;
+      const id = typeof created?.project_id === "string" ? created.project_id : fallbackId;
+      if (!id) return null;
+      await selectProject(id, "active");
+      if (state.selectedProjectId === id) {
+        if (onAnnounce) onAnnounce(id);
+        return id;
+      }
+      return null;
+    };
+    return state;
+  }
+
+  const root = typeof globalThis !== "undefined" ? globalThis : this;
+  root.ConsoleState = { SELECTED_PROJECT_KEY, createConsoleState };
+})();
+</script>
 <script>
 (() => {
   // Remove credentials persisted by previous versions.
   try { localStorage.removeItem("console_token"); } catch {}
-  const SELECTED_PROJECT_KEY = "console.selectedProjectId";
-  let token = "";
-  let currentView = "chat";
-  let workspaceMode = false;
-  let selectedProjectId = null;
-  let selectedProjectStatus = null;
-  let knownProjects = [];
-  let editingProjectId = null;
-  let chatMessages = [];
-  let chatSince = 0;
-  let chatTimer = null;
-  let lastRequestId = null;
-  let requestEpoch = 0;
-  let epochController = new AbortController();
-  let booted = false;
-
   const $ = (id) => document.getElementById(id);
   const views = ["chat", "status", "approvals", "tickets", "artifacts", "projects", "login"];
+  const state = ConsoleState.createConsoleState({
+    onUnauthorized: (event) => {
+      if (event?.reason === "unauthorized" && String(event.path || "").startsWith("/api/status")) return;
+      $("logout").classList.add("hidden");
+      showView("login");
+    },
+  });
+  function withProject(path) { return state.withProject(path); }
+  function withProjectBody(body = {}) { return state.withProjectBody(body); }
+  function isArchivedSelected() { return state.isArchivedSelected(); }
+  function canMutateDomain() { return state.canMutateDomain(); }
+  function beginEpoch() { return state.beginEpoch(); }
 
-  function storedProjectId() {
-    try { return localStorage.getItem(SELECTED_PROJECT_KEY) || null; } catch { return null; }
-  }
-  function persistProjectId(id) {
-    try {
-      if (id) localStorage.setItem(SELECTED_PROJECT_KEY, id);
-      else localStorage.removeItem(SELECTED_PROJECT_KEY);
-    } catch {}
-  }
-  function withProject(path) {
-    if (!workspaceMode || !selectedProjectId) return path;
-    return `${path}${path.includes("?") ? "&" : "?"}project_id=${encodeURIComponent(selectedProjectId)}`;
-  }
-  function withProjectBody(body = {}) {
-    if (!workspaceMode || !selectedProjectId) return body;
-    return { ...body, project_id: selectedProjectId };
-  }
-  function isArchivedSelected() {
-    return Boolean(selectedProjectId) && selectedProjectStatus === "archived";
-  }
-  function canMutateDomain() {
-    return Boolean(selectedProjectId) && selectedProjectStatus === "active";
-  }
-  function beginEpoch() {
-    requestEpoch += 1;
-    epochController.abort();
-    epochController = new AbortController();
-    return requestEpoch;
-  }
   function showInlineError(id, message) {
     const node = $(id);
     if (node) node.textContent = message || "";
   }
 
   function showView(name) {
-    currentView = name;
+    state.currentView = name;
     for (const v of views) $(`view-${v}`).classList.toggle("active", v === name);
     $("tabs").classList.toggle("hidden", name === "login");
     $("composer").classList.toggle("hidden", name !== "chat");
@@ -420,42 +583,6 @@
       ? "Sign in"
       : name.charAt(0).toUpperCase() + name.slice(1);
     document.title = `${title} | Agentic Heaven Console`;
-  }
-
-  async function api(path, options = {}) {
-    const headers = { accept: "application/json", ...(options.headers || {}) };
-    if (token) headers.authorization = `Bearer ${token}`;
-    if (options.body !== undefined) headers["content-type"] = "application/json";
-    let response;
-    try {
-      response = await fetch(path, {
-        ...options,
-        headers,
-        signal: options.signal ?? epochController.signal,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      });
-    } catch (error) {
-      if (error?.name === "AbortError") {
-        const aborted = new Error("Request cancelled");
-        aborted.aborted = true;
-        throw aborted;
-      }
-      throw new Error("Network failure: control plane/Console unreachable");
-    }
-    const text = await response.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = { error: { message: text } }; }
-    if (!response.ok) {
-      if (response.status === 401 && !path.startsWith("/api/status")) {
-        showView("login");
-      }
-      const message = data?.error?.message || `HTTP ${response.status}`;
-      const error = new Error(message);
-      error.code = data?.error?.code;
-      error.status = response.status;
-      throw error;
-    }
-    return data;
   }
 
   function el(tag, attrs = {}, children = []) {
@@ -487,16 +614,16 @@
     const banner = $("active-project");
     const note = $("project-note");
     banner.classList.remove("ok", "warn", "error");
-    if (!selectedProjectId) {
+    if (!state.selectedProjectId) {
       banner.setAttribute("role", "status");
       banner.setAttribute("aria-live", "polite");
       banner.textContent = "No project selected";
-      note.textContent = workspaceMode
+      note.textContent = state.workspaceMode
         ? "Open the Projects tab to select an active project or create one."
         : "";
     } else {
-      const status = selectedProjectStatus || "active";
-      banner.textContent = `Active project: ${selectedProjectId} \u00b7 ${status}`;
+      const status = state.selectedProjectStatus || "active";
+      banner.textContent = `Active project: ${state.selectedProjectId} \u00b7 ${status}`;
       if (status === "archived") {
         banner.setAttribute("role", "alert");
         banner.setAttribute("aria-live", "assertive");
@@ -513,13 +640,13 @@
     $("chat-input").disabled = !canDomain;
     $("chat-send").disabled = !canDomain;
     $("chat-input").placeholder = canDomain ? "Message to the PM..." : "Select an active project to chat";
-    $("project-create-card").classList.toggle("hidden", !workspaceMode);
-    $("project-edit-card").classList.toggle("hidden", !workspaceMode || !editingProjectId);
+    $("project-create-card").classList.toggle("hidden", !state.workspaceMode);
+    $("project-edit-card").classList.toggle("hidden", !state.workspaceMode || !state.editingProjectId);
     const legacyNote = $("legacy-project-note");
-    legacyNote.classList.toggle("hidden", workspaceMode);
-    if (!workspaceMode) {
-      legacyNote.textContent = selectedProjectId
-        ? `Legacy mode: fixed project ${selectedProjectId}. Project registration/editing is available only in workspace mode.`
+    legacyNote.classList.toggle("hidden", state.workspaceMode);
+    if (!state.workspaceMode) {
+      legacyNote.textContent = state.selectedProjectId
+        ? `Legacy mode: fixed project ${state.selectedProjectId}. Project registration/editing is available only in workspace mode.`
         : "Legacy mode: fixed project.";
     }
   }
@@ -542,7 +669,7 @@
       messageBox.append(el("div", {
         class: "mono",
         style: "margin-top:8px",
-        text: `Active project: ${selectedProjectId || "(none selected)"}`,
+        text: `Active project: ${state.selectedProjectId || "(none selected)"}`,
       }));
       if (requireTyping) {
         typedWrap.classList.remove("hidden");
@@ -584,11 +711,11 @@
   function renderChat() {
     const list = $("chat-list");
     list.textContent = "";
-    if (chatMessages.length === 0) {
+    if (state.chatMessages.length === 0) {
       list.append(el("div", { class: "empty", text: "No messages yet. Talk to the PM/Brainstormer." }));
       return;
     }
-    for (const m of chatMessages) {
+    for (const m of state.chatMessages) {
       const cls = m.sender === "owner" ? "owner" : "pm";
       list.append(el("div", { class: `msg ${cls}` }, [
         el("div", { class: "meta", text: `${m.sender === "owner" ? "You" : m.sender} · ${shortTime(m.created_at)}` }),
@@ -600,24 +727,24 @@
   }
 
   async function refreshChat({ incremental = true } = {}) {
-    if (currentView !== "chat") return;
-    if (workspaceMode && !selectedProjectId) return;
-    const epoch = requestEpoch;
-    try {
-      const messages = await api(withProject(`/api/chat?since_id=${incremental ? chatSince : 0}`));
-      if (epoch !== requestEpoch) return;
-      if (!incremental) { chatMessages = []; chatSince = 0; }
-      for (const m of messages) {
-        if (!chatMessages.some((x) => x.message_id === m.message_id)) chatMessages.push(m);
-        if (typeof m.message_id === "number" && m.message_id > chatSince) chatSince = m.message_id;
-      }
-      renderChat();
-      showInlineError("chat-error", "");
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      if (error.status === 401) showView("login");
-      else showInlineError("chat-error", `Error loading chat: ${error.message}`);
-    }
+    if (state.currentView !== "chat") return;
+    if (state.workspaceMode && !state.selectedProjectId) return;
+    await state.loadResource({
+      path: () => withProject(`/api/chat?since_id=${incremental ? state.chatSince : 0}`),
+      onSuccess: (messages) => {
+        if (!incremental) { state.chatMessages = []; state.chatSince = 0; }
+        for (const m of messages) {
+          if (!state.chatMessages.some((x) => x.message_id === m.message_id)) state.chatMessages.push(m);
+          if (typeof m.message_id === "number" && m.message_id > state.chatSince) state.chatSince = m.message_id;
+        }
+        renderChat();
+        showInlineError("chat-error", "");
+      },
+      onError: (error) => {
+        if (error.status === 401) showView("login");
+        else showInlineError("chat-error", `Error loading chat: ${error.message}`);
+      },
+    });
   }
 
   async function sendChat() {
@@ -627,20 +754,20 @@
     if (!message) return;
     const button = $("chat-send");
     button.disabled = true;
-    const epoch = requestEpoch;
+    const epoch = state.requestEpoch;
     try {
       const requestId = `console:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-      lastRequestId = requestId;
-      await api(withProject("/api/chat"), {
+      state.lastRequestId = requestId;
+      await state.api(withProject("/api/chat"), {
         method: "POST",
         body: withProjectBody({ message, request_id: requestId }),
       });
-      if (epoch !== requestEpoch) return;
+      if (epoch !== state.requestEpoch) return;
       input.value = "";
       showInlineError("chat-error", "");
       await refreshChat({ incremental: true });
     } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.aborted || epoch !== state.requestEpoch) return;
       if (error.status === 401) showView("login");
       else showInlineError("chat-error", `Failed to send: ${error.message}`);
     } finally {
@@ -650,65 +777,64 @@
   }
 
   async function loadStatus() {
-    if (workspaceMode && !selectedProjectId) return;
+    if (state.workspaceMode && !state.selectedProjectId) return;
     const grid = $("status-grid");
     const ticketsBox = $("status-tickets");
     const prsBox = $("status-prs");
-    const epoch = requestEpoch;
-    try {
-      const data = await api(withProject("/api/status"));
-      if (epoch !== requestEpoch) return;
-      if (typeof data.workspace_mode === "boolean") workspaceMode = data.workspace_mode;
-      if (data.project?.status) selectedProjectStatus = data.project.status;
-      applyProjectStateUi();
-      grid.textContent = "";
-      const counts = [
-        ["tickets", "Tickets"], ["open_prs", "Open PRs"],
-        ["pending_approvals", "Approvals"], ["validations", "Validations"],
-        ["review_tasks", "Reviews"], ["merge_queue", "Merge queue"],
-      ];
-      for (const [key, label] of counts) {
-        grid.append(el("div", { class: "stat" }, [
-          el("div", { class: "value", text: data.counts?.[key] ?? 0 }),
-          el("div", { class: "label", text: label }),
+    await state.loadResource({
+      path: () => withProject("/api/status"),
+      onSuccess: (data) => {
+        if (typeof data.workspace_mode === "boolean") state.workspaceMode = data.workspace_mode;
+        if (data.project?.status) state.selectedProjectStatus = data.project.status;
+        applyProjectStateUi();
+        grid.textContent = "";
+        const counts = [
+          ["tickets", "Tickets"], ["open_prs", "Open PRs"],
+          ["pending_approvals", "Approvals"], ["validations", "Validations"],
+          ["review_tasks", "Reviews"], ["merge_queue", "Merge queue"],
+        ];
+        for (const [key, label] of counts) {
+          grid.append(el("div", { class: "stat" }, [
+            el("div", { class: "value", text: data.counts?.[key] ?? 0 }),
+            el("div", { class: "label", text: label }),
+          ]));
+        }
+        ticketsBox.textContent = "";
+        const active = (data.tickets || []).filter((t) => t.status !== "done").slice(0, 20);
+        ticketsBox.append(el("div", { class: "card" }, [
+          el("h2", { text: `Active tickets (${active.length})` }),
+          ...(active.length ? active.map((t) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
+            el("span", { class: "mono", text: t.ticket_id }),
+            el("span", { class: "badge", text: t.status }),
+            el("span", { text: t.title }),
+          ])) : [el("div", { class: "muted", text: "No active tickets." })]),
         ]));
-      }
-      ticketsBox.textContent = "";
-      const active = (data.tickets || []).filter((t) => t.status !== "done").slice(0, 20);
-      ticketsBox.append(el("div", { class: "card" }, [
-        el("h2", { text: `Active tickets (${active.length})` }),
-        ...(active.length ? active.map((t) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
-          el("span", { class: "mono", text: t.ticket_id }),
-          el("span", { class: "badge", text: t.status }),
-          el("span", { text: t.title }),
-        ])) : [el("div", { class: "muted", text: "No active tickets." })]),
-      ]));
-      prsBox.textContent = "";
-      const prs = (data.prs || []).slice(0, 20);
-      prsBox.append(el("div", { class: "card" }, [
-        el("h2", { text: `PRs (${prs.length})` }),
-        ...(prs.length ? prs.map((pr) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
-          el("span", { class: "mono", text: `#${pr.pr_number ?? pr.pr_id}` }),
-          el("span", { class: "badge", text: pr.status }),
-          el("span", { text: pr.title || pr.head_branch || "" }),
-        ])) : [el("div", { class: "muted", text: "No PRs." })]),
-      ]));
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      grid.textContent = "";
-      grid.append(el("div", { class: "card", style: "grid-column:1/-1" }, [
-        el("div", { class: "error", role: "alert", text: `Error loading status: ${error.message}` }),
-      ]));
-    }
+        prsBox.textContent = "";
+        const prs = (data.prs || []).slice(0, 20);
+        prsBox.append(el("div", { class: "card" }, [
+          el("h2", { text: `PRs (${prs.length})` }),
+          ...(prs.length ? prs.map((pr) => el("div", { class: "row", style: "padding:4px 0;border-bottom:1px solid var(--border)" }, [
+            el("span", { class: "mono", text: `#${pr.pr_number ?? pr.pr_id}` }),
+            el("span", { class: "badge", text: pr.status }),
+            el("span", { text: pr.title || pr.head_branch || "" }),
+          ])) : [el("div", { class: "muted", text: "No PRs." })]),
+        ]));
+      },
+      onError: (error) => {
+        grid.textContent = "";
+        grid.append(el("div", { class: "card", style: "grid-column:1/-1" }, [
+          el("div", { class: "error", role: "alert", text: `Error loading status: ${error.message}` }),
+        ]));
+      },
+    });
   }
 
   async function loadApprovals() {
-    if (workspaceMode && !selectedProjectId) return;
+    if (state.workspaceMode && !state.selectedProjectId) return;
     const box = $("approvals-list");
-    const epoch = requestEpoch;
-    try {
-      const approvals = await api(withProject("/api/approvals?status=pending"));
-      if (epoch !== requestEpoch) return;
+    await state.loadResource({
+      path: () => withProject("/api/approvals?status=pending"),
+      onSuccess: (approvals, epoch) => {
       box.textContent = "";
       if (!approvals.length) {
         box.append(el("div", { class: "empty", text: "No pending approvals." }));
@@ -724,15 +850,15 @@
           confirmLabel: decision === "approve" ? "Approve" : "Reject",
           danger: decision === "reject",
         });
-        if (!ok || epoch !== requestEpoch) return;
+        if (!ok || epoch !== state.requestEpoch) return;
         try {
-          await api(withProject("/api/approvals/decide"), {
+          await state.api(withProject("/api/approvals/decide"), {
             method: "POST",
             body: withProjectBody({ approval_ids: ids, decision, note: note || "" }),
           });
-          if (epoch === requestEpoch) await loadApprovals();
+          if (epoch === state.requestEpoch) await loadApprovals();
         } catch (error) {
-          if (error.aborted || epoch !== requestEpoch) return;
+          if (error.aborted || epoch !== state.requestEpoch) return;
           if (error.status === 401) showView("login");
           else box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
         }
@@ -778,23 +904,23 @@
           ]),
         ]));
       }
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      if (error.status === 401) { showView("login"); return; }
-      box.textContent = "";
-      box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
-    }
+      },
+      onError: (error) => {
+        if (error.status === 401) { showView("login"); return; }
+        box.textContent = "";
+        box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
+      },
+    });
   }
 
   async function loadTickets() {
-    if (workspaceMode && !selectedProjectId) return;
+    if (state.workspaceMode && !state.selectedProjectId) return;
     const box = $("tickets-list");
     const status = $("ticket-filter").value;
-    const epoch = requestEpoch;
-    try {
-      const query = status ? `?status=${encodeURIComponent(status)}` : "";
-      const tickets = await api(withProject(`/api/tickets${query}`));
-      if (epoch !== requestEpoch) return;
+    const query = status ? `?status=${encodeURIComponent(status)}` : "";
+    await state.loadResource({
+      path: () => withProject(`/api/tickets${query}`),
+      onSuccess: (tickets, epoch) => {
       box.textContent = "";
       if (!tickets.length) {
         box.append(el("div", { class: "empty", text: "No tickets." }));
@@ -809,15 +935,15 @@
               message: `Promote ${t.ticket_id} (${t.title || "ticket"}) to ready?`,
               confirmLabel: "Promote to ready",
             });
-            if (!ok || epoch !== requestEpoch) return;
+            if (!ok || epoch !== state.requestEpoch) return;
             try {
-              await api(withProject(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`), {
+              await state.api(withProject(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`), {
                 method: "POST",
                 body: withProjectBody({ reason: "promoted by the operator via Console" }),
               });
-              if (epoch === requestEpoch) await loadTickets();
+              if (epoch === state.requestEpoch) await loadTickets();
             } catch (error) {
-              if (error.aborted || epoch !== requestEpoch) return;
+              if (error.aborted || epoch !== state.requestEpoch) return;
               box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
             }
           } }));
@@ -834,23 +960,23 @@
           actions.length ? el("div", { class: "row", style: "margin-top:10px" }, actions) : null,
         ]));
       }
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      if (error.status === 401) { showView("login"); return; }
-      box.textContent = "";
-      box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
-    }
+      },
+      onError: (error) => {
+        if (error.status === 401) { showView("login"); return; }
+        box.textContent = "";
+        box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
+      },
+    });
   }
 
   async function loadArtifacts() {
-    if (workspaceMode && !selectedProjectId) return;
+    if (state.workspaceMode && !state.selectedProjectId) return;
     const box = $("artifacts-list");
     const kind = $("artifact-filter").value;
-    const epoch = requestEpoch;
-    try {
-      const query = kind ? `?kind=${encodeURIComponent(kind)}` : "";
-      const artifacts = await api(withProject(`/api/artifacts${query}`));
-      if (epoch !== requestEpoch) return;
+    const query = kind ? `?kind=${encodeURIComponent(kind)}` : "";
+    await state.loadResource({
+      path: () => withProject(`/api/artifacts${query}`),
+      onSuccess: (artifacts, epoch) => {
       clearArtifacts();
       if (!artifacts.length) {
         box.append(el("div", { class: "empty", text: "No artifacts recorded." }));
@@ -871,13 +997,13 @@
           const img = el("img", { class: "thumb", alt: a.kind || "screenshot", loading: "lazy" });
           children.push(img);
           const contentUrl = withProject(`/api/artifacts/${encodeURIComponent(a.artifact_id)}/content`);
-          const fetchEpoch = requestEpoch;
+          const fetchEpoch = state.requestEpoch;
           fetch(contentUrl, {
-            headers: token ? { authorization: `Bearer ${token}` } : {},
-            signal: epochController.signal,
+            headers: state.authHeaders(),
+            signal: state.signal(),
           })
             .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(`HTTP ${response.status}`))))
-            .then((blob) => { if (fetchEpoch === requestEpoch && img.isConnected) img.src = URL.createObjectURL(blob); })
+            .then((blob) => { if (fetchEpoch === state.requestEpoch && img.isConnected) img.src = URL.createObjectURL(blob); })
             .catch(() => { img.alt = "failed to load screenshot"; });
         } else {
           children.push(el("div", { class: "row", style: "margin-top:8px" }, [
@@ -890,15 +1016,15 @@
                   target.textContent = "View content";
                   return;
                 }
-                const detail = await api(withProject(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`));
-                if (epoch !== requestEpoch) return;
+                const detail = await state.api(withProject(`/api/artifacts/${encodeURIComponent(a.artifact_id)}`));
+                if (epoch !== state.requestEpoch) return;
                 const pre = el("pre", { class: "art", style: "margin-top:8px;max-height:260px;overflow:auto", text: String(detail.content ?? "").slice(0, 20000) });
                 target.closest(".card").append(pre);
                 target._pre = pre;
                 target.dataset.open = "1";
                 target.textContent = "Hide content";
               } catch (error) {
-                if (error.aborted || epoch !== requestEpoch) return;
+                if (error.aborted || epoch !== state.requestEpoch) return;
                 box.prepend(el("div", { class: "inline-error", role: "alert", text: error.message }));
               }
             } }),
@@ -906,12 +1032,13 @@
         }
         box.append(el("div", { class: "card" }, children));
       }
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      if (error.status === 401) { showView("login"); return; }
-      clearArtifacts();
-      box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
-    }
+      },
+      onError: (error) => {
+        if (error.status === 401) { showView("login"); return; }
+        clearArtifacts();
+        box.append(el("div", { class: "card" }, [el("div", { class: "error", role: "alert", text: error.message })]));
+      },
+    });
   }
 
   function clearArtifacts() {
@@ -923,12 +1050,12 @@
   function renderProjectsList() {
     const box = $("projects-list");
     box.textContent = "";
-    if (!knownProjects.length) {
+    if (!state.knownProjects.length) {
       box.append(el("div", { class: "empty", text: "No projects found." }));
       return;
     }
-    for (const p of knownProjects) {
-      const isSelected = p.project_id === selectedProjectId;
+    for (const p of state.knownProjects) {
+      const isSelected = p.project_id === state.selectedProjectId;
       const status = p.status || "active";
       const actions = [
         el("button", {
@@ -940,7 +1067,7 @@
           onclick: () => selectProject(p.project_id, status),
         }),
       ];
-      if (workspaceMode && status === "active") {
+      if (state.workspaceMode && status === "active") {
         actions.push(el("button", { class: "ghost", type: "button", text: "Edit", "aria-label": `Edit project ${p.project_id}`, onclick: () => openEditProject(p) }));
         actions.push(el("button", { class: "danger", type: "button", text: "Archive", "aria-label": `Archive project ${p.project_id}`, onclick: () => archiveProject(p) }));
       }
@@ -959,38 +1086,38 @@
 
   async function loadProjects() {
     const box = $("projects-list");
-    const epoch = requestEpoch;
-    try {
-      const filter = $("project-status-filter").value;
-      const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
-      const projects = await api(`/api/projects${query}`);
-      if (epoch !== requestEpoch) return;
-      knownProjects = Array.isArray(projects) ? projects : [];
+    const filter = $("project-status-filter").value;
+    const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
+    await state.loadResource({
+      path: () => `/api/projects${query}`,
+      onSuccess: (projects) => {
+      state.knownProjects = Array.isArray(projects) ? projects : [];
       showInlineError("projects-error", "");
-      if (!workspaceMode) {
+      if (!state.workspaceMode) {
         // Legacy mode only ever shows the single fixed project from config.
-        const fixed = knownProjects.find((p) => p.project_id === selectedProjectId);
-        knownProjects = [
+        const fixed = state.knownProjects.find((p) => p.project_id === state.selectedProjectId);
+        state.knownProjects = [
           fixed || {
-            project_id: selectedProjectId,
+            project_id: state.selectedProjectId,
             repo_path: "",
-            status: selectedProjectStatus || "active",
+            status: state.selectedProjectStatus || "active",
           },
         ];
       }
       renderProjectsList();
       applyProjectStateUi();
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      if (error.status === 401) { showView("login"); return; }
-      showInlineError("projects-error", `Error loading projects: ${error.message}`);
-    }
+      },
+      onError: (error) => {
+        if (error.status === 401) { showView("login"); return; }
+        showInlineError("projects-error", `Error loading projects: ${error.message}`);
+      },
+    });
   }
 
   function startChatTimer() {
     if (chatTimer) clearInterval(chatTimer);
     chatTimer = setInterval(() => {
-      if (currentView === "chat" && !document.hidden) refreshChat({ incremental: true });
+      if (state.currentView === "chat" && !document.hidden) refreshChat({ incremental: true });
     }, 3000);
   }
 
@@ -1003,59 +1130,36 @@
     if ($("confirm-dialog").open) $("confirm-dialog").close("cancel");
     $("confirm-typed-input").value = "";
     $("confirm-typed-input").placeholder = "";
-    editingProjectId = null;
+    state.editingProjectId = null;
     $("project-edit-form").reset();
     clearFieldError("project-edit-error", "project-edit-form");
     $("chat-input").value = "";
-    chatMessages = [];
-    chatSince = 0;
-    lastRequestId = null;
+    state.chatMessages = [];
+    state.chatSince = 0;
+    state.lastRequestId = null;
     renderChat();
     startChatTimer();
   }
 
   async function selectProject(projectId, statusHint) {
-    if (!workspaceMode && selectedProjectId && projectId !== selectedProjectId) return;
-    const project = knownProjects.find((p) => p.project_id === projectId);
-    selectedProjectId = projectId;
-    selectedProjectStatus = statusHint || project?.status || "active";
-    persistProjectId(projectId);
-    const epoch = beginEpoch();
-    resetProjectViews();
-    applyProjectStateUi();
-    renderProjectsList();
-    if (!workspaceMode) { await loadStatus(); return; }
-    try {
-      const projectData = await api(withProject("/api/project"));
-      if (epoch !== requestEpoch) return;
-      selectedProjectStatus = projectData?.status || selectedProjectStatus;
-      const known = knownProjects.find((p) => p.project_id === selectedProjectId);
-      if (known && projectData?.status) known.status = projectData.status;
-      applyProjectStateUi();
-      renderProjectsList();
-    } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
-      if (error.status === 401) { showView("login"); return; }
-      if (error.status === 404) {
-        selectedProjectId = null;
-        selectedProjectStatus = null;
-        persistProjectId(null);
-        applyProjectStateUi();
-        const active = knownProjects.find((p) => (p.status || "active") === "active");
-        if (active) return selectProject(active.project_id, active.status || "active");
-        return;
-      }
-    }
-    if (currentView === "status") loadStatus();
-    if (currentView === "approvals") loadApprovals();
-    if (currentView === "tickets") loadTickets();
-    if (currentView === "artifacts") loadArtifacts();
-    if (currentView === "chat") refreshChat({ incremental: false });
+    const loadView = () => {
+      if (!state.workspaceMode) { loadStatus(); return; }
+      if (state.currentView === "status") loadStatus();
+      if (state.currentView === "approvals") loadApprovals();
+      if (state.currentView === "tickets") loadTickets();
+      if (state.currentView === "artifacts") loadArtifacts();
+      if (state.currentView === "chat") refreshChat({ incremental: false });
+    };
+    await state.selectProject(projectId, statusHint, {
+      onReset: resetProjectViews,
+      onProjectChange: () => { applyProjectStateUi(); renderProjectsList(); },
+      onLoadView: loadView,
+    });
   }
 
   function openEditProject(project) {
-    if (!workspaceMode || (project.status || "active") !== "active") return;
-    editingProjectId = project.project_id;
+    if (!state.workspaceMode || (project.status || "active") !== "active") return;
+    state.editingProjectId = project.project_id;
     $("edit-project-id").textContent = project.project_id;
     $("edit-repo-path").value = project.repo_path || "";
     $("edit-refresh-stack").checked = false;
@@ -1136,8 +1240,8 @@
   }
 
   async function createProject() {
-    if (!workspaceMode) return;
-    const epoch = requestEpoch;
+    if (!state.workspaceMode) return;
+    const epoch = state.requestEpoch;
     const errorBox = "project-create-error";
     const submit = $("project-create-submit");
     if (submit.disabled) return;
@@ -1164,28 +1268,29 @@
         ],
         confirmLabel: "Create project",
       });
-      if (!confirmed || epoch !== requestEpoch) return;
-      const created = await api("/api/projects", { method: "POST", body });
-      if (epoch !== requestEpoch) return;
-      $("create-project-id").value = "";
-      $("create-repo-path").value = "";
-      $("create-smoke-test-cmd").value = "";
-      $("create-required-approvals").value = "1";
-      $("create-ci-config").value = "{}";
-      $("create-ticket-ready-mode").value = "manual";
-      $("create-github-repo").value = "";
-      $("create-human-approval").checked = true;
-      $("create-auto-merge").checked = false;
-      $("project-status-filter").value = "active";
-      await loadProjects();
-      if (epoch !== requestEpoch) return;
-      const id = typeof created?.project_id === "string" ? created.project_id : body.project_id;
-      if (id) {
-        await selectProject(id, "active");
-        if (selectedProjectId === id) announce(`Project ${id} created and selected.`);
-      }
+      if (!confirmed || epoch !== state.requestEpoch) return;
+      await state.completeProjectCreate({
+        epoch,
+        fallbackId: body.project_id,
+        createRequest: () => state.api("/api/projects", { method: "POST", body }),
+        afterCreate: () => {
+          $("create-project-id").value = "";
+          $("create-repo-path").value = "";
+          $("create-smoke-test-cmd").value = "";
+          $("create-required-approvals").value = "1";
+          $("create-ci-config").value = "{}";
+          $("create-ticket-ready-mode").value = "manual";
+          $("create-github-repo").value = "";
+          $("create-human-approval").checked = true;
+          $("create-auto-merge").checked = false;
+          $("project-status-filter").value = "active";
+        },
+        refreshProjects: loadProjects,
+        selectProject: (projectId, statusHint) => selectProject(projectId, statusHint),
+        onAnnounce: (projectId) => announce(`Project ${projectId} created and selected.`),
+      });
     } catch (error) {
-      if (error.aborted || epoch !== requestEpoch) return;
+      if (error.aborted || epoch !== state.requestEpoch) return;
       showFormError(errorBox, error.message, error.field);
     } finally {
       submit.disabled = false;
@@ -1193,8 +1298,8 @@
   }
 
   async function saveEditProject() {
-    if (!editingProjectId || !workspaceMode) return;
-    const epoch = requestEpoch;
+    if (!state.editingProjectId || !state.workspaceMode) return;
+    const epoch = state.requestEpoch;
     const errorBox = "project-edit-error";
     const submit = $("project-edit-submit");
     if (submit.disabled) return;
@@ -1214,7 +1319,7 @@
         auto_merge: $("edit-auto-merge").checked,
       };
       if ($("edit-refresh-stack").checked) body.refresh_stack = true;
-      const editingId = editingProjectId;
+      const editingId = state.editingProjectId;
       const confirmed = await confirmAction({
         title: `Save changes to ${editingId}`,
         message: [
@@ -1223,30 +1328,30 @@
         ],
         confirmLabel: "Save changes",
       });
-      if (!confirmed || epoch !== requestEpoch) return;
-      const updated = await api(`/api/projects/${encodeURIComponent(editingId)}`, {
+      if (!confirmed || epoch !== state.requestEpoch) return;
+      const updated = await state.api(`/api/projects/${encodeURIComponent(editingId)}`, {
         method: "PATCH",
         body,
       });
-      if (epoch !== requestEpoch) return;
-      editingProjectId = null;
+      if (epoch !== state.requestEpoch) return;
+      state.editingProjectId = null;
       await loadProjects();
-      if (epoch !== requestEpoch) return;
+      if (epoch !== state.requestEpoch) return;
       announce(`Project ${editingId} updated.`);
-      if (updated?.project_id && updated.project_id === selectedProjectId) {
-        selectedProjectStatus = updated.status || selectedProjectStatus;
+      if (updated?.project_id && updated.project_id === state.selectedProjectId) {
+        state.selectedProjectStatus = updated.status || state.selectedProjectStatus;
         applyProjectStateUi();
-        if (currentView === "status") loadStatus();
+        if (state.currentView === "status") loadStatus();
       }
     } catch (error) {
-      if (epoch === requestEpoch && !error.aborted) showFormError(errorBox, error.message, error.field);
+      if (epoch === state.requestEpoch && !error.aborted) showFormError(errorBox, error.message, error.field);
     } finally {
       submit.disabled = false;
     }
   }
 
   async function archiveProject(project) {
-    if (!workspaceMode || (project.status || "active") !== "active") return;
+    if (!state.workspaceMode || (project.status || "active") !== "active") return;
     const ok = await confirmAction({
       title: `Archive project ${project.project_id}`,
       message: [
@@ -1259,19 +1364,19 @@
     });
     if (!ok) return;
     try {
-      const archived = await api(`/api/projects/${encodeURIComponent(project.project_id)}/archive`, {
+      const archived = await state.api(`/api/projects/${encodeURIComponent(project.project_id)}/archive`, {
         method: "POST",
         body: { confirm_project_id: project.project_id },
       });
       showInlineError("projects-error", "");
       announce(`Project ${project.project_id} archived.`);
       await loadProjects();
-      if (selectedProjectId === project.project_id) {
-        selectedProjectStatus = archived?.status || "archived";
-        persistProjectId(project.project_id);
+      if (state.selectedProjectId === project.project_id) {
+        state.selectedProjectStatus = archived?.status || "archived";
+        state.persistProjectId(project.project_id);
         applyProjectStateUi();
         renderProjectsList();
-        if (currentView === "chat") refreshChat({ incremental: false });
+        if (state.currentView === "chat") refreshChat({ incremental: false });
       }
     } catch (error) {
       showInlineError("projects-error", error.message);
@@ -1281,7 +1386,7 @@
   function switchView(name) {
     if (name === "login") { showView("login"); return; }
     showView(name);
-    if (name === "chat") refreshChat({ incremental: chatMessages.length > 0 });
+    if (name === "chat") refreshChat({ incremental: state.chatMessages.length > 0 });
     if (name === "status") loadStatus();
     if (name === "approvals") loadApprovals();
     if (name === "tickets") loadTickets();
@@ -1311,30 +1416,28 @@
     saveEditProject();
   });
   $("project-edit-cancel").addEventListener("click", () => {
-    editingProjectId = null;
+    state.editingProjectId = null;
     showInlineError("project-edit-error", "");
     applyProjectStateUi();
   });
   $("logout").addEventListener("click", () => {
-    token = "";
-    $("logout").classList.add("hidden");
-    showView("login");
+    state.logout();
   });
   $("login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const submit = $("login-btn");
     if (submit.disabled) return;
-    token = $("access-token").value.trim();
+    state.setToken($("access-token").value);
     $("access-token").value = "";
     $("login-error").textContent = "";
     submit.disabled = true;
     try {
       await initialize();
-      booted = true;
+      state.booted = true;
       $("logout").classList.remove("hidden");
       switchView("chat");
     } catch (error) {
-      token = "";
+      state.setToken("");
       $("login-error").textContent = error.message;
     } finally {
       submit.disabled = false;
@@ -1384,7 +1487,7 @@
     let status = null;
     let workspace = null;
     try {
-      status = await api("/api/status");
+      status = await state.api("/api/status");
     } catch (error) {
       if (error.status === 401) throw error;
       if (error.status === 400 && error.code === "validation_error") workspace = true;
@@ -1392,43 +1495,43 @@
       else throw error;
     }
     if (status) {
-      workspaceMode = status.workspace_mode === true;
-      selectedProjectId = typeof status.project_id === "string" ? status.project_id : null;
-      selectedProjectStatus = status.project?.status || "active";
+      state.workspaceMode = status.workspace_mode === true;
+      state.selectedProjectId = typeof status.project_id === "string" ? status.project_id : null;
+      state.selectedProjectStatus = status.project?.status || "active";
       applyProjectStateUi();
       return;
     }
     // Workspace mode: no fixed project. Load projects, then restore an existing
     // selection from localStorage or fall back to the first active project.
-    workspaceMode = workspace === true;
+    state.workspaceMode = workspace === true;
     let projects = [];
     try {
-      projects = await api("/api/projects");
+      projects = await state.api("/api/projects");
     } catch (error) {
       if (error.status === 401) throw error;
       projects = [];
     }
     const all = Array.isArray(projects) ? projects : [];
-    knownProjects = all;
-    const stored = storedProjectId();
+    state.knownProjects = all;
+    const stored = state.storedProjectId();
     let chosen = stored ? all.find((p) => p.project_id === stored) : null;
     // A stored project id is restored only while it still exists and is active;
     // otherwise fall back to the first active project.
     if (!chosen || (chosen.status || "active") === "archived") {
       chosen = all.find((p) => (p.status || "active") === "active") || null;
     }
-    if (selectedProjectId && selectedProjectId !== chosen?.project_id) {
+    if (state.selectedProjectId && state.selectedProjectId !== chosen?.project_id) {
       beginEpoch();
       resetProjectViews();
     }
     if (chosen) {
-      selectedProjectId = chosen.project_id;
-      selectedProjectStatus = chosen.status || "active";
-      persistProjectId(selectedProjectId);
+      state.selectedProjectId = chosen.project_id;
+      state.selectedProjectStatus = chosen.status || "active";
+      state.persistProjectId(state.selectedProjectId);
     } else {
-      selectedProjectId = null;
-      selectedProjectStatus = null;
-      persistProjectId(null);
+      state.selectedProjectId = null;
+      state.selectedProjectStatus = null;
+      state.persistProjectId(null);
     }
     applyProjectStateUi();
     renderProjectsList();
@@ -1437,8 +1540,8 @@
   async function boot() {
     try {
       await initialize();
-      booted = true;
-      $("logout").classList.toggle("hidden", !token);
+      state.booted = true;
+      $("logout").classList.toggle("hidden", !state.token);
       applyProjectStateUi();
       renderProjectsList();
       switchView("chat");
@@ -1448,7 +1551,7 @@
     }
     startChatTimer();
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && currentView === "chat") refreshChat({ incremental: true });
+      if (!document.hidden && state.currentView === "chat") refreshChat({ incremental: true });
     });
   }
   boot();
