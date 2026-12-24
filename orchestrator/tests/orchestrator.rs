@@ -1,6 +1,6 @@
 use orchestrator::mcp::McpServer;
-use orchestrator::schemas::TOOL_NAMES;
 use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::tools::listed_tools;
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
@@ -252,10 +252,10 @@ fn mcp_tool_surface_excludes_private_note_read() {
     let response = mcp_call(&server, Some(&h.admin_token), 1, "tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    let expected: Vec<&str> = TOOL_NAMES.to_vec();
+    let expected: Vec<&str> = listed_tools("admin").map(|spec| spec.name).collect();
     assert_eq!(names, expected);
     assert!(!names.contains(&"read_private_notes"));
-    assert_eq!(names.len(), TOOL_NAMES.len());
+    assert_eq!(names.len(), 47);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
     }
@@ -714,18 +714,12 @@ fn pm_agent_tools_are_read_only_and_project_scoped() {
         .call_tool(&h.a_ctx, "list_files", &json!({"project_id": "project-a"}))
         .unwrap_err();
     assert_eq!(err.code, "forbidden");
-    // PM tools/list exposes TOOL_NAMES+3; a regular worker sees TOOL_NAMES.
+    // PM tools/list adds the three repository-read tools; a worker sees the shared list.
     let server = McpServer::new(Arc::clone(&h.service));
     let pm_list = mcp_call(&server, Some(&pm_token), 1, "tools/list", json!({}));
-    assert_eq!(
-        pm_list["result"]["tools"].as_array().unwrap().len(),
-        TOOL_NAMES.len() + 3
-    );
+    assert_eq!(pm_list["result"]["tools"].as_array().unwrap().len(), 50);
     let worker_list = mcp_call(&server, Some(&h.a_token), 2, "tools/list", json!({}));
-    assert_eq!(
-        worker_list["result"]["tools"].as_array().unwrap().len(),
-        TOOL_NAMES.len()
-    );
+    assert_eq!(worker_list["result"]["tools"].as_array().unwrap().len(), 47);
 }
 
 #[test]

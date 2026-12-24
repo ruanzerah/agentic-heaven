@@ -10,5 +10,6 @@ pub mod rule_engine;
 pub mod schemas;
 pub mod service;
 pub mod stack;
+pub mod tools;
 pub mod util;
 pub mod workspace;

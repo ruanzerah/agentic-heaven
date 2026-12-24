@@ -1,6 +1,6 @@
 use base64::Engine as _;
-use orchestrator::schemas::TOOL_NAMES;
 use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::tools::tool_spec;
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
@@ -350,8 +350,8 @@ fn pm_can_edit_tickets_and_role_surface_is_closed() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_state");
 
-    assert!(TOOL_NAMES.contains(&"update_ticket"));
-    assert!(TOOL_NAMES.contains(&"read_artifact"));
+    assert!(tool_spec("update_ticket").is_some());
+    assert!(tool_spec("read_artifact").is_some());
 
     // deterministic request_id makes PM mutations idempotent (retry after a
     // lost response returns the same result without duplicating).

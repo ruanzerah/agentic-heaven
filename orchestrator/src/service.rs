@@ -14,6 +14,7 @@ use crate::github::{self, GitHubApp};
 use crate::rule_engine::{self, Availability, ManualOverride, RuleDecision, RuleInput};
 use crate::schemas::{validate_tool, ValidationError};
 use crate::stack;
+use crate::tools::tool_spec;
 use crate::util::{dumps, loads, now_minus_secs, now_plus_secs, now_utc, random_hex, sha256_hex};
 use crate::workspace::{RemoteAuth, WorkspaceManager};
 
@@ -2097,10 +2098,10 @@ impl OrchestratorService {
         if role == "admin" {
             return true;
         }
-        if matches!(
-            name,
-            "register_project" | "update_project" | "archive_project"
-        ) {
+        let Some(spec) = tool_spec(name) else {
+            return true;
+        };
+        if spec.lifecycle {
             return role == "workspace_operator";
         }
         let role = if role == "workspace_operator" {
@@ -2108,95 +2109,16 @@ impl OrchestratorService {
         } else {
             role
         };
-        match name {
-            "update_ticket" | "list_files" | "read_file" | "search_code" => {
-                matches!(role, "pm")
-            }
-            "open_pr" | "claim_ticket" | "renew_lease" | "release_lease" => {
-                matches!(role, "worker")
-            }
-            "review_pr" | "claim_review" | "release_review" => matches!(role, "reviewer"),
-            "claim_validation" | "record_validation" | "register_artifact" => {
-                matches!(role, "validator")
-            }
-            "read_artifact" => matches!(role, "pm" | "owner"),
-            "decide_approval" => matches!(role, "owner"),
-            _ => true,
-        }
+        spec.exclusive_roles.is_empty() || spec.exclusive_roles.contains(&role)
     }
 
     /// Closed list of tools per role for roles with their own surface.
     /// Other roles keep the specific checks for each tool.
     fn role_allows_tool(role: &str, name: &str) -> bool {
         match role {
-            "pm" => matches!(
-                name,
-                "list_projects"
-                    | "create_ticket"
-                    | "get_tickets"
-                    | "update_ticket"
-                    | "update_ticket_status"
-                    | "read_chat"
-                    | "post_chat"
-                    | "list_prs"
-                    | "get_pr_diff"
-                    | "wait_for_ci"
-                    | "list_approvals"
-                    | "list_validations"
-                    | "list_review_tasks"
-                    | "list_merge_queue"
-                    | "list_artifacts"
-                    | "read_artifact"
-                    | "log_private_note"
-                    | "list_decisions"
-                    | "select_model"
-                    | "list_files"
-                    | "read_file"
-                    | "search_code"
-            ),
-            "workspace_operator" => matches!(
-                name,
-                "list_projects"
-                    | "get_project"
-                    | "register_project"
-                    | "update_project"
-                    | "archive_project"
-                    | "get_tickets"
-                    | "update_ticket_status"
-                    | "read_chat"
-                    | "post_chat"
-                    | "list_prs"
-                    | "get_pr_diff"
-                    | "wait_for_ci"
-                    | "list_approvals"
-                    | "decide_approval"
-                    | "list_validations"
-                    | "list_review_tasks"
-                    | "list_merge_queue"
-                    | "list_artifacts"
-                    | "read_artifact"
-                    | "list_decisions"
-            ),
-            "owner" => matches!(
-                name,
-                "list_projects"
-                    | "get_project"
-                    | "get_tickets"
-                    | "update_ticket_status"
-                    | "read_chat"
-                    | "post_chat"
-                    | "list_prs"
-                    | "get_pr_diff"
-                    | "wait_for_ci"
-                    | "list_approvals"
-                    | "decide_approval"
-                    | "list_validations"
-                    | "list_review_tasks"
-                    | "list_merge_queue"
-                    | "list_artifacts"
-                    | "read_artifact"
-                    | "list_decisions"
-            ),
+            "pm" | "workspace_operator" | "owner" => {
+                tool_spec(name).is_some_and(|spec| spec.closed_surface.contains(&role))
+            }
             _ => true,
         }
     }
@@ -10664,51 +10586,7 @@ impl OrchestratorService {
     /// profiles still report the fatal `forbidden` auth error rather than the
     /// non-fatal `profile_forbidden` tool error.
     fn tool_requires_admin(name: &str) -> bool {
-        matches!(
-            name,
-            "register_profile"
-                | "list_profiles"
-                | "get_profile"
-                | "approve_profile"
-                | "select_project_profile"
-                | "archive_profile"
-                | "request_review"
-                | "list_agent_runs"
-                | "request_approval"
-                | "request_validation"
-                | "record_decision"
-                | "enqueue_merge"
-                | "process_merge_queue"
-        )
-    }
-
-    /// Tools that only read project data and remain available on archived
-    /// projects. Every other project-scoped tool requires the project to be
-    /// active (checked before dispatch).
-    fn tool_is_read_only(name: &str) -> bool {
-        matches!(
-            name,
-            "list_projects"
-                | "get_project"
-                | "get_tickets"
-                | "read_chat"
-                | "get_pr_diff"
-                | "wait_for_ci"
-                | "list_prs"
-                | "list_approvals"
-                | "list_validations"
-                | "list_review_tasks"
-                | "list_merge_queue"
-                | "list_artifacts"
-                | "read_artifact"
-                | "list_decisions"
-                | "list_profiles"
-                | "get_profile"
-                | "list_agent_runs"
-                | "list_files"
-                | "read_file"
-                | "search_code"
-        )
+        tool_spec(name).is_some_and(|spec| spec.admin_only)
     }
 
     // ------------------------------------------------------------ MCP entry
@@ -10741,12 +10619,7 @@ impl OrchestratorService {
         }
         self.enforce_profile_permissions(ctx, name, arguments)?;
         self.check(name, arguments)?;
-        if !Self::tool_is_read_only(name)
-            && !matches!(
-                name,
-                "register_project" | "update_project" | "archive_project"
-            )
-        {
+        if tool_spec(name).is_none_or(|spec| spec.requires_active_project()) {
             if let Some(project_id) = arguments.get("project_id").and_then(Value::as_str) {
                 if !project_id.is_empty() {
                     self.require_project(ctx, project_id)?;

@@ -5,124 +5,6 @@ pub const BRANCH_PATTERN: &str = "^feat/[a-zA-Z0-9._/-]+$";
 const LOCAL_HEAD_PATTERN: &str = "^[0-9a-f]{40}$";
 pub const CLAIM_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]{8,200}$";
 
-pub const TOOL_NAMES: [&str; 47] = [
-    "register_project",
-    "list_projects",
-    "get_project",
-    "update_project",
-    "archive_project",
-    "register_profile",
-    "list_profiles",
-    "get_profile",
-    "approve_profile",
-    "select_project_profile",
-    "archive_profile",
-    "create_ticket",
-    "get_tickets",
-    "update_ticket",
-    "update_ticket_status",
-    "read_chat",
-    "post_chat",
-    "open_pr",
-    "list_prs",
-    "get_pr_diff",
-    "wait_for_ci",
-    "review_pr",
-    "log_private_note",
-    "claim_ticket",
-    "renew_lease",
-    "release_lease",
-    "list_agent_runs",
-    "request_approval",
-    "list_approvals",
-    "decide_approval",
-    "request_validation",
-    "claim_validation",
-    "record_validation",
-    "list_validations",
-    "register_artifact",
-    "list_artifacts",
-    "read_artifact",
-    "record_decision",
-    "list_decisions",
-    "select_model",
-    "request_review",
-    "claim_review",
-    "release_review",
-    "list_review_tasks",
-    "enqueue_merge",
-    "list_merge_queue",
-    "process_merge_queue",
-];
-
-/// Extra repo read tools, exposed only to the `pm` role
-/// (read-only, restricted to the project's own repo_path).
-pub const PM_TOOL_NAMES: [&str; 3] = ["list_files", "read_file", "search_code"];
-
-pub fn tool_description(name: &str) -> &'static str {
-    match name {
-        "register_project" => "Registers a multi-tenant project in the global workspace (admin).",
-        "list_projects" => {
-            "Lists projects visible to the token (admin/workspace operator: all, optionally filtered by status; worker: its own)."
-        }
-        "get_project" => "Returns one project by project_id (admin/workspace operator, or its own project token).",
-        "update_project" => "Updates active project configuration (admin/workspace operator): ready mode, human approval, CI, GitHub repo; refresh_stack rescans the repository stack manifest.",
-        "archive_project" => "Archives an active project by project_id after confirming project_id (admin/workspace operator). Archived projects are read-only.",
-        "register_profile" => "Registers a versioned project profile as pending approval (admin).",
-        "list_profiles" => "Lists versioned project profiles with status/profile filters (admin).",
-        "get_profile" => "Returns a versioned project profile (admin).",
-        "approve_profile" => "Approves a pending versioned project profile for operator use (admin).",
-        "select_project_profile" => {
-            "Selects an approved profile version as the project's effective profile snapshot (admin)."
-        }
-        "archive_profile" => {
-            "Archives a profile version so it can no longer be approved or selected (admin)."
-        }
-        "create_ticket" => "Creates a structured ticket; ready status requires auto mode (PM) or admin.",
-        "get_tickets" => "Lists the project's tickets with an optional filter.",
-        "update_ticket" => "Edits the content of a ticket not yet started (backlog/ready/blocked; admin or PM).",
-        "update_ticket_status" => {
-            "Applies a validated state transition; backlog->ready requires admin or PM in auto mode."
-        }
-        "read_chat" => "Reads messages from the project channel since since_id.",
-        "post_chat" => "Posts a message to the project channel.",
-        "open_pr" => "Opens an internal PR linked to a ticket and triggers pending CI.",
-        "list_prs" => "Lists the project's PRs filtered by status.",
-        "get_pr_diff" => "Returns the PR diff against main.",
-        "wait_for_ci" => "Returns the CI status/logs for the current head_sha.",
-        "review_pr" => "Records approve/request_changes; the author cannot review their own PR.",
-        "log_private_note" => "Records a private write-only note for operator auditing.",
-        "claim_ticket" => "Worker atomically claims an eligible ticket and creates a lease + durable run.",
-        "renew_lease" => "Worker renews the lease for the ticket it owns.",
-        "release_lease" => "Worker ends the lease/run (completed/failed); failure returns the ticket to ready.",
-        "list_agent_runs" => "Lists the project's durable runs (admin), with optional filtering by ticket/status.",
-        "request_approval" => "Queues a human approval request for the current head_sha of a PR (admin).",
-        "list_approvals" => "Lists the project's approval queue (filters status/pr_id).",
-        "decide_approval" => "Operator approves/rejects pending requests in batches; validity is per head_sha.",
-        "request_validation" => "Creates a pending validation for the current head_sha of a PR (admin).",
-        "claim_validation" => "Atomically claims the next pending validation (or resumes its own in running) and returns checkout/config (admin/validator).",
-        "record_validation" => "Records validation and phase progress/results (admin/validator).",
-        "list_validations" => "Lists the project's validations (filters pr_id/status).",
-        "register_artifact" => "Registers an artifact (log, screenshot, report) linked to a ticket/PR/validation.",
-        "list_artifacts" => "Lists the project's artifacts with ticket/pr/validation/kind filters.",
-        "read_artifact" => "Reads the content of a registered artifact (text or base64) inside the configured artifacts directory.",
-        "record_decision" => "Records a deterministic model/effort decision (admin).",
-        "list_decisions" => "Lists model decisions recorded in the project.",
-        "select_model" => "Runs the deterministic rule engine (alias/effort) and records the decision (admin/operator or a role for itself).",
-        "request_review" => "Queues a review task for the current head_sha of an open PR (admin); idempotent while pending.",
-        "claim_review" => "Reviewer atomically claims the next review task (or resumes its own) with a recorded model decision and full context.",
-        "release_review" => "Reviewer returns a claimed task to the queue (pending) or ends it as failed (reviewer/admin).",
-        "list_review_tasks" => "Lists the project's review queue tasks with pr_id/status filters.",
-        "enqueue_merge" => "Queues an approved PR for the sequential merge queue only if the current merge gate passes (admin).",
-        "list_merge_queue" => "Lists the project's merge queue with status/pr_id filters.",
-        "process_merge_queue" => "Processes the merge queue sequentially, revalidating gate/head/head_sha for each entry (admin).",
-        "list_files" => "PM (read-only): lists files in the project's repo.",
-        "read_file" => "PM (read-only): reads a file from the project's repo.",
-        "search_code" => "PM (read-only): searches text in the project's repo.",
-        _ => "",
-    }
-}
-
 fn model_override_schema() -> Value {
     json!({
         "type": "object",
@@ -219,8 +101,10 @@ fn profile_command_schema() -> Value {
 }
 
 fn profile_tool_list_schema() -> Value {
-    let mut known: Vec<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-    known.extend(PM_TOOL_NAMES.iter().map(|s| s.to_string()));
+    let known: Vec<&str> = crate::tools::TOOL_SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .collect();
     json!({
         "type": "array",
         "maxItems": 128,
@@ -306,7 +190,8 @@ fn profile_ref_schema() -> Value {
     })
 }
 
-/// Strict JSON schema (additionalProperties: false) for each MCP tool.
+/// Strict JSON schema (additionalProperties: false) for each registered MCP
+/// tool; `None` for any other name.
 pub fn schema_for(name: &str) -> Option<Value> {
     let schema = match name {
         "register_project" => json!({

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::schemas::{schema_for, tool_description, PM_TOOL_NAMES, TOOL_NAMES};
+use crate::schemas::schema_for;
 use crate::service::OrchestratorService;
+use crate::tools::listed_tools;
 use crate::util::dumps;
 
 pub const SERVER_NAME: &str = "agentic-heaven-orchestrator";
@@ -101,17 +102,12 @@ impl McpServer {
             }
             "ping" => Some(Self::result(id, json!({}))),
             "tools/list" => {
-                let mut names: Vec<&str> = TOOL_NAMES.to_vec();
-                if ctx.role == "pm" {
-                    names.extend(PM_TOOL_NAMES);
-                }
-                let tools: Vec<Value> = names
-                    .iter()
-                    .map(|name| {
+                let tools: Vec<Value> = listed_tools(&ctx.role)
+                    .map(|spec| {
                         json!({
-                            "name": name,
-                            "description": tool_description(name),
-                            "inputSchema": schema_for(name).unwrap_or_else(|| json!({"type": "object"})),
+                            "name": spec.name,
+                            "description": spec.description,
+                            "inputSchema": schema_for(spec.name).unwrap_or_else(|| json!({"type": "object"})),
                         })
                     })
                     .collect();

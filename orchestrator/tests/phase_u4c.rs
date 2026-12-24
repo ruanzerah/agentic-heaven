@@ -1,5 +1,5 @@
-use orchestrator::schemas::TOOL_NAMES;
 use orchestrator::service::{AuthContext, OrchestratorService};
+use orchestrator::tools::listed_tools;
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
 use std::fs;
@@ -480,7 +480,8 @@ fn role_tool_matrix_is_closed_before_schema_validation() {
         ("validator", f.token("alpha", "v-1", "agent-v", "validator")),
     ];
     for (role, ctx) in roles {
-        for name in TOOL_NAMES {
+        for spec in listed_tools("admin") {
+            let name = spec.name;
             let args = if name == "list_projects" {
                 json!({})
             } else {
