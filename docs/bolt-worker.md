@@ -44,11 +44,10 @@ BOLT_ARCHIVE="$(bash e2e/bolt-runtime.sh --archive)" bash e2e/run.sh
 ```
 
 The `default` variant keeps the binary without JIT for comparison. See
-[latency and memory cost](../e2e/pi-lab/README.md). The Compose E2E has
+[latency and memory measurements](../e2e/pi-lab/README.md). The Compose E2E has
 exercised this flow locally and in hosted CI integration with the verified
 Pi-Bolt v1.6.0 JIT archive against the synthetic Rust fixture provider,
-orchestrator and OpenBot (`E2E_BOLT_OK`); this remains synthetic evidence only,
-not real provider billing/TLS, real GitHub or a two-project acceptance run.
+orchestrator and Console (`E2E_BOLT_OK`); this is local synthetic evidence.
 
 The test assumes `worker` dependencies are installed. As root, the
 supervisor accepts only `/opt/pi-bolt/pi`, with the distribution directory
@@ -190,15 +189,16 @@ The orchestrator stages objects without moving the cache branch and promotes
 the SHA under the lease transaction. Git and SQLite have separate durability
 boundaries: check the ref and PR if a crash interrupts the database commit.
 The PR must
-match the ticket, branch, author and SHA. Creating it consumes the reservation.
+match the ticket, branch, author and SHA. Creating it consumes that reserved
+generation.
 
 The supervisor saves `release_intent` before releasing the lease. After a
 lost response it replays the same `request_id` and checks the terminal receipt
-before accepting new work. Startup failure before reservation can release
-the attempt as `failed`.
+before accepting new work. Startup failure before the Bolt generation starts
+can release the attempt as `failed`.
 
 For an ambiguous generation without a commit, stop the worker and preserve
-its volume. Check the run, costs, checkout, PRs and `bolt_started` audit event.
+its volume. Check the run, usage counters, checkout, PRs and `bolt_started` audit event.
 If a new attempt is safe, an administrator can move the ticket to `blocked`
 and, after lease expiry, to `ready` via `update_ticket_status`. This records
 `bolt_reconciled`. Archive the old `state.json` outside the active path before
@@ -220,5 +220,6 @@ created by the agent UID. Preserve the data volume across restarts and drain
 existing waits before rolling back.
 
 With `PROXY_BIN` pointing to the native model proxy, the bundle recovery test
-uses synthetic prices and verifies unchanged usage across restarts. Provider
-charges during an interrupted inference still require separate verification.
+uses the synthetic fixture provider and verifies unchanged usage counters across
+restarts. Interrupted inference remains ambiguous and requires reconciliation
+rather than an automatic retry.

@@ -35,7 +35,7 @@ impl AuthContext {
     }
 }
 
-/// Roles that act as the human operator surface (OpenBot): the legacy fixed
+/// Roles that act as the human operator surface (Console): the legacy fixed
 /// project `owner` and the workspace-level `workspace_operator`. Both share
 /// operator semantics across chat, ticket promotion and artifact reads.
 fn is_operator_role(role: &str) -> bool {
@@ -296,7 +296,7 @@ pub fn builtin_core_profile() -> Value {
         "prompts": {
             "worker": "You are an implementation worker for a software project.",
             "reviewer": "You are the independent, skeptical reviewer for a software project.",
-            "pm": "You are the PM/Brainstormer for a software project and talk to the owner (operator) via OpenBot."
+            "pm": "You are the PM/Brainstormer for a software project and talk to the owner (operator) via Console."
         },
         "commands": {},
         "database": {"required": false, "engine": "", "env": []},
@@ -1388,11 +1388,7 @@ fn project_model_override(
         Some(effort) => format!("{alias}:{effort}"),
         None => alias.to_string(),
     };
-    let ignore_budget = override_value
-        .get("ignore_budget")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    rule_engine::parse_manual_override(&spec, "project_policy", ignore_budget)
+    rule_engine::parse_manual_override(&spec, "project_policy")
         .map(Some)
         .map_err(rule_error)
 }
@@ -1831,8 +1827,7 @@ impl OrchestratorService {
     /// Queries the model-proxy `/admin/status` (best-effort). `None` means
     /// the proxy is not configured or did not respond; the engine then proceeds
     /// with deterministic rules only. When the snapshot is obtained, the
-    /// engine respects budget and alias availability (fails closed if
-    /// no alias is available).
+    /// engine respects alias availability (fails closed if no alias is available).
     fn model_proxy_availability(&self, project_id: &str) -> (Option<Availability>, Value) {
         let Some(url) = Self::model_proxy_status_url() else {
             return (None, json!({"configured": false, "checked": false}));
@@ -1904,15 +1899,6 @@ impl OrchestratorService {
                 .unwrap_or(false);
             aliases.insert(name.clone(), available);
         }
-        let budget_exhausted = body
-            .pointer("/budget/exhausted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let budget_alias = body
-            .pointer("/budget/alias")
-            .and_then(Value::as_str)
-            .map(|v| v.to_string())
-            .filter(|v| !v.is_empty());
         let unavailable: Vec<String> = aliases
             .iter()
             .filter(|(_, available)| !**available)
@@ -1922,17 +1908,8 @@ impl OrchestratorService {
             "configured": true,
             "checked": true,
             "unavailable_aliases": unavailable,
-            "budget_exhausted": budget_exhausted,
-            "budget_alias": budget_alias,
         });
-        (
-            Some(Availability {
-                aliases,
-                budget_exhausted,
-                budget_alias,
-            }),
-            meta,
-        )
+        (Some(Availability { aliases }), meta)
     }
 
     fn insert_model_decision(
@@ -2939,7 +2916,7 @@ impl OrchestratorService {
         }
     }
 
-    /// Human operator via OpenBot (role owner) or admin: approvals and manual
+    /// Human operator via Console (role owner) or admin: approvals and manual
     /// ready gate. Always combined with require_project/require_pm.
     fn require_operator(&self, ctx: &AuthContext) -> Result<(), OrchestratorError> {
         if ctx.is_admin() || is_operator_role(&ctx.role) {
@@ -2947,7 +2924,7 @@ impl OrchestratorService {
         } else {
             Err(OrchestratorError::new(
                 "forbidden",
-                "operation exclusive to operator/admin, workspace operator or owner (OpenBot)",
+                "operation exclusive to operator/admin, workspace operator or owner (Console)",
                 403,
             ))
         }
@@ -4515,7 +4492,7 @@ impl OrchestratorService {
         if is_operator_role(&ctx.role) && sender != "owner" {
             return Err(OrchestratorError::new(
                 "forbidden",
-                "owner/workspace operator token (OpenBot) only posts as sender=owner",
+                "owner/workspace operator token (Console) only posts as sender=owner",
                 403,
             ));
         }
@@ -8874,7 +8851,7 @@ impl OrchestratorService {
             .and_then(Value::as_str)
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
-            .map(|spec| rule_engine::parse_manual_override(spec, "request", false))
+            .map(|spec| rule_engine::parse_manual_override(spec, "request"))
             .transpose()
             .map_err(rule_error)?;
 

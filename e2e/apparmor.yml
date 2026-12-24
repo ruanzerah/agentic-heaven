@@ -1,6 +1,0 @@
-services:
-  orchestrator:
-    security_opt: !override
-      - no-new-privileges:true
-      - seccomp=./seccomp-bubblewrap.json
-      - apparmor=agentic-heaven-e2e-bwrap

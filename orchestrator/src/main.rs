@@ -186,7 +186,6 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
     let mut dry_run = false;
     let mut include_infra_target = false;
     let mut temp_dir: Option<PathBuf> = None;
-    let mut cgroup_root: Option<PathBuf> = None;
     let mut workspace_root: Option<PathBuf> = None;
     let mut infra_root: Option<PathBuf> = None;
     let mut repo_roots: Vec<PathBuf> = Vec::new();
@@ -233,10 +232,6 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
                 let value = cleanup_value(args, &mut idx, inline, &name)?;
                 temp_dir = Some(PathBuf::from(value));
             }
-            "cgroup-root" => {
-                let value = cleanup_value(args, &mut idx, inline, &name)?;
-                cgroup_root = Some(PathBuf::from(value));
-            }
             "workspace-root" => {
                 let value = cleanup_value(args, &mut idx, inline, &name)?;
                 workspace_root = Some(PathBuf::from(value));
@@ -264,12 +259,6 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
         return Err(usage_err("--apply and --dry-run are mutually exclusive"));
     }
     let temp_dir = temp_dir.unwrap_or_else(std::env::temp_dir);
-    let cgroup_root = cgroup_root.or_else(|| {
-        std::env::var("ORCHESTRATOR_CI_CGROUP_ROOT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-    });
     let workspace_root = workspace_root
         .or_else(|| {
             std::env::var("ORCHESTRATOR_WORKSPACE_ROOT")
@@ -289,7 +278,6 @@ fn dispatch_cleanup(args: &[String], db_path: &str) -> Result<Value, Orchestrato
     let options = CleanupOptions {
         apply,
         temp_dir,
-        cgroup_root,
         workspace_root,
         repo_roots: roots,
         infra_root,

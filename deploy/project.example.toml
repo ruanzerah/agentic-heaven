@@ -73,7 +73,7 @@ memory_mib = 128
 cpus = "0.5"
 pids = 64
 
-[resources.openbot]
+[resources.console]
 memory_mib = 128
 cpus = "0.5"
 pids = 64

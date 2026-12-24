@@ -79,7 +79,7 @@ Manifest endpoints must not use sensitive or platform-reserved names:
 - Sensitive markers rejected anywhere in the name: `PASSWORD`, `PASSWD`,
   `SECRET`, `TOKEN`, `CREDENTIAL`, `API_KEY`, `PRIVATE_KEY`.
 - Reserved prefixes rejected: `ORCHESTRATOR_`, `MODEL_PROXY_`, `GITHUB_`,
-  `VALIDATOR_`, `OPENBOT_`, `REVIEWER_`.
+  `VALIDATOR_`, `CONSOLE_`, `REVIEWER_`.
 - Reserved keys rejected: `PATH`, `HOME`, `DISPLAY`, `PROJECT_ID`, `WORKER_ID`,
   `AGENT_ID`, `NODE_ENV`, `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`.
 - Package and agent paths are also reserved: `NODE_PATH`, `NPM_CONFIG_CACHE`,
@@ -257,7 +257,7 @@ error. The PM reads the same project-scoped `stack` through project responses.
 `repo_path` (re-discovers when it changes, blocked once tickets or PRs exist)
 and `refresh_stack: true` to rescan the repository explicitly. A failed refresh
 returns `validation_error` and leaves the previously stored descriptor
-unchanged. OpenBot workspace mode exposes the same `repo_path` and
+unchanged. Console workspace mode exposes the same `repo_path` and
 `refresh_stack` project edit fields without requiring host Docker or secret
 access.
 

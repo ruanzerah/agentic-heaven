@@ -6,7 +6,7 @@ raw logs, ticket data or reproductions with real data in issues.
 Include the version, component, impact and how to confirm the fix in an
 isolated environment. Revoke exposed credentials immediately.
 
-This software assumes a trusted operator on Linux. Keep MCP, OpenBot and
+This software assumes a trusted operator on Linux. Keep MCP, Console and
 model-proxy on private networks. Use distinct tokens per role, project and
 environment, and a separate model-proxy project token per project. Workspace
 operator tokens and role/project tokens are stored as hashes, but a token
@@ -35,19 +35,23 @@ networks, volumes and caches. Do not use the stack as a public service for
 multiple clients.
 
 SQLite backups and manifests can contain tickets, tokens as hashes, private
-notes, audit data and project state. Restrict access to backup files, keep
-copies off-host and verify their provenance before restoring. `verify-backup`
+notes, audit data and project state. Restrict access to backup files and verify
+their provenance before restoring. `verify-backup`
 and `simulate-restore` never open the live database, and restore apply takes
 the same advisory lock as `serve`; the Compose helper additionally requires
 the orchestrator container to be stopped. Volume replacement is destructive
 and legacy-only, requires all confirmation flags and does not verify archive
 provenance. Never use `docker compose down -v` to clean up.
 
+The CI sandbox is container-contained: it runs inside the orchestrator
+container with Bubblewrap namespaces, the seccomp profile in `deploy/` and
+process/rlimit/container controls. No host AppArmor profile or host cgroup
+delegation is required.
+
 The U.4 code described in [README.md](README.md) has local tests only unless
 GitHub shows passing checks and an independent review for the exact head SHA.
-Do not assume hosted CI, external approval, production Pi-Bolt support or
-subscription or provider billing behavior from this document. Q remains the
-default worker runtime.
+Do not assume hosted CI, external approval or production Pi-Bolt support from
+this document. Q remains the default worker runtime.
 
 External contributions must run only on disposable hosted runners, without
 secrets, and use the contributor's own identity; do not install keys in the

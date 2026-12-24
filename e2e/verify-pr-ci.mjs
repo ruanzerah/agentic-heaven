@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-const required = ["native", "integration", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot"];
+const required = ["native", "integration", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "console"];
 
 export function verify(pr, run, jobs) {
   if (pr.state !== "open" || pr.draft !== false || pr.base.ref !== "main" || !pr.merge_commit_sha)

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f172a">
-<title>Agentic Heaven OpenBot</title>
+<title>Agentic Heaven Console</title>
 <style>
   :root {
     --bg: #0f172a; --panel: #1e293b; --panel-2: #273449; --text: #e2e8f0;
@@ -122,7 +122,7 @@
 <a href="#main" class="skip-link">Skip to main content</a>
 <div class="topbar">
   <header>
-    <h1>Agentic Heaven OpenBot</h1>
+    <h1>Agentic Heaven Console</h1>
     <button id="logout" type="button" class="hidden">logout</button>
   </header>
   <nav id="tabs" aria-label="Main views">
@@ -315,9 +315,9 @@
       <div class="card">
         <form id="login-form" aria-labelledby="login-title">
           <h2 id="login-title">Operator access</h2>
-          <p class="muted">Enter the OpenBot access token (if configured). It stays only in this browser.</p>
+          <p class="muted">Enter the Console access token (if configured). It stays only in this browser.</p>
           <label for="access-token">Token</label>
-          <input id="access-token" name="access_token" type="password" autocomplete="current-password" placeholder="OPENBOT_ACCESS_TOKEN">
+          <input id="access-token" name="access_token" type="password" autocomplete="current-password" placeholder="CONSOLE_ACCESS_TOKEN">
           <div class="row" style="margin-top:12px">
             <button id="login-btn" type="submit" class="primary">Sign in</button>
           </div>
@@ -351,8 +351,8 @@
 <script>
 (() => {
   // Remove credentials persisted by previous versions.
-  try { localStorage.removeItem("openbot_token"); } catch {}
-  const SELECTED_PROJECT_KEY = "openbot.selectedProjectId";
+  try { localStorage.removeItem("console_token"); } catch {}
+  const SELECTED_PROJECT_KEY = "console.selectedProjectId";
   let token = "";
   let currentView = "chat";
   let workspaceMode = false;
@@ -419,7 +419,7 @@
     const title = name === "login"
       ? "Sign in"
       : name.charAt(0).toUpperCase() + name.slice(1);
-    document.title = `${title} | Agentic Heaven OpenBot`;
+    document.title = `${title} | Agentic Heaven Console`;
   }
 
   async function api(path, options = {}) {
@@ -440,7 +440,7 @@
         aborted.aborted = true;
         throw aborted;
       }
-      throw new Error("Network failure: control plane/OpenBot unreachable");
+      throw new Error("Network failure: control plane/Console unreachable");
     }
     const text = await response.text();
     let data = null;
@@ -629,7 +629,7 @@
     button.disabled = true;
     const epoch = requestEpoch;
     try {
-      const requestId = `openbot:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+      const requestId = `console:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
       lastRequestId = requestId;
       await api(withProject("/api/chat"), {
         method: "POST",
@@ -813,7 +813,7 @@
             try {
               await api(withProject(`/api/tickets/${encodeURIComponent(t.ticket_id)}/ready`), {
                 method: "POST",
-                body: withProjectBody({ reason: "promoted by the operator via OpenBot" }),
+                body: withProjectBody({ reason: "promoted by the operator via Console" }),
               });
               if (epoch === requestEpoch) await loadTickets();
             } catch (error) {

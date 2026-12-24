@@ -156,7 +156,7 @@ fn with_project(mut response: Response, project: &str) -> Result<Response> {
     let value = HeaderValue::from_str(project).map_err(|_| invalid())?;
     response
         .headers_mut()
-        .insert(HeaderName::from_static("x-openbot-project"), value);
+        .insert(HeaderName::from_static("x-console-project"), value);
     Ok(response)
 }
 fn json_with_project(value: Value, project: &str) -> Result<Response> {
@@ -334,7 +334,7 @@ async fn api(
     let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
     if !app.access.is_empty()
         && header("authorization").and_then(|s| s.strip_prefix("Bearer ")) != Some(&app.access)
-        && header("x-openbot-token") != Some(&app.access)
+        && header("x-console-token") != Some(&app.access)
     {
         return Err(err("unauthorized"));
     }
@@ -528,36 +528,36 @@ async fn index(State(app): State<Arc<App>>) -> Html<String> {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let port = num("OPENBOT_PORT", 8080, 0, 65535) as u16;
+    let port = num("CONSOLE_PORT", 8080, 0, 65535) as u16;
     if std::env::args().nth(1).as_deref() == Some("health") {
         reqwest::get(format!("http://127.0.0.1:{port}/health"))
             .await?
             .error_for_status()?;
         return Ok(());
     }
-    let access = var("OPENBOT_ACCESS_TOKEN", "");
-    let bind = var("OPENBOT_BIND", "127.0.0.1");
+    let access = var("CONSOLE_ACCESS_TOKEN", "");
+    let bind = var("CONSOLE_BIND", "127.0.0.1");
     anyhow::ensure!(
         !access.is_empty() || matches!(bind.as_str(), "127.0.0.1" | "::1"),
-        "OPENBOT_ACCESS_TOKEN is required outside loopback"
+        "CONSOLE_ACCESS_TOKEN is required outside loopback"
     );
     anyhow::ensure!(!access.chars().any(char::is_whitespace), "invalid token");
-    let workspace = !var("OPENBOT_WORKSPACE_TOKEN", "").is_empty();
+    let workspace = !var("CONSOLE_WORKSPACE_TOKEN", "").is_empty();
     let mcp = if workspace {
-        Mcp::configured_workspace("OPENBOT", "OPENBOT_WORKSPACE_TOKEN")?
+        Mcp::configured_workspace("CONSOLE", "CONSOLE_WORKSPACE_TOKEN")?
     } else {
-        Mcp::configured("OPENBOT", "OWNER_TOKEN")?
+        Mcp::configured("CONSOLE", "OWNER_TOKEN")?
     };
     let app = Arc::new(App {
         m: tokio::sync::Mutex::new((mcp, false)),
         access,
-        html: std::fs::read_to_string(var("OPENBOT_INDEX", "/app/public/index.html"))?,
+        html: std::fs::read_to_string(var("CONSOLE_INDEX", "/app/public/index.html"))?,
         workspace,
     });
     let router = Router::new()
         .route(
             "/health",
-            get(|| async { Json(json!({"ok":true,"service":"openbot"})) }),
+            get(|| async { Json(json!({"ok":true,"service":"console"})) }),
         )
         .route("/", get(index))
         .route("/index.html", get(index))

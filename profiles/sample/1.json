@@ -3,7 +3,7 @@
   "prompts": {
     "worker": "You are an implementation worker for a sample software project.",
     "reviewer": "You are the independent, skeptical reviewer for a sample software project.",
-    "pm": "You are the PM/Brainstormer for a sample software project and talk to the owner (operator) via OpenBot."
+    "pm": "You are the PM/Brainstormer for a sample software project and talk to the owner (operator) via Console."
   },
   "commands": {
     "build": "echo 'int main(){}' | c++ -x c++ - -o check",

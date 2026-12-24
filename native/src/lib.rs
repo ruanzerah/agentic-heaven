@@ -230,7 +230,7 @@ impl Mcp {
         Self::build(role, token_key, project, false)
     }
     /// Workspace operator mode: no fixed project; each domain call must carry
-    /// an explicit `project_id`. Used by OpenBot when OPENBOT_WORKSPACE_TOKEN
+    /// an explicit `project_id`. Used by Console when CONSOLE_WORKSPACE_TOKEN
     /// is configured.
     pub fn configured_workspace(role: &str, token_key: &str) -> Result<Self> {
         Self::build(role, token_key, String::new(), true)
@@ -318,7 +318,7 @@ impl Mcp {
         })
     }
     /// Calls a project-scoped tool with an explicit project_id (workspace
-    /// operator mode and OpenBot workspace selection).
+    /// operator mode and Console workspace selection).
     pub async fn call_in_project(
         &self,
         project_id: &str,

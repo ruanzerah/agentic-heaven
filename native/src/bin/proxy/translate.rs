@@ -109,7 +109,7 @@ fn tool(t: &Value, to_responses: bool) -> Value {
         json!({"type":"function","function":f})
     }
 }
-pub fn prepare(body: &Value, t: &Value, responses: bool, wire: bool, budget: bool) -> Value {
+pub fn prepare(body: &Value, t: &Value, responses: bool, wire: bool) -> Value {
     let mut out = if responses == wire {
         body.clone()
     } else {
@@ -164,12 +164,6 @@ pub fn prepare(body: &Value, t: &Value, responses: bool, wire: bool, budget: boo
                 out["max_tokens"] = n.clone()
             }
         }
-    }
-    if !wire && budget && out["stream"] == true {
-        if !out["stream_options"].is_object() {
-            out["stream_options"] = json!({})
-        }
-        out["stream_options"]["include_usage"] = json!(true);
     }
     out
 }

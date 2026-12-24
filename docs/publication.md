@@ -42,11 +42,11 @@ obligations before publishing images or packaging Pi-Bolt.
    stack still shares the default network and source cache and keeps the legacy
    single-worker default layout; optional U.4c overrides provide project volumes
    (new installations only), internal networks, per-project cache subpaths and
-   log rotation, but local tests are not evidence of a deployed multi-project
-   isolation. To share an installation, require proven isolation of checkouts,
-   volumes, artifacts, Durable sessions, database, budget and MCP; test that
-   project B does not read or change A's data, including after recovery, and
-   complete the U.4e acceptance.
+   log rotation. Local and containerized Compose/synthetic tests are the
+   accepted evidence scope for now. To share an installation, require proven
+   isolation of checkouts, volumes, artifacts, Durable sessions, database,
+   usage counters and MCP; test that project B does not read or change A's data,
+   including after recovery, and complete the U.4e acceptance.
 3. Enable private vulnerability reporting, secret scanning and push
    protection. In Actions, require approval for external contributions and keep
    the default token read-only. GitHub offers free minutes on standard
@@ -70,6 +70,6 @@ obligations before publishing images or packaging Pi-Bolt.
    `gh pr merge NUMBER --auto --merge --match-head-commit REVIEWED_SHA`
    per the [App procedure](../AGENTS.md#ci-and-integration).
 
-References: [Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions),
+References:
 [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets),
 [Actions security](https://docs.github.com/en/actions/reference/security/secure-use).

@@ -518,7 +518,7 @@ fn bolt_chat_replays_receipt_but_rejects_new_messages_after_release() {
 }
 
 #[test]
-fn owner_openbot_role_decides_approvals_and_manual_ready() {
+fn owner_console_role_decides_approvals_and_manual_ready() {
     let f = Fixture::new();
     f.register_project(
         "proj",
@@ -532,7 +532,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
     let owner = f.token("proj", "owner-1", "owner", "owner");
     let owner_other = f.token("other", "owner-2", "owner", "owner");
 
-    // Owner (OpenBot) fulfills the manual backlog -> ready gate, but does not
+    // Owner (Console) fulfills the manual backlog -> ready gate, but does not
     // perform other transitions.
     let backlog = f.ticket(&f.admin, "proj", "manual", json!({}));
     let backlog_id = backlog["ticket_id"].as_str().unwrap().to_string();
@@ -608,7 +608,7 @@ fn owner_openbot_role_decides_approvals_and_manual_ready() {
             "decide_approval",
             &json!({
                 "project_id": "proj", "approval_ids": [ap_id],
-                "decision": "approve", "note": "ok by OpenBot"
+                "decision": "approve", "note": "ok by Console"
             }),
         )
         .unwrap();

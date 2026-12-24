@@ -183,15 +183,6 @@ fn invalid_project_limits_fail_startup() {
     let token = "fixture-project";
     let fields = [
         (
-            "budget_usd",
-            vec![
-                json!(-0.01),
-                json!(null),
-                json!(true),
-                json!("fixture-secret"),
-            ],
-        ),
-        (
             "rate_limit_rpm",
             vec![
                 json!(-1),
@@ -223,5 +214,13 @@ fn invalid_project_limits_fail_startup() {
             policy.insert(field.into(), value);
             reject(json!({}), json!({"alpha": Value::Object(policy)}));
         }
+    }
+    for value in [json!(-0.01), json!(0), json!("fixture-secret")] {
+        reject_raw(
+            "{}",
+            &json!({"alpha": {"budget_usd": value}}).to_string(),
+            &[],
+            Some("Error: invalid project policy\n"),
+        );
     }
 }

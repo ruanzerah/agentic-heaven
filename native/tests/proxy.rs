@@ -181,8 +181,6 @@ struct ProxyOptions {
     data_dir: Option<PathBuf>,
     config: Option<Value>,
     admin_token: Option<String>,
-    budget_usd: Option<String>,
-    budget_alias: Option<String>,
     max_queue: Option<String>,
     max_attempts: Option<String>,
     env: Vec<(String, String)>,
@@ -242,14 +240,6 @@ async fn spawn_proxy(options: ProxyOptions) -> Proxy {
         .env(
             "MODEL_PROXY_ADMIN_TOKEN",
             options.admin_token.unwrap_or_default(),
-        )
-        .env(
-            "MODEL_PROXY_BUDGET_USD",
-            options.budget_usd.unwrap_or_default(),
-        )
-        .env(
-            "MODEL_PROXY_BUDGET_ALIAS",
-            options.budget_alias.unwrap_or_default(),
         )
         .env(
             "MODEL_PROXY_MAX_QUEUE",
@@ -545,7 +535,7 @@ async fn required_project_authentication_gates_models_and_inference_before_provi
 }
 
 #[tokio::test]
-async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets() {
+async fn project_tokens_isolate_queue_usage_and_persisted_counters() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let first_call = Arc::new(AtomicBool::new(true));
@@ -577,8 +567,8 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
             (
                 "MODEL_PROXY_PROJECTS".into(),
                 json!({
-                    "alpha": {"budget_usd": 15, "max_concurrent": 1, "rate_limit_rpm": 1},
-                    "beta": {"token": "beta-key", "budget_usd": 50},
+                    "alpha": {"max_concurrent": 1, "rate_limit_rpm": 1},
+                    "beta": {"token": "beta-key"},
                 })
                 .to_string(),
             ),
@@ -590,9 +580,8 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
                 "api_key": "provider-key",
                 "headers": {"x-api-key": "private-header"},
                 "max_concurrent": 1,
-                "pricing": {"input_per_million": 1e6, "output_per_million": 1e6},
             }],
-            "aliases": {"worker": ["p/m"], "budget": ["p/m"]},
+            "aliases": {"worker": ["p/m"], "alternate": ["p/m"]},
         })),
         ..Default::default()
     };
@@ -669,16 +658,20 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     for secret in ["alpha-key", "beta-key", "provider-key", "operator"] {
         assert!(!pending.text.contains(secret), "leaked {secret}");
     }
-    assert!(
-        pending.json["projects"]["alpha"]["budget"]["reserved_usd"]
-            .as_f64()
-            .unwrap()
-            > 0.0
+    assert_eq!(
+        pending.json["projects"]["alpha"]["usage"]["requests"],
+        json!(0)
     );
     assert_eq!(
-        pending.json["projects"]["beta"]["budget"]["reserved_usd"].as_f64(),
-        Some(0.0)
+        pending.json["projects"]["beta"]["usage"]["requests"],
+        json!(0)
     );
+    assert_eq!(
+        pending.json["projects"]["alpha"]["usage"]["input_tokens"],
+        json!(0)
+    );
+    assert!(pending.json.get("budget").is_none());
+    assert!(!pending.text.contains("cost_usd"));
     let update = |path: String, body: Value| {
         let client = client.clone();
         let base = proxy.base.clone();
@@ -724,7 +717,9 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     release.notify_one();
     assert_eq!(first.await.unwrap().status, 200);
     assert_eq!(
-        post(&proxy.base, Some("alpha-key"), "budget").await.status,
+        post(&proxy.base, Some("alpha-key"), "alternate")
+            .await
+            .status,
         429
     );
     assert_eq!(post(&proxy.base, None, "worker").await.status, 200);
@@ -754,7 +749,7 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     proxy = spawn_proxy(options.clone()).await;
     assert_eq!(
         post(&proxy.base, Some("alpha-key"), "worker").await.status,
-        402
+        200
     );
     assert_eq!(
         post(&proxy.base, Some("beta-key"), "worker").await.status,
@@ -762,8 +757,10 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     );
     let info = status(&proxy.base).await;
     assert_eq!(info.json["usage"]["requests"], 1);
-    assert_eq!(info.json["projects"]["alpha"]["usage"]["requests"], 1);
+    assert_eq!(info.json["projects"]["alpha"]["usage"]["requests"], 2);
     assert_eq!(info.json["projects"]["beta"]["usage"]["requests"], 2);
+    assert!(!info.text.contains("cost_usd"));
+    assert!(!info.text.contains("reserved"));
     let scoped = request(
         &client,
         &proxy.base,
@@ -775,7 +772,8 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     )
     .await;
     assert!(!scoped.text.contains("private-header"));
-    assert_eq!(scoped.json["budget"]["exhausted"], true);
+    assert_eq!(scoped.json["usage"]["requests"], 2);
+    assert!(scoped.json.get("budget").is_none());
     assert!(scoped.json.get("projects").is_none());
     let usage = request(
         &client,
@@ -801,7 +799,6 @@ async fn project_tokens_isolate_reservations_queue_usage_and_persisted_budgets()
     )
     .await;
     assert_eq!(unknown.status, 404);
-    release.notify_one();
     proxy.close().await;
     upstream.close().await;
     std::fs::remove_dir_all(&data_dir).unwrap();
@@ -1123,10 +1120,7 @@ async fn catalog_sync_normalizes_metadata_and_preserves_last_good_catalog_on_fai
     assert_eq!(cheap["model"], "m-cheap");
     assert_eq!(cheap["context_window"], 128000);
     assert_eq!(cheap["reasoning_efforts"], json!(["low", "high"]));
-    assert_eq!(
-        cheap["pricing"],
-        json!({"input_per_million": 0.1, "output_per_million": 0.2})
-    );
+    assert!(cheap.get("pricing").is_none());
     let big = find("cat/m-big");
     assert_eq!(big["context_window"], 200000);
 
@@ -1213,7 +1207,12 @@ async fn catalog_sync_normalizes_metadata_and_preserves_last_good_catalog_on_fai
         .iter()
         .find(|m| m["id"] == "m-cheap")
         .unwrap();
-    assert_eq!(restored_cheap["pricing"], cheap["pricing"]);
+    assert_eq!(restored_cheap["context_window"], cheap["context_window"]);
+    assert_eq!(
+        restored_cheap["reasoning_efforts"],
+        cheap["reasoning_efforts"]
+    );
+    assert!(restored_cheap.get("pricing").is_none());
     previous.close().await;
     std::fs::remove_dir_all(&copy_dir).unwrap();
     proxy.close().await;
@@ -1269,7 +1268,6 @@ async fn chat_via_alias_routes_applies_effort_retries_falls_back_and_records_usa
                 " worker-fast ": [{"provider": "cheap", "model": " cheap-model ", "effort": " low "}],
                 "worker-standard": ["bad/denied", {"provider": "cheap", "model": "improved-model", "effort": "medium"}],
                 "retry-alias": ["retry/flaky"],
-                "budget": ["cheap/cheap-model"],
             },
         })),
         ..Default::default()
@@ -1655,7 +1653,7 @@ async fn responses_only_provider_chat_becomes_responses_with_streaming_and_tools
 }
 
 #[tokio::test]
-async fn without_budget_and_usage_does_not_invent_cost_and_empty_direct_model_stays_local() {
+async fn without_upstream_usage_does_not_invent_tokens_and_empty_direct_model_stays_local() {
     let mut upstream = mock(|call| async move {
         if call.url == "/v1/models" {
             return Reply::json(200, json!({"data": []}));
@@ -1670,7 +1668,7 @@ async fn without_budget_and_usage_does_not_invent_cost_and_empty_direct_model_st
         admin_token: Some("adm".into()),
         env: vec![("KEY".into(), "k".into())],
         config: Some(json!({
-            "providers": [{"id": "p", "base_url": format!("{}/v1", upstream.url), "api_key_env": "KEY", "pricing": {"input_per_million": 1, "output_per_million": 1}}],
+            "providers": [{"id": "p", "base_url": format!("{}/v1", upstream.url), "api_key_env": "KEY"}],
             "aliases": {"a": ["p/m"]},
         })),
         ..Default::default()
@@ -1708,12 +1706,11 @@ async fn without_budget_and_usage_does_not_invent_cost_and_empty_direct_model_st
         &[],
     )
     .await;
-    assert_eq!(usage.json["cost_usd"].as_f64().unwrap(), 0.0);
-    assert_eq!(
-        usage.json["input_tokens"].as_u64().unwrap()
-            + usage.json["output_tokens"].as_u64().unwrap(),
-        0
-    );
+    assert_eq!(usage.json["requests"], 1);
+    assert!(usage.json.get("cost_usd").is_none());
+    assert!(usage.json.get("unpriced_requests").is_none());
+    assert_eq!(usage.json["input_tokens"], 0);
+    assert_eq!(usage.json["output_tokens"], 0);
     proxy.close().await;
     upstream.close().await;
 }
@@ -1895,117 +1892,6 @@ async fn chat_only_provider_converts_v1_responses_non_stream_and_stream() {
 }
 
 #[tokio::test]
-async fn exhausted_budget_blocks_expensive_aliases_and_allows_downgrade_alias() {
-    let mut upstream = mock(|call| async move {
-        if call.url == "/v1/models" {
-            return Reply::json(
-                200,
-                json!({"data": [{"id": "expensive", "pricing": {"input_per_million": 1e6, "output_per_million": 1e6}}]}),
-            );
-        }
-        chat_ok_usage(
-            "ok",
-            json!({"prompt_tokens": 10, "completion_tokens": 1000, "total_tokens": 1010}),
-            json!({}),
-        )
-    })
-    .await;
-    let mut proxy = spawn_proxy(ProxyOptions {
-        admin_token: Some("adm".into()),
-        budget_usd: Some("100".into()),
-        budget_alias: Some("budget".into()),
-        env: vec![("KEY".into(), "k".into())],
-        config: Some(json!({
-            "providers": [{"id": "p", "base_url": format!("{}/v1", upstream.url), "wire": "chat", "api_key_env": "KEY"}],
-            "aliases": {"worker-fast": ["p/expensive"], "budget": ["p/expensive"]},
-        })),
-        ..Default::default()
-    })
-    .await;
-    let client = reqwest::Client::new();
-    assert_eq!(
-        request(
-            &client,
-            &proxy.base,
-            "POST",
-            "/admin/sync-catalog",
-            Some("adm"),
-            None,
-            &[]
-        )
-        .await
-        .status,
-        200
-    );
-    let body = json!({
-        "model": "worker-fast",
-        "max_tokens": 10,
-        "messages": [{"role": "user", "content": "x"}],
-    });
-    let first = request(
-        &client,
-        &proxy.base,
-        "POST",
-        "/v1/chat/completions",
-        None,
-        Some(&body),
-        &[],
-    )
-    .await;
-    assert_eq!(first.status, 200);
-    let mut blocked_body = body.clone();
-    blocked_body["messages"][0]["content"] = json!("y");
-    let blocked = request(
-        &client,
-        &proxy.base,
-        "POST",
-        "/v1/chat/completions",
-        None,
-        Some(&blocked_body),
-        &[],
-    )
-    .await;
-    assert_eq!(blocked.status, 402);
-    assert_eq!(blocked.json["error"]["type"], "budget_exhausted");
-    let mut downgraded_body = body.clone();
-    downgraded_body["model"] = json!("budget");
-    downgraded_body["messages"][0]["content"] = json!("z");
-    let downgraded = request(
-        &client,
-        &proxy.base,
-        "POST",
-        "/v1/chat/completions",
-        None,
-        Some(&downgraded_body),
-        &[],
-    )
-    .await;
-    assert_eq!(downgraded.status, 200);
-    assert_eq!(
-        upstream
-            .calls()
-            .iter()
-            .filter(|c| c.url == "/v1/chat/completions")
-            .count(),
-        2
-    );
-    let status = request(
-        &client,
-        &proxy.base,
-        "GET",
-        "/admin/status",
-        Some("adm"),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status.json["budget"]["exhausted"], true);
-    assert_eq!(status.json["budget"]["alias"], "budget");
-    proxy.close().await;
-    upstream.close().await;
-}
-
-#[tokio::test]
 async fn invalid_2xx_response_from_first_target_falls_back_without_retrying_same_provider() {
     let mut badjson = mock(|call| async move {
         if call.url == "/v1/models" {
@@ -2027,11 +1913,10 @@ async fn invalid_2xx_response_from_first_target_falls_back_without_retrying_same
             ("BAD_KEY".into(), "bad-key".into()),
             ("GOOD_KEY".into(), "good-key".into()),
         ],
-        budget_usd: Some("1".into()),
         config: Some(json!({
             "providers": [
-                {"id": "badjson", "base_url": format!("{}/v1", badjson.url), "wire": "chat", "api_key_env": "BAD_KEY", "pricing": {"input_per_million": 1, "output_per_million": 1}},
-                {"id": "good", "base_url": format!("{}/v1", good.url), "wire": "chat", "api_key_env": "GOOD_KEY", "pricing": {"input_per_million": 1, "output_per_million": 1}},
+                {"id": "badjson", "base_url": format!("{}/v1", badjson.url), "wire": "chat", "api_key_env": "BAD_KEY"},
+                {"id": "good", "base_url": format!("{}/v1", good.url), "wire": "chat", "api_key_env": "GOOD_KEY"},
             ],
             "aliases": {"worker-standard": ["badjson/broken", "good/ok"]},
         })),
@@ -2072,119 +1957,22 @@ async fn invalid_2xx_response_from_first_target_falls_back_without_retrying_same
         &[],
     )
     .await;
-    assert!(usage.json["by_provider"]["badjson"]["cost_usd"]
-        .as_f64()
-        .is_some_and(|n| n > 0.0));
-    assert_eq!(usage.json["budget_reserved_usd"].as_f64(), Some(0.0));
+    assert_eq!(usage.json["requests"], 2);
+    assert_eq!(usage.json["by_provider"]["badjson"]["requests"], 1);
+    assert_eq!(usage.json["by_provider"]["badjson"]["input_tokens"], 0);
+    assert_eq!(usage.json["by_provider"]["badjson"]["output_tokens"], 0);
+    assert_eq!(usage.json["by_provider"]["good"]["requests"], 1);
+    assert_eq!(usage.json["by_provider"]["good"]["input_tokens"], 10);
+    assert_eq!(usage.json["by_provider"]["good"]["output_tokens"], 5);
+    assert!(usage.json.get("cost_usd").is_none());
+    assert!(usage.json.get("budget_reserved_usd").is_none());
     proxy.close().await;
     badjson.close().await;
     good.close().await;
 }
 
 #[tokio::test]
-async fn active_budget_requires_pricing_and_blocks_unpriced_model() {
-    let mut upstream = mock(|call| async move {
-        if call.url == "/v1/models" {
-            return Reply::json(200, json!({"data": []}));
-        }
-        chat_ok("ok")
-    })
-    .await;
-    let mut proxy = spawn_proxy(ProxyOptions {
-        admin_token: Some("adm".into()),
-        budget_usd: Some("100".into()),
-        env: vec![("SHARED_KEY".into(), "shared-key".into())],
-        config: Some(json!({
-            "providers": [
-                {"id": "plain", "base_url": format!("{}/v1", upstream.url), "wire": "chat", "api_key_env": "SHARED_KEY"},
-                {"id": "provider-priced", "base_url": format!("{}/v1", upstream.url), "wire": "chat", "api_key_env": "SHARED_KEY", "pricing": {"input_per_million": 1, "output_per_million": 2}},
-            ],
-            "aliases": {
-                "unpriced": ["plain/m"],
-                "target-priced": [{"provider": "plain", "model": "m", "pricing": {"input_per_million": 1, "output_per_million": 1}}],
-                "provider-priced": ["provider-priced/m"],
-            },
-        })),
-        ..Default::default()
-    })
-    .await;
-    let client = reqwest::Client::new();
-    let status = request(
-        &client,
-        &proxy.base,
-        "GET",
-        "/admin/status",
-        Some("adm"),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status.status, 200);
-    assert_eq!(status.json["aliases"]["unpriced"]["available"], false);
-    assert_eq!(
-        status.json["aliases"]["unpriced"]["targets"][0]["pricing_configured"],
-        false
-    );
-    assert_eq!(status.json["aliases"]["target-priced"]["available"], true);
-    assert_eq!(
-        status.json["aliases"]["target-priced"]["targets"][0]["pricing_configured"],
-        true
-    );
-    assert_eq!(status.json["aliases"]["provider-priced"]["available"], true);
-    let models = request(&client, &proxy.base, "GET", "/v1/models", None, None, &[]).await;
-    let data = models.json["data"].as_array().unwrap();
-    let find = |id: &str| data.iter().find(|m| m["id"] == id).unwrap();
-    assert_eq!(find("unpriced")["targets"][0]["available"], false);
-    assert_eq!(find("target-priced")["targets"][0]["available"], true);
-    let blocked = request(
-        &client,
-        &proxy.base,
-        "POST",
-        "/v1/chat/completions",
-        None,
-        Some(&json!({"model": "unpriced", "messages": [{"role": "user", "content": "x"}]})),
-        &[],
-    )
-    .await;
-    assert_eq!(blocked.status, 402);
-    assert_eq!(blocked.json["error"]["type"], "pricing_missing");
-    for model in ["target-priced", "provider-priced"] {
-        let response = request(
-            &client,
-            &proxy.base,
-            "POST",
-            "/v1/chat/completions",
-            None,
-            Some(&json!({"model": model, "messages": [{"role": "user", "content": "x"}]})),
-            &[],
-        )
-        .await;
-        assert_eq!(response.status, 200, "model {model}");
-    }
-    let usage = request(
-        &client,
-        &proxy.base,
-        "GET",
-        "/admin/usage",
-        Some("adm"),
-        None,
-        &[],
-    )
-    .await;
-    assert!(usage.json["cost_usd"].as_f64().is_some_and(|n| n > 0.0));
-    assert!(usage.json["by_alias"]["target-priced"]["cost_usd"]
-        .as_f64()
-        .is_some_and(|n| n > 0.0));
-    assert!(usage.json["by_alias"]["provider-priced"]["cost_usd"]
-        .as_f64()
-        .is_some_and(|n| n > 0.0));
-    assert_eq!(usage.json["unpriced_requests"], 0);
-    proxy.close().await;
-    upstream.close().await;
-}
-
-#[tokio::test]
-async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhaustion() {
+async fn concurrent_queued_call_runs_after_first_and_records_token_usage() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let rx = gate_rx.clone();
     let mut upstream = mock(move |call| {
@@ -2204,8 +1992,6 @@ async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhau
     .await;
     let mut proxy = spawn_proxy(ProxyOptions {
         admin_token: Some("adm".into()),
-        budget_usd: Some("0.5".into()),
-        budget_alias: Some("budget".into()),
         env: vec![("KEY".into(), "k".into())],
         config: Some(json!({
             "providers": [{
@@ -2215,9 +2001,8 @@ async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhau
                 "api_key_env": "KEY",
                 "rate_limit_rpm": 600,
                 "max_concurrent": 1,
-                "pricing": {"input_per_million": 0, "output_per_million": 1},
             }],
-            "aliases": {"worker-fast": ["p/m"], "budget": ["p/m"]},
+            "aliases": {"worker-fast": ["p/m"]},
         })),
         ..Default::default()
     })
@@ -2263,74 +2048,40 @@ async fn concurrent_queued_call_revalidates_budget_and_does_not_send_after_exhau
             .await
         })
     };
-    let mut reserved = 0.0;
-    for _ in 0..40 {
-        if reserved >= 0.000002 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        reserved = request(
-            &client,
-            &proxy.base,
-            "GET",
-            "/admin/status",
-            Some("adm"),
-            None,
-            &[],
-        )
-        .await
-        .json["budget"]["reserved_usd"]
-            .as_f64()
-            .unwrap();
-    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
     gate_tx.send(true).unwrap();
     let (first_res, second_res) = (first.await.unwrap(), second.await.unwrap());
-    assert_eq!(reserved, 0.000002);
     assert_eq!(first_res.status, 200);
-    assert_eq!(second_res.status, 402);
-    assert_eq!(second_res.json["error"]["type"], "budget_exhausted");
+    assert_eq!(second_res.status, 200);
     assert_eq!(
         upstream
             .calls()
             .iter()
             .filter(|c| c.url == "/v1/chat/completions")
             .count(),
-        1
+        2
     );
-    let status = request(
+    let usage = request(
         &client,
         &proxy.base,
         "GET",
-        "/admin/status",
+        "/admin/usage",
         Some("adm"),
         None,
         &[],
     )
     .await;
-    assert_eq!(status.json["budget"]["exhausted"], true);
-    assert!(status.json["budget"]["spent_usd"]
-        .as_f64()
-        .is_some_and(|n| n > 0.5));
-    assert_eq!(status.json["budget"]["reserved_usd"].as_f64(), Some(0.0));
-    let mut downgraded_body = body.clone();
-    downgraded_body["model"] = json!("budget");
-    let downgraded = request(
-        &client,
-        &proxy.base,
-        "POST",
-        "/v1/chat/completions",
-        None,
-        Some(&downgraded_body),
-        &[],
-    )
-    .await;
-    assert_eq!(downgraded.status, 200);
+    assert_eq!(usage.json["requests"], 2);
+    assert_eq!(usage.json["input_tokens"], 0);
+    assert_eq!(usage.json["output_tokens"], 2_000_000);
+    assert!(usage.json.get("cost_usd").is_none());
+    assert!(usage.json.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
 
 #[tokio::test]
-async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
+async fn catalog_pricing_metadata_does_not_gate_aliases_and_concurrency_fails_closed() {
     let mut upstream = mock(|call| async move {
         if call.url == "/v1/models" {
             return Reply::json(
@@ -2346,10 +2097,9 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
     .await;
     let mut proxy = spawn_proxy(ProxyOptions {
         admin_token: Some("adm".into()),
-        budget_usd: Some("10".into()),
         env: vec![("KEY".into(), "k".into())],
         config: Some(json!({
-            "providers": [{"id": "p", "base_url": format!("{}/v1", upstream.url), "wire": "chat", "api_key_env": "KEY"}],
+            "providers": [{"id": "p", "base_url": format!("{}/v1", upstream.url), "wire": "chat", "api_key_env": "KEY", "pricing": {"input_per_million": 1}}],
             "aliases": {"full-cat": ["p/half-priced"], "partial-cat": ["p/input-only"]},
         })),
         ..Default::default()
@@ -2381,34 +2131,42 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
     )
     .await;
     assert_eq!(status.json["aliases"]["full-cat"]["available"], true);
-    assert_eq!(status.json["aliases"]["partial-cat"]["available"], false);
-    assert_eq!(
-        status.json["aliases"]["partial-cat"]["targets"][0]["pricing_configured"],
-        false
-    );
-    let blocked = request(
+    assert_eq!(status.json["aliases"]["partial-cat"]["available"], true);
+    assert!(status.json["providers"][0].get("pricing").is_none());
+    assert!(status.json["aliases"]["full-cat"]["targets"][0]
+        .get("pricing_configured")
+        .is_none());
+    assert!(status.json["aliases"]["partial-cat"]["targets"][0]
+        .get("pricing_configured")
+        .is_none());
+    for model in ["partial-cat", "full-cat"] {
+        let ok = request(
+            &client,
+            &proxy.base,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&json!({"model": model, "messages": [{"role": "user", "content": "x"}]})),
+            &[],
+        )
+        .await;
+        assert_eq!(ok.status, 200, "model {model}");
+    }
+    let usage = request(
         &client,
         &proxy.base,
-        "POST",
-        "/v1/chat/completions",
+        "GET",
+        "/admin/usage",
+        Some("adm"),
         None,
-        Some(&json!({"model": "partial-cat", "messages": [{"role": "user", "content": "x"}]})),
         &[],
     )
     .await;
-    assert_eq!(blocked.status, 402);
-    assert_eq!(blocked.json["error"]["type"], "pricing_missing");
-    let ok = request(
-        &client,
-        &proxy.base,
-        "POST",
-        "/v1/chat/completions",
-        None,
-        Some(&json!({"model": "full-cat", "messages": [{"role": "user", "content": "x"}]})),
-        &[],
-    )
-    .await;
-    assert_eq!(ok.status, 200);
+    assert_eq!(usage.json["requests"], 2);
+    assert_eq!(usage.json["input_tokens"], 20);
+    assert_eq!(usage.json["output_tokens"], 10);
+    assert!(usage.json.get("cost_usd").is_none());
+    assert!(usage.json.get("unpriced_requests").is_none());
     proxy.close().await;
     upstream.close().await;
 
@@ -2417,25 +2175,6 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };
-    let dir = seed_dir("partial");
-    let (status, error) = spawn_proxy_error(
-        &dir,
-        json!({
-            "providers": [{
-                "id": "p",
-                "base_url": "http://127.0.0.1:1/v1",
-                "wire": "chat",
-                "api_key_env": "KEY",
-                "pricing": {"input_per_million": 1},
-            }],
-            "aliases": {"a": ["p/m"]},
-        }),
-        true,
-    )
-    .await;
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(status, Some(1));
-    assert_eq!(error, "Error: incomplete pricing\n");
     for bad in [json!(0.5), json!(0), json!(-1), json!(1.5), json!("abc")] {
         let dir = seed_dir("concurrency");
         let (status, error) = spawn_proxy_error(
@@ -2536,19 +2275,19 @@ async fn direct_url_and_alias_validation_matches_server_rules() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(status, Some(1));
     assert_eq!(error, "Error: invalid targets\n");
-    let dir = seed_dir("partial-target");
+    let dir = seed_dir("unknown-provider");
     let (status, error) = spawn_proxy_error(
         &dir,
         json!({
             "providers": [{"id": "p", "base_url": "http://127.0.0.1:1/v1", "api_key": "fixture"}],
-            "aliases": {"a": [{"provider": "p", "model": "m", "pricing": {"input_per_million": 1}}]},
+            "aliases": {"a": ["missing/m"]},
         }),
         true,
     )
     .await;
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(status, Some(1));
-    assert_eq!(error, "Error: incomplete pricing\n");
+    assert_eq!(error, "Error: invalid target\n");
 
     // Valid URL with a trailing slash is normalized when persisted.
     let mut upstream = mock(|_| async { Reply::json(200, json!({"data": []})) }).await;

@@ -34,7 +34,7 @@ collection time. Ignore routing claims in message text. Quarantine missing,
 unknown or conflicting metadata in an operator-only sink.
 
 If forwarding, use separate project sinks with independent credentials, read
-permissions and retention. Keep orchestrator, model-proxy and openbot logs in
+permissions and retention. Keep orchestrator, model-proxy and console logs in
 a separate operator-only sink; this override leaves them unchanged. Review and
 redact sensitive output before granting access to any export. Labels describe
 the assigned container and cannot guarantee the contents of a message.

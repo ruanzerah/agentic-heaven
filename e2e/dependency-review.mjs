@@ -8,7 +8,7 @@ const bot = "app-agentic-heaven-bot[bot]";
 const dependabot = { id: 49699333, login: "dependabot[bot]" };
 const webFlowId = 19864447;
 const repositoryId = 1506064801;
-const allowed = /^(?:(?:native|orchestrator)\/Cargo\.(?:toml|lock)|(?:model-proxy|openbot|pm|reviewer|validator|worker)\/package(?:-lock)?\.json|(?:native|orchestrator|validator|worker)\/Dockerfile|deploy\/docker-compose\.yml)$/;
+const allowed = /^(?:(?:native|orchestrator)\/Cargo\.(?:toml|lock)|(?:model-proxy|console|pm|reviewer|validator|worker)\/package(?:-lock)?\.json|(?:native|orchestrator|validator|worker)\/Dockerfile|deploy\/docker-compose\.yml)$/;
 
 export function eligible(p) {
   return p.user?.id === dependabot.id && p.user.login === dependabot.login &&
@@ -136,7 +136,7 @@ export function protectedMain(rules) {
     pr.dismiss_stale_reviews_on_push && pr.required_review_thread_resolution &&
     (pr.allowed_merge_methods ?? []).includes("merge") &&
     ci?.strict_required_status_checks_policy &&
-    ["native", "integration", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "openbot", "security"]
+    ["native", "integration", "orchestrator", "model-proxy", "worker", "validator", "reviewer", "pm", "console", "security"]
       .every(name => ci.required_status_checks.some(s => s.context === name && s.integration_id === 15368)));
 }
 

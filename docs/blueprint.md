@@ -5,7 +5,7 @@
 Agent infrastructure with 1 worker and a ticket queue, 1 reviewer and 1 PM/Brainstormer,
 Pi-Bolt harness, MCP orchestrator and initial `sample` profile,
 deterministic validation, model-proxy and durable continuity for long tickets.
-The own web client (internal name `openbot`) evolves into Agentic Heaven Workspace,
+The own web client (internal name `console`) evolves into Agentic Heaven Workspace,
 without dependency on third-party Android apps. Phases R–AO describe the planned
 evolution; phase Q documents the delivered runtime.
 
@@ -60,11 +60,11 @@ evolution; phase Q documents the delivered runtime.
 
 | Role | Where it lives | Can |
 |---|---|---|
-| PM / Brainstormer | OpenBot (chat) | create/edit tickets, read repo (read-only), track status; does not implement or review |
+| PM / Brainstormer | Console (chat) | create/edit tickets, read repo (read-only), track status; does not implement or review |
 | Worker (single) | own container | pull the next `ready` ticket from the queue; sees the project checkout, database and dev server; implements, commits, opens PR |
 | Reviewer | own clean context | review another agent's PR; never its own work |
 | Validator | deterministic runner | build, Lua tests, server-side, visual (Xvfb+XFCE+scrot), smoke; generates artifacts |
-| Operator | OpenBot/CLI | approve/reject PRs; manual-mode human ready gate |
+| Operator | Console/CLI | approve/reject PRs; manual-mode human ready gate |
 
 Workers do not access infra secrets, GitHub App key, provider keys
 or credentials of other containers.
@@ -113,19 +113,18 @@ or credentials of other containers.
   mandatory rebase/re-review on conflict. `auto_merge` is opt-in per project
   (default `false`); human approval remains user-controlled.
 - **Failed smoke** creates a hotfix ticket and an `EMERGENCY MEETING` message in chat.
-- **CI sandbox** (`orchestrator/src/ci.rs` + `orchestrator/src/cgroup.rs`):
+- **CI sandbox** (`orchestrator/src/ci.rs`):
   disposable tmpfs copy of a root-owned checkout exported from the cache to
   the observed `head_sha` (the checkout enters read-only at `/ci-src` and is copied
-  to `/workspace`), sanitized environment, bubblewrap without network/rootfs
-  read-only/without `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
-  + **dedicated cgroup v2 per run** (`memory.max`, `memory.swap.max=0`,
-  `memory.oom.group=1`, `pids.max`, `cpu.max` 1 CPU + CPU budget per
-  `cpu.stat`) + tmpfs with byte/inode quota (`max_disk_mb`,
-  `max_disk_files`) for `/`, `/dev`, `/workspace`, `/ci-home` and `/tmp` +
-  timeout that kills the cgroup and the entire group; fails closed if `bwrap` or the
-  delegated cgroup does not work. `deploy/setup-ci-cgroup.sh` prepares the cgroup
-  on the host/CI; `deploy/seccomp-bubblewrap.json` adds to Docker's default profile
-  only the namespace/mount syscalls used by the sandbox.
+  to `/workspace`), sanitized environment, Bubblewrap namespaces without
+  network/rootfs read-only/without `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
+  and process/rlimit/container controls with tmpfs byte/inode quota
+  (`max_disk_mb`, `max_disk_files`) for `/`, `/dev`, `/workspace`, `/ci-home`
+  and `/tmp`, plus a timeout that kills the whole process group; fails closed
+  if `bwrap` or required namespaces do not work. The sandbox runs inside the
+  orchestrator container with Bubblewrap namespaces and the seccomp profile
+  `deploy/seccomp-bubblewrap.json`; no host AppArmor setup or delegated host
+  cgroup is required.
 
 ## Pi-Bolt + Pi Durable (Phase D — complete)
 
@@ -189,33 +188,29 @@ or credentials of other containers.
 
 ## Model proxy and rule engine (Phase C)
 
-- Single gateway in a separate container; agents receive `MODEL_PROXY_URL` and optionally their project token. Project bearer tokens isolate budgets, usage, reservations and provider queues; opt-in authenticated mode (`MODEL_PROXY_REQUIRE_PROJECT_TOKEN=1`, applied by `deploy/project-proxy.yml`) rejects anonymous inference and model discovery, while the legacy mode keeps its separate anonymous scope.
+- Single gateway in a separate container; agents receive `MODEL_PROXY_URL` and optionally their project token. Project bearer tokens isolate usage counters and provider queues; opt-in authenticated mode (`MODEL_PROXY_REQUIRE_PROJECT_TOKEN=1`, applied by `deploy/project-proxy.yml`) rejects anonymous inference and model discovery, while the legacy mode keeps its separate anonymous scope.
 - Implemented in `native/src/bin/model-proxy.rs` and `native/src/bin/proxy/`: routes
   `/v1/chat/completions` and `/v1/responses`, aliases with fallback/effort,
   chat<->responses adapters (SSE streaming + tools), headers/UA per provider,
   rate limit and concurrency per provider, retry/fallback, admin API with token,
-  catalog sync preserving the last good catalog, usage/cost per
-  alias/provider and budget with estimated reservation before queue/revalidation,
-  blocking models without complete pricing (402 `pricing_missing`),
-  `stream_options.include_usage` and reserved estimate when usage is missing,
-  conservative charge on disconnect/streaming failure (including before the
-  client headers) and on ambiguous transport failure without retry or fallback
-  (ends the request), SSE parser with LF/CRLF, concurrency in effect without RPM
-  and retained until the end of streaming, rate limit queue bounded by
-  quantity/bytes (429 `queue_full`, removal of disconnected clients) and
-  402 `budget_exhausted` blocking except on the downgrade alias (the
-  rule engine's `ignore_budget` is local and does not bypass the proxy).
+  catalog sync preserving the last good catalog, per-project usage counters
+  (`requests`, `input_tokens`, `output_tokens`, `by_provider`, `by_alias`) from
+  `/admin/usage` and `/admin/status`, `stream_options.include_usage` handling,
+  failure cleanup on disconnect/streaming failure (including before the
+  client headers), SSE parser with LF/CRLF, concurrency in effect without RPM
+  and retained until the end of streaming, and a rate limit queue bounded by
+  quantity/bytes (429 `queue_full`, removal of disconnected clients).
 - **Opt-in upstream 5xx stop** (`MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX=1`): for
   chat/responses POSTs, including a streaming response that fails before
   streaming starts, provider HTTP 500–599 ends retry/fallback, destroys or omits
   the provider body and `Retry-After`, returns the original status with error
-  type `upstream_ambiguous`, and charges the existing estimate once. The default
+  type `upstream_ambiguous`, and records the request once. The default
   `0`/unset keeps legacy retries/fallback; any other value fails startup. Local
-  JS and Rust tests use loopback providers; this is not real provider billing.
+  JS and Rust tests use loopback providers.
 - Local deterministic rule engine in the orchestrator (`rule_engine.rs`) chooses
   alias + effort per role, difficulty, attempts/failures, diff size,
-  area, visual validation, manual override/project policy, availability
-  and budget read from `/admin/status`. Every decision goes to `decisions` via
+  area, visual validation, manual override/project policy and availability
+  read from `/admin/status`. Every decision goes to `decisions` via
   `select_model`/`claim_ticket` and can be queried with `list_decisions`.
 
 ## GitHub App (Phase B)
@@ -313,7 +308,7 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   provider/GitHub/admin keys, `SETUID`/`SETGID`, `/work` volume uid/gid `10001`);
   Rust tests `phase_f` and `reviewer` (`native/tests/reviewer.rs`) in CI.
 
-## PM/Brainstormer and OpenBot (Phase G)
+## PM/Brainstormer and Console (Phase G)
 
 - **PM/Brainstormer** (`pm/`): own container with `pm` role token; converses
   with the owner only via the control plane chat, reads the repo read-only via MCP
@@ -325,7 +320,7 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   `planner_baseline`/`planner_retry`). Cursor/turn state persisted in a
   0700 root volume; mutations use idempotent `request_id` to resume after
   crash without duplicating.
-- **OpenBot** (`openbot/`): own container, owner's mobile client. Usage:
+- **Console** (`console/`): own container, owner's mobile client. Usage:
   chat with PM/Brainstormer, view status/artifacts/screenshots and
   approve/reject PRs in the queue, and promote `backlog -> ready` tickets in manual
   mode. Integration via a thin adapter over MCP with a closed `owner` token
@@ -335,13 +330,13 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   revokes artifact blob URLs and rejects late callbacks through a request epoch;
   a create-project refresh preserves a newer manual selection and only announces
   the created selection if it still applies. The rendered Electron UI tests are
-  opt-in and require host Linux namespaces/Bubblewrap, Xvfb and Electron; they
+  opt-in and require Linux namespaces/Bubblewrap, Xvfb and Electron; they
   do not replace the Node/MCP tests.
 
 ## Operational cleanup
 
 - `orchestrator cleanup` subcommand (dry-run by default; `--apply` executes) with
-  allowlist: `orchestrator-ci-*` temporaries/cgroups, old CI logs,
+  allowlist: `orchestrator-ci-*` temporaries, old CI logs,
   incremental cargo caches and disposable caches of registered repositories
   (for example `build/`, `generated/`, `engine/`,
   `tmp/`, `logs/`, `__pycache__/`, `*.pyc`), always preserving versioned
@@ -367,7 +362,7 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
 - [x] Phase D — Pi-Bolt + Pi Durable spike/integration and worker runner.
 - [x] Phase E — deterministic validator + artifacts.
 - [x] Phase F — complete reviewer + approval queue + merge queue.
-- [x] Phase G — OpenBot + PM.
+- [x] Phase G — Console + PM.
 - [x] Phase H — 1 worker end to end; the second worker was validated as
   historical runtime and is superseded by the single-worker ticket queue (owner
   decision 2026-12-21).
@@ -387,7 +382,7 @@ before restoring the previous image, preserving volumes and identities.
   strict decision, retry, stale PR and E2E gate.
 - [x] K — PM in Rust: preserve cursor, pending actions and response, closed scope,
   replay with request_id and failure messages.
-- [x] L — OpenBot in Rust: keep UI, API, authentication, limits and safe
+- [x] L — Console in Rust: keep UI, API, authentication, limits and safe
   artifact delivery. Test with PM and owner role.
 - [x] M — Worker supervisor in Rust: limited IPC with Pi Durable,
   claims, leases, renewal, recovery and idempotent finalization.
@@ -396,7 +391,7 @@ before restoring the previous image, preserving volumes and identities.
 - [x] O — Model proxy in Rust: configuration, providers, aliases, catalog,
   persistence, secrets and administration. Keep the current proxy until P.
 - [x] P — Proxy traffic: chat/responses, SSE, fallback, cancellation,
-  limits, reservations and charging; swap the image after parity tests.
+  limits, retries and usage counters; swap the image after parity tests.
 - [x] Q — Consolidation: remove superseded implementations from images, measure resources,
   run suites and the validated one- and two-worker flows on the final images
   (the two-worker flow is historical; the target is one worker with a ticket
@@ -419,10 +414,10 @@ revalidate and publish only the approved tree.
 | I | 25 worker tests, including SIGKILL and infinite loop; `start()` limits remaining time from the persisted start | Approved and published in `b21d795` |
 | J | MCP base and reviewer; 12 compatibility tests and review/merge E2E | `7192fcd` |
 | K | PM with persistent state and idempotent actions; 18 tests | `3b32ceb` |
-| L | OpenBot with authenticated API, PNG delivery and startup without MCP; 14 tests | `b18eee9` |
+| L | Console with authenticated API, PNG delivery and startup without MCP; 14 tests | `b18eee9` |
 | M | Rust supervisor and Pi child; 27 tests, including resumption, lease transfer and credentials | `0489241` |
 | N | Validator; 10 tests, including visual timeout and checkout cleanup after SIGKILL | `8bdd728` |
-| O | Rust proxy with administration, catalog, traffic, SSE, limits and charging; 26 compatibility and rollback tests | `e90f001` |
+| O | Rust proxy with administration, catalog, traffic, SSE, limits and usage counters; 26 compatibility and rollback tests | `e90f001` |
 | P | Compose switches to the Rust proxy; one and two worker E2E with simulated provider | `0c0b53f` |
 | Q | E2E: `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` (formerly two-worker markers); `/admin/status` measurement in README | Consolidation commit `phase-q` |
 
@@ -431,11 +426,11 @@ in six suites, with binaries selected by environment variables. Part
 of the unit tests and environment fixtures still exercise the JS reference.
 Production images dispense with that reference; keep the tests until porting
 the remaining assertions. The E2E uses synthetic Git, MariaDB and private displays.
-It does not validate product compilation, real providers or remote GitHub.
+It does not validate a product repository build, external providers or remote GitHub.
 
 Verification of the six images: installed binaries, without the JS supervisors.
 Only the worker contains Node (22.24.0) and the Pi child. The E2E passed again
-after limiting the JS files copied into the worker image. The proxy and OpenBot
+after limiting the JS files copied into the worker image. The proxy and Console
 healthchecks passed in Compose.
 
 To locate the consolidation: `git log -1 --fixed-strings --grep='(phase-q)'`.
@@ -449,7 +444,7 @@ stop the current image before reusing the volumes.
 - **Critical parts always in Rust.** The orchestrator, the supervisors and the
   Rust services control authentication, secrets, permissions, sandbox, process
   execution, leases, decision persistence, recovery of external effects,
-  budget, package installation, validation, approvals and merges.
+  package installation, validation, approvals and merges.
   Rust is also responsible for validating files, tool calls and voice
   operations. The browser and the isolated Pi process may request actions; Rust
   authorizes and applies the limits, including for indirect calls via Code Mode.
@@ -477,7 +472,7 @@ stop the current image before reusing the volumes.
   startup, RSS, CPU, streaming, tools, two sessions and recovery
   after SIGKILL with a simulated local provider. Document the choice and rollback.
 - [ ] **R.2 — Sandboxes.** Compare the current Linux isolation (runc, seccomp,
-  namespaces, cgroups and CI Bubblewrap) with user-space alternatives
+  namespaces, container controls and CI Bubblewrap) with user-space alternatives
   such as gVisor/runsc in systrap mode. Discard options that require a nested VM.
   Verify network, file, secret, process and memory limits; measure
   impact on AOT, compilation, MariaDB, Xvfb and single-worker execution.
@@ -500,22 +495,22 @@ stop the current image before reusing the volumes.
     Bolt failure falls back to Q on the next attempt.
   - **S.3 — Performance.** Measure startup, RSS, CPU, tool and inference
     latency and two sessions in the lab. Compare AOT against the dynamic
-    extension. Define a budget and do not accept regression without approval.
+    extension. Define a performance budget and do not accept regression without approval.
   - **Acceptance criteria:** Pi versus Bolt matrix per tool/feature; E2E
     with real Bolt; failure and cancellation tests; recorded benchmark;
     documented limits.
 - [ ] **T — Durable.** Checkpoints, signals, waiting for CI or a human response
   with a deadline, resumption and reconciliation of the full Pi-Bolt harness. Repeat only
-  safe operations; prove that failures and restarts do not duplicate a PR, local
-  charge or destructive command; then remove the previous fallback.
+  safe operations; prove that failures and restarts do not duplicate a PR or
+  destructive command; then remove the previous fallback.
   - **T.6 — Durable in the Bolt loop.** Persist turns, tool calls, results
     and signals in Durable; resume after SIGKILL/restart without repeating
     effects; reconcile ambiguous responses; keep checkpoints per SHA.
-  - **T.7 — Delivery idempotency.** PRs, commits, bundles and charges must not
-    duplicate on a crash before or after each step. The charge test must keep
-    proving unchanged usage after resumption.
+  - **T.7 — Delivery idempotency.** PRs, commits and bundles must not
+    duplicate on a crash before or after each step. The recovery test must keep
+    proving unchanged usage counters after resumption.
   - **T.8 — Durable wait.** CI or human response with a deadline, signals and
-    reopening; validate project, PR and SHA; revalidate lease and budget on
+    reopening; validate project, PR and SHA; revalidate lease on
     resumption.
   - **Acceptance criteria:** failure injection at each point; single-worker
     queue; state survives restart; no duplicate effects; tests with real Bolt
@@ -554,7 +549,7 @@ and existing PR references. Deliver in verifiable steps:
   identity, role and resource. Separate tokens, networks, source cache,
   checkouts, databases, logs, artifacts, MCP configurations, packages and Durable
   sessions. Restrict each GitHub installation to the authorized repo. The proxy
-  now separates authenticated project budgets, usage and provider queues;
+  now separates authenticated project usage counters and provider queues;
   [authenticated mode](model-proxy.md)
   rejects anonymous traffic while legacy mode retains its separate anonymous
   scope.
@@ -563,8 +558,8 @@ and existing PR references. Deliver in verifiable steps:
     and workspace-operator project lifecycle tools); `read_artifact` is confined
     to the canonical project subdirectory and rejects symlinked roots; project
     Git operations bind to the verified `github_repo` and installation before
-    scoped tokens are issued; proxy tokens, reservations, queues, usage and
-    persisted budgets are project-local; worker/reviewer/PM inference calls and
+    scoped tokens are issued; proxy tokens, queues, usage counters and
+    persisted state are project-local; worker/reviewer/PM inference calls and
     rule-engine status carry the project credential. Optional Compose overrides
     provide project-named private volumes for **new installations only**
     ([volumes](upgrades/u4c-volumes.md)), separate internal agent networks for
@@ -573,13 +568,12 @@ and existing PR references. Deliver in verifiable steps:
     rotation plus project labels (labels are not ACLs;
     [logs](upgrades/u4c-logs.md)). The U.4c code merged in PR #26 (`f770f35`)
     with hosted CI/audit green and a static independent approval. Compose model
-    tests and SQLite/loopback tests remain synthetic/local evidence and do not
-    establish a real multi-project deployment, Docker log delivery or
-    volume-reassignment migration. U.4c remains open until the U.4e acceptance
-    evidence exists. Volume reassignment automation, complete
-    process/filesystem isolation inside one container and the full permission
-    matrix for every resource remain open. Existing deployment upgrades must
-    preserve the volume/Compose plan and use the
+    tests and SQLite/loopback tests are local synthetic evidence; Docker log
+    delivery and volume-reassignment migration are not covered. U.4c remains
+    open until the U.4e acceptance evidence exists. Volume reassignment
+    automation, complete process/filesystem isolation inside one container and
+    the full permission matrix for every resource remain open. Existing
+    deployment upgrades must preserve the volume/Compose plan and use the
     [U.4b backup runbook](upgrades/u4b.md).
 - [ ] **U.4d — Single queue.** One worker processes one ticket at a time, with
   priority, FIFO tie-breaking and protection against indefinite waiting. Terminate
@@ -627,12 +621,11 @@ and existing PR references. Deliver in verifiable steps:
     fences are rejected with `checkpoint_mismatch`/`lease_expired` (409) or
     `forbidden` (403) before ticket, chat or GitHub mutation. Bolt retains its
     `release_intent` replay, lease verification and `checkpoint_mismatch` path. Local Rust/Node suites cover the replay,
-    rejection and receipt cases. A Compose E2E exercised the integrated stack with the real
+    rejection and receipt cases. A Compose E2E exercised the integrated stack with the
     Pi-Bolt v1.6.0 JIT binary and the synthetic Rust fixture provider,
-    orchestrator and OpenBot locally and in hosted CI; it remains synthetic
-    evidence and does not cover real provider billing/TLS, real GitHub or Bolt
-    loss/recovery and charges. Explicit PR edits after `open_pr` are not
-    re-verified before delivery.
+    orchestrator and Console locally and in hosted CI; it remains synthetic
+    evidence. Bolt loss/recovery and explicit PR edits after `open_pr` are not
+    covered by that E2E.
   - **Merged state:** the U.4d code merged in PR #26 (`f770f35`) with hosted
     CI/audit green and a static independent approval; U.4d remains open.
   - **External effects (implemented locally):** GitHub `open_pr` persists a
@@ -642,48 +635,45 @@ and existing PR references. Deliver in verifiable steps:
     local PR, closes an orphaned remote PR whose head still matches the intent,
     or records `superseded`/`failed` anomalies; `reconcile-external-effects`
     retries pending intents. Local mock GitHub + smart-HTTP git tests cover
-    success, compensation, push failure and anomaly cases; real GitHub
-    behavior remains unvalidated.
+    success, compensation, push failure and anomaly cases.
   - **Open gaps:** cross-project scheduling and guaranteed process/context
     cleanup when one physical worker switches projects remain open. Local
     queue/lease/worker tests (including a synthetic Q worker kill/resume and
-    project-switch test against a mock orchestrator) do not establish a real
-    Compose two-stack switch, Bolt loss/recovery and charges or external charge
-    reconciliation.
+    project-switch test against a mock orchestrator) do not establish a
+    Compose two-stack switch or Bolt loss/recovery.
 - [ ] **U.4e — Acceptance.** Run two independent projects, one of them
   without the sample preset, with equal ticket IDs. Test denial of cross access
-  in MCP, Git, files, tools, costs and UI. Alternate tickets, kill
-  and resume the worker, prove absence of duplicate PR and charge,
-  restore the backup and record independent review evidence.
+  in MCP, Git, files, tools, usage counters and UI. Alternate tickets, kill
+  and resume the worker, prove absence of duplicate PRs and double-counted
+  usage, restore the backup and record independent review evidence.
   - **Partial local evidence merged:** SQLite/loopback tests cover equal IDs in
     tickets, leases, runs, PRs, reviews, validations and artifacts; Q and Bolt
     launch fixtures use separate homes, MCP configs and project tokens; proxy
-    tests cover project budgets/queues and the opt-in 5xx stop; the backup guard
+    tests cover project usage counters/queues and the opt-in 5xx stop; the backup guard
     restricts legacy volume replacement to verified storage with
     `--replace-volumes --apply --confirm-restore`, preserves SQLite and the
     pre-restore copy and is tested with shell fixtures plus a local synthetic
-    Docker/Compose exercise (`e2e/u4b-backup-restore-real.sh`, real SQLite and
-    named volumes); OpenBot selection, worker descendant cleanup, a synthetic
+    Docker/Compose exercise (`e2e/u4b-backup-restore-real.sh`, SQLite and
+    named volumes); Console selection, worker descendant cleanup, a synthetic
     Q worker kill/resume/project-switch test and service-level two-project
-    switch/reclaim tests have local coverage. A Compose E2E exercised the real
+    switch/reclaim tests have local coverage. A Compose E2E exercised the
     Pi-Bolt v1.6.0 JIT binary against the synthetic Rust fixture provider,
-    orchestrator and OpenBot locally and in hosted CI. The code and partial
+    orchestrator and Console locally and in hosted CI. The code and partial
     evidence merged in PR #26 (`f770f35`) with hosted CI/audit green and a
     static independent approval; the pre-merge static review noted missing env
     bytes/mode rollback and automated image-override regression tests as
     residual caveats, and follow-up offline regression coverage now addresses
     both locally (hosted CI validation pending for the follow-up branch). U.4e
     remains open.
-  - **Still required:** a full two-project acceptance run (including a project
-    without the sample preset), effective A→B ticket alternation by one worker
-    in a real Compose two-stack switch, kill/resume proof without duplicate PRs
-    or charges in both Q and Bolt with a real provider, an off-host
-    backup/restore exercise with real data, and real GitHub/provider
-    billing/TLS evidence. The Compose E2E and synthetic backup/restore remain
-    synthetic evidence only and do not establish these items. Authorization
-    between owners, full Durable conversation continuity, idempotent
-    delivery/chat and durable receipts remain open. The U.4b backup guard is
-    described in [docs/upgrades/u4b.md](upgrades/u4b.md).
+  - **Still required:** a full local two-project acceptance run (including a
+    project without the sample preset), effective A→B ticket alternation by one
+    worker in a local Compose two-stack switch, kill/resume proof in both Q and
+    Bolt against the synthetic fixture provider without duplicate PRs or
+    double-counted usage, and the local backup/restore acceptance evidence.
+    Local and containerized Compose/synthetic evidence is the accepted scope
+    for now. Authorization between owners, full Durable conversation
+    continuity, idempotent delivery/chat and durable receipts remain open. The
+    U.4b backup guard is described in [docs/upgrades/u4b.md](upgrades/u4b.md).
 - [x] **U.4f — Project stacks.** Let each project repository supply its own
   worker stack (root `Dockerfile`/compose plus optional
   `.agentic-heaven/stack.json`) with a validated manifest of services and
@@ -759,41 +749,41 @@ Document the choice per hardware and how to unload models.
 - [ ] **AF — Providers.** URL and key in the panel; validate destination, authentication,
   list models, test and activate without exposing keys to agents. Display the
   fallback chain per AI profile and alert if a second option compatible
-  and authorized by the budget is missing. Test unavailability before
+  and authorized for the role is missing. Test unavailability before
   selection and failure during the call separately. The deterministic Validator
   is independent of models.
-- [ ] **AG — Pricing.** Identify base model and capabilities, record official
-  source, date and confidence. Separate reference, contracted rate, estimated cost
-  and unknown price.
+- [ ] **AG — Model metadata.** Identify base model and capabilities, record
+  official source, date and confidence.
 - [ ] **AG.1 — Global fallback in Rust.** After the profile targets and
   alternative profiles, search the entire catalog authorized for the
   role. Apply permissions, privacy, protocol, tools, modality,
-  remaining context and cost ceiling before ordering by measured quality,
-  health, latency, price and available capacity. Deterministic tie-breaking.
+  remaining context and resource limits before ordering by measured quality,
+  health, latency and available capacity. Deterministic tie-breaking.
   Cover PM/Brainstormer, workers, reviewer and optional validator AI calls;
   keep deterministic tests independent of inference.
   Limit attempts and duration, deduplicate targets across profiles and record
-  the cause and cost per attempt without private content. Respect restrictive
-  overrides and budget even at the last level.
+  the cause and token usage per attempt without private content. Respect restrictive
+  overrides and permissions even at the last level.
 - [ ] **AG.2 — Health and resumption in Rust.** Circuit breaker per target and
   provider, with bounded wait, `Retry-After` and controlled probing before
   readmission. Distinguish transient failure from invalid configuration and
   request error. With no eligible option, persist the wait, release resources,
-  notify the operator and revalidate lease and budget on resumption. Test
+  notify the operator and revalidate lease on resumption. Test
   total unavailability and recovery, concurrency and restart. Do not repeat
   ambiguous effects automatically nor concatenate streams from different models;
-  require reconciliation after partial output or possible charge.
-- [ ] **AH — Evaluations.** Compare quality, cost and time on the same evaluation
-  tasks; routing changes depend on operator decision.
+  require reconciliation after partial output or an ambiguous provider request.
+- [ ] **AH — Evaluations.** Compare quality, token usage and time on the same
+  evaluation tasks; routing changes depend on operator decision.
 - [ ] **AI — Visual.** Compare screenshots, results and Validator artifacts.
 - [ ] **AJ — Observability.** Correlate ticket, attempt, model,
-  tools and consumption without double counting.
+  tools and token usage without double counting.
 - [ ] **AK — Versions.** Monitor Pi-Bolt, Pi base version, Durable and extensions.
 - [ ] **AL — Updates.** Verify signature, test candidate image and
   rollback, preserve active tasks and request approval before the switch.
 - [ ] **AM — Performance.** Compare CPU, RSS, storage, tokens and concurrency.
-- [ ] **AN — Real E2E.** Real project repositories, GitHub, authorized providers, mobile
-  devices and voice, including disconnect and recovery.
+- [ ] **AN — Extended E2E.** Project repositories, external integrations,
+  authorized providers, mobile devices and voice, including disconnect and
+  recovery.
 - [ ] **AO — Optional VPS.** Validate migration, HTTPS, backups, restoration and
   remote access while keeping local deployment independent.
 
@@ -804,16 +794,16 @@ Document the choice per hardware and how to unload models.
 | R.1 | Lab with two sessions per runtime, Code Mode, signals, SIGKILL and Rust receipt. Candidate: extension in official Bolt. | Reviewed in `ceacbdc`; custom AOT build not validated |
 | R.2 | Five-round measurements with Bubblewrap, gVisor systrap and Docker runc reference. | Reviewed up to `df2b69e`; [comparison limits](sandbox-r2.md) |
 | S | [Worker Bolt supervisor](bolt-worker.md), Q fallback on the next attempt, cancellation including a grandchild in another session, file paths confined to the checkout. | `c041788`, `23015d7`, `d458206`, `b4d196e`, `c4b12cc`; opt-in, Q remains default |
-| T.1–T.5 | Local delivery by SHA, cross-worker repeat blocking, CI wait with Pi Durable, local charge and checkout of another UID's repo. 41 worker tests. | `a9654b8`, `785e2fa`, `12d2b2a`, `8b8345e`; interruptions before recording the commit require reconciliation |
+| T.1–T.5 | Local delivery by SHA, cross-worker repeat blocking, CI wait with Pi Durable and checkout of another UID's repo. 41 worker tests. | `a9654b8`, `785e2fa`, `12d2b2a`, `8b8345e`; interruptions before recording the commit require reconciliation |
 | T — recovery/CI wait | PR #3: Durable CI wait and terminal cleanup as uid 10001, startup sweep skipping non-file entries. 77 worker tests with `WORKER_BIN`; 30 in JS reference mode. | Merged in `2d889c4` |
 | U.1–U.2 | Local commands, hooks, reasoning, sessions, context files, skills, tools and MCP resources; production profile classified in [docs/bolt-worker.md](bolt-worker.md) (extension commands owner-deferred as in Q). 23 tests in Bubblewrap and 23 in systrap. | Branch `feat/phase-u-parity` (PR #4); [Linux matrix](../e2e/pi-lab/README.md) |
 | U.4a | Versioned project profiles with operator registration/approval/selection/archiving, immutable content hashes, built-in core fallback without game configuration, sample preset, effective profile delivered to worker/reviewer/PM/validator claims, and permission intersection with required role baselines and non-fatal `profile_forbidden` denials. See [docs/profiles.md](profiles.md). | Merged in `97b23d7` (PR #12) |
-| U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (OpenBot UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Merged in `8312c2d` (PR #13) |
-| U.4b backup guard | Volume replacement allowed only for verified legacy storage with default local volumes, canonical `/data` mounts and an operator-provided `--replace-volumes --apply --confirm-restore`; requires rendered Compose inventory, preserves the restored SQLite database and pre-restore copy, and ignores `orchestrator-data` archives. Shell fixture tests plus a local synthetic Docker/Compose backup/simulate/restore exercise (`e2e/u4b-backup-restore-real.sh`) pass; no off-host restore with real user data. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. Pre-merge static review noted missing env bytes/mode rollback regression coverage; follow-up offline regression coverage now addresses it locally. Hosted CI runs the offline fake-`docker` script test; the real Docker/Compose/SQLite exercise remains local and is not run by hosted CI. |
-| U.4c | Role-gated MCP surfaces, project-local artifacts with canonical subdirectory checks, verified project GitHub repository/installation binding, project bearer tokens with isolated proxy budgets/usage/queues, project inference credentials and rule-engine status, optional project volumes/internal networks/cache mounts/log rotation and Compose model tests. U.4e acceptance and live multi-project deployment still pending. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. U.4c remains open pending U.4e acceptance evidence. |
-| U.4d | Automatic per-project queue ordering with priority, queue-entry FIFO ties and eight-dispatch waiting promotion; transactional queue clock; single active lease per `(project_id, worker_id)` with `lease_active` (409) and replay-before-limit; Linux subreaper descendant cleanup preserving baseline children; OpenBot project-selection epoch/reset and post-create manual-selection preservation; Q `reclaim_intent`/guarded replay with immediate renewal and Q PR receipt/full-reconciliation for conflicts and `invalid_state`/`in_review`. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. U.4d remains open pending real Bolt loss/recovery/charges and two-project Compose switch evidence. |
-| U.4e | Partial evidence only: equal IDs across projects, Q/Bolt launch isolation, proxy project separation and opt-in 5xx stop, backup guard fixtures and local synthetic backup/restore, descendant cleanup, synthetic Q worker kill/resume/project-switch and service-level two-project switch/reclaim tests. A Compose E2E exercised the real Pi-Bolt v1.6.0 JIT binary with the synthetic Rust fixture provider, orchestrator and OpenBot locally and in hosted CI. No two-project Compose acceptance run, off-host/real-data restore or real GitHub/provider billing/TLS evidence yet. Local Compose E2E and backup/restore remain synthetic evidence. | Partial evidence merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval (pre-merge static review noted missing env bytes/mode rollback and automated image-override regression tests; follow-up offline regression coverage now addresses both locally, with hosted CI validation pending). U.4e remains open. |
-| U.4c–U.4e local Compose E2E | Local and hosted-CI `bash e2e/run.sh` with the verified signed Pi-Bolt v1.6.0 JIT archive and the synthetic Rust fixture provider/orchestrator/OpenBot; markers `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`. Synthetic evidence only: not real provider billing/TLS, real GitHub, off-host/real-data restore or a two-project real acceptance run. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval for the merged code. |
+| U.4b | Project registration/editing/selection/archiving by `project_id` in Workspace (Console UI/API) and MCP; workspace operator token (`wop_`) with closed surface; active-project banner and confirmation dialogs before ticket promotion, approval decisions and project mutations (review/merge queues displayed read-only); archived projects read-only; backup/verify/simulate/restore CLI and runbook for SQLite and named volumes. See [docs/upgrades/u4b.md](upgrades/u4b.md). | Merged in `8312c2d` (PR #13) |
+| U.4b backup guard | Volume replacement allowed only for verified legacy storage with default local volumes, canonical `/data` mounts and an operator-provided `--replace-volumes --apply --confirm-restore`; requires rendered Compose inventory, preserves the restored SQLite database and pre-restore copy, and ignores `orchestrator-data` archives. Shell fixture tests plus a local synthetic Docker/Compose backup/simulate/restore exercise (`e2e/u4b-backup-restore-real.sh`) with synthetic sentinel data pass. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. Pre-merge static review noted missing env bytes/mode rollback regression coverage; follow-up offline regression coverage now addresses it locally. Hosted CI runs the offline fake-`docker` script test; the Docker/Compose/SQLite exercise remains local and is not run by hosted CI. |
+| U.4c | Role-gated MCP surfaces, project-local artifacts with canonical subdirectory checks, verified project GitHub repository/installation binding, project bearer tokens with isolated proxy usage counters/queues, project inference credentials and rule-engine status, optional project volumes/internal networks/cache mounts/log rotation and Compose model tests. U.4e local acceptance remains pending. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. U.4c remains open pending U.4e acceptance evidence. |
+| U.4d | Automatic per-project queue ordering with priority, queue-entry FIFO ties and eight-dispatch waiting promotion; transactional queue clock; single active lease per `(project_id, worker_id)` with `lease_active` (409) and replay-before-limit; Linux subreaper descendant cleanup preserving baseline children; Console project-selection epoch/reset and post-create manual-selection preservation; Q `reclaim_intent`/guarded replay with immediate renewal and Q PR receipt/full-reconciliation for conflicts and `invalid_state`/`in_review`. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. U.4d remains open pending local Bolt loss/recovery and two-project Compose switch evidence. |
+| U.4e | Partial evidence only: equal IDs across projects, Q/Bolt launch isolation, proxy project separation and opt-in 5xx stop, backup guard fixtures and local synthetic backup/restore, descendant cleanup, synthetic Q worker kill/resume/project-switch and service-level two-project switch/reclaim tests. A Compose E2E exercised the Pi-Bolt v1.6.0 JIT binary with the synthetic Rust fixture provider, orchestrator and Console locally and in hosted CI. Two-project Compose acceptance and backup/restore evidence use local synthetic fixtures, the accepted scope for now; no external production validation is claimed. | Partial evidence merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval (pre-merge static review noted missing env bytes/mode rollback and automated image-override regression tests; follow-up offline regression coverage now addresses both locally, with hosted CI validation pending). U.4e remains open. |
+| U.4c–U.4e local Compose E2E | Local and hosted-CI `bash e2e/run.sh` with the verified signed Pi-Bolt v1.6.0 JIT archive and the synthetic Rust fixture provider/orchestrator/Console; markers `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`. Synthetic evidence only: uses the fixture provider, synthetic Git repository and disposable data; no external providers, GitHub or host-dependent isolation setup. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval for the merged code. |
 | U.4f | Project-owned worker stacks via root `Dockerfile`/compose and optional `.agentic-heaven/stack.json`; strict manifest validation, safe compose subset, declared endpoint env names delivered to worker and validator claims, fail-closed stored descriptors. See [docs/stacks.md](stacks.md). | Merged in `3d49d52` (PR #23) |
 | U.4g | Initial ZeroClaw evaluation only for optional out-of-the-box exploratory testing, never a deterministic gate, merge authority or required check. See [docs/zeroclaw-evaluation.md](zeroclaw-evaluation.md). | Documented in `1ce89d6`; runtime implementation not started |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |

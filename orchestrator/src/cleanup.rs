@@ -3,7 +3,6 @@
 //! Cleanup is always allowlist-based and designed to run safely on a
 //! schedule (cron/timer) or on demand:
 //! - `orchestrator-ci-*` temporaries in the system temp dir;
-//! - `orchestrator-ci-*` cgroups forgotten after an orchestrator crash;
 //! - old logs in `workspace/ci-logs`;
 //! - disposable caches inside registered repositories:
 //!   `build/`, `client-local/`, `generated/`, `engine/`,
@@ -22,8 +21,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
-
-use crate::cgroup::{self, CGROUP_RUN_PREFIX};
 
 pub const CI_TEMP_PREFIX: &str = "orchestrator-ci-";
 
@@ -47,7 +44,6 @@ pub const REPO_CACHE_FILES: [&str; 2] = ["compile_commands.json", "CMakeCache.tx
 pub struct CleanupOptions {
     pub apply: bool,
     pub temp_dir: PathBuf,
-    pub cgroup_root: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
     pub repo_roots: Vec<PathBuf>,
     pub infra_root: Option<PathBuf>,
@@ -197,93 +193,6 @@ fn cleanup_temp_dirs(options: &CleanupOptions, report: &mut Report) {
             continue;
         }
         report.remove_normal("temp", &path, "forgotten CI temporary");
-    }
-}
-
-fn cleanup_cgroups(options: &CleanupOptions, report: &mut Report) {
-    let root = match options.cgroup_root.clone() {
-        Some(root) => root,
-        None => match cgroup::discover_root() {
-            Ok(root) => root,
-            Err(e) => {
-                report.items.push(json!({
-                    "category": "cgroup",
-                    "path": Value::Null,
-                    "action": "skipped",
-                    "reason": format!("delegated cgroup v2 unavailable: {e}"),
-                }));
-                return;
-            }
-        },
-    };
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            report.skip("cgroup", &root, "cgroup root does not exist");
-            return;
-        }
-        Err(_) => {
-            report.error("cgroup", &root, "could not read the cgroup root");
-            return;
-        }
-    };
-    let mut candidates: Vec<PathBuf> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with(CGROUP_RUN_PREFIX).then(|| entry.path())
-        })
-        .collect();
-    candidates.sort();
-    for path in candidates {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            continue;
-        }
-        if !old_enough(&path, options.min_age) {
-            continue;
-        }
-        let procs_path = path.join("cgroup.procs");
-        let has_procs = fs::read_to_string(&procs_path)
-            .map(|text| !text.trim().is_empty())
-            .unwrap_or(false);
-        if has_procs {
-            // A cgroup with processes may be legitimate CI still in
-            // progress (the timeout may be greater than min_age). The routine
-            // never sends kill automatically; it only removes empty/abandoned
-            // cgroups.
-            report.skip(
-                "cgroup",
-                &path,
-                "cgroup has processes; may be active CI; not removed",
-            );
-            continue;
-        }
-        if !report.apply {
-            report.items.push(json!({
-                "category": "cgroup",
-                "path": path.to_string_lossy(),
-                "action": "would_remove",
-                "bytes": 0,
-                "entries": 0,
-                "reason": "empty forgotten CI cgroup",
-            }));
-            continue;
-        }
-        match fs::remove_dir(&path) {
-            Ok(()) => report.items.push(json!({
-                "category": "cgroup",
-                "path": path.to_string_lossy(),
-                "action": "removed",
-                "bytes": 0,
-                "entries": 0,
-                "reason": "forgotten CI cgroup",
-            })),
-            Err(e) => report.error("cgroup", &path, format!("failed to remove cgroup: {e}")),
-        }
     }
 }
 
@@ -544,7 +453,6 @@ fn cleanup_repo_root(root: &Path, report: &mut Report) {
 pub fn run_cleanup(options: &CleanupOptions) -> Value {
     let mut report = Report::new(options.apply);
     cleanup_temp_dirs(options, &mut report);
-    cleanup_cgroups(options, &mut report);
     cleanup_ci_logs(options, &mut report);
     cleanup_infra(options, &mut report);
     let mut roots = options.repo_roots.clone();

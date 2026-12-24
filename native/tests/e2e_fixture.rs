@@ -663,7 +663,7 @@ mod check_subcommands {
         assert!(message.contains("mount denied"), "{message}");
     }
 
-    async fn openbot(
+    async fn console(
         headers: HeaderMap,
         method: axum::http::Method,
         body: axum::body::Bytes,
@@ -685,8 +685,8 @@ mod check_subcommands {
         }
     }
 
-    async fn start_openbot() -> String {
-        let app = Router::new().route("/api/chat", any(openbot));
+    async fn start_console() -> String {
+        let app = Router::new().route("/api/chat", any(console));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -694,10 +694,10 @@ mod check_subcommands {
     }
 
     #[tokio::test]
-    async fn chat_and_reply_steps_use_openbot_auth_and_marker() {
-        let openbot = start_openbot().await;
+    async fn chat_and_reply_steps_use_console_auth_and_marker() {
+        let console = start_console().await;
         for step in ["chat", "reply"] {
-            run_check_with_urls(step, "admin-token\n", "http://127.0.0.1:1/mcp", &openbot)
+            run_check_with_urls(step, "admin-token\n", "http://127.0.0.1:1/mcp", &console)
                 .await
                 .unwrap();
         }

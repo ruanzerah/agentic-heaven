@@ -27,10 +27,10 @@ services:
         condition: service_healthy
     healthcheck:
       interval: 1s
-  openbot:
+  console:
     ports: !reset []
     environment:
-      OPENBOT_ACCESS_TOKEN: ui-test
+      CONSOLE_ACCESS_TOKEN: ui-test
     healthcheck:
       interval: 1s
   provider:

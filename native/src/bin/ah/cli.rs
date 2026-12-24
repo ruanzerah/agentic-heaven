@@ -356,12 +356,11 @@ const ADD_VALUE_KEYS: [&str; 10] = [
     "manifest",
 ];
 const ADD_FLAG_KEYS: [&str; 5] = ["force", "database", "no-database", "visual", "no-visual"];
-const UP_FLAG_KEYS: [&str; 10] = [
+const UP_FLAG_KEYS: [&str; 9] = [
     "build",
     "sync",
     "no-sync",
     "reissue-tokens",
-    "skip-cgroup-check",
     "force",
     "database",
     "no-database",
@@ -876,61 +875,6 @@ fn load_profile(root_dir: &str, profile_id: &str) -> Result<JsonValue> {
     Ok(body)
 }
 
-fn has_controller(text: &str, controller: &str) -> bool {
-    text.split_whitespace().any(|token| {
-        let token = token.strip_prefix('+').unwrap_or(token);
-        token == controller
-    })
-}
-
-fn check_cgroup(env_values: &HashMap<String, String>, skip: bool) -> Result<Option<String>> {
-    if skip {
-        return Ok(None);
-    }
-    let from_env =
-        |key: &str| -> Option<String> { env_values.get(key).filter(|v| !v.is_empty()).cloned() };
-    let root = from_env("CI_CGROUP_ROOT")
-        .or_else(|| {
-            std::env::var("CI_CGROUP_ROOT")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(|| "/sys/fs/cgroup/agentic-heaven-ci".to_string());
-    let stat = match lstat(&root) {
-        Some(s) => s,
-        None => {
-            return fail(format!(
-                "cgroup root {} is missing; run: sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh {}",
-                root, root
-            ))
-        }
-    };
-    if stat.file_type().is_symlink() || !stat.is_dir() {
-        return fail(format!("cgroup root {} must be a real directory", root));
-    }
-    for name in ["cgroup.controllers", "cgroup.subtree_control"] {
-        let file = join_path(&root, name);
-        let text = match fs::read_to_string(&file) {
-            Ok(t) => t,
-            Err(_) => {
-                return fail(format!(
-                    "cgroup root {} is missing {}; run deploy/setup-ci-cgroup.sh as root",
-                    root, name
-                ))
-            }
-        };
-        for controller in ["cpu", "memory", "pids"] {
-            if !has_controller(&text, controller) {
-                return fail(format!(
-                    "cgroup root {} does not delegate {}; run deploy/setup-ci-cgroup.sh as root",
-                    root, controller
-                ));
-            }
-        }
-    }
-    Ok(Some(root))
-}
-
 fn parse_json_output(result: &ExecResult, label: &str) -> Result<JsonValue> {
     let text = result.stdout.trim();
     match serde_json::from_str::<JsonValue>(text) {
@@ -1164,7 +1108,6 @@ struct CmdOptions {
     sync: bool,
     no_sync: bool,
     reissue_tokens: bool,
-    skip_cgroup_check: bool,
 }
 
 fn json_truthy(v: &JsonValue) -> bool {
@@ -1390,14 +1333,14 @@ fn bootstrap_project(
     }
     let current_workspace = env_info
         .values
-        .get("OPENBOT_WORKSPACE_TOKEN")
+        .get("CONSOLE_WORKSPACE_TOKEN")
         .cloned()
         .unwrap_or_default();
     if current_workspace.is_empty() || admin_was_reissued || options.reissue_tokens {
         let token = issue_workspace_token(&runner)?;
-        set_update(&mut updates, "OPENBOT_WORKSPACE_TOKEN", token);
+        set_update(&mut updates, "CONSOLE_WORKSPACE_TOKEN", token);
         if !current_workspace.is_empty() {
-            force_keys.insert("OPENBOT_WORKSPACE_TOKEN".to_string());
+            force_keys.insert("CONSOLE_WORKSPACE_TOKEN".to_string());
         }
     }
     let force_vec: Vec<String> = force_keys.into_iter().collect();
@@ -1415,7 +1358,6 @@ fn start_project(root_dir: &str, config: &Config, cmd_options: &CmdOptions) -> R
     let dir = project_dir(root_dir, id)?;
     ensure_env_file(&dir, config, &[], false, &[])?;
     let env_info = read_project_env(&dir, config)?;
-    check_cgroup(&env_info.values, cmd_options.skip_cgroup_check)?;
     if cmd_options.build {
         let build_runner = create_runner(root_dir, config, &env_info)?;
         println!(
@@ -1451,9 +1393,9 @@ fn start_project(root_dir: &str, config: &Config, cmd_options: &CmdOptions) -> R
         return Err(error);
     }
     let env_info = read_project_env(&dir, config)?;
-    let openbot_port = env_info
+    let console_port = env_info
         .values
-        .get("OPENBOT_HOST_PORT")
+        .get("CONSOLE_HOST_PORT")
         .filter(|v| !v.is_empty())
         .cloned()
         .unwrap_or_else(|| "8089".to_string());
@@ -1463,8 +1405,8 @@ fn start_project(root_dir: &str, config: &Config, cmd_options: &CmdOptions) -> R
         project_stack_name(config)
     );
     println!(
-        "  OpenBot: http://127.0.0.1:{}  Orchestrator: http://127.0.0.1:8765/health",
-        openbot_port
+        "  Console: http://127.0.0.1:{}  Orchestrator: http://127.0.0.1:8765/health",
+        console_port
     );
     println!(
         "  profile={} database={} visual={} memory={} MiB",
@@ -1487,7 +1429,6 @@ fn up_options_from_parsed(flags: &HashSet<String>) -> Result<CmdOptions> {
         sync: flags.contains("sync"),
         no_sync: flags.contains("no-sync"),
         reissue_tokens: flags.contains("reissue-tokens"),
-        skip_cgroup_check: flags.contains("skip-cgroup-check"),
     })
 }
 
