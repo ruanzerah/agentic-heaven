@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{parse, Fixture};
-use crate::sandbox::prototype::identity::{tasks_of_uid, IdentityRegistry};
+use crate::sandbox::prototype::identity::{scan_uid_tasks, IdentityRegistry};
 use crate::sandbox::prototype::launcher::{
     launch, launch_policy_only, LaunchRequest, Limits, RunOutcome,
 };
@@ -45,7 +45,7 @@ fn registry_is_empty(fixture: &Fixture) -> bool {
     IdentityRegistry::new(&fixture.config.registry_root, 200000..201024, unsafe {
         (libc::getuid(), libc::getgid())
     })
-    .map(|registry| registry.reserved().is_empty())
+    .and_then(|registry| Ok(registry.reservations()?.is_empty()))
     .unwrap_or(true)
 }
 
@@ -72,11 +72,11 @@ fn leak_process_as(fixture: &Fixture, uid: u32) -> std::process::Child {
     let child = child.spawn().expect("spawn leaked process");
     fs::create_dir_all(fixture.config.registry_root.join(uid.to_string())).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while tasks_of_uid(uid).is_empty() && Instant::now() < deadline {
+    while scan_uid_tasks(uid).unwrap().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        !tasks_of_uid(uid).is_empty(),
+        !scan_uid_tasks(uid).unwrap().is_empty(),
         "the leaked process did not start"
     );
     child
@@ -186,7 +186,7 @@ fn launch_denies_cross_run_signals_and_memory_access() {
         let registry =
             IdentityRegistry::new(&fixture.config.registry_root, 200000..201024, (0, 0)).unwrap();
         loop {
-            if let Some(uid) = registry.reserved().first().copied() {
+            if let Some(uid) = registry.reservations().unwrap().first().map(|r| r.uid) {
                 break uid;
             }
             assert!(
@@ -198,11 +198,12 @@ fn launch_denies_cross_run_signals_and_memory_access() {
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     assert!(
-        wait_until(deadline, || tasks_of_uid(uid).len() >= 4),
+        wait_until(deadline, || scan_uid_tasks(uid).unwrap().len() >= 4),
         "run A did not start its children: {:?}",
-        tasks_of_uid(uid)
+        scan_uid_tasks(uid).unwrap()
     );
-    let targets: Vec<String> = tasks_of_uid(uid)
+    let targets: Vec<String> = scan_uid_tasks(uid)
+        .unwrap()
         .iter()
         .map(|pid| pid.to_string())
         .collect();
@@ -311,7 +312,7 @@ fn launch_enforces_an_exact_process_limit() {
     let (uid, _) = outcome.identity.expect("run identity");
     let deadline = Instant::now() + Duration::from_secs(5);
     assert!(
-        wait_until(deadline, || tasks_of_uid(uid).is_empty()),
+        wait_until(deadline, || scan_uid_tasks(uid).unwrap().is_empty()),
         "processes of the run survived"
     );
     assert!(registry_is_empty(&fixture));
@@ -406,14 +407,20 @@ fn release_refuses_while_a_task_of_the_identity_is_alive() {
         .release(identity.clone())
         .expect_err("live task must block release");
     assert!(error.contains("live tasks"), "{error}");
-    assert!(registry.reserved().contains(&identity.uid));
+    assert!(registry
+        .reservations()
+        .unwrap()
+        .iter()
+        .any(|r| r.uid == identity.uid));
     let _ = leaked.kill();
     let _ = leaked.wait();
     let deadline = Instant::now() + Duration::from_secs(5);
-    assert!(wait_until(deadline, || tasks_of_uid(identity.uid).is_empty()));
+    assert!(wait_until(deadline, || scan_uid_tasks(identity.uid)
+        .unwrap()
+        .is_empty()));
     registry
         .release(identity)
         .expect("release after the task is gone");
-    assert!(registry.reserved().is_empty());
+    assert!(registry.reservations().unwrap().is_empty());
     fixture.cleanup();
 }

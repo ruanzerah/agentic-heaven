@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -29,9 +29,13 @@ use std::time::{Duration, Instant};
 use crate::ci;
 use crate::sandbox::probe::{Requirements, SandboxCapabilities, CI_REQUIREMENTS};
 
-use super::identity::{tasks_of_uid, CiLock, Identity, IdentityRegistry, DEFAULT_ID_RANGE};
+use super::identity::{
+    passwd_uids, require_private_dir, scan_uid_tasks, uid_task_count, CiLock, Identity,
+    IdentityRegistry, Reservation, DEFAULT_ID_RANGE,
+};
 use super::landlock_policy::{self, Scratch};
 use super::seccomp::SyscallFilter;
+use crate::util::random_hex;
 
 /// Resource limits of one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,9 @@ impl RunOutcome {
 /// Serializes launches inside one process; the file lock covers other processes.
 static ACTIVE_RUN: Mutex<()> = Mutex::new(());
 
+/// Longest wait for a helper of the launcher.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How the identity of the child is established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -243,12 +250,23 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
         unsafe { (libc::getuid(), libc::getgid()) },
     )
     .map_err(SandboxError)?;
-    let scratch = Scratch::new(&request.config.scratch_root);
-    let problems = reclaim_orphans(&registry, &scratch);
-    prepare_scratch(&scratch)?;
+    let root = request.config.scratch_root.clone();
+    let problems = reclaim_orphans(&registry, &root);
+    prepare_parents(&root)?;
+    require_only_reserved(&root, &registry)?;
     let identity = registry.allocate().map_err(SandboxError)?;
-    let mut outcome = execute(request, Mode::UniqueIdentity, Some(&identity));
-    let cleanup = cleanup_identity(&identity, &scratch, &registry);
+    let run = Scratch::under(&root, &identity.uid.to_string());
+    // The directories belong to the run identity (group-writable, owned by
+    // the launcher) before anything untrusted can run.
+    create_run_dirs(&identity, &run)?;
+    let mut outcome = execute(
+        request,
+        Mode::UniqueIdentity,
+        Some(&identity),
+        Some(&registry),
+        &run,
+    );
+    let cleanup = cleanup_identity(&identity, &run, &registry);
     for problem in problems {
         if let Ok(outcome) = &mut outcome {
             outcome
@@ -265,57 +283,368 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
     }
 }
 
+/// No disk byte or inode quota is enforced by this prototype; the next slice
+/// provides static tmpfs mounts with exact limits.
 fn run_policy_only(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
-    let scratch = Scratch::new(&request.config.scratch_root);
-    prepare_scratch(&scratch)?;
-    let result = execute(request, Mode::PolicyOnly, None);
-    if let Err(error) = clean_scratch(&scratch) {
-        return fail(format!("cannot clean the scratch area: {error}"));
-    }
-    result
-}
-
-/// Ensures the three static scratch directories exist, can be written by any
-/// run identity, and hold no data from an earlier run.
-fn prepare_scratch(scratch: &Scratch) -> Result<(), SandboxError> {
-    for dir in scratch.dirs() {
-        let meta = match fs::metadata(dir) {
-            Ok(meta) => meta,
-            Err(_) => return fail(format!("scratch directory is missing: {}", dir.display())),
-        };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+    let root = request.config.scratch_root.clone();
+    prepare_parents(&root)?;
+    for parent in Scratch::parents(&root) {
+        let entries = fs::read_dir(&parent)
+            .map_err(|e| SandboxError(format!("cannot inspect {}: {e}", parent.display())))?
+            .count();
+        if entries != 0 {
             return fail(format!(
-                "scratch path is not a directory: {}",
-                dir.display()
+                "{} still holds {entries} entr(y/ies) from an earlier run",
+                parent.display()
             ));
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o1777)).map_err(|e| {
-            SandboxError(format!(
-                "cannot open {} to run identities: {e}",
-                dir.display()
-            ))
-        })?;
-        let empty = fs::read_dir(dir)
-            .map_err(|e| SandboxError(format!("cannot inspect {}: {e}", dir.display())))?
-            .next()
-            .is_none();
-        if !empty {
-            return fail(format!("scratch directory is not empty: {}", dir.display()));
+    }
+    let run = Scratch::under(&root, &format!("policy-{}", random_hex(8)));
+    // A separate launcher process is a child subreaper: every descendant the
+    // confined command leaves behind, including double-forked ones, becomes
+    // its child and can be terminated and reaped without ambiguity.
+    let (result_read, result_write) = make_pipe().map_err(|_| "cannot create result pipe")?;
+    let stub = unsafe {
+        match libc::fork() {
+            -1 => {
+                close_fds(&[result_read, result_write]);
+                return fail(format!("cannot fork the policy launcher: {}", errno()));
+            }
+            0 => policy_only_launcher(request, &run, result_write),
+            pid => pid,
+        }
+    };
+    close_fds(&[result_write]);
+    let reply = read_all(result_read);
+    close_fds(&[result_read]);
+    if let Err(error) = wait_bounded(stub, Duration::from_secs(30)) {
+        return fail(format!("policy launcher: {error}"));
+    }
+    let reply = reply.map_err(|e| SandboxError(format!("policy launcher reply: {e}")))?;
+    parse_reply(&reply)
+}
+
+fn close_fds(fds: &[RawFd]) {
+    for fd in fds {
+        unsafe {
+            libc::close(*fd);
+        }
+    }
+}
+
+fn read_all(fd: RawFd) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut _, buffer.len()) };
+        if n < 0 {
+            let error = errno();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if n == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&buffer[..n as usize]);
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::other("policy launcher reply too large"));
+        }
+    }
+}
+
+fn parse_reply(reply: &[u8]) -> Result<RunOutcome, SandboxError> {
+    let text = String::from_utf8_lossy(reply);
+    let (header, logs) = text
+        .split_once("\n\n")
+        .ok_or_else(|| SandboxError("policy launcher reply is incomplete".to_string()))?;
+    let mut fields = BTreeMap::new();
+    for line in header.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            fields.insert(key.to_string(), value.to_string());
+        }
+    }
+    fn field<'a>(fields: &'a BTreeMap<String, String>, key: &str, default: &'a str) -> &'a str {
+        fields.get(key).map(String::as_str).unwrap_or(default)
+    }
+    if field(&fields, "status", "") == "error" {
+        return fail(format!(
+            "policy launcher failed: {}",
+            field(&fields, "message", "unknown error")
+        ));
+    }
+    Ok(RunOutcome {
+        exit_code: field(&fields, "exit_code", "-1").parse().unwrap_or(-1),
+        timed_out: field(&fields, "timed_out", "") == "1",
+        memory_exceeded: field(&fields, "memory_exceeded", "") == "1",
+        cpu_exceeded: field(&fields, "cpu_exceeded", "") == "1",
+        logs: logs.to_string(),
+        duration_ms: field(&fields, "duration_ms", "0").parse().unwrap_or(0),
+        identity: None,
+    })
+}
+
+/// The subreaper process of policy validation.
+fn policy_only_launcher(request: &LaunchRequest, run: &Scratch, reply: RawFd) -> ! {
+    let parent = unsafe { libc::getppid() };
+    // The launcher dies with the process that started it; the confined child
+    // in turn dies with the launcher.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+            || libc::getppid() != parent
+        {
+            libc::_exit(125);
+        }
+    }
+    let outcome = policy_only_run(request, run);
+    let text = match &outcome {
+        Ok(outcome) => format!(
+            "status=ok\nexit_code={}\ntimed_out={}\nmemory_exceeded={}\ncpu_exceeded={}\nduration_ms={}\n\n{}",
+            outcome.exit_code,
+            u8::from(outcome.timed_out),
+            u8::from(outcome.memory_exceeded),
+            u8::from(outcome.cpu_exceeded),
+            outcome.duration_ms,
+            outcome.logs
+        ),
+        Err(error) => format!("status=error\nmessage={error}\n\n"),
+    };
+    let _ = write_all(reply, text.as_bytes());
+    unsafe {
+        libc::close(reply);
+    }
+    unsafe {
+        libc::_exit(i32::from(outcome.is_err()));
+    }
+}
+
+fn policy_only_run(request: &LaunchRequest, run: &Scratch) -> Result<RunOutcome, SandboxError> {
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return fail(format!("cannot become a child subreaper: {}", errno()));
+    }
+    for dir in run.dirs() {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|e| SandboxError(format!("cannot create {}: {e}", dir.display())))?;
+    }
+    let outcome = execute(request, Mode::PolicyOnly, None, None, run);
+    // Nothing the command started may outlive this launcher.
+    let cleaned = terminate_descendants(Duration::from_secs(5))
+        .and_then(|()| clean_run_contents(run))
+        .and_then(|()| remove_run_dirs(run))
+        .map_err(|e| SandboxError(format!("cannot clean up after the run: {e}")));
+    match (outcome, cleaned) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+/// Direct children of the calling thread.
+fn children_of_leader() -> io::Result<Vec<i32>> {
+    let me = unsafe { libc::getpid() };
+    let text = fs::read_to_string(format!("/proc/{me}/task/{me}/children"))?;
+    Ok(text
+        .split_whitespace()
+        .filter_map(|pid| pid.parse::<i32>().ok())
+        .collect())
+}
+
+/// Terminates and reaps every child. As the subreaper receives each orphaned
+/// descendant, repeating this step drains the whole tree.
+fn terminate_descendants(timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let children = children_of_leader()?;
+        if children.is_empty() {
+            return Ok(());
+        }
+        for pid in children {
+            // ESRCH: the child exited between the listing and the signal.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } != 0
+                && errno().raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(errno());
+            }
+        }
+        reap_children();
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "{} descendant(s) survived SIGKILL",
+                children_of_leader()?.len()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn reap_children() {
+    loop {
+        let mut status = 0;
+        let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if rc <= 0 {
+            return;
+        }
+    }
+}
+
+fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = unsafe { libc::write(fd, bytes.as_ptr() as *const _, bytes.len()) };
+        if n < 0 {
+            let error = errno();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        bytes = &bytes[n as usize..];
+    }
+    Ok(())
+}
+
+/// Waits for a direct child for at most `timeout`, then kills it. Returns its
+/// exit code. A stuck helper never blocks the launcher indefinitely.
+fn wait_bounded(pid: libc::pid_t, timeout: Duration) -> Result<i32, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut status = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            return Ok(if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                -1
+            });
+        }
+        if rc < 0 {
+            return Err(format!("cannot wait for child {pid}: {}", errno()));
+        }
+        if Instant::now() >= deadline {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+            return Err(format!(
+                "child {pid} did not finish within {timeout:?} and was killed"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The three parent directories must be real directories owned by the
+/// launcher that no other user can write to. The launcher never changes their
+/// mode: a permissive directory is a configuration error.
+fn prepare_parents(scratch_root: &Path) -> Result<(), SandboxError> {
+    let owner = unsafe { libc::geteuid() };
+    for parent in Scratch::parents(scratch_root) {
+        if !parent.exists() {
+            return fail(format!(
+                "scratch directory is missing: {}",
+                parent.display()
+            ));
+        }
+        require_private_dir(&parent, owner).map_err(SandboxError)?;
+    }
+    Ok(())
+}
+
+/// The parent directories hold nothing but run directories of reserved
+/// identities; anything else blocks the launch.
+fn require_only_reserved(
+    scratch_root: &Path,
+    registry: &IdentityRegistry,
+) -> Result<(), SandboxError> {
+    let reserved: Vec<String> = registry
+        .reservations()
+        .map_err(SandboxError)?
+        .into_iter()
+        .map(|r| r.uid.to_string())
+        .collect();
+    for parent in Scratch::parents(scratch_root) {
+        for entry in fs::read_dir(&parent)
+            .map_err(|e| SandboxError(format!("cannot inspect {}: {e}", parent.display())))?
+        {
+            let entry = entry.map_err(|e| SandboxError(e.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !reserved.contains(&name) {
+                return fail(format!(
+                    "{} holds an entry that belongs to no reserved identity: {name}",
+                    parent.display()
+                ));
+            }
         }
     }
     Ok(())
 }
 
+/// What to do with a registry entry left behind by an earlier run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reclaim {
+    /// Leave the entry alone; it was not written by this launcher or the
+    /// identity is no longer available to runs.
+    Skip(String),
+    /// Terminate the identity's tasks and clean its files.
+    Proceed(u32),
+}
+
+/// Nothing is reclaimed from an entry unless this launcher wrote it, it lies
+/// inside the configured range and it is not a host account.
+fn reclaim_decision(
+    registry: &IdentityRegistry,
+    reservation: &Reservation,
+    passwd: &[u32],
+) -> Reclaim {
+    if !registry.allows(reservation.uid) {
+        return Reclaim::Skip(format!(
+            "{} is outside the run identity range",
+            reservation.uid
+        ));
+    }
+    if !reservation.proven {
+        return Reclaim::Skip(format!(
+            "entry {} was not written by this launcher",
+            reservation.uid
+        ));
+    }
+    if passwd.contains(&reservation.uid) {
+        return Reclaim::Skip(format!("{} now belongs to a host account", reservation.uid));
+    }
+    Reclaim::Proceed(reservation.uid)
+}
+
 /// Reservations left by an orchestrator that died. Every task of such an
 /// identity is terminated first; then the identity cleans its own files. An
 /// identity that cannot be reclaimed stays reserved and is never reused.
-fn reclaim_orphans(registry: &IdentityRegistry, scratch: &Scratch) -> Vec<String> {
+fn reclaim_orphans(registry: &IdentityRegistry, scratch_root: &Path) -> Vec<String> {
     let mut problems = Vec::new();
-    for uid in registry.reserved() {
-        if let Err(error) = reclaim_identity(registry, scratch, uid) {
-            problems.push(format!(
-                "identity {uid} left by a crashed run is not reclaimed: {error}"
-            ));
+    let reservations = match registry.reservations() {
+        Ok(reservations) => reservations,
+        Err(error) => {
+            return vec![format!("cannot list reserved identities: {error}")];
+        }
+    };
+    let passwd = match passwd_uids() {
+        Ok(passwd) => passwd,
+        Err(error) => return vec![format!("reclamation skipped: {error}")],
+    };
+    for reservation in reservations {
+        match reclaim_decision(registry, &reservation, &passwd) {
+            Reclaim::Skip(reason) => problems.push(format!(
+                "reserved identity {} is left untouched: {reason}",
+                reservation.uid
+            )),
+            Reclaim::Proceed(uid) => {
+                if let Err(error) = reclaim_identity(registry, scratch_root, uid) {
+                    problems.push(format!(
+                        "identity {uid} left by a crashed run is not reclaimed: {error}"
+                    ));
+                }
+            }
         }
     }
     problems
@@ -323,21 +652,31 @@ fn reclaim_orphans(registry: &IdentityRegistry, scratch: &Scratch) -> Vec<String
 
 fn reclaim_identity(
     registry: &IdentityRegistry,
-    scratch: &Scratch,
+    scratch_root: &Path,
     uid: u32,
 ) -> Result<(), String> {
-    kill_identity_tasks(uid)?;
-    run_as_identity(uid, &|| clean_scratch(scratch))?;
+    kill_identity_tasks(uid, registry)?;
+    let run = Scratch::under(scratch_root, &uid.to_string());
+    // Missing directories are fine: the run may have died before creating them.
+    for dir in run.dirs() {
+        match run_as_identity(uid, &|| clean_run_contents(&run)) {
+            Ok(()) => {}
+            Err(_) if !dir.exists() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    remove_run_dirs(&run).map_err(|e| e.to_string())?;
     registry.drop_reservation(uid)
 }
 
 /// Terminates every task running under `uid` and waits for them to go away.
-fn kill_identity_tasks(uid: u32) -> Result<(), String> {
-    // The launcher must never signal tasks of its own identity.
-    if uid == unsafe { libc::getuid() } || uid < super::identity::MIN_RUN_ID {
+/// Only identities the registry may hand out are signalled, and an unreadable
+/// process table is an error rather than "no tasks".
+fn kill_identity_tasks(uid: u32, registry: &IdentityRegistry) -> Result<(), String> {
+    if !registry.allows(uid) {
         return Err(format!("refusing to signal tasks of identity {uid}"));
     }
-    for pid in tasks_of_uid(uid) {
+    for pid in scan_uid_tasks(uid)? {
         // ESRCH: the task exited between the scan and the signal.
         if unsafe { libc::kill(pid, libc::SIGKILL) } != 0
             && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
@@ -350,7 +689,7 @@ fn kill_identity_tasks(uid: u32) -> Result<(), String> {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let tasks = tasks_of_uid(uid);
+        let tasks = scan_uid_tasks(uid)?;
         for pid in &tasks {
             // Reap zombies that were reparented to this process.
             unsafe {
@@ -370,15 +709,49 @@ fn kill_identity_tasks(uid: u32) -> Result<(), String> {
     }
 }
 
-/// Runs `action` in a forked child as the run identity. Needed because the
-/// orchestrator cannot remove files inside directories that the run identity
-/// created with mode 0700.
-pub(super) fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> Result<(), String> {
+/// Creates the run directories owned by the launcher and writable only by the
+/// run's group: `root:<run gid>` with mode `0770`. No directory is ever
+/// writable by other users.
+fn create_run_dirs(identity: &Identity, run: &Scratch) -> Result<(), SandboxError> {
+    let gid = identity.gid;
+    run_helper(
+        &|gid| {
+            if unsafe { libc::setgroups(1, &gid) } != 0 || unsafe { libc::setgid(gid) } != 0 {
+                return Err(errno());
+            }
+            Ok(())
+        },
+        gid,
+        &|| {
+            for dir in run.dirs() {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o770);
+                builder.create(dir)?;
+                let meta = fs::symlink_metadata(dir)?;
+                if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o770 {
+                    return Err(io::Error::other(format!(
+                        "{} has an unexpected mode",
+                        dir.display()
+                    )));
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(SandboxError)
+}
+
+/// Runs `action` in a forked child after `prepare`, with a bounded wait.
+fn run_helper<T: Copy>(
+    prepare: &dyn Fn(T) -> io::Result<()>,
+    argument: T,
+    action: &dyn Fn() -> io::Result<()>,
+) -> Result<(), String> {
     let pid = unsafe {
         match libc::fork() {
-            -1 => return Err(format!("cannot fork the cleanup helper: {}", errno())),
+            -1 => return Err(format!("cannot fork the sandbox helper: {}", errno())),
             0 => {
-                if descend_to_identity(uid, uid).is_err() {
+                if prepare(argument).is_err() {
                     libc::_exit(1);
                 }
                 match action() {
@@ -389,20 +762,22 @@ pub(super) fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> 
             pid => pid,
         }
     };
-    let mut status = 0;
-    if unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
-        return Err(format!("cannot wait for the identity helper: {}", errno()));
-    }
-    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-        Ok(())
-    } else {
-        Err("identity helper failed".to_string())
+    match wait_bounded(pid, HELPER_TIMEOUT)? {
+        0 => Ok(()),
+        code => Err(format!("sandbox helper failed with status {code}")),
     }
 }
 
-/// Removes everything inside the scratch directories, keeping the directories.
-fn clean_scratch(scratch: &Scratch) -> io::Result<()> {
-    for dir in scratch.dirs() {
+/// Runs `action` in a forked child as the run identity. Needed because the
+/// orchestrator cannot remove files inside directories that the run identity
+/// created with mode 0700.
+pub(super) fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> Result<(), String> {
+    run_helper(&|uid: u32| descend_to_identity(uid, uid), uid, action)
+}
+
+/// Removes everything inside the run directories, keeping the directories.
+fn clean_run_contents(run: &Scratch) -> io::Result<()> {
+    for dir in run.dirs() {
         for entry in fs::read_dir(dir)?.flatten() {
             let path = entry.path();
             if entry.file_type()?.is_dir() {
@@ -415,28 +790,29 @@ fn clean_scratch(scratch: &Scratch) -> io::Result<()> {
     Ok(())
 }
 
-/// After the run: no task of the identity may remain, the scratch area must be
-/// clean, and only then is the pair released.
-fn cleanup_identity(
-    identity: &Identity,
-    scratch: &Scratch,
-    registry: &IdentityRegistry,
-) -> Result<(), String> {
-    kill_identity_tasks(identity.uid)?;
-    run_as_identity(identity.uid, &|| clean_scratch(scratch))?;
-    for dir in scratch.dirs() {
-        let entries = fs::read_dir(dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .count();
-        if entries != 0 {
-            return Err(format!(
-                "{} still holds {entries} entr(y/ies)",
-                dir.display()
-            ));
+/// Removes the run directories themselves; they must be empty.
+fn remove_run_dirs(run: &Scratch) -> io::Result<()> {
+    for dir in run.dirs() {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
-    registry.release_with(identity.clone(), ci::count_uid_tasks)
+    Ok(())
+}
+
+/// After the run: no task of the identity may remain, the run directories must
+/// be gone, and only then is the pair released.
+fn cleanup_identity(
+    identity: &Identity,
+    run: &Scratch,
+    registry: &IdentityRegistry,
+) -> Result<(), String> {
+    kill_identity_tasks(identity.uid, registry)?;
+    run_as_identity(identity.uid, &|| clean_run_contents(run))?;
+    remove_run_dirs(run).map_err(|e| e.to_string())?;
+    registry.release_with(identity.clone(), &uid_task_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -471,11 +847,12 @@ fn make_pipe() -> io::Result<(RawFd, RawFd)> {
 struct ChildContext<'a> {
     fds: ChildFds,
     request: &'a LaunchRequest,
-    scratch: &'a Scratch,
+    /// The run's directories.
+    run: &'a Scratch,
     mode: Mode,
     identity: Option<Identity>,
-    /// Landlock ABI the ruleset must be built for.
-    abi: u32,
+    /// Descriptor of the ruleset prepared before the fork.
+    ruleset_fd: RawFd,
     fprog: libc::sock_fprog,
     /// Exact per-identity process limit; absent in policy validation.
     nproc: Option<u64>,
@@ -495,22 +872,27 @@ fn spawn(
     request: &LaunchRequest,
     mode: Mode,
     identity: Option<&Identity>,
+    run: &Scratch,
     nproc: Option<u64>,
 ) -> Result<(libc::pid_t, ParentFds), SandboxError> {
-    let scratch = Scratch::new(&request.config.scratch_root);
     let abi = SandboxCapabilities::probe()
         .landlock_abi
         .ok_or_else(|| SandboxError("Landlock is not available".to_string()))?;
+    // Everything that needs the filesystem or allocation happens before the
+    // fork; the child only issues syscalls. The ruleset descriptor is kept
+    // across the descriptor cleanup and closed right after enforcement.
+    let ruleset = landlock_policy::build_ruleset(run, abi)?;
+    // The owner stays alive until the fork; the child inherits its copy.
+    let ruleset = Option::<std::os::fd::OwnedFd>::from(ruleset)
+        .ok_or_else(|| SandboxError("Landlock ruleset has no descriptor".to_string()))?;
+    let ruleset_fd = ruleset.as_raw_fd();
     let filter = SyscallFilter::for_current_architecture().map_err(SandboxError)?;
     let fprog = filter.as_fprog();
-    let exec = prepare_exec(request)?;
-    let (stdout_read, stdout_write) =
-        make_pipe().map_err(|_| "cannot create stdout pipe".to_string())?;
-    let (stderr_read, stderr_write) =
-        make_pipe().map_err(|_| "cannot create stderr pipe".to_string())?;
-    let (gate_read, gate_write) = make_pipe().map_err(|_| "cannot create gate pipe".to_string())?;
-    let (ready_read, ready_write) =
-        make_pipe().map_err(|_| "cannot create ready pipe".to_string())?;
+    let exec = prepare_exec(request, run)?;
+    let (stdout_read, stdout_write) = make_pipe().map_err(|_| "cannot create stdout pipe")?;
+    let (stderr_read, stderr_write) = make_pipe().map_err(|_| "cannot create stderr pipe")?;
+    let (gate_read, gate_write) = make_pipe().map_err(|_| "cannot create gate pipe")?;
+    let (ready_read, ready_write) = make_pipe().map_err(|_| "cannot create ready pipe")?;
     let context = ChildContext {
         fds: ChildFds {
             stdout: stdout_write,
@@ -519,10 +901,10 @@ fn spawn(
             ready_write,
         },
         request,
-        scratch: &scratch,
+        run,
         mode,
         identity: identity.cloned(),
-        abi,
+        ruleset_fd,
         fprog,
         nproc,
         exec,
@@ -530,18 +912,27 @@ fn spawn(
     };
     let pid = unsafe {
         match libc::fork() {
-            -1 => return fail(format!("cannot fork the CI child: {}", errno())),
+            -1 => {
+                close_fds(&[
+                    stdout_read,
+                    stderr_read,
+                    gate_write,
+                    ready_read,
+                    stdout_write,
+                    stderr_write,
+                    gate_read,
+                    ready_write,
+                ]);
+                return fail(format!("cannot fork the CI child: {}", errno()));
+            }
             0 => child_main(context),
             pid => pid,
         }
     };
+    drop(ruleset);
     // Only the child keeps its ends of the pipes; the parent must not hold them
     // open, or it would never see the end of the child's output.
-    for fd in [stdout_write, stderr_write, gate_read, ready_write] {
-        unsafe {
-            libc::close(fd);
-        }
-    }
+    close_fds(&[stdout_write, stderr_write, gate_read, ready_write]);
     Ok((
         pid,
         ParentFds {
@@ -554,7 +945,7 @@ fn spawn(
 }
 
 /// Only the sanitized environment and the command reach the child.
-fn prepare_exec(request: &LaunchRequest) -> Result<PreparedExec, SandboxError> {
+fn prepare_exec(request: &LaunchRequest, run: &Scratch) -> Result<PreparedExec, SandboxError> {
     let to_cstring = |value: &str| -> Result<CString, SandboxError> {
         CString::new(value)
             .map_err(|_| SandboxError("command or environment contains a NUL byte".to_string()))
@@ -567,7 +958,6 @@ fn prepare_exec(request: &LaunchRequest) -> Result<PreparedExec, SandboxError> {
         .iter()
         .map(|arg| to_cstring(arg))
         .collect::<Result<_, _>>()?;
-    let scratch = Scratch::new(&request.config.scratch_root);
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for key in ci::SAFE_ENV_KEYS {
         if let Ok(value) = std::env::var(key) {
@@ -578,14 +968,8 @@ fn prepare_exec(request: &LaunchRequest) -> Result<PreparedExec, SandboxError> {
     }
     env.entry("PATH".to_string())
         .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".to_string());
-    env.insert(
-        "HOME".to_string(),
-        scratch.home.to_string_lossy().to_string(),
-    );
-    env.insert(
-        "TMPDIR".to_string(),
-        scratch.tmp.to_string_lossy().to_string(),
-    );
+    env.insert("HOME".to_string(), run.home.to_string_lossy().to_string());
+    env.insert("TMPDIR".to_string(), run.tmp.to_string_lossy().to_string());
     for (key, value) in &request.extra_env {
         if key.starts_with("CI_") || key == "PROJECT_ID" {
             env.insert(key.clone(), value.clone());
@@ -611,6 +995,8 @@ fn execute(
     request: &LaunchRequest,
     mode: Mode,
     identity: Option<&Identity>,
+    registry: Option<&IdentityRegistry>,
+    run: &Scratch,
 ) -> Result<RunOutcome, SandboxError> {
     let nproc = match mode {
         // A fresh identity owns no other task, so the limit is exact.
@@ -621,13 +1007,24 @@ fn execute(
         Mode::PolicyOnly => None,
     };
     let started = Instant::now();
-    let (pid, fds) = spawn(request, mode, identity, nproc)?;
+    let (pid, fds) = match spawn(request, mode, identity, run, nproc) {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            let _ = terminate_descendants(Duration::from_secs(2));
+            return Err(error);
+        }
+    };
     let HeldPipes {
         out,
         err,
         mut gate_write,
         mut ready_read,
-    } = HeldPipes::new(fds)?;
+    } = HeldPipes::new(fds).map_err(|error| {
+        let _ = ci::kill_process_tree(pid as u32);
+        let _ = ci::kill_process_group(pid as u32);
+        reap(pid);
+        error
+    })?;
     let (mut out, mut err) = (out, err);
 
     let ready = await_ready(ready_read.raw(), Duration::from_secs(600));
@@ -635,8 +1032,8 @@ fn execute(
     match ready {
         Ok(true) => {}
         Ok(false) | Err(_) => {
-            ci::kill_process_tree(pid as u32);
-            ci::kill_process_group(pid as u32);
+            let _ = ci::kill_process_tree(pid as u32);
+            let _ = ci::kill_process_group(pid as u32);
             reap(pid);
             let logs = drain_now(&mut [&mut out, &mut err]);
             return fail(format!(
@@ -646,15 +1043,15 @@ fn execute(
         }
     }
     if let Err(error) = verify_child(pid, identity) {
-        ci::kill_process_tree(pid as u32);
-        ci::kill_process_group(pid as u32);
+        let _ = ci::kill_process_tree(pid as u32);
+        let _ = ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("confined child failed verification: {error}"));
     }
     // Release the child: it closes the gate and execs the command.
     if unsafe { libc::write(gate_write.raw(), b"g".as_ptr() as *const _, 1) } != 1 {
-        ci::kill_process_tree(pid as u32);
-        ci::kill_process_group(pid as u32);
+        let _ = ci::kill_process_tree(pid as u32);
+        let _ = ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("cannot release the CI child: {}", errno()));
     }
@@ -671,8 +1068,11 @@ fn execute(
     // No descendant may outlive the run.
     ci::kill_process_group(pid as u32);
     if let Some(identity) = identity {
-        if let Err(error) = kill_identity_tasks(identity.uid) {
-            return fail(format!("run processes could not be terminated: {error}"));
+        // The registry vouches that the UID is a run identity.
+        if let Some(registry) = registry {
+            if let Err(error) = kill_identity_tasks(identity.uid, registry) {
+                return fail(format!("run processes could not be terminated: {error}"));
+            }
         }
     }
     let logs = bounded_logs(&out, &err, &monitor, request.timeout, request.limits);
@@ -687,7 +1087,6 @@ fn execute(
     })
 }
 
-/// Parent-side pipe ends; every descriptor is closed on drop.
 struct HeldPipes {
     out: ci::PipeSlot,
     err: ci::PipeSlot,
@@ -986,10 +1385,10 @@ fn child_main(context: ChildContext) -> ! {
     let ChildContext {
         fds,
         request,
-        scratch,
+        run,
         mode,
         identity,
-        abi,
+        ruleset_fd,
         fprog,
         nproc,
         exec,
@@ -999,7 +1398,7 @@ fn child_main(context: ChildContext) -> ! {
         child_reset_signals().map_err(|e| ("reset signals", e))?;
         child_new_session(parent_pid).map_err(|e| ("new session", e))?;
         child_stdio(&fds).map_err(|e| ("stdio", e))?;
-        child_close_others(&[0, 1, 2, fds.gate_read, fds.ready_write])
+        child_close_others(&[0, 1, 2, fds.gate_read, fds.ready_write, ruleset_fd])
             .map_err(|e| ("close inherited descriptors", e))?;
         child_rlimits(request.limits, nproc).map_err(|e| ("resource limits", e))?;
         match mode {
@@ -1018,17 +1417,17 @@ fn child_main(context: ChildContext) -> ! {
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
         }
-        let copied = child_copy_checkout(&request.source, &scratch.workspace);
+        let copied = child_copy_checkout(&request.source, &run.workspace);
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
         }
         copied.map_err(|e| ("copy checkout", e))?;
-        std::env::set_current_dir(&scratch.workspace).map_err(|e| ("working directory", e))?;
-        // Built here, after the descriptor cleanup, so the ruleset descriptor is
-        // the child's own and closes with it.
-        let ruleset = landlock_policy::build_ruleset(scratch, abi)
-            .map_err(|e| ("build ruleset", io::Error::other(e)))?;
-        child_confine(ruleset, &fprog).map_err(|e| ("confinement", e))?;
+        std::env::set_current_dir(&run.workspace).map_err(|e| ("working directory", e))?;
+        // The address-space limit comes last: until here the child still runs
+        // the launcher's own (larger) address space and the copy may need
+        // memory. The command starts fresh after `exec`.
+        set_address_space_limit(request.limits).map_err(|e| ("address space limit", e))?;
+        child_confine(ruleset_fd, &fprog).map_err(|e| ("confinement", e))?;
         child_announce_and_wait(&fds).map_err(|e| ("handshake", e))
     };
     if let Err((stage, error)) = setup() {
@@ -1159,9 +1558,7 @@ fn child_rlimits(limits: Limits, nproc: Option<u64>) -> io::Result<()> {
             Ok(())
         }
     };
-    let memory = limits.memory_mb.saturating_mul(1024 * 1024);
     set(libc::RLIMIT_CORE, 0, 0)?;
-    set(libc::RLIMIT_AS, memory, memory)?;
     set(
         libc::RLIMIT_CPU,
         limits.cpu_secs,
@@ -1173,6 +1570,18 @@ fn child_rlimits(limits: Limits, nproc: Option<u64>) -> io::Result<()> {
     let file = limits.max_file_mb.saturating_mul(1024 * 1024);
     set(libc::RLIMIT_FSIZE, file, file)?;
     set(libc::RLIMIT_NOFILE, limits.max_files, limits.max_files)?;
+    Ok(())
+}
+
+fn set_address_space_limit(limits: Limits) -> io::Result<()> {
+    let memory = limits.memory_mb.saturating_mul(1024 * 1024);
+    let limit = libc::rlimit {
+        rlim_cur: memory as libc::rlim_t,
+        rlim_max: memory as libc::rlim_t,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+        return Err(errno());
+    }
     Ok(())
 }
 
@@ -1287,16 +1696,24 @@ fn child_copy_checkout(source: &Path, destination: &Path) -> io::Result<()> {
     copy_tree(source, destination, 0)
 }
 
-/// Applies `no_new_privs`, the Landlock ruleset and the seccomp filter, and
-/// proves from the kernel that all three are active.
-fn child_confine(ruleset: landlock::RulesetCreated, fprog: &libc::sock_fprog) -> io::Result<()> {
+/// Applies `no_new_privs`, the Landlock ruleset prepared before the fork and
+/// the seccomp filter, and proves from the kernel that all three are active.
+fn child_confine(ruleset_fd: RawFd, fprog: &libc::sock_fprog) -> io::Result<()> {
     unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             return Err(errno());
         }
-    }
-    landlock_policy::enforce(ruleset).map_err(io::Error::other)?;
-    unsafe {
+        // The ruleset was built with HardRequirement, so the kernel either
+        // enforces all of it or refuses; there is no partial state.
+        if libc::syscall(
+            libc::SYS_landlock_restrict_self,
+            ruleset_fd as libc::c_uint,
+            0 as libc::c_uint,
+        ) != 0
+        {
+            return Err(errno());
+        }
+        libc::close(ruleset_fd);
         if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, fprog) != 0 {
             return Err(errno());
         }
@@ -1328,8 +1745,14 @@ fn child_announce_and_wait(fds: &ChildFds) -> io::Result<()> {
 }
 
 fn child_exec(exec: &PreparedExec) -> ! {
-    // Nothing but the command's own descriptors reaches the untrusted program.
-    child_close_others(&[0, 1, 2]).ok();
+    // Nothing but the command's own descriptors reaches the untrusted
+    // program; a descriptor that survives stops the launch.
+    if let Err(error) = child_close_others(&[0, 1, 2]) {
+        report_failure("final descriptor check", &error.to_string());
+        unsafe {
+            libc::_exit(125);
+        }
+    }
     unsafe {
         let argv: Vec<*const libc::c_char> = exec
             .command

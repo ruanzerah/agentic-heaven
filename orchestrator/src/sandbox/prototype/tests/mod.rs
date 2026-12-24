@@ -39,8 +39,8 @@ const SECRET: &str = "CONTROL-PLANE-TOKEN-0f3a";
 impl Fixture {
     fn new(label: &str) -> Self {
         let root = temp_dir(label);
-        for dir in Scratch::new(&root.join("scratch")).dirs() {
-            fs::create_dir_all(dir).unwrap();
+        for dir in Scratch::parents(&root.join("scratch")) {
+            fs::create_dir_all(&dir).unwrap();
         }
         fs::create_dir_all(root.join("identities")).unwrap();
         let source = root.join("checkout");
@@ -49,7 +49,9 @@ impl Fixture {
         fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::os::unix::fs::symlink(root.join("control-plane/token"), source.join("escape-abs"))
             .unwrap();
-        std::os::unix::fs::symlink("../../control-plane/token", source.join("escape-rel")).unwrap();
+        // Relative to the run's workspace: <root>/scratch/workspace/<run>/.
+        std::os::unix::fs::symlink("../../../control-plane/token", source.join("escape-rel"))
+            .unwrap();
         std::os::unix::fs::symlink("/proc/self/environ", source.join("escape-proc")).unwrap();
         link_or_copy_probe(&source.join("probe"));
         // Control-plane paths are world-writable and owned by the runner: only

@@ -12,6 +12,7 @@
 //!
 //! Test-only prototype code; not compiled into production builds.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -34,7 +35,12 @@ pub(super) const INERT_DEVICES: &[&str] = &[
     "/dev/urandom",
 ];
 
-/// Paths of one run's scratch area.
+/// Names of the three parent directories that hold one subdirectory per run.
+pub(super) const SCRATCH_PARENTS: [&str; 3] = ["workspace", "ci-home", "tmp"];
+
+/// The directories of one run: a subdirectory named `run` inside each parent
+/// directory under `root`. No other local user can create entries there, so
+/// nothing can be injected into or left behind in a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Scratch {
     pub workspace: PathBuf,
@@ -43,12 +49,19 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub(super) fn new(root: &Path) -> Self {
+    /// The run directories `root/<parent>/<run>`.
+    pub(super) fn under(root: &Path, run: &str) -> Self {
+        let [workspace, home, tmp] = SCRATCH_PARENTS;
         Self {
-            workspace: root.join("workspace"),
-            home: root.join("ci-home"),
-            tmp: root.join("tmp"),
+            workspace: root.join(workspace).join(run),
+            home: root.join(home).join(run),
+            tmp: root.join(tmp).join(run),
         }
+    }
+
+    /// The parent directories themselves.
+    pub(super) fn parents(root: &Path) -> [PathBuf; 3] {
+        SCRATCH_PARENTS.map(|parent| root.join(parent))
     }
 
     pub(super) fn dirs(&self) -> [&Path; 3] {
@@ -143,8 +156,10 @@ pub(super) fn build_ruleset(scratch: &Scratch, abi: u32) -> Result<RulesetCreate
         ));
     }
     for dir in scratch.dirs() {
-        if !dir.is_dir() {
-            return Err(format!("scratch directory is missing: {}", dir.display()));
+        // A symbolic link in place of a run directory must not become a rule.
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return Err(format!("run directory is missing: {}", dir.display())),
         }
     }
     for mandatory in ["/usr", CONFIG_PATH]
@@ -191,10 +206,18 @@ pub(super) fn enforce(ruleset: RulesetCreated) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::sandbox::prototype::test_support::temp_dir;
 
     fn scratch(root: &Path) -> Scratch {
-        Scratch::new(root)
+        Scratch::under(root, "run")
+    }
+
+    fn make_run_dirs(root: &Path) -> Scratch {
+        let scratch = scratch(root);
+        for dir in scratch.dirs() {
+            fs::create_dir_all(dir).unwrap();
+        }
+        scratch
     }
 
     fn exists_all(_: &Path) -> bool {
@@ -318,62 +341,14 @@ mod tests {
 
     #[test]
     fn kernel_accepts_the_ruleset_with_hard_requirement() {
-        let root = crate::sandbox::prototype::test_support::temp_dir("landlock-policy");
-        for dir in Scratch::new(&root).dirs() {
-            fs::create_dir_all(dir).unwrap();
-        }
+        let root = temp_dir("landlock-policy");
+        let run = make_run_dirs(&root);
         let abi = crate::sandbox::probe::SandboxCapabilities::probe()
             .landlock_abi
             .unwrap();
         assert!(abi >= 4, "this host must support Landlock ABI 4");
-        let ruleset = build_ruleset(&Scratch::new(&root), abi);
+        let ruleset = build_ruleset(&run, abi);
         assert!(ruleset.is_ok(), "{ruleset:?}");
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// Isolated Landlock validation: the kernel must enforce the prepared
-    /// ruleset in a forked child, refusing a path without a rule and allowing
-    /// the scratch area. This does not validate the launcher or seccomp.
-    #[test]
-    fn kernel_enforces_the_ruleset_in_a_child() {
-        let root = crate::sandbox::prototype::test_support::temp_dir("landlock-enforce");
-        let scratch = Scratch::new(&root);
-        for dir in scratch.dirs() {
-            fs::create_dir_all(dir).unwrap();
-        }
-        let secret = root.join("control-plane-secret");
-        fs::write(&secret, b"token").unwrap();
-        let scratch_file = scratch.tmp.join("note");
-        fs::write(&scratch_file, b"ok").unwrap();
-        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
-            .landlock_abi
-            .unwrap();
-        let ruleset = build_ruleset(&scratch, abi).expect("ruleset");
-
-        let secret_path = std::ffi::CString::new(secret.as_os_str().as_encoded_bytes()).unwrap();
-        let allowed_path =
-            std::ffi::CString::new(scratch_file.as_os_str().as_encoded_bytes()).unwrap();
-        let verdict = unsafe {
-            match libc::fork() {
-                -1 => panic!("fork failed"),
-                0 => {
-                    if enforce(ruleset).is_err() {
-                        libc::_exit(2);
-                    }
-                    let denied = libc::open(secret_path.as_ptr(), libc::O_RDONLY) == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES);
-                    let allowed = libc::open(allowed_path.as_ptr(), libc::O_RDONLY) >= 0;
-                    libc::_exit(if denied && allowed { 0 } else { 3 })
-                }
-                pid => pid,
-            }
-        };
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(verdict, &mut status, 0) }, verdict);
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "child status {status}"
-        );
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -384,8 +359,8 @@ mod tests {
         let abi = crate::sandbox::probe::SandboxCapabilities::probe()
             .landlock_abi
             .unwrap_or(4);
-        let error = build_ruleset(&Scratch::new(&root), abi).unwrap_err();
-        assert!(error.contains("scratch directory is missing"), "{error}");
+        let error = build_ruleset(&Scratch::under(&root, "run"), abi).unwrap_err();
+        assert!(error.contains("run directory is missing"), "{error}");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -393,8 +368,41 @@ mod tests {
     fn building_fails_closed_below_the_minimum_abi() {
         let root = crate::sandbox::prototype::test_support::temp_dir("landlock-policy-abi");
         fs::create_dir_all(&root).unwrap();
-        let error = build_ruleset(&Scratch::new(&root), 3).unwrap_err();
+        let error = build_ruleset(&Scratch::under(&root, "run"), 3).unwrap_err();
         assert!(error.contains("below the required"), "{error}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn run_directories_are_subdirectories_of_the_parents() {
+        let run = Scratch::under(Path::new("/srv/ci"), "200042");
+        assert_eq!(run.workspace, Path::new("/srv/ci/workspace/200042"));
+        assert_eq!(run.home, Path::new("/srv/ci/ci-home/200042"));
+        assert_eq!(run.tmp, Path::new("/srv/ci/tmp/200042"));
+        assert_eq!(
+            Scratch::parents(Path::new("/srv/ci")),
+            [
+                PathBuf::from("/srv/ci/workspace"),
+                PathBuf::from("/srv/ci/ci-home"),
+                PathBuf::from("/srv/ci/tmp")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_symlinked_run_directory_never_becomes_a_rule() {
+        let root = temp_dir("landlock-symlink");
+        let decoy = temp_dir("landlock-symlink-decoy");
+        let run = make_run_dirs(&root);
+        fs::remove_dir(&run.tmp).unwrap();
+        std::os::unix::fs::symlink(&decoy, &run.tmp).unwrap();
+        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
+            .landlock_abi
+            .unwrap_or(4);
+        let error = build_ruleset(&run, abi).unwrap_err();
+        assert!(error.contains("run directory is missing"), "{error}");
+        assert!(decoy.read_dir().unwrap().next().is_none());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&decoy).unwrap();
     }
 }

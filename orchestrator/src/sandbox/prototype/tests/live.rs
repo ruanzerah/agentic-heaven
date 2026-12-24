@@ -129,12 +129,11 @@ fn is_sandbox_probe(cmdline: &str) -> bool {
 
 fn scratch_is_empty(fixture: &Fixture) -> bool {
     use crate::sandbox::prototype::landlock_policy::Scratch;
-    Scratch::new(&fixture.config.scratch_root)
-        .dirs()
+    Scratch::parents(&fixture.config.scratch_root)
         .iter()
         .all(|dir| {
             fs::read_dir(dir)
-                .map(|mut d| d.next().is_none())
+                .map(|mut entries| entries.next().is_none())
                 .unwrap_or(false)
         })
 }
@@ -201,15 +200,16 @@ fn scratch_area_accepts_the_runs_own_writes() {
     let home = fixture.config.scratch_root.join("ci-home");
     let tmp = fixture.config.scratch_root.join("tmp");
     let workspace = fixture.config.scratch_root.join("workspace");
-    assert_eq!(
-        value(&report, "cwd", &outcome.logs),
-        workspace.to_str().unwrap()
-    );
-    assert_eq!(
-        value(&report, "home", &outcome.logs),
-        home.to_str().unwrap()
-    );
-    assert_eq!(value(&report, "tmp", &outcome.logs), tmp.to_str().unwrap());
+    // Each run works in its own subdirectory of the three parents.
+    for (key, parent) in [("cwd", &workspace), ("home", &home), ("tmp", &tmp)] {
+        let path = Path::new(value(&report, key, &outcome.logs));
+        assert!(
+            path.parent() == Some(parent.as_path()),
+            "{key} {} is not directly inside {}",
+            path.display(),
+            parent.display()
+        );
+    }
     for label in ["workspace", "home", "tmp"] {
         for action in [
             "write", "read", "append", "truncate", "mkdir", "rename", "remove", "rmdir",
@@ -740,12 +740,11 @@ fn scratch_is_clean_and_the_lock_is_released_after_a_run() {
         return;
     }
     let fixture = Fixture::new("clean-after-run");
-    let marker = fixture.config.scratch_root.join("tmp").join("marker");
     let outcome = launch_policy_only(&fixture.request(
         &[
             "/bin/sh".to_string(),
             "-c".to_string(),
-            format!("echo x > {}", marker.display()),
+            "echo x > marker && cat marker".to_string(),
         ],
         Duration::from_secs(20),
         Limits::default(),
@@ -753,7 +752,7 @@ fn scratch_is_clean_and_the_lock_is_released_after_a_run() {
     .expect("launch");
     assert!(outcome.passed(), "{}", outcome.logs);
     assert!(scratch_is_empty(&fixture));
-    assert!(!marker.exists());
+    assert!(outcome.logs.trim() == "x", "{}", outcome.logs);
     // The lock is free again: another run can start at once.
     let again = launch_policy_only(&fixture.request(
         &["/bin/true".to_string()],
@@ -929,5 +928,29 @@ fn parent_death_kills_the_confined_child() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(confined(), 0, "the confined child survived its launcher");
+    fixture.cleanup();
+}
+
+#[test]
+fn production_launch_fails_closed_without_privileges() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("no-privileges");
+    // A world-writable control-plane directory: an unconfined command could
+    // leave a marker there.
+    let marker = fixture.control_dir.join("marker");
+    let request = fixture.request(
+        &[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("touch {}", marker.display()),
+        ],
+        Duration::from_secs(20),
+        Limits::default(),
+    );
+    let error = crate::sandbox::prototype::launcher::launch(&request)
+        .expect_err("the identity launcher needs privileges");
+    assert!(error.to_string().contains("CAP_"), "{error}");
+    assert!(!marker.exists(), "the command ran without a sandbox");
+    assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }
