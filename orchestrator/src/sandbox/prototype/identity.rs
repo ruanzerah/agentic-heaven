@@ -1192,6 +1192,74 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Reclaiming the reservation a crashed run left behind does not move
+    /// the record of the order: the next allocation continues after the pair
+    /// handed out last, across registry instances, and the reclaimed pair
+    /// returns only after the order has wrapped.
+    #[test]
+    fn reclaiming_a_stale_reservation_leaves_the_record_of_the_order_in_place() {
+        let (root, registry) = registry(200000..200003);
+        // The crashed run reserved the lowest pair; its registry knew no
+        // other pair.
+        let crashed = second_registry(&root, 200000..200001);
+        let stale = crashed
+            .allocate_with(&no_tasks, &no_accounts)
+            .expect("stale reservation");
+        assert_eq!(stale.uid, 200000);
+        // A later registry instance continues after it.
+        let active = reserve(&registry).expect("identity");
+        assert_eq!(active.uid, 200001);
+        // The crashed run is reclaimed: no task of its identity is left.
+        crashed
+            .drop_reservation_with(stale.uid, &no_tasks)
+            .expect("stale reservation is reclaimed");
+        let next = reserve(&registry).expect("identity after the reclaim");
+        assert_eq!(
+            next.uid, 200002,
+            "the reclaimed pair was handed out before the order wrapped"
+        );
+        let wrapped = reserve(&registry).expect("identity after wrap");
+        assert_eq!(wrapped.uid, 200000);
+        let proven: Vec<u32> = registry
+            .reservations()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.proven)
+            .map(|r| r.uid)
+            .collect();
+        assert_eq!(proven, vec![200000, 200001, 200002]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// When the record of the order cannot be written, the allocation fails
+    /// closed after a stale reclaim as well: the pair is given back, nothing
+    /// stays reserved, and allocation resumes safely once the record can be
+    /// written again.
+    #[test]
+    fn a_failed_record_after_a_stale_reclaim_gives_the_pair_back() {
+        let (root, registry) = registry(200000..200003);
+        let stale = reserve(&registry).expect("stale reservation");
+        assert_eq!(stale.uid, 200000);
+        registry
+            .drop_reservation_with(stale.uid, &no_tasks)
+            .expect("stale reservation is reclaimed");
+        // A directory in place of the record: it cannot be written.
+        let record = root.join(POSITION_FILE);
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        let error = reserve(&registry).expect_err("the position cannot be recorded");
+        assert!(error.contains("cannot record the position"), "{error}");
+        assert!(registry.reservations().unwrap().is_empty(), "{error}");
+        assert!(!root.join("200001").exists(), "the pair stayed reserved");
+        fs::remove_dir(&record).unwrap();
+        // The record was lost with the failure: the order starts at the
+        // lowest identity and still hands out only free pairs.
+        let identity = reserve(&registry).expect("identity once the record can be written");
+        assert_eq!(identity.uid, 200000);
+        assert_eq!(reserved(&registry), vec![200000]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn an_identity_with_live_tasks_is_never_allocated() {
         let (root, registry) = registry(200000..200002);
@@ -1309,11 +1377,10 @@ mod tests {
             .expect("no tasks left: the stale reservation is reclaimed");
         assert!(stale.reservations().unwrap().is_empty());
         // The reclaimed pair is not handed out again while the range holds
-        // unused pairs, and it comes back once the order has wrapped.
+        // unused pairs, and it comes back once the order has wrapped. The
+        // range 200000..200003 holds three pairs, so 200002 is the last one.
         let next = registry.allocate().expect("identity");
         assert_eq!(next.uid, 200002);
-        let last = registry.allocate().expect("identity");
-        assert_eq!(last.uid, 200003);
         let wrapped = registry.allocate().expect("identity after wrap");
         assert_eq!(
             wrapped.uid, 200000,
