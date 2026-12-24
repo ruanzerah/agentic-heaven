@@ -235,7 +235,7 @@ verified before approval. See [AGENTS.md](../AGENTS.md), [CI](ci.md),
 - [Minimal release](specs/minimal-release.md) · [Self-contained sandbox](specs/self-contained-sandbox.md)
 - [Local operations](operations.md) — tokens, projects, host CLI and Compose
 - [Worker](worker.md) · [Queue](u4d-queue.md) · [Single lease](u4d-single-lease.md)
-- [Desired architecture](desired-architecture.md) · [Roadmap and history](blueprint.md)
+- [Desired architecture](desired-architecture.md) · [Current architecture](blueprint.md) · [Roadmap](roadmap.md) · [Blueprint history](archive/blueprint-history.md)
 - [Profiles](profiles.md) · [Stacks](stacks.md) · [Model proxy](model-proxy.md)
 - [Console](console.md) · [Testing](testing.md) · [CI](ci.md) · [Publication](publication.md)
 - [Backup and restore](upgrades/u4b.md) · [Sandbox R.2](sandbox-r2.md)
