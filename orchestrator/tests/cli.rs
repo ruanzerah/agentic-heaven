@@ -1,7 +1,7 @@
 use orchestrator::util::random_hex;
 use serde_json::Value;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::thread;
@@ -19,22 +19,39 @@ fn run(args: &[&str]) -> (bool, String, String) {
     )
 }
 
-fn spawn_health_server(status: &'static str) -> (u16, thread::JoinHandle<String>) {
+fn spawn_health_server(
+    status: &'static str,
+    body: &'static str,
+) -> (u16, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind health server");
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept health probe");
-        let mut request = Vec::new();
-        let mut buf = [0u8; 512];
-        while !request.ends_with(b"\r\n\r\n") {
-            let n = stream.read(&mut buf).unwrap_or(0);
-            if n == 0 {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone health stream"));
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
-            request.extend_from_slice(&buf[..n]);
+            request.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
         }
-        let request = String::from_utf8_lossy(&request).to_string();
-        let body = r#"{"status":"ok"}"#;
+        let content_length = request
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut request_body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader
+                .read_exact(&mut request_body)
+                .expect("read health request body");
+            request.push_str(&String::from_utf8_lossy(&request_body));
+        }
         write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -193,7 +210,7 @@ fn health_command_probes_http_health_without_opening_db() {
     fs::create_dir_all(&tmp).unwrap();
     let db = tmp.join("unused.db");
     let db_str = db.to_string_lossy().to_string();
-    let (port, handle) = spawn_health_server("200 OK");
+    let (port, handle) = spawn_health_server("200 OK", r#"{"status":"ok"}"#);
 
     let (ok, out, err) = run(&["--db", &db_str, "health", "--port", &port.to_string()]);
     assert!(ok, "health failed: {err}");
@@ -211,11 +228,94 @@ fn health_command_probes_http_health_without_opening_db() {
 
 #[test]
 fn health_command_fails_on_unhealthy_server() {
-    let (port, handle) = spawn_health_server("500 Internal Server Error");
+    let (port, handle) =
+        spawn_health_server("500 Internal Server Error", r#"{"error":"unhealthy"}"#);
 
     let (ok, out, err) = run(&["health", "--port", &port.to_string()]);
     assert!(!ok, "health must reject a non-200 response");
     assert!(out.is_empty(), "failed health must not print success JSON");
     assert!(err.contains("health_error"), "unexpected error: {err}");
+    let _ = handle.join().expect("health server thread");
+}
+
+#[test]
+fn health_command_rejects_invalid_ports() {
+    for port in ["not-a-port", "99999", "0", "-1", ""] {
+        let (ok, out, err) = run(&["health", "--port", port]);
+        assert!(!ok, "health must reject --port {port:?}");
+        assert!(out.is_empty(), "failed health must not print success JSON");
+        assert!(
+            err.contains("usage_error"),
+            "--port {port:?} should be a usage error: {err}"
+        );
+        assert!(
+            err.contains("invalid --port"),
+            "--port {port:?} should name the invalid option: {err}"
+        );
+    }
+    let (ok, _, err) = run(&["health", "--port"]);
+    assert!(!ok, "health must reject a missing --port value");
+    assert!(err.contains("usage_error"), "unexpected error: {err}");
+}
+
+#[test]
+fn health_command_supports_status_and_body_probes() {
+    let (port, handle) = spawn_health_server("401 Unauthorized", r#"{"error":"unauthorized"}"#);
+    let (ok, out, err) = run(&[
+        "health",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--path",
+        "/v1/chat/completions",
+        "--method",
+        "POST",
+        "--token",
+        "project-token",
+        "--body-json",
+        r#"{"model":"worker-fast"}"#,
+        "--timeout-secs",
+        "10",
+        "--output",
+        "status",
+    ]);
+    assert!(ok, "status probe failed: {err}");
+    assert_eq!(out.trim(), "401");
+    let request = handle.join().expect("health server thread");
+    assert!(
+        request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+        "unexpected probe request: {request}"
+    );
+    let lower = request.to_ascii_lowercase();
+    assert!(
+        lower.contains("authorization: bearer project-token"),
+        "missing bearer token header: {request}"
+    );
+    assert!(
+        request.contains(r#"{"model":"worker-fast"}"#),
+        "missing request body: {request}"
+    );
+
+    let (port, handle) = spawn_health_server(
+        "200 OK",
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"invalid token"}}"#,
+    );
+    let (ok, out, err) = run(&[
+        "health",
+        "--port",
+        &port.to_string(),
+        "--path",
+        "/mcp",
+        "--method",
+        "POST",
+        "--body-json",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        "--output",
+        "body",
+    ]);
+    assert!(ok, "body probe failed: {err}");
+    let body: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(body["error"]["code"], -32001);
     let _ = handle.join().expect("health server thread");
 }
