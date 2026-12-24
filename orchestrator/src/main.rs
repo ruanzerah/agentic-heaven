@@ -300,6 +300,22 @@ fn parse_health_port(opts: &HashMap<String, String>) -> Result<u16, Orchestrator
     }
 }
 
+// Matches the maximum timeout accepted by the orchestrator tool schemas and
+// keeps health probe deadlines far below Instant/Duration overflow limits.
+const MAX_HEALTH_TIMEOUT_SECS: u64 = 7200;
+
+fn parse_health_timeout(opts: &HashMap<String, String>) -> Result<u64, OrchestratorError> {
+    let Some(raw) = opts.get("timeout-secs") else {
+        return Ok(2);
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if (1..=MAX_HEALTH_TIMEOUT_SECS).contains(&secs) => Ok(secs),
+        _ => Err(usage_err(format!(
+            "invalid --timeout-secs: {raw} (expected 1-{MAX_HEALTH_TIMEOUT_SECS})"
+        ))),
+    }
+}
+
 fn check_health(
     host: &str,
     port: u16,
@@ -409,17 +425,7 @@ fn dispatch(cmd: &str, args: &[String], db_path: &str) -> Result<Value, Orchestr
             .get("method")
             .cloned()
             .unwrap_or_else(|| "GET".to_string());
-        let timeout_secs = match opts.get("timeout-secs") {
-            None => 2,
-            Some(raw) => match raw.parse::<u64>() {
-                Ok(secs) if secs > 0 => secs,
-                _ => {
-                    return Err(usage_err(format!(
-                        "invalid --timeout-secs: {raw} (expected a positive integer)"
-                    )))
-                }
-            },
-        };
+        let timeout_secs = parse_health_timeout(&opts)?;
         let output = opts.get("output").map(String::as_str).unwrap_or("health");
         return check_health(
             &host,
@@ -1123,7 +1129,7 @@ fn main() {
     let rest = &raw[idx..];
     match dispatch(&cmd, rest, &db_path) {
         Ok(value) => {
-            if !value.is_null() {
+            if !value.is_null() || cmd == "health" {
                 print_json(&value);
             }
         }

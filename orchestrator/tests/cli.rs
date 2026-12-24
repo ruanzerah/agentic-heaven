@@ -259,6 +259,62 @@ fn health_command_rejects_invalid_ports() {
 }
 
 #[test]
+fn health_command_rejects_invalid_timeouts() {
+    for timeout in [
+        "not-a-number",
+        "0",
+        "7201",
+        "18446744073709551615",
+        "-1",
+        "",
+    ] {
+        let (ok, out, err) = run(&["health", "--timeout-secs", timeout]);
+        assert!(!ok, "health must reject --timeout-secs {timeout:?}");
+        assert!(out.is_empty(), "failed health must not print success JSON");
+        assert!(
+            err.contains("usage_error"),
+            "--timeout-secs {timeout:?} should be a usage error: {err}"
+        );
+        assert!(
+            err.contains("invalid --timeout-secs"),
+            "--timeout-secs {timeout:?} should name the invalid option: {err}"
+        );
+        assert!(
+            !err.contains("panicked"),
+            "--timeout-secs {timeout:?} must not panic: {err}"
+        );
+    }
+    let (ok, _, err) = run(&["health", "--timeout-secs"]);
+    assert!(!ok, "health must reject a missing --timeout-secs value");
+    assert!(err.contains("usage_error"), "unexpected error: {err}");
+
+    for timeout in ["1", "7200"] {
+        let (port, handle) = spawn_health_server("200 OK", r#"{"status":"ok"}"#);
+        let (ok, out, err) = run(&[
+            "health",
+            "--port",
+            &port.to_string(),
+            "--timeout-secs",
+            timeout,
+        ]);
+        assert!(ok, "--timeout-secs {timeout} should be accepted: {err}");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["status"], "ok");
+        let _ = handle.join().expect("health server thread");
+    }
+}
+
+#[test]
+fn health_command_prints_json_null_body() {
+    let (port, handle) = spawn_health_server("200 OK", "null");
+
+    let (ok, out, err) = run(&["health", "--port", &port.to_string(), "--output", "body"]);
+    assert!(ok, "body probe failed: {err}");
+    assert_eq!(out.trim(), "null");
+    let _ = handle.join().expect("health server thread");
+}
+
+#[test]
 fn health_command_supports_status_and_body_probes() {
     let (port, handle) = spawn_health_server("401 Unauthorized", r#"{"error":"unauthorized"}"#);
     let (ok, out, err) = run(&[
