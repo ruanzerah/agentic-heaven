@@ -1282,6 +1282,8 @@ fn chat_replay_after_lease_recovery_returns_original_receipt() {
         409,
         "changed message with same request_id",
     );
+    // A worker token cannot impersonate another sender, even to probe an
+    // existing request_id; the identity fence is checked before replay.
     let changed_sender = json!({
         "project_id": "alpha",
         "sender": "agent-2",
@@ -1290,8 +1292,8 @@ fn chat_replay_after_lease_recovery_returns_original_receipt() {
     });
     assert_error(
         f.err(&worker_a, "post_chat", &changed_sender),
-        "conflict",
-        409,
+        "forbidden",
+        403,
         "changed sender with same request_id",
     );
 
