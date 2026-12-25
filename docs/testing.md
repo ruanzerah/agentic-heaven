@@ -112,6 +112,30 @@ Local verification is split by component and by end-to-end flow:
   it is separate from the Rust integration suite and does not replace the
   Console HTTP/MCP or Rust tests.
 
+## Optional mounted scratch launcher check
+
+On Linux x86-64 with local Docker, Bash, `jq`, and a trusted local
+`agentic-heaven/orchestrator:local` image, run from the repository root:
+
+```bash
+set -o pipefail
+binary=$(cargo test --manifest-path orchestrator/Cargo.toml --offline --locked \
+  --lib --no-run --message-format=json | jq -er \
+  'select(.reason == "compiler-artifact" and .target.name == "orchestrator"
+    and .profile.test and .executable != null) | .executable')
+bash e2e/mounted-ci.sh policy "$binary"
+bash e2e/mounted-ci.sh identity "$binary"
+```
+
+The script uses a disposable, offline container with Docker's default isolation
+and no image pulls. `policy` keeps the caller's unprivileged UID/GID;
+`identity` uses container root with only `SETUID`, `SETGID`, and `KILL`
+for the launcher. Each checks two real launcher runs, workspace execution,
+Git staging and diff checks, and scratch cleanup. The launcher checks the
+configured tmpfs byte and inode totals; this fixture does not exhaust them.
+Only the exact ignored fixture is selected; the ordinary suite and CI jobs
+do not require these mounts.
+
 ## CI workflow
 
 This repository's `.github/workflows/ci.yml` runs `CI` on ready PRs to

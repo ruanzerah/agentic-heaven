@@ -21,6 +21,7 @@ use super::launcher::{LaunchRequest, Limits, SandboxConfig};
 use super::test_support::temp_dir;
 
 mod live;
+mod mounted_ci;
 mod probes;
 mod root_required;
 
