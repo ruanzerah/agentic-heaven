@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::cgroup::{CgroupGuard, CgroupLimits};
 use crate::util::random_hex;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -25,8 +26,8 @@ const ROOT_TMPFS_INODES: u64 = 128;
 const DEV_TMPFS_BYTES: u64 = 1024 * 1024;
 const DEV_TMPFS_INODES: u64 = 64;
 /// UID used to run bubblewrap when the orchestrator runs as root
-/// in the container (root without CAP_SETUID cannot create a user namespace;
-/// the child does not need privileges).
+/// in the container (root without CAP_SETUID cannot create a user namespace, and the
+/// child does not need privileges: the root parent places it in the cgroup).
 const BWRAP_DROP_UID: u32 = 10001;
 const BWRAP_DROP_GID: u32 = 10001;
 /// Headroom for transient UID/bubblewrap startup threads. The exact
@@ -230,10 +231,11 @@ fn append_bounded(buf: &mut Vec<u8>, data: &[u8]) {
 
 /// Runs CI in a disposable copy of the checkout with a sanitized environment,
 /// bubblewrap isolation (namespaces without network, read-only rootfs, no host
-/// /data, /home, /root, /run, or /proc) and container-contained limits:
-/// per-process RLIMITs, a /proc watchdog for aggregate memory/CPU across the
-/// sandbox process tree, and tmpfs with total byte/inode quotas for /workspace,
-/// /ci-home, and /tmp. Fails closed if bubblewrap is unavailable.
+/// /data, /home, /root, /run, or /proc) and strict per-execution limits:
+/// dedicated cgroup v2 (`memory.max`, `memory.swap.max=0`, `memory.oom.group=1`,
+/// `pids.max`, `cpu.max` + aggregate CPU budget), per-process RLIMITs, and
+/// tmpfs with total byte/inode quotas for /workspace, /ci-home, and /tmp.
+/// Fails closed if bubblewrap or a delegated cgroup is unavailable.
 pub fn run_ci(
     checkout_path: &str,
     ci_config: &Value,
@@ -421,25 +423,11 @@ fn read_rss_kb(pid: u32) -> Option<u64> {
     None
 }
 
-fn read_cpu_ticks(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rfind(')')?;
-    let mut fields = stat[after_comm + 1..].split_whitespace();
-    // Fields after state/ppid/pgrp/session/tty/tpgid/flags/minflt/cminflt/
-    // majflt/cmajflt: utime, stime, cutime, cstime.
-    for _ in 0..11 {
-        fields.next()?;
-    }
-    let mut ticks = 0u64;
-    for _ in 0..4 {
-        ticks = ticks.saturating_add(fields.next()?.parse::<u64>().ok()?);
-    }
-    Some(ticks)
-}
-
-fn process_tree_pids(root_pid: u32) -> Vec<u32> {
+/// Sums the RSS of all descendants of the root process (the sandbox tree
+/// in the outer namespace), which limits aggregate consumption even without a cgroup.
+fn process_tree_rss_kb(root_pid: u32) -> u64 {
     let Ok(entries) = fs::read_dir("/proc") else {
-        return vec![root_pid];
+        return 0;
     };
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for entry in entries.flatten() {
@@ -456,55 +444,19 @@ fn process_tree_pids(root_pid: u32) -> Vec<u32> {
     }
     let mut stack = vec![root_pid];
     let mut seen = HashSet::new();
-    let mut pids = Vec::new();
+    let mut rss = 0u64;
     while let Some(pid) = stack.pop() {
         if !seen.insert(pid) {
             continue;
         }
-        pids.push(pid);
+        if let Some(kb) = read_rss_kb(pid) {
+            rss = rss.saturating_add(kb);
+        }
         if let Some(kids) = children.get(&pid) {
             stack.extend(kids.iter().copied());
         }
     }
-    pids
-}
-
-fn clock_ticks_per_second() -> u64 {
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if ticks > 0 {
-        ticks as u64
-    } else {
-        100
-    }
-}
-
-/// Returns `(aggregate_rss_kb, aggregate_cpu_usec)` for the sandbox tree in
-/// the outer namespace. This limits aggregate consumption without relying on
-/// host-delegated cgroups.
-fn process_tree_usage(root_pid: u32) -> (u64, u64) {
-    let mut rss_kb = 0u64;
-    let mut ticks = 0u64;
-    for pid in process_tree_pids(root_pid) {
-        if let Some(kb) = read_rss_kb(pid) {
-            rss_kb = rss_kb.saturating_add(kb);
-        }
-        if let Some(t) = read_cpu_ticks(pid) {
-            ticks = ticks.saturating_add(t);
-        }
-    }
-    let cpu_usec = ticks.saturating_mul(1_000_000) / clock_ticks_per_second();
-    (rss_kb, cpu_usec)
-}
-
-fn kill_process_tree(root_pid: u32) {
-    for pid in process_tree_pids(root_pid).into_iter().rev() {
-        if pid != std::process::id() {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        }
-    }
-    kill_process_group(root_pid);
+    rss
 }
 
 struct SpawnedCi {
@@ -597,9 +549,9 @@ fn spawn_confined(
             let home_inodes = quotas.home_inodes.to_string();
             let tmp_inodes = quotas.tmp_inodes.to_string();
 
-            // The launcher only execs bwrap after the parent has configured the
-            // output pipes and released the gate, so startup failures and output
-            // are always observed by the monitor loop.
+            // The launcher only execs bwrap after the root parent has placed it in the
+            // cgroup and released the gate. Thus no CI process runs outside
+            // the aggregate cgroup limits.
             let mut bwrap = Command::new("bwrap");
             bwrap.args([
                 "--unshare-all",
@@ -747,7 +699,8 @@ exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-
             apply_resource_limits(limits, nproc_limit)?;
             if drop_privileges {
                 // Root in the container cannot create a user namespace;
-                // bubblewrap runs as an unprivileged user.
+                // bubblewrap runs as an unprivileged user and the root parent
+                // handles the cgroup.
                 if libc::setgroups(0, std::ptr::null()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -864,6 +817,17 @@ fn run_ci_inner(
     confinement: Confinement,
 ) -> Result<Value, CIError> {
     let bubblewrap = confinement == Confinement::Bubblewrap;
+    let mut cgroup = if bubblewrap {
+        Some(
+            CgroupGuard::create(&CgroupLimits {
+                memory_mb: limits.memory_mb,
+                max_processes: limits.max_processes,
+            })
+            .map_err(|e| CIError(format!("CI requires a delegated cgroup v2: {e}")))?,
+        )
+    } else {
+        None
+    };
 
     let (work, home, tmp) = if bubblewrap {
         // Nothing is copied/written to the host filesystem: the source checkout is
@@ -919,6 +883,18 @@ fn run_ci_inner(
     } = spawn_confined(command, source, &work, &env, confinement, limits)?;
     let child_pid = child.id();
 
+    if let Some(cg) = &cgroup {
+        if let Err(e) = cg.add_pid(child_pid) {
+            if let Some(fd) = gate_write.take() {
+                close_fd(fd);
+            }
+            kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CIError(format!("failed to place CI in cgroup: {e}")));
+        }
+    }
+
     let setup = (|| -> Result<(PipeSlot, PipeSlot, std::process::ChildStdout, std::process::ChildStderr), CIError> {
         let stdout_pipe = child
             .stdout
@@ -938,7 +914,9 @@ fn run_ci_inner(
             if let Some(fd) = gate_write.take() {
                 close_fd(fd);
             }
-            kill_process_tree(child_pid);
+            if let Some(cg) = &cgroup {
+                cg.kill_all();
+            }
             kill_process_group(child_pid);
             let _ = child.kill();
             let _ = child.wait();
@@ -948,7 +926,9 @@ fn run_ci_inner(
 
     if let Some(fd) = gate_write.take() {
         if let Err(e) = release_gate(fd) {
-            kill_process_tree(child_pid);
+            if let Some(cg) = &cgroup {
+                cg.kill_all();
+            }
             kill_process_group(child_pid);
             let _ = child.kill();
             let _ = child.wait();
@@ -965,17 +945,26 @@ fn run_ci_inner(
     let limit = Duration::from_secs(timeout);
     let memory_limit_kb = limits.memory_mb.saturating_mul(1024);
     let cpu_limit_usec = limits.cpu_secs.saturating_mul(1_000_000);
-    let mut last_resource_check = started;
-    let mut peak_memory_kb = 0u64;
-    let mut peak_cpu_usec = 0u64;
+    let mut last_memory_check = started;
+    let mut last_cpu_check = started;
     loop {
         if !child_exited {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     exit_code = status.code().unwrap_or(-1);
                     child_exited = true;
-                    // Terminate descendants that remained in the process group.
+                    // Terminate descendants that remained in the group/cgroup.
                     kill_process_group(child_pid);
+                    if let Some(cg) = &cgroup {
+                        cg.kill_all();
+                        let ev = cg.memory_events();
+                        if ev.oom_kill > 0 || ev.oom_group_kill > 0 {
+                            memory_exceeded = true;
+                            if exit_code == 0 || exit_code == -1 {
+                                exit_code = 137;
+                            }
+                        }
+                    }
                     drain_deadline = Some(Instant::now() + Duration::from_millis(300));
                 }
                 Ok(None) => {
@@ -985,19 +974,19 @@ fn run_ci_inner(
                         timed_out = true;
                         exit_code = 124;
                         child_exited = true;
-                        kill_process_tree(child_pid);
                         kill_process_group(child_pid);
+                        if let Some(cg) = &cgroup {
+                            cg.kill_all();
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         drain_deadline = Some(now + Duration::from_millis(300));
-                    } else {
-                        if now.duration_since(last_resource_check) >= Duration::from_millis(20) {
-                            last_resource_check = now;
-                            let (rss_kb, cpu_usec) = process_tree_usage(child_pid);
-                            peak_memory_kb = peak_memory_kb.max(rss_kb);
-                            peak_cpu_usec = peak_cpu_usec.max(cpu_usec);
-                            let mem_hit = rss_kb > memory_limit_kb;
-                            let cpu_hit = cpu_usec >= cpu_limit_usec;
+                    } else if let Some(cg) = &cgroup {
+                        if now.duration_since(last_cpu_check) >= Duration::from_millis(10) {
+                            last_cpu_check = now;
+                            let ev = cg.memory_events();
+                            let mem_hit = ev.oom_kill > 0 || ev.oom_group_kill > 0;
+                            let cpu_hit = cg.cpu_usage_usec().unwrap_or(0) >= cpu_limit_usec;
                             if mem_hit || cpu_hit {
                                 if mem_hit {
                                     memory_exceeded = true;
@@ -1007,7 +996,23 @@ fn run_ci_inner(
                                 }
                                 exit_code = 137;
                                 child_exited = true;
-                                kill_process_tree(child_pid);
+                                kill_process_group(child_pid);
+                                cg.kill_all();
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                drain_deadline = Some(now + Duration::from_millis(300));
+                            }
+                        }
+                        if !child_exited {
+                            poll_pipes(&mut [&mut out_slot, &mut err_slot], 10);
+                        }
+                    } else {
+                        if now.duration_since(last_memory_check) >= Duration::from_millis(50) {
+                            last_memory_check = now;
+                            if process_tree_rss_kb(child_pid) > memory_limit_kb {
+                                memory_exceeded = true;
+                                exit_code = 137;
+                                child_exited = true;
                                 kill_process_group(child_pid);
                                 let _ = child.kill();
                                 let _ = child.wait();
@@ -1021,7 +1026,9 @@ fn run_ci_inner(
                     }
                 }
                 Err(e) => {
-                    kill_process_tree(child_pid);
+                    if let Some(cg) = &cgroup {
+                        cg.kill_all();
+                    }
                     kill_process_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1047,19 +1054,25 @@ fn run_ci_inner(
     }
     // Ensure no descendant survives even on drain error.
     kill_process_group(child_pid);
+    if let Some(cg) = &cgroup {
+        cg.kill_all();
+    }
     let _ = child.kill();
     let _ = child.wait();
 
-    if peak_memory_kb > memory_limit_kb {
-        memory_exceeded = true;
-        if exit_code == 0 || exit_code == -1 {
-            exit_code = 137;
+    if let Some(cg) = &cgroup {
+        let ev = cg.memory_events();
+        if ev.oom_kill > 0 || ev.oom_group_kill > 0 {
+            memory_exceeded = true;
+            if exit_code == 0 || exit_code == -1 {
+                exit_code = 137;
+            }
         }
-    }
-    if peak_cpu_usec > cpu_limit_usec {
-        cpu_exceeded = true;
-        if exit_code == 0 {
-            exit_code = 137;
+        if cg.cpu_usage_usec().unwrap_or(0) > cpu_limit_usec {
+            cpu_exceeded = true;
+            if exit_code == 0 {
+                exit_code = 137;
+            }
         }
     }
 
@@ -1079,6 +1092,11 @@ fn run_ci_inner(
             "\nRESOURCE LIMIT EXCEEDED (cpu > {}s); sandbox terminated",
             limits.cpu_secs
         ));
+    }
+    if let Some(cg) = cgroup.as_mut() {
+        if let Err(e) = cg.cleanup() {
+            logs.push_str(&format!("\n[cgroup cleanup: {e}]"));
+        }
     }
     let logs = truncate_tail(logs);
     let status = if exit_code == 0 && !timed_out && !memory_exceeded && !cpu_exceeded {
