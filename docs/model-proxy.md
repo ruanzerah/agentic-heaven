@@ -28,7 +28,9 @@ keys live only in the proxy environment or `0600` state in `model-proxy-data`.
   `usage-<project_id>.json` (the legacy anonymous scope uses `usage.json`).
   When project tokens are configured, `/admin/usage` and `/admin/status` accept
   `x-model-project: <project_id>` to select one project and otherwise return
-  the default scope plus a `projects` map.
+  the default scope plus a `projects` map. Unscoped `/admin/status` puts shared
+  provider, alias and catalog metadata at the top level and returns only
+  `{ "usage": ... }` per project. Scoped status includes the full view.
 - Legacy access (unset or `0`): anonymous requests use a separate default
   scope; invalid credentials return 401. For authenticated installations,
   add `-f deploy/project-proxy.yml` to Compose or set
@@ -46,6 +48,43 @@ keys live only in the proxy environment or `0600` state in `model-proxy-data`.
   automatic client retries for this error. Unset or `0` keeps the previous
   retry/fallback behavior; any value other than `0` or `1` fails startup.
   `deploy/docker-compose.yml` defaults it to `0`.
+
+## Upgrade and rollback from releases with project budgets
+
+1. Drain proxy traffic, stop `model-proxy` (for example, `docker compose …
+   stop model-proxy` with your usual project name and Compose files), and keep
+   the previous image or binary. With the proxy stopped, take a complete
+   snapshot of `model-proxy-data` (or `MODEL_PROXY_DATA_DIR`), including
+   `providers.json`, `aliases.json`, `catalog.json` and all `usage*.json` files
+   that exist. Back up the deployment configuration, environment and seed file
+   separately. Preserve file ownership and permissions. These backups can
+   contain credentials: keep them in restricted storage, out of shell tracing,
+   logs and version control.
+2. Leave `MODEL_PROXY_PROJECT_TOKENS`, any inline project `token`,
+   `MODEL_PROXY_REQUIRE_PROJECT_TOKEN`, `rate_limit_rpm` and `max_concurrent`
+   unchanged. Remove only `budget_usd` from each entry in
+   `MODEL_PROXY_PROJECTS` and drop the retired environment settings
+   `MODEL_PROXY_BUDGET_USD`, `MODEL_PROXY_BUDGET_ALIAS` and
+   `MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS`. The new proxy also accepts and
+   ignores a lingering `budget_usd`, including zero. Budget enforcement and
+   budget-driven alias selection no longer apply.
+3. Start the new proxy on the same state and verify health, project access and
+   the ordinary request/token counters in `/admin/status` before resuming
+   traffic. Legacy cost and unpriced counters are dropped on load; each usage
+   file is written in the new format when its scope next records usage. Cached
+   models keep their capability metadata, but stale pricing is removed from
+   the catalog on startup even when no provider can refresh it.
+
+To roll back, drain and stop the new proxy and save its state separately if you
+need its usage or admin changes. Restore the **complete pre-upgrade snapshot**
+into an empty data directory or replacement volume, retaining ownership and
+permissions; do not overlay it on the newer state. Restore the previous
+deployment settings and start the previous binary or image on the restored
+state. Verify health, project access and the pre-upgrade counters before
+resuming traffic. The old proxy requires `cost_usd` in persisted usage and
+refuses to start on usage files rewritten by the new proxy. Restoring the
+snapshot restores counters and admin configuration as of the snapshot;
+changes recorded after it are not carried over.
 
 Admin API example (from a trusted operator shell):
 

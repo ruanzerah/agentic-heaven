@@ -1800,18 +1800,4 @@ fn invalid_project_limits_fail_startup() {
             assert!(!err.contains("fixture-secret"), "value echoed: {err}");
         }
     }
-    for value in [json!(-0.01), json!(0), json!("fixture-secret")] {
-        let projects = json!({ "alpha": { "token": token, "budget_usd": value } }).to_string();
-        let (code, out, err) = startup_failure(
-            json!({ "providers": [], "aliases": {} }),
-            vec![
-                ("MODEL_PROXY_ADMIN_TOKEN".into(), admin.into()),
-                ("MODEL_PROXY_PROJECTS".into(), projects),
-            ],
-        );
-        assert_eq!(code, Some(1), "value={value} stderr={err}");
-        assert!(out.is_empty());
-        assert_eq!(err, "Error: invalid project policy\n");
-        assert!(!err.contains("fixture-secret"), "value echoed: {err}");
-    }
 }

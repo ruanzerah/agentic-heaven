@@ -75,11 +75,13 @@ fn projects(admin: &str) -> Result<HashMap<String, Policy>> {
         ensure!(
             valid_id(&id)
                 && id.len() <= 63
-                && p.as_object().is_some_and(|o| o
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "token" | "max_concurrent" | "rate_limit_rpm"))),
+                && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(
+                    k.as_str(),
+                    "token" | "max_concurrent" | "rate_limit_rpm" | "budget_usd"
+                ))),
             "invalid project policy"
         );
+        // Accept the retired key in existing deployments, but never use its value.
         let token = text(&p, "token");
         ensure!(
             (1..=1024).contains(&token.len())
@@ -231,6 +233,7 @@ fn provider(mut p: Value) -> Result<Value> {
             reqwest::header::HeaderValue::from_str(v.as_str().context("header")?)?;
         }
     }
+    p.as_object_mut().unwrap().remove("pricing");
     Ok(p)
 }
 fn key(p: &Value) -> String {
@@ -654,7 +657,7 @@ async fn route(
                     result["projects"][key] = if field == "usage" {
                         usage(key)
                     } else {
-                        status(&s, key)
+                        json!({"usage": s.states[key].usage})
                     };
                 }
                 return Json(result).into_response();
@@ -684,37 +687,62 @@ async fn route(
     }
 }
 fn normalize_usage(usage: &mut Value) -> Result<()> {
+    fn normalize_counters(counters: &mut serde_json::Map<String, Value>) -> Result<()> {
+        for field in [
+            "cost_usd",
+            "unpriced_requests",
+            "unpriced_input_tokens",
+            "unpriced_output_tokens",
+        ] {
+            counters.remove(field);
+        }
+        ensure!(
+            ["requests", "input_tokens", "output_tokens"]
+                .iter()
+                .all(|k| counters.get(*k).is_some_and(Value::is_u64)),
+            "invalid usage"
+        );
+        Ok(())
+    }
     let obj = usage.as_object_mut().context("invalid usage")?;
-    obj.remove("cost_usd");
-    obj.remove("unpriced_requests");
+    normalize_counters(obj)?;
     for key in ["by_provider", "by_alias"] {
         let map = obj
             .get_mut(key)
             .and_then(Value::as_object_mut)
             .context("invalid usage")?;
         for entry in map.values_mut() {
-            if let Some(entry) = entry.as_object_mut() {
-                entry.remove("cost_usd");
-                entry.remove("unpriced_requests");
-                ensure!(
-                    ["requests", "input_tokens", "output_tokens"]
-                        .iter()
-                        .all(|k| entry.get(*k).is_some_and(Value::is_u64)),
-                    "invalid usage"
-                );
-            } else {
-                anyhow::bail!("invalid usage");
-            }
+            normalize_counters(entry.as_object_mut().context("invalid usage")?)?;
         }
     }
-    ensure!(
-        ["requests", "input_tokens", "output_tokens"]
-            .iter()
-            .all(|k| obj.get(*k).is_some_and(Value::is_u64)),
-        "invalid usage"
-    );
     Ok(())
 }
+
+fn normalize_catalog(catalog: &mut Value) -> Result<bool> {
+    fn strip_pricing(models: &mut [Value]) -> bool {
+        let mut changed = false;
+        for model in models.iter_mut().filter_map(Value::as_object_mut) {
+            changed |= model.remove("pricing").is_some();
+        }
+        changed
+    }
+    let mut changed = strip_pricing(
+        catalog["models"]
+            .as_array_mut()
+            .context("invalid catalog")?,
+    );
+    for cached in catalog["providers"]
+        .as_object_mut()
+        .context("invalid catalog")?
+        .values_mut()
+    {
+        if let Some(models) = cached.get_mut("models").and_then(Value::as_array_mut) {
+            changed |= strip_pricing(models);
+        }
+    }
+    Ok(changed)
+}
+
 fn load_gateway() -> Result<App> {
     let stop_on_ambiguous_5xx = match std::env::var("MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX").as_deref()
     {
@@ -749,19 +777,9 @@ fn load_gateway() -> Result<App> {
         ensure!(valid_id(name), "invalid alias");
         aliases[name] = alias(v, &providers)?
     }
-    save(
-        &dir.join("providers.json"),
-        &json!({"providers":providers.values().collect::<Vec<_>>()}),
-    )?;
-    save(&dir.join("aliases.json"), &json!({"aliases":aliases}))?;
-    let catalog = load(
-        &dir.join("catalog.json"),
-        json!({"models":[],"providers":{}}),
-    )?;
-    ensure!(
-        catalog["models"].is_array() && catalog["providers"].is_object(),
-        "invalid catalog"
-    );
+    let catalog_file = dir.join("catalog.json");
+    let mut catalog = load(&catalog_file, json!({"models":[],"providers":{}}))?;
+    let catalog_changed = normalize_catalog(&mut catalog)?;
     let admin = var("MODEL_PROXY_ADMIN_TOKEN", "");
     let projects = projects(&admin)?;
     let require_project_token = match std::env::var("MODEL_PROXY_REQUIRE_PROJECT_TOKEN").as_deref()
@@ -790,6 +808,15 @@ fn load_gateway() -> Result<App> {
                 gates: HashMap::new(),
             },
         );
+    }
+    save(
+        &dir.join("providers.json"),
+        &json!({"providers":providers.values().collect::<Vec<_>>()}),
+    )?;
+    save(&dir.join("aliases.json"), &json!({"aliases":aliases}))?;
+    // Rewrite even when no provider can refresh the last-good catalog.
+    if catalog_changed {
+        save(&catalog_file, &catalog)?;
     }
     Ok(Arc::new(Gateway {
         dir,

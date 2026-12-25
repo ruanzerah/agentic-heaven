@@ -164,7 +164,12 @@ fn project_credentials_are_unique_explicit_and_distinct_from_reserved_values() {
         json!({"alpha": token}),
         json!({"alpha": {"token": "fixture-inline"}}),
     );
-    reject(json!({}), json!({"alpha": {"budget_usd": 1}}));
+    reject_raw(
+        "{}",
+        r#"{"alpha":{"budget_usd":0}}"#,
+        &[],
+        Some("Error: invalid project token\n"),
+    );
     for value in [
         json!(null),
         json!([]),
@@ -214,13 +219,5 @@ fn invalid_project_limits_fail_startup() {
             policy.insert(field.into(), value);
             reject(json!({}), json!({"alpha": Value::Object(policy)}));
         }
-    }
-    for value in [json!(-0.01), json!(0), json!("fixture-secret")] {
-        reject_raw(
-            "{}",
-            &json!({"alpha": {"budget_usd": value}}).to_string(),
-            &[],
-            Some("Error: invalid project policy\n"),
-        );
     }
 }

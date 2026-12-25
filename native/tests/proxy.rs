@@ -213,6 +213,10 @@ impl Proxy {
 }
 
 async fn spawn_proxy(options: ProxyOptions) -> Proxy {
+    spawn_proxy_binary(env!("CARGO_BIN_EXE_model-proxy"), options).await
+}
+
+async fn spawn_proxy_binary(binary: impl AsRef<std::ffi::OsStr>, options: ProxyOptions) -> Proxy {
     let owns_dir = options.data_dir.is_none();
     let data_dir = options.data_dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("model-proxy-test-{}", uuid::Uuid::new_v4()))
@@ -223,8 +227,9 @@ async fn spawn_proxy(options: ProxyOptions) -> Proxy {
         std::fs::write(&seed, config.to_string()).unwrap();
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_model-proxy"));
+    let mut command = tokio::process::Command::new(binary);
     command
+        .kill_on_drop(true)
         .env_clear()
         .env(
             "MODEL_PROXY_CONFIG_FILE",
@@ -373,6 +378,305 @@ fn chat_ok_usage(content: &str, usage: Value, extra: Value) -> Reply {
 
 fn chat_ok(content: &str) -> Reply {
     chat_ok_usage(content, chat_usage(), json!({}))
+}
+
+const LEGACY_POLICY: &str = r#"{"alpha":{"budget_usd":25,"rate_limit_rpm":10,"max_concurrent":2}}"#;
+
+#[tokio::test]
+async fn upgrade_legacy_policy_and_state_and_verify_snapshot_rollback() {
+    let serving_catalog = Arc::new(AtomicBool::new(true));
+    let upstream = mock({
+        let serving_catalog = serving_catalog.clone();
+        move |call| {
+            let serving_catalog = serving_catalog.clone();
+            async move {
+                match call.url.as_str() {
+                    "/v1/models" if serving_catalog.load(Ordering::SeqCst) => Reply::json(
+                        200,
+                        json!({"data": [{
+                            "id": "cached", "context_length": 8192, "max_output_tokens": 512,
+                            "reasoning_efforts": ["low", "high"],
+                            "pricing": {"input_per_million": 1, "output_per_million": 2}
+                        }]}),
+                    ),
+                    "/v1/models" => Reply::json(503, json!({})),
+                    _ => chat_ok("ok"),
+                }
+            }
+        }
+    })
+    .await;
+    let data_dir = std::env::temp_dir().join(format!("proxy-upgrade-{}", uuid::Uuid::new_v4()));
+    let options = ProxyOptions {
+        data_dir: Some(data_dir.clone()),
+        config: Some(json!({
+            "providers": [{"id": "p", "base_url": format!("{}/v1", upstream.url), "api_key": "fixture"}],
+            "aliases": {"budget": ["p/unpriced"]},
+        })),
+        admin_token: Some("fixture-admin".into()),
+        env: vec![
+            (
+                "MODEL_PROXY_PROJECT_TOKENS".into(),
+                r#"{"alpha":"fixture-alpha"}"#.into(),
+            ),
+            ("MODEL_PROXY_PROJECTS".into(), LEGACY_POLICY.into()),
+        ],
+        ..Default::default()
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let files = ["usage.json", "usage-alpha.json", "catalog.json"];
+    let read = |file| std::fs::read(data_dir.join(file)).unwrap();
+    let chat = json!({"model": "budget", "max_tokens": 1});
+    let admin = Some("fixture-admin");
+    let project = Some("fixture-alpha");
+    let post = |base: &str, token| {
+        let client = client.clone();
+        let base = base.to_owned();
+        let chat = chat.clone();
+        async move {
+            request(
+                &client,
+                &base,
+                "POST",
+                "/v1/chat/completions",
+                token,
+                Some(&chat),
+                &[],
+            )
+            .await
+            .status
+        }
+    };
+    let base_binary = std::env::var_os("MODEL_PROXY_ROLLBACK_BINARY");
+    if let Some(binary) = &base_binary {
+        let mut base = spawn_proxy_binary(binary, options.clone()).await;
+        for token in [None, project] {
+            assert_eq!(post(&base.base, token).await, 200);
+        }
+        assert_eq!(
+            request(
+                &client,
+                &base.base,
+                "POST",
+                "/admin/sync-catalog",
+                admin,
+                None,
+                &[]
+            )
+            .await
+            .status,
+            200
+        );
+        base.close().await;
+    } else {
+        std::fs::create_dir(&data_dir).unwrap();
+        for (file, bytes) in [
+            (
+                files[0],
+                include_bytes!("fixtures/proxy-legacy/usage.json").as_slice(),
+            ),
+            (
+                files[1],
+                include_bytes!("fixtures/proxy-legacy/usage-alpha.json").as_slice(),
+            ),
+            (
+                files[2],
+                include_bytes!("fixtures/proxy-legacy/catalog.json").as_slice(),
+            ),
+        ] {
+            std::fs::write(data_dir.join(file), bytes).unwrap();
+        }
+    }
+    let original_usage: Value = serde_json::from_slice(&read(files[1])).unwrap();
+    let original_catalog: Value = serde_json::from_slice(&read(files[2])).unwrap();
+    assert_eq!(
+        original_usage["by_alias"]["budget"]["unpriced_output_tokens"],
+        5
+    );
+    assert!(original_catalog["models"][0]["pricing"].is_object());
+
+    let snapshot = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect::<Vec<_>>();
+    let providers_file = data_dir.join("providers.json");
+    let mut providers = if providers_file.exists() {
+        serde_json::from_slice(&std::fs::read(&providers_file).unwrap()).unwrap()
+    } else {
+        options.config.clone().unwrap()
+    };
+    providers["providers"][0]["enabled"] = json!(false);
+    std::fs::write(&providers_file, providers.to_string()).unwrap();
+    serving_catalog.store(false, Ordering::SeqCst);
+    let mut proxy = spawn_proxy(options.clone()).await;
+
+    let catalog = request(
+        &client,
+        &proxy.base,
+        "GET",
+        "/admin/catalog",
+        admin,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(catalog.status, 200);
+    let model = json!({"id":"cached", "name":"cached", "object":"model", "provider":"p", "owned_by":"p", "context_window":8192, "max_output_tokens":512, "reasoning_efforts":["low","high"]});
+    assert_eq!(catalog.json["models"], json!([model]));
+    assert_eq!(catalog.json["providers"]["p"]["models"], json!([model]));
+    assert_eq!(
+        catalog.json["providers"]["p"]["updated_at"],
+        original_catalog["providers"]["p"]["updated_at"]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read(files[2])).unwrap(),
+        catalog.json
+    );
+
+    let discovery = request(
+        &client,
+        &proxy.base,
+        "GET",
+        "/v1/models",
+        project,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(discovery.status, 200);
+    let cached = discovery.json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "p/cached")
+        .unwrap();
+    assert!(cached.get("pricing").is_none());
+    assert_eq!(cached["context_window"], 8192);
+
+    let enable = request(
+        &client,
+        &proxy.base,
+        "PUT",
+        "/admin/providers/p",
+        admin,
+        Some(&json!({"enabled": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(enable.status, 200);
+    let sync = request(
+        &client,
+        &proxy.base,
+        "POST",
+        "/admin/sync-catalog",
+        admin,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(sync.status, 200);
+    assert_eq!(sync.json["providers"]["p"]["ok"], false);
+    assert_eq!(sync.json["models"], json!([model]));
+    assert_eq!(sync.json["providers"]["p"]["models"], json!([model]));
+
+    let expected_usage = |requests| {
+        let stats = json!({"requests":requests, "input_tokens":requests * 10, "output_tokens":requests * 5});
+        let mut result = stats.clone();
+        result["by_alias"] = json!({"budget":stats});
+        result["by_provider"] = json!({"p":stats});
+        result
+    };
+    let counters = |mut usage: Value| {
+        assert!(usage
+            .as_object_mut()
+            .unwrap()
+            .remove("updated_at")
+            .unwrap()
+            .is_string());
+        usage
+    };
+    for (token, scope, file) in [
+        (None, &[][..], files[0]),
+        (project, &[("x-model-project", "alpha")][..], files[1]),
+    ] {
+        let status = request(
+            &client,
+            &proxy.base,
+            "GET",
+            "/admin/status",
+            admin,
+            None,
+            scope,
+        )
+        .await;
+        assert_eq!(status.status, 200);
+        assert_eq!(counters(status.json["usage"].clone()), expected_usage(1));
+        assert_eq!(post(&proxy.base, token).await, 200);
+        assert_eq!(
+            counters(serde_json::from_slice(&read(file)).unwrap()),
+            expected_usage(2)
+        );
+    }
+    proxy.close().await;
+
+    if let Some(binary) = base_binary {
+        // The old binary must reject post-upgrade usage, then start with the actual snapshot.
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(&binary)
+                .kill_on_drop(true)
+                .env_clear()
+                .env("MODEL_PROXY_DATA_DIR", &data_dir)
+                .env("MODEL_PROXY_ALLOW_INSECURE_HTTP", "1")
+                .env("MODEL_PROXY_BIND", "127.0.0.1")
+                .env("MODEL_PROXY_PORT", "0")
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stderr, b"Error: invalid usage\n");
+
+        // Restore into a clean directory, so no files from the newer release survive.
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        std::fs::create_dir(&data_dir).unwrap();
+        for (file, bytes) in snapshot {
+            std::fs::write(data_dir.join(file), bytes).unwrap();
+        }
+        let mut base = spawn_proxy_binary(
+            binary,
+            ProxyOptions {
+                config: None,
+                ..options
+            },
+        )
+        .await;
+        let restored = request(
+            &client,
+            &base.base,
+            "GET",
+            "/admin/status",
+            admin,
+            None,
+            &[("x-model-project", "alpha")],
+        )
+        .await;
+        assert_eq!(restored.status, 200);
+        assert_eq!(restored.json["usage"]["requests"], 1);
+        assert_eq!(restored.json["usage"]["budget_usd"].as_f64(), Some(25.0));
+        assert!(restored.json["catalog"]["models"][0]["pricing"].is_object());
+        assert_eq!(post(&base.base, project).await, 200);
+        base.close().await;
+    }
+    std::fs::remove_dir_all(&data_dir).unwrap();
 }
 
 fn responses_sse(tools_only: bool) -> Reply {
@@ -567,8 +871,8 @@ async fn project_tokens_isolate_queue_usage_and_persisted_counters() {
             (
                 "MODEL_PROXY_PROJECTS".into(),
                 json!({
-                    "alpha": {"max_concurrent": 1, "rate_limit_rpm": 1},
-                    "beta": {"token": "beta-key"},
+                    "alpha": {"budget_usd": 0, "max_concurrent": 1, "rate_limit_rpm": 1},
+                    "beta": {"token": "beta-key", "budget_usd": 25},
                 })
                 .to_string(),
             ),
@@ -759,6 +1063,12 @@ async fn project_tokens_isolate_queue_usage_and_persisted_counters() {
     assert_eq!(info.json["usage"]["requests"], 1);
     assert_eq!(info.json["projects"]["alpha"]["usage"]["requests"], 2);
     assert_eq!(info.json["projects"]["beta"]["usage"]["requests"], 2);
+    for id in ["alpha", "beta"] {
+        assert_eq!(
+            info.json["projects"][id],
+            json!({"usage": info.json["projects"][id]["usage"]})
+        );
+    }
     assert!(!info.text.contains("cost_usd"));
     assert!(!info.text.contains("reserved"));
     let scoped = request(
@@ -775,6 +1085,15 @@ async fn project_tokens_isolate_queue_usage_and_persisted_counters() {
     assert_eq!(scoped.json["usage"]["requests"], 2);
     assert!(scoped.json.get("budget").is_none());
     assert!(scoped.json.get("projects").is_none());
+    assert_eq!(scoped.json["status"], "ok");
+    assert_eq!(
+        scoped.json["usage"],
+        info.json["projects"]["alpha"]["usage"]
+    );
+    assert_eq!(scoped.json["aliases"]["worker"]["available"], true);
+    for field in ["providers", "aliases", "unavailable_aliases", "catalog"] {
+        assert_eq!(scoped.json[field], info.json[field]);
+    }
     let usage = request(
         &client,
         &proxy.base,
