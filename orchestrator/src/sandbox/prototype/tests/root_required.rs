@@ -1,11 +1,11 @@
 //! Root-required adversarial tests for the identity launcher.
 //!
 //! Each test needs the unique UID/GID drop, so it is ignored by default and
-//! must be started explicitly by a root test runner. Run them with:
+//! must be started explicitly by a root test runner. With a matching test
+//! binary (see `docs/testing.md`), run them in the contained harness:
 //!
 //! ```text
-//! sudo -E env PATH="$PATH" cargo test --locked --lib \
-//!   sandbox::prototype::tests::root_required -- --ignored --test-threads=1
+//! bash e2e/mounted-ci.sh root "$binary"
 //! ```
 //!
 //! They fail (not skip) when executed without root.
@@ -25,8 +25,6 @@ use crate::sandbox::prototype::launcher::create_run_dirs;
 use crate::sandbox::prototype::launcher::{
     launch, launch_policy_only, LaunchRequest, Limits, RunOutcome,
 };
-
-const EPERM: &str = "1";
 
 fn require_root() {
     assert_eq!(
@@ -161,8 +159,23 @@ fn launch_drops_to_a_unique_uid_without_groups_or_capabilities() {
         assert_eq!(report.get("gid"), Some(&gid.to_string()));
         assert_eq!(report.get("groups"), Some(&String::new()));
         assert_eq!(report.get("file_owner"), Some(&format!("{uid}:{gid}")));
-        // Nothing outside the scratch area belongs to the run.
-        assert_eq!(report.get("can_chown_etc_passwd"), Some(&EPERM.to_string()));
+        // A read-only /etc can reject chown before the permission check. A
+        // file the run just created on writable scratch must still give EPERM.
+        let chown_errno = |key| report.get(key).and_then(|value| value.parse::<i32>().ok());
+        assert!(
+            matches!(
+                chown_errno("can_chown_etc_passwd"),
+                Some(libc::EPERM | libc::EROFS)
+            ),
+            "{}",
+            outcome.logs
+        );
+        assert_eq!(
+            chown_errno("can_chown_workspace_file"),
+            Some(libc::EPERM),
+            "{}",
+            outcome.logs
+        );
         assert_ne!(uid, 0);
         assert_ne!(uid, 10001);
         assert_eq!(uid, gid);
@@ -388,7 +401,11 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
     let fixture = Fixture::new("root-reclaim");
     let (mut leaked, run) = seed_crashed_run(&fixture, 200000);
     let stale = run.tmp.join("private").join("secret");
-    assert!(stale.exists());
+    crate::sandbox::prototype::launcher::run_as_identity(200000, &|| {
+        assert_eq!(fs::read(&stale)?, b"stale");
+        Ok(())
+    })
+    .expect("verify the stale file as its owner");
     let outcome = launch(&fixture.request(
         &["/bin/true".to_string()],
         Duration::from_secs(20),
@@ -401,9 +418,8 @@ fn launch_reclaims_an_identity_left_by_a_crashed_run() {
         !alive(leaked.id())
     }));
     leaked.stop();
-    assert!(!stale.exists());
     assert!(
-        !run.tmp.exists(),
+        !run.tmp.try_exists().unwrap(),
         "run directory of the crashed run survived"
     );
     assert_registry_empty(&fixture);

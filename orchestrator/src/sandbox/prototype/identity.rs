@@ -1729,33 +1729,46 @@ mod tests {
     /// An entry planted with a valid marker but owned by another user is not
     /// ours: it is neither listed as proven nor removed.
     #[test]
-    #[ignore = "requires root: changes the owner of a registry entry"]
+    #[ignore = "requires root: creates a registry fixture under another UID"]
     fn an_entry_owned_by_another_user_is_never_reclaimed() {
         require_root();
-        let (root, registry) = registry(200000..200001);
-        let identity = reserve(&registry).expect("identity");
-        let entry = root.join(identity.uid.to_string());
+        let uid = 200000;
+        let foreign_uid = 1;
+        let (root, registry) = registry(uid..uid + 1);
+        let entry = registry.entry(uid);
         let marker = entry.join(MARKER_FILE);
-        let path = std::ffi::CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::chown(path.as_ptr(), 1, 1) }, 0);
-        let marker_path = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::chown(marker_path.as_ptr(), 1, 1) }, 0);
-        assert!(!registry.is_proven(identity.uid).unwrap());
+
+        // Create the fixture as its owner, then move it into the registry.
+        // The registry itself stays private, and root needs no CAP_CHOWN.
+        let staging = temp_dir("foreign-reservation");
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o777)).unwrap();
+        let foreign_entry = staging.join("reservation");
+        super::super::launcher::run_as_identity(foreign_uid, &|| {
+            fs::create_dir(&foreign_entry)?;
+            fs::write(foreign_entry.join(MARKER_FILE), marker_content(uid))?;
+            // Moving a directory across parents needs write access to it.
+            fs::set_permissions(&foreign_entry, fs::Permissions::from_mode(0o777))
+        })
+        .expect("create the foreign entry as its owner");
+        fs::rename(&foreign_entry, &entry).unwrap();
+        super::super::launcher::run_as_identity(foreign_uid, &|| {
+            fs::set_permissions(&entry, fs::Permissions::from_mode(0o755))
+        })
+        .expect("restore private entry permissions as its owner");
+        fs::remove_dir(&staging).unwrap();
+
+        assert!(!registry.is_proven(uid).unwrap());
         assert_eq!(
             registry.reservations().unwrap(),
-            vec![Reservation {
-                uid: identity.uid,
-                proven: false
-            }]
+            vec![Reservation { uid, proven: false }]
         );
         let error = registry
-            .drop_reservation(identity.uid)
+            .drop_reservation(uid)
             .expect_err("a foreign entry is kept");
         assert!(error.contains("not written by this launcher"), "{error}");
-        assert!(marker.is_file(), "the foreign entry was modified");
-        // Restore the owner so the shared test directory can be removed.
-        assert_eq!(unsafe { libc::chown(path.as_ptr(), 0, 0) }, 0);
-        assert_eq!(unsafe { libc::chown(marker_path.as_ptr(), 0, 0) }, 0);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), marker_content(uid));
+        super::super::launcher::run_as_identity(foreign_uid, &|| fs::remove_file(&marker))
+            .expect("remove the fixture marker as its owner");
         fs::remove_dir_all(&root).unwrap();
     }
 

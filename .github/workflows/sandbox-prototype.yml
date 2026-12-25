@@ -44,34 +44,29 @@ jobs:
           cargo test --locked --lib sandbox:: -- --test-threads=1
       - name: Build the release binary
         run: cargo build --release --locked
-      - name: Run the root-required identity tests
+      - name: Build and run the contained root and mounted Git tests
+        shell: bash
         env:
-          ROOT_TARGET_DIR: ${{ runner.temp }}/sandbox-prototype-root-target
-        # The tests are ignored by default because they need root. Running
-        # them with --ignored is not enough: the summary line must also show
-        # that tests ran and none failed or was skipped.
+          AH_MOUNTED_CI_IMAGE: rust:1.100-bookworm
         run: |
-          set -o pipefail
-          run_root_tests() {
-            filter="$1"
-            log="$(mktemp)"
-            sudo -E env PATH="$PATH" CARGO_TARGET_DIR="$ROOT_TARGET_DIR" \
-              cargo test --locked --lib "$filter" -- --ignored --test-threads=1 2>&1 | tee "$log"
-            python3 - "$log" <<'PY'
-          import re
-          import sys
-
-          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-          results = re.findall(
-              r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored;", text
-          )
-          if len(results) != 1:
-              sys.exit(f"expected exactly one test summary, found {len(results)}")
-          status, passed, failed, ignored = results[0]
-          if status != "ok" or int(passed) == 0 or int(failed) != 0 or int(ignored) != 0:
-              sys.exit(f"root-required tests did not all run and pass: {results[0]}")
-          print(f"root-required tests: {passed} passed, {failed} failed, {ignored} ignored")
-          PY
-          }
-          run_root_tests sandbox::prototype::tests::root_required
-          run_root_tests sandbox::prototype::identity::tests
+          build=$(mktemp -d "$RUNNER_TEMP/sandbox-prototype.XXXXXX")
+          docker pull "$AH_MOUNTED_CI_IMAGE"
+          # Match the runtime loader and libraries: some tests re-exec the
+          # harness or copy it to a sandbox workspace and execute it there.
+          binary=$(docker run --rm --init --pull=never --read-only \
+            --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt=no-new-privileges \
+            --tmpfs /tmp:rw,exec,nosuid,nodev \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --mount "type=bind,src=$build,dst=/build" \
+            --env CARGO_HOME=/build/cargo --env CARGO_TARGET_DIR=/build/target \
+            --workdir /src "$AH_MOUNTED_CI_IMAGE" \
+            cargo test --locked --lib --no-run --message-format=json | jq -ers '
+              [ .[] | select(.reason == "compiler-artifact" and .target.kind == ["lib"]
+                and .target.name == "orchestrator" and .profile.test and .executable != null)
+                | .executable ]
+              | if length == 1 then .[0] else error("expected exactly one lib test binary") end
+            ')
+          binary="$build/${binary#/build/}"
+          bash ../e2e/mounted-ci.sh root "$binary"
+          bash ../e2e/mounted-ci.sh policy "$binary"
+          bash ../e2e/mounted-ci.sh identity "$binary"

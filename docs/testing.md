@@ -119,25 +119,41 @@ Local verification is split by component and by end-to-end flow:
   it is separate from the Rust integration suite and does not replace the
   Console HTTP/MCP or Rust tests.
 
-## Optional mounted scratch launcher check
+## Contained sandbox prototype checks
 
-On Linux x86-64 with local Docker, Bash, `jq`, and a trusted local
-`agentic-heaven/orchestrator:local` image, run from the repository root:
+On Linux with Docker, Bash, and `jq`, run from the repository root. Build
+with the same image used by the harness so tests can execute copies of
+themselves with the container's glibc:
 
 ```bash
-set -o pipefail
-binary=$(cargo test --manifest-path orchestrator/Cargo.toml --offline --locked \
-  --lib --no-run --message-format=json | jq -er \
+set -euo pipefail
+export AH_MOUNTED_CI_IMAGE=rust:1.100-bookworm
+docker pull "$AH_MOUNTED_CI_IMAGE"
+build=$(mktemp -d)
+trap 'rm -rf -- "$build"' EXIT
+binary=$(docker run --rm --init --pull=never --read-only \
+  --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,exec,nosuid,nodev \
+  --mount "type=bind,src=$PWD/orchestrator,dst=/src,readonly" \
+  --mount "type=bind,src=$build,dst=/build" \
+  --env CARGO_HOME=/build/cargo --env CARGO_TARGET_DIR=/build/target \
+  --workdir /src "$AH_MOUNTED_CI_IMAGE" \
+  cargo test --locked --lib --no-run --message-format=json | jq -er \
   'select(.reason == "compiler-artifact" and .target.name == "orchestrator"
     and .profile.test and .executable != null) | .executable')
+binary="$build/${binary#/build/}"
+bash e2e/mounted-ci.sh root "$binary"
 bash e2e/mounted-ci.sh policy "$binary"
 bash e2e/mounted-ci.sh identity "$binary"
 ```
 
-The script uses a disposable, offline container with Docker's default isolation
-and no image pulls. `policy` keeps the caller's unprivileged UID/GID;
-`identity` uses container root with only `SETUID`, `SETGID`, and `KILL`
-for the launcher. Two ignored fixtures each run twice: one creates a
+The sandbox prototype workflow runs all three modes. The script runs tests
+offline in read-only containers with Docker's default seccomp profile, an
+isolated PID namespace, and an init to reap children. `root` runs the two
+ignored identity test groups. Both `root` and `identity` use container root
+with only `SETUID`, `SETGID`, and `KILL` and the image's files-only account
+database. `policy` uses the unprivileged UID/GID 10001 without capabilities.
+In each mounted mode (`policy` and `identity`) two fixtures run twice: one creates a
 repository in its working directory, the root of the checkout, and executes
 a script from there; the other checks a repository that already exists
 there and reports its working directory. Both cover Git staging and diff
@@ -145,8 +161,8 @@ checks, an unchanged checkout and scratch cleanup after every run. In
 `identity` mode the second also requires Git to refuse a repository in the
 launcher-owned temporary directory. The launcher
 checks the configured tmpfs byte and inode totals; these fixtures do not
-exhaust them. Only those two ignored fixtures are selected; the ordinary
-suite and CI jobs do not require these mounts.
+exhaust them. The harness requires the expected number of tests to pass
+in each group.
 
 ## CI workflow
 

@@ -948,15 +948,19 @@ fn identity(report: &mut Report) {
         let meta = fs::metadata(std::env::current_dir().unwrap().join("README.md")).unwrap();
         format!("{}:{}", meta.uid(), meta.gid())
     });
-    report.insert("can_chown_etc_passwd".into(), {
-        let path = cstring("/etc/passwd");
+    for (label, path) in [
+        ("can_chown_etc_passwd", "/etc/passwd"),
+        ("can_chown_workspace_file", "identity-file"),
+    ] {
+        let path = cstring(path);
         let rc = unsafe { libc::chown(path.as_ptr(), 0, 0) };
-        if rc == 0 {
+        let result = if rc == 0 {
             "ok".to_string()
         } else {
             errno().to_string()
-        }
-    });
+        };
+        report.insert(label.into(), result);
+    }
 }
 
 /// Forks until the kernel refuses; children fork too and then pause.
