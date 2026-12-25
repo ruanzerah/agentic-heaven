@@ -51,7 +51,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::ci;
-use crate::sandbox::probe::{Privileges, Requirements, SandboxCapabilities, CI_REQUIREMENTS};
+use crate::sandbox::probe::{
+    children_of_leader, landlock_abi, Privileges, SandboxCapabilities, CI_REQUIREMENTS,
+    CLOSE_RANGE_FLAGS, POLICY_ONLY_REQUIREMENTS,
+};
 
 use super::identity::{
     has_host_entries, require_private_dir, scan_uid_tasks, Accounts, CiLock, Identity,
@@ -204,16 +207,10 @@ fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> 
     check_layout(request)?;
     let requirements = match mode {
         Mode::UniqueIdentity => CI_REQUIREMENTS,
-        Mode::PolicyOnly => Requirements {
-            identity_drop: false,
-            ..CI_REQUIREMENTS
-        },
+        Mode::PolicyOnly => POLICY_ONLY_REQUIREMENTS,
     };
-    let reasons = SandboxCapabilities::probe()
-        .require(requirements)
-        .err()
-        .unwrap_or_default();
-    if !reasons.is_empty() {
+    let capabilities = SandboxCapabilities::probe();
+    if let Err(reasons) = capabilities.require(requirements) {
         return fail(format!(
             "host cannot run the CI sandbox: {}",
             reasons.join("; ")
@@ -222,7 +219,7 @@ fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> 
     // Policy validation keeps the caller's identity, so it must refuse a
     // privileged caller before it creates anything or forks.
     if mode == Mode::PolicyOnly {
-        policy_only_caller(SandboxCapabilities::probe().privileges).map_err(|reasons| {
+        policy_only_caller(capabilities.privileges).map_err(|reasons| {
             SandboxError(format!("host cannot run policy validation: {reasons}"))
         })?;
     }
@@ -439,7 +436,7 @@ fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
                 libc::SYS_close_range,
                 first as libc::c_uint,
                 last as libc::c_uint,
-                0 as libc::c_uint,
+                CLOSE_RANGE_FLAGS,
             ) == 0
         };
     }
@@ -792,16 +789,6 @@ fn parse_reply(reply: &[u8]) -> Result<RunOutcome, SandboxError> {
         identity,
     };
     Ok(outcome)
-}
-
-/// Direct children of the calling thread.
-fn children_of_leader() -> io::Result<Vec<i32>> {
-    let me = unsafe { libc::getpid() };
-    let text = fs::read_to_string(format!("/proc/{me}/task/{me}/children"))?;
-    Ok(text
-        .split_whitespace()
-        .filter_map(|pid| pid.parse::<i32>().ok())
-        .collect())
 }
 
 /// Terminates and reaps every child. As the subreaper receives each orphaned
@@ -1296,9 +1283,8 @@ fn spawn(
     run: &Scratch,
     nproc: Option<u64>,
 ) -> Result<(libc::pid_t, ParentFds), SandboxError> {
-    let abi = SandboxCapabilities::probe()
-        .landlock_abi
-        .ok_or_else(|| SandboxError("Landlock is not available".to_string()))?;
+    let abi =
+        landlock_abi().ok_or_else(|| SandboxError("Landlock is not available".to_string()))?;
     // Everything that needs the filesystem or allocation happens before the
     // fork; the child only issues syscalls. The ruleset descriptor is kept
     // across the descriptor cleanup and closed right after enforcement.
@@ -2006,7 +1992,7 @@ fn child_close_others(keep: &[RawFd]) -> io::Result<()> {
             libc::SYS_close_range,
             first as libc::c_uint,
             last as libc::c_uint,
-            0 as libc::c_uint,
+            CLOSE_RANGE_FLAGS,
         ) != 0
         {
             return Err(errno());
