@@ -6,7 +6,9 @@ name: Sandbox prototype
 
 on:
   pull_request:
-    branches: [refactor/container-contained-no-budgets]
+    branches:
+      - refactor/container-contained-no-budgets
+      - main
     types: [opened, synchronize, reopened]
   workflow_dispatch:
 
