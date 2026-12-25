@@ -171,7 +171,7 @@ impl IdentityRegistry {
             // An answer the account databases cannot give ends the search
             // here: the pair is neither handed out nor skipped as if it were
             // free.
-            if require_free_of_host_entries(uid, accounts)? {
+            if has_host_entries(uid, accounts)? {
                 continue;
             }
             if live_tasks(uid)? != 0 {
@@ -383,7 +383,7 @@ impl IdentityRegistry {
 /// host. Both namespaces are checked apart, because a run owns a pair: a
 /// host account that holds only the GID could otherwise read and write the
 /// files of the run. An unknown answer is an error.
-fn require_free_of_host_entries(uid: u32, accounts: &dyn Accounts) -> Result<bool, String> {
+pub(super) fn has_host_entries(uid: u32, accounts: &dyn Accounts) -> Result<bool, String> {
     let account = accounts
         .has_account(uid)
         .map_err(|e| format!("cannot tell whether identity {uid} is free of host accounts: {e}"))?;
@@ -432,21 +432,6 @@ pub(super) fn require_private_dir(path: &Path, owner: u32) -> Result<(), String>
         ));
     }
     Ok(())
-}
-
-/// Lists the UIDs named in the local passwd file. It is a filter for the
-/// reclamation of reservations the launcher performs, not the check that
-/// keeps a run identity from a host account: [`NssAccounts`] is. Directory
-/// services do not show here. An unreadable file is an error.
-pub(super) fn passwd_uids() -> Result<Vec<u32>, String> {
-    let passwd = fs::read_to_string("/etc/passwd")
-        .map_err(|e| format!("cannot read /etc/passwd to check host accounts: {e}"))?;
-    let mut uids: Vec<u32> = passwd
-        .lines()
-        .filter_map(|line| line.split(':').nth(2)?.parse().ok())
-        .collect();
-    uids.sort_unstable();
-    Ok(uids)
 }
 
 /// Size of the buffer that receives the answer of a lookup, in bytes. The
@@ -1638,7 +1623,11 @@ mod tests {
     /// exists locally can never look free to the registry.
     #[test]
     fn the_real_databases_report_every_locally_listed_id_as_taken() {
-        for uid in passwd_uids().expect("local accounts") {
+        let passwd = fs::read_to_string("/etc/passwd").expect("local passwd file");
+        for uid in passwd
+            .lines()
+            .filter_map(|line| line.split(':').nth(2)?.parse().ok())
+        {
             assert!(
                 NssAccounts
                     .has_account(uid)

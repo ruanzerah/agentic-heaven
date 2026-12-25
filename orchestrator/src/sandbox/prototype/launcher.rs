@@ -49,8 +49,8 @@ use crate::ci;
 use crate::sandbox::probe::{Privileges, Requirements, SandboxCapabilities, CI_REQUIREMENTS};
 
 use super::identity::{
-    passwd_uids, require_private_dir, scan_uid_tasks, CiLock, Identity, IdentityRegistry,
-    Reservation, DEFAULT_ID_RANGE,
+    has_host_entries, require_private_dir, scan_uid_tasks, Accounts, CiLock, Identity,
+    IdentityRegistry, NssAccounts, Reservation, DEFAULT_ID_RANGE,
 };
 use super::landlock_policy::{self, Scratch};
 use super::seccomp::SyscallFilter;
@@ -308,10 +308,9 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
     let run = Scratch::under(&root, &identity.uid.to_string());
     // The directories belong to the run identity (group-writable, owned by
     // the launcher) before anything untrusted can run.
-    if let Err(error) = create_run_dirs(&identity, &run) {
-        let _ = registry.release(identity.clone());
-        return Err(error);
-    }
+    // Directory creation can fail partway through. Leave the reservation for
+    // checked stale reclamation rather than releasing it with scratch left over.
+    create_run_dirs(&identity, &run)?;
     let mut outcome = run_in_launcher(LauncherJob {
         request,
         mode: Mode::UniqueIdentity,
@@ -326,23 +325,14 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
                 .push_str(&format!("\nSANDBOX WARNING: {problem}"));
         }
     }
-    // The launcher process has terminated every task of the run and removed
-    // its directories. The pair is released only now; a failed release keeps
-    // it reserved.
-    registry.release(identity.clone()).map_err(|cleanup| {
-        SandboxError(format!(
-            "run finished but the identity was not released: {cleanup}"
-        ))
-    })?;
+    // The launcher releases the pair only after successful cleanup. If it
+    // refuses cleanup or dies, the reservation is left for stale reclamation.
     outcome
 }
 
 /// Reserves an identity whose UID and GID are both free of host accounts.
-/// Allocation already skips UIDs listed in `/etc/passwd`. A GID listed in
-/// `/etc/group` would let that group's members read and write the run's
-/// directories, which are `root:<run gid>` with mode `0770`. A pair whose
-/// group is taken is released again and the next pair is tried; each pair is
-/// tried at most once.
+/// Also check the local group file at allocation, even if NSS does not
+/// expose it: a group sharing the GID could have access to the run's files.
 fn allocate_unused_identity(
     registry: &IdentityRegistry,
     range: &Range<u32>,
@@ -517,35 +507,33 @@ fn launcher_run(
                 .map_err(|e| SandboxError(format!("cannot create {}: {e}", dir.display())))?;
         }
     }
-    let outcome = execute(request, mode, identity, registry, run);
-    let cleaned = match (mode, identity, registry) {
+    let outcome = execute(request, mode, identity, run);
+    match (mode, identity, registry) {
         // Nothing the command started may outlive this launcher.
-        (Mode::PolicyOnly, _, _) => {
-            terminate_descendants(Duration::from_secs(5)).and_then(|()| clean_run_contents(run))
-        }
+        (Mode::PolicyOnly, _, _) => terminate_descendants(Duration::from_secs(5))
+            .and_then(|()| clean_run_contents(run))
+            .and_then(|()| reap_children())
+            .and_then(|()| remove_run_dirs(run))
+            .map_err(|e| e.to_string()),
         // Every task of the identity is terminated; as this process is the
         // subreaper, the zombies of the run are its children and are reaped
         // here. The identity then removes its own files.
         (Mode::UniqueIdentity, Some(identity), Some(registry)) => {
-            kill_identity_tasks(identity.uid, registry)
-                .map_err(io::Error::other)
-                .and_then(|()| {
-                    run_as_identity(identity.uid, &|| clean_run_contents(run))
-                        .map_err(io::Error::other)
-                })
+            with_identity_cleanup(registry, identity.uid, &NssAccounts, || {
+                kill_identity_tasks(identity.uid)?;
+                run_as_identity(identity.uid, &|| clean_run_contents(run))?;
+                reap_children()
+                    .and_then(|()| remove_run_dirs(run))
+                    .map_err(|e| e.to_string())?;
+                // Setup or execution may have failed; the pair can still be
+                // released once cleanup succeeds and no tasks remain.
+                registry.release(identity.clone())
+            })
         }
-        _ => Err(io::Error::other(
-            "identity mode requires an identity and a registry",
-        )),
+        _ => Err("identity mode requires an identity and a registry".to_string()),
     }
-    .and_then(|()| reap_children())
-    .and_then(|()| remove_run_dirs(run))
-    .map_err(|e| SandboxError(format!("cannot clean up after the run: {e}")));
-    match (outcome, cleaned) {
-        (Ok(outcome), Ok(())) => Ok(outcome),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
+    .map_err(|e| SandboxError(format!("cannot clean up after the run: {e}")))?;
+    outcome
 }
 
 /// Reads the launcher's reply until it closes the pipe or `deadline` passes.
@@ -914,39 +902,40 @@ fn require_only_reserved(
     Ok(())
 }
 
-/// What to do with a registry entry left behind by an earlier run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Reclaim {
-    /// Leave the entry alone; it was not written by this launcher or the
-    /// identity is no longer available to runs.
-    Skip(String),
-    /// Terminate the identity's tasks and clean its files.
-    Proceed(u32),
-}
-
-/// Nothing is reclaimed from an entry unless this launcher wrote it, it lies
-/// inside the configured range and it is not a host account.
-fn reclaim_decision(
+/// Stale cleanup additionally requires proof that this launcher wrote the
+/// reservation. Both IDs of a recorded pair are the reservation's UID.
+fn reclaim_reservation(
     registry: &IdentityRegistry,
     reservation: &Reservation,
-    passwd: &[u32],
-) -> Reclaim {
-    if !registry.allows(reservation.uid) {
-        return Reclaim::Skip(format!(
-            "{} is outside the run identity range",
-            reservation.uid
-        ));
-    }
+    accounts: &dyn Accounts,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     if !reservation.proven {
-        return Reclaim::Skip(format!(
+        return Err(format!(
             "entry {} was not written by this launcher",
             reservation.uid
         ));
     }
-    if passwd.contains(&reservation.uid) {
-        return Reclaim::Skip(format!("{} now belongs to a host account", reservation.uid));
+    with_identity_cleanup(registry, reservation.uid, accounts, cleanup)
+}
+
+/// Guard UID-wide signalling and the rest of identity cleanup. A reservation
+/// does not prove that a host account or group hasn't appeared since allocation.
+fn with_identity_cleanup(
+    registry: &IdentityRegistry,
+    uid: u32,
+    accounts: &dyn Accounts,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !registry.allows(uid) {
+        return Err(format!("identity {uid} is outside the run identity range"));
     }
-    Reclaim::Proceed(reservation.uid)
+    if has_host_entries(uid, accounts)? {
+        return Err(format!(
+            "identity {uid} now belongs to a host account or group"
+        ));
+    }
+    cleanup()
 }
 
 /// Reservations left by an orchestrator that died. Every task of such an
@@ -960,23 +949,14 @@ fn reclaim_orphans(registry: &IdentityRegistry, scratch_root: &Path) -> Vec<Stri
             return vec![format!("cannot list reserved identities: {error}")];
         }
     };
-    let passwd = match passwd_uids() {
-        Ok(passwd) => passwd,
-        Err(error) => return vec![format!("reclamation skipped: {error}")],
-    };
     for reservation in reservations {
-        match reclaim_decision(registry, &reservation, &passwd) {
-            Reclaim::Skip(reason) => problems.push(format!(
-                "reserved identity {} is left untouched: {reason}",
-                reservation.uid
-            )),
-            Reclaim::Proceed(uid) => {
-                if let Err(error) = reclaim_identity(registry, scratch_root, uid) {
-                    problems.push(format!(
-                        "identity {uid} left by a crashed run is not reclaimed: {error}"
-                    ));
-                }
-            }
+        let uid = reservation.uid;
+        if let Err(error) = reclaim_reservation(registry, &reservation, &NssAccounts, || {
+            reclaim_identity(registry, scratch_root, uid)
+        }) {
+            problems.push(format!(
+                "reserved identity {uid} was not reclaimed: {error}"
+            ));
         }
     }
     problems
@@ -987,7 +967,7 @@ fn reclaim_identity(
     scratch_root: &Path,
     uid: u32,
 ) -> Result<(), String> {
-    kill_identity_tasks(uid, registry)?;
+    kill_identity_tasks(uid)?;
     let run = Scratch::under(scratch_root, &uid.to_string());
     // Missing directories are fine: the run may have died before creating them.
     for dir in run.dirs() {
@@ -1002,12 +982,9 @@ fn reclaim_identity(
 }
 
 /// Terminates every task running under `uid` and waits for them to go away.
-/// Only identities the registry may hand out are signalled, and an unreadable
-/// process table is an error rather than "no tasks".
-fn kill_identity_tasks(uid: u32, registry: &IdentityRegistry) -> Result<(), String> {
-    if !registry.allows(uid) {
-        return Err(format!("refusing to signal tasks of identity {uid}"));
-    }
+/// Call only inside `with_identity_cleanup`. An unreadable process table is
+/// an error rather than "no tasks".
+fn kill_identity_tasks(uid: u32) -> Result<(), String> {
     for pid in scan_uid_tasks(uid)? {
         // ESRCH: the task exited between the scan and the signal.
         if unsafe { libc::kill(pid, libc::SIGKILL) } != 0
@@ -1359,7 +1336,6 @@ fn execute(
     request: &LaunchRequest,
     mode: Mode,
     identity: Option<&Identity>,
-    registry: Option<&IdentityRegistry>,
     run: &Scratch,
 ) -> Result<RunOutcome, SandboxError> {
     let nproc = match mode {
@@ -1449,16 +1425,9 @@ fn execute(
         request.timeout,
         started,
     );
-    // No descendant may outlive the run.
+    // Targets the supervised child's process group, not a UID. The launcher
+    // handles any remaining tasks of the run identity during cleanup.
     ci::kill_process_group(pid as u32);
-    if let Some(identity) = identity {
-        // The registry vouches that the UID is a run identity.
-        if let Some(registry) = registry {
-            if let Err(error) = kill_identity_tasks(identity.uid, registry) {
-                return fail(format!("run processes could not be terminated: {error}"));
-            }
-        }
-    }
     let logs = bounded_logs(&out, &err, &monitor, request.timeout, request.limits);
     Ok(RunOutcome {
         exit_code: monitor.exit_code,
@@ -2564,62 +2533,91 @@ mod tests {
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 
-    /// Nothing is reclaimed from an entry this launcher did not write, for an
-    /// identity outside the range, or for an identity that is now a host account.
+    struct MockAccounts(Result<bool, &'static str>, Result<bool, &'static str>);
+
+    impl Accounts for MockAccounts {
+        fn has_account(&self, uid: u32) -> Result<bool, String> {
+            assert_eq!(uid, 200000);
+            self.0.map_err(str::to_owned)
+        }
+
+        fn has_group(&self, gid: u32) -> Result<bool, String> {
+            assert_eq!(gid, 200000);
+            self.1.map_err(str::to_owned)
+        }
+    }
+
     #[test]
-    fn reclamation_is_limited_to_proven_run_identities() {
-        let root = temp_dir("reclaim-decision");
-        let registry = IdentityRegistry::new(&root, 200000..200003, unsafe {
-            (libc::getuid(), libc::getgid())
-        })
-        .expect("registry");
-        let skip = |reservation: &Reservation, passwd: &[u32]| match reclaim_decision(
-            &registry,
-            reservation,
-            passwd,
-        ) {
-            Reclaim::Skip(reason) => reason,
-            Reclaim::Proceed(uid) => panic!("identity {uid} must not be reclaimed"),
+    fn identity_cleanup_requires_both_namespaces_to_report_no_entry() {
+        let root = temp_dir("identity-cleanup-accounts");
+        let registry = IdentityRegistry::new(&root, 200000..200003, (1000, 1000)).unwrap();
+        let reservation = Reservation {
+            uid: 200000,
+            proven: true,
         };
-        let reason = skip(
-            &Reservation {
-                uid: 200000,
-                proven: false,
-            },
-            &[],
-        );
-        assert!(reason.contains("not written by this launcher"), "{reason}");
-        let reason = skip(
-            &Reservation {
-                uid: 200001,
-                proven: true,
-            },
-            &[200001],
-        );
-        assert!(reason.contains("host account"), "{reason}");
-        let reason = skip(
-            &Reservation {
-                uid: 1000,
-                proven: true,
-            },
-            &[],
-        );
-        assert!(
-            reason.contains("outside the run identity range"),
-            "{reason}"
-        );
-        assert_eq!(
-            reclaim_decision(
-                &registry,
-                &Reservation {
-                    uid: 200002,
-                    proven: true,
-                },
-                &[]
+        for (uid, gid, rejection) in [
+            (Ok(true), Ok(false), Some("host account or group")),
+            (Ok(false), Ok(true), Some("host account or group")),
+            (Ok(true), Ok(true), Some("host account or group")),
+            (
+                Err("passwd unavailable"),
+                Ok(false),
+                Some("passwd unavailable"),
             ),
-            Reclaim::Proceed(200002)
-        );
-        fs::remove_dir_all(&root).unwrap();
+            (
+                Ok(false),
+                Err("group unavailable"),
+                Some("group unavailable"),
+            ),
+            (Ok(false), Ok(false), None),
+        ] {
+            let accounts = MockAccounts(uid, gid);
+            for stale in [false, true] {
+                let mut actions = 0;
+                let cleanup = || {
+                    actions += 1;
+                    Ok(())
+                };
+                let result = if stale {
+                    reclaim_reservation(&registry, &reservation, &accounts, cleanup)
+                } else {
+                    with_identity_cleanup(&registry, reservation.uid, &accounts, cleanup)
+                };
+                match rejection {
+                    Some(reason) => {
+                        let error = result.expect_err("cleanup must be refused");
+                        assert!(error.contains(reason), "{error}");
+                        assert_eq!(actions, 0);
+                    }
+                    None => {
+                        result.expect("cleanup can proceed when both IDs are absent");
+                        assert_eq!(actions, 1);
+                    }
+                }
+            }
+        }
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn reclamation_requires_proven_in_range_reservations_before_checking_accounts() {
+        let root = temp_dir("reclaim-reservation");
+        let registry = IdentityRegistry::new(&root, 200000..200003, (1000, 1000)).unwrap();
+        for (uid, proven, reason) in [
+            (200001, false, "not written by this launcher"),
+            (200003, true, "outside the run identity range"),
+        ] {
+            // Any lookup with these IDs would panic in the mock.
+            let error = reclaim_reservation(
+                &registry,
+                &Reservation { uid, proven },
+                &MockAccounts(Ok(false), Ok(false)),
+                || panic!("cleanup must not run"),
+            )
+            .expect_err("reservation must be refused");
+            assert!(error.contains(reason), "{error}");
+        }
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]
