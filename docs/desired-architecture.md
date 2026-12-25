@@ -178,9 +178,10 @@ a lease and delivers the next step.
 | **Rust Supervisor** | worker gatekeeper: scoped token, lease, external mediation, bundle, finalization | not the agent's brain nor does it limit harness tools |
 
 The target is **a single agent runtime**: Pi-Bolt as harness and Durable as
-continuity. During the transition, the already validated runner may remain as an internal
-fallback until Bolt's durable resumption is proven; afterward it ceases to
-exist as a parallel path.
+continuity. During the transition, the already validated runner remains as an
+internal fallback. Q must not be retired until all gates in the
+[worker harness parity contract](specs/worker-harness-parity.md) pass; durable
+resumption alone is not sufficient.
 
 ## 6. Limits that still apply
 
@@ -222,9 +223,10 @@ exist as a parallel path.
 ## 8. Phases and evolution
 
 - **Current/next**: close phase S and phase T to consolidate the single worker
-  with full Pi-Bolt + Durable (resumption without duplicating effects). Local
-  evidence exists for S, T delivery/recovery and U.1–U.2; see the
-  [execution record](blueprint.md#execution-record-rao).
+  with full Pi-Bolt + Durable (resumption without duplicating effects), subject
+  to the [worker harness parity contract](specs/worker-harness-parity.md)
+  retirement gates. Local evidence exists for S, T delivery/recovery and
+  U.1–U.2; see the [execution record](blueprint.md#execution-record-rao).
 - **U**: inventory and test full Pi harness parity (tools,
   commands, hooks, context, sessions, models and reasoning) — Linux-only
   target. U.1–U.2 have local evidence on the `feat/phase-u-parity` branch.

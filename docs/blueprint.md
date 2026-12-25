@@ -37,8 +37,10 @@ evolution; phase Q documents the delivered runtime.
 - The Rust supervisor is minimal: scoped MCP token, lease, mediation of external
   actions, bundle collection and finalization; it is not a second agent and does
   not limit the harness tools.
-- The validated phase Q runner remains only as a temporary fallback until
-  Bolt's durable resumption is proven; afterward it ceases to be a parallel path.
+- The validated phase Q runner remains only as a temporary fallback and Q stays
+  the default until all gates in the
+  [worker harness parity contract](specs/worker-harness-parity.md) pass;
+  afterward the fallback ceases to be a parallel path.
 - **Separate queues for validation/CI, review and merge stay**, now added to the
   ticket queue.
 - Detailed target architecture in [`desired-architecture.md`](desired-architecture.md).
@@ -455,9 +457,10 @@ stop the current image before reusing the volumes.
   MCP, commands, hooks, context, skills, sessions, models and reasoning).
   Durable keeps the continuity of the same agent. One agent, one harness and
   one session per attempt; no definitive parallel path. Keep the validated
-  fallback only until proving recovery, compatibility and isolation of the
-  target harness. Preserve fresh context per role/task/attempt and reopen only
-  the same attempt.
+  fallback only until recovery, compatibility and isolation are proven and all
+  gates in the [worker harness parity contract](specs/worker-harness-parity.md)
+  pass. Preserve fresh context per role/task/attempt and reopen only the same
+  attempt.
 - Local operation by default. **No nested virtualization** in development,
   CI or VPS. Optional remote execution, without requiring KVM, Docker Desktop or VMM.
   The platform must work with the browser closed.
@@ -481,7 +484,8 @@ stop the current image before reusing the volumes.
   supervisor, full Pi-Bolt harness (tools, Code Mode, MCP, commands,
   hooks, context, skills, sessions, models and reasoning; detailed parity
   in phase U), single-worker ticket queue, cancellation and temporary fallback
-  until T. Validate initialization failure, lease loss and termination of the
+  until T and the [worker harness parity contract](specs/worker-harness-parity.md)
+  gates pass. Validate initialization failure, lease loss and termination of the
   entire process tree.
   - **S.1 — Functional parity with Q.** The Bolt production profile must
     enable the same feature set as the Q runner: `bash`, `read`, `write`,
@@ -502,7 +506,8 @@ stop the current image before reusing the volumes.
 - [ ] **T — Durable.** Checkpoints, signals, waiting for CI or a human response
   with a deadline, resumption and reconciliation of the full Pi-Bolt harness. Repeat only
   safe operations; prove that failures and restarts do not duplicate a PR or
-  destructive command; then remove the previous fallback.
+  destructive command; then remove the previous fallback only after the
+  [worker harness parity contract](specs/worker-harness-parity.md) gates pass.
   - **T.6 — Durable in the Bolt loop.** Persist turns, tool calls, results
     and signals in Durable; resume after SIGKILL/restart without repeating
     effects; reconcile ambiguous responses; keep checkpoints per SHA.

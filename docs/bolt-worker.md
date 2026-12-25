@@ -3,7 +3,8 @@
 > **Owner's current target (2026-12-21):** a single worker with the full Pi-Bolt
 > harness + Pi Durable and a ticket queue; Linux-only target. The
 > `WORKER_EXECUTOR=q`/`bolt` fallback described below is the validated
-> temporary runtime until phase T. See
+> temporary runtime until phase T. Q remains the default until all gates in the
+> [worker harness parity contract](specs/worker-harness-parity.md) pass. See
 > [`desired-architecture.md`](desired-architecture.md).
 
 The supervisor reads `WORKER_EXECUTOR=q` (default) or `bolt` only in the worker

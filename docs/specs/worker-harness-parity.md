@@ -1,9 +1,11 @@
 # Worker harness parity — Q (Pi Durable) vs Pi-Bolt + Durable
 
-Scope: read-only static analysis of `/var/tmp/opencode/ah-worker-parity` at `ef2d2af`
-(clean tree), docs also read at `c3a7f765` (`docs/product-vision.md`, `rules.md`,
+Scope: read-only static analysis of immutable revision
+`ef2d2af695723c7c29bac74e32bc0970d10af605` (clean tree), docs also read at
+`c3a7f7656696b7941b7cb712d4a7b2dc1d0ef4d5` (`docs/product-vision.md`, `rules.md`,
 `desired-architecture.md`; the `worker/` tree is identical in both commits).
-No test was executed, no network, no credentials. Line numbers refer to `ef2d2af`.
+No test was executed, no network, no credentials. Line numbers refer to
+`ef2d2af695723c7c29bac74e32bc0970d10af605`.
 
 **Verdict: not safe to retire Q.** Bolt is stronger on tooling, confinement and delivery
 fencing, but it cannot resume an interrupted attempt, cannot run attempts > 1 and has no
@@ -21,7 +23,7 @@ UNVERIFIED = depends on runtime behavior not checked here.
 | 3 | Code Mode | pi-durable codemode, 64 MiB sandbox, 60 s deadline (`durable.js:68-69`, `worker/src/codemode.js:3`) | `builtin:codemode` + `tool_search`, 256 MiB, 60 s forced (`worker/bolt/budget.js:1,22`) | DIV (memory, already recorded) |
 | 4 | Marketplace/plugins/extensions/skills | None: only `worker-tools` extension (`worker/src/tools.js:118-122`) | `--no-extensions` + builtins + one image extension; project `.pi/skills` and `AGENTS.md` kept only inside the checkout (`worker.js:25-51`). No catalog, quarantine or marketplace in either path (rules I11: planned) | OK (neither has it) |
 | 5 | Long sessions/checkpoints | Durable SQLite journal per worker (`durable.js:29-31,70-84`); conversation resumed by id; up to 3 auto-continues (`durable.js:13,194-209`) | New JSONL session per attempt, outside the checkout, diagnostic only, never resumed (`bolt.rs:154-158,281`; `docs/bolt-worker.md:75-82`). Durable is used only for the CI wait (`worker/bolt/ci.js`) | GAP (phase T.6 open, `docs/blueprint.md:506-508`) |
-| 6 | Crash/restart/lease fencing | `renew_lease` with attempt/run fences (`worker.rs:385-394,402-404`); lease loss aborts; expiry → ticket re-claimed with a new run and the same Durable task (`worker.rs:442-473,480-543`) | Generation reserved with `begin_bolt` and six-field lease check (`bolt.rs:114-128,310-319`); orchestrator holds `bolt_generations` so an expired lease cannot start another generation (`orchestrator/src/service.rs:7567-7577`). After `bolt_started`, any interruption → reconciliation, worker exits, manual `update_ticket_status` (`worker.rs:429-447,551-558`; `docs/bolt-worker.md:200-205`) | GAP (G1, G2) |
+| 6 | Crash/restart/lease fencing | `renew_lease` with attempt/run fences (`worker.rs:385-394,402-404`); lease loss aborts; expiry → ticket re-claimed with a new run and the same Durable task (`worker.rs:442-473,480-543`) | Generation reserved with `begin_bolt` and six-field lease check (`bolt.rs:114-128,310-319`); orchestrator holds `bolt_generations` so an expired lease cannot start another generation and rejects `begin_bolt` for GitHub-linked projects (`orchestrator/src/service.rs:7567-7577`). After `bolt_started`, any interruption → reconciliation, worker exits, manual `update_ticket_status` (`worker.rs:429-447,551-558`; `docs/bolt-worker.md:200-205`) | GAP (G1, G2) |
 | 7 | Model/config behavior | Alias and effort from `model_decision`; effort normalized to `off…max` (`worker/src/config.js:100-104`); context window and max tokens from env; `maxTurns` → `turn_limit` → attempt `failed` | `--model agentic-heaven/<alias> --thinking <effort>`; Rust rejects a mismatched state before prompting (`bolt.rs:298-305`); same env limits. `maxTurns` → error without release (`bolt.rs:357-363`) | GAP (G3) |
 | 8 | Git checkout/delivery | Clone, branch `feat/<slug>-attempt-<n>`, commit `--allow-empty`, bundle written without head check (`worker/src/git.js:141-221,249-299`; `worker/src/pr.js:73-99`) | Same helpers, always a fresh clone; branch or gitdir divergence → stop; hooks disabled and local config replaced before commit; bundle verified against the saved head; 3 export attempts (`worker/bolt/git.js:35-51`; `bolt.rs:175-218`) | OK (Bolt stricter) |
 | 9 | `open_pr`/reconciliation | Explicit call renews, sends fences, validates the receipt (`worker.rs:754-793,1126-1144`); finalizer re-lists on `conflict`/`invalid_state`, rejects foreign or divergent PRs (`worker.rs:1165-1245`) | Explicit call stops the tree, commits, exports, opens and resumes Bolt (`bolt.rs:388-422`); automatic delivery after the answer; PR must match `bolt_commit.head` (`worker.rs:1146-1163`); release replayed by `release_intent` (`worker.rs:1246-1282`) | OK for local projects; GAP for GitHub-linked (G4) |
@@ -43,17 +45,25 @@ UNVERIFIED = depends on runtime behavior not checked here.
   limit (`bolt.rs:359-362`), missing answer (`bolt.rs:460`) or unexpected event exits with
   code 1 and no `release_lease`; the ticket stays `in_progress`. Q releases `failed` and the
   ticket returns to `ready` (`worker.e2e.test.js:1663`).
-- **G4 — GitHub-linked projects.** `docs/bolt-worker.md:175-176` says Bolt is local-only, but
-  the worker never checks `github_repo` for Bolt; `deliver` always sends
-  `expected_local_head` (`worker.rs:1224-1232`). Q omits it for linked projects
-  (`worker.rs:1204,1233-1235`).
+- **G4 — GitHub-linked projects.** `docs/bolt-worker.md:175-176` says Bolt is local-only.
+  The orchestrator already fails closed: `renew_lease` with `begin_bolt` rejects a
+  project with a non-empty `github_repo` (`orchestrator/src/service.rs:7567-7573`,
+  returning `reconciliation_required` 409 at `:817-823`) before any prompt is sent
+  (`bolt.rs:310-318` precedes `:333`). Since `bolt_started` is persisted first
+  (`bolt.rs:306`), the attempt most likely stalls for administrator reconciliation
+  rather than falling back to Q (static reading; not executed). The gap is Bolt support
+  for GitHub-linked projects plus a clean, tested fallback/recovery outcome, not a
+  missing guard. Bolt `deliver` always sends `expected_local_head`
+  (`worker.rs:1224-1232`); Q omits it for linked projects (`worker.rs:1204,1233-1235`).
 
 ## 3. Divergences needing an owner decision
 
-- **G5 — prompt content.** Q sends the profile prompt, approved commands, stack endpoints and
-  the full ticket as JSON (`worker/src/prompt.js:59-92`). Bolt sends the profile prompt plus
-  one line containing only the ticket id (`bolt.rs:324-332`); the title and description are
-  not in the prompt and there is no tool to read them.
+- **G5 — prompt content.** Q sends the profile prompt, approved commands, stack endpoints
+  and the full ticket as a pretty-printed JSON block with explicit workflow instructions
+  (`worker/src/prompt.js:59-92`). Bolt sends the profile prompt plus one fixed line with
+  the full ticket serialized as compact JSON (`bolt.rs:324-332`), so the title and
+  description are already present; it omits approved commands, stack endpoints and Q's
+  workflow instructions. An owner decision is required on the format and missing content.
 - **G6 — chat idempotency.** Q persists chat receipts; Bolt relies on not restarting. If G1
   adds restart, Bolt needs persisted receipts or a deterministic id.
 - **G7 — bash environment.** Q builds the shell env from an allowlist; Bolt's process
@@ -78,7 +88,11 @@ UNVERIFIED = depends on runtime behavior not checked here.
 - **U6** Whether the agent can alter delivery by writing `job-context.json` or
   `durable.sqlite` (both agent-owned) on the Q path.
 - **U7** Visual validation is not exercised by any worker test.
-- **U8** Orchestrator behavior for a Bolt attempt on a GitHub-linked project.
+- **U8** Runtime ticket state after `begin_bolt` is refused for a GitHub-linked project.
+  The refusal itself is confirmed statically (`orchestrator/src/service.rs:7567-7573`,
+  returning `reconciliation_required` 409 at `:817-823`); whether the persisted
+  `bolt_started` attempt then stalls for administrator reconciliation or has another
+  recovery path is unverified because no test exercises it.
 - **U9** Most Bolt supervisor tests use a fake `pi` script (`worker.e2e.test.js:132,432,463`,
   `489,550,574`). Real-Bolt tests cover tools, MCP, skills, Code Mode and delivery
   (`:446,607,971-1265`), not crash recovery.
@@ -117,10 +131,13 @@ cannot (G1).
 3. **S2 — failure mapping (G3).** Map turn limit, missing answer and abort to `failed` plus a
    release intent. Test: fake `pi` emits `maxTurns + 1` `turn_start` events; ticket ends
    `ready`.
-4. **S3 — prompt parity (G5).** Add ticket title and description, approved commands and stack
-   lines to the Bolt prompt. Test: F7.
-5. **S4 — project kind (G4).** Decide support or fail closed for GitHub-linked projects;
-   test both.
+4. **S3 — prompt parity (G5).** Add approved-command lines, stack-endpoint lines and Q's
+   workflow instructions to the Bolt prompt (the full ticket JSON is already present),
+   with an owner decision on the final format/content. Test: F7.
+5. **S4 — project kind (G4).** Decide whether to support GitHub-linked projects or keep
+   the existing fail-closed `begin_bolt` refusal; make the resulting ticket state cleanly
+   recoverable instead of stalling for reconciliation. Test the refusal, ticket state and
+   chosen fallback/recovery path.
 6. **S5 — attempts > 1 (G2).** Allow Bolt on any attempt with a fresh HOME and session. Test:
    `changes_requested` runs attempt 2 on Bolt.
 7. **S6 — durable Bolt loop (G1).** Journal turns, tool calls and results per

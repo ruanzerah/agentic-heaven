@@ -247,7 +247,7 @@ verified before approval. See [AGENTS.md](../AGENTS.md), [CI](ci.md),
 ## Related documentation
 
 - [Product vision](product-vision.md) — north star vs current contract
-- [Minimal release](specs/minimal-release.md) · [Self-contained sandbox](specs/self-contained-sandbox.md)
+- [Minimal release](specs/minimal-release.md) · [Self-contained sandbox](specs/self-contained-sandbox.md) · [Worker harness parity](specs/worker-harness-parity.md)
 - [Local operations](operations.md) — tokens, projects, host CLI and Compose
 - [Worker](worker.md) · [Queue](u4d-queue.md) · [Single lease](u4d-single-lease.md)
 - [Desired architecture](desired-architecture.md) · [Roadmap and history](blueprint.md)
