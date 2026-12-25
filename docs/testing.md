@@ -13,6 +13,10 @@ Local verification is split by component and by end-to-end flow:
   unavailable; they use the container-contained sandbox design with the seccomp
   profile in `deploy/` and process/rlimit/container controls, not host AppArmor
   or host cgroup delegation.
+  The separate Landlock prototype's policy-only tests run as a non-root user on
+  Linux with Landlock ABI 4 or later and seccomp. Its Git compatibility test
+  requires `git` in `PATH` within the allowed toolchain directories. It stages
+  files and reads the index in a fresh repository in the confined checkout.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency

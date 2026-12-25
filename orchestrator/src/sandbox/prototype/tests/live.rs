@@ -143,6 +143,7 @@ fn scratch_is_empty(fixture: &Fixture) -> bool {
 fn a_project_can_stage_and_check_its_sources_with_git() {
     host_supports_policy_validation();
     let fixture = Fixture::new("project-git");
+    let source_before = digest_tree(&fixture.source);
     let outcome = launch_policy_only(&fixture.request(
         &[
             "/bin/sh".into(),
@@ -156,6 +157,7 @@ fn a_project_can_stage_and_check_its_sources_with_git() {
     assert!(outcome.passed(), "{}", outcome.logs);
     assert!(outcome.logs.contains("checkout-readme"), "{}", outcome.logs);
     assert!(!fixture.source.join(".git").exists());
+    assert_eq!(digest_tree(&fixture.source), source_before);
     assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }
