@@ -5,13 +5,17 @@
 //!
 //! Lifecycle of [`launch`]: probe the host -> take the CI lock -> reclaim
 //! identities left by crashed runs -> reserve a fresh UID/GID -> fork a child
-//! that closes every inherited descriptor, drops to the run identity, copies the
-//! checkout into the scratch area, applies the rlimits, `no_new_privs`, the
-//! Landlock ruleset and the seccomp filter, and only then executes the command
-//! -> the parent verifies the child's identity and confinement before releasing
-//! it -> monitor with timeout, memory/CPU watchdog and bounded logs -> kill the
-//! whole run -> clean the scratch area as the run identity -> release the
-//! identity and the lock.
+//! that closes every inherited descriptor, drops to the run identity, applies
+//! the rlimits, `no_new_privs`, the Landlock ruleset and the seccomp filter,
+//! and only then executes the command -> the parent verifies the child's
+//! identity and confinement before releasing it -> monitor with timeout,
+//! memory/CPU watchdog and bounded logs -> kill the whole run -> clean the
+//! scratch area as the run identity -> release the identity and the lock.
+//!
+//! The checkout never travels through the confined child: a sender process
+//! reads the read-only checkout with the launcher's privileges, without
+//! following symbolic links, and streams it through a pipe; the child
+//! receives the stream after dropping to the run identity.
 //!
 //! [`launch_policy_only`] exists for isolated Landlock/seccomp policy
 //! validation on hosts without privileges. It is not a sandbox.
@@ -19,11 +23,12 @@
 //! # Residual risks
 //!
 //! * **After `fork`.** The ruleset and the seccomp program are prepared before
-//!   the fork; the child itself only calls libc functions, copies the checkout
-//!   into the run directory (as the run identity, before any confinement) and
-//!   reports errors. That copy allocates memory in a forked copy of a possibly
-//!   multi-threaded process. It is bounded by `RLIMIT_FSIZE`, `RLIMIT_NOFILE`
-//!   and a depth limit, and the gate handshake bounds the parent's wait.
+//!   the fork; the child itself only calls libc functions, receives the
+//!   checkout into the run directory (as the run identity, before any
+//!   confinement) and reports errors. That copy allocates memory in a forked
+//!   copy of a possibly multi-threaded process. It is bounded by
+//!   `RLIMIT_FSIZE`, `RLIMIT_NOFILE` and a depth limit, and the gate
+//!   handshake bounds the parent's wait.
 //! * **Parent death.** The launcher process dies with the process that
 //!   started it and the confined child dies with the launcher: its
 //!   parent-death signal is armed again after the identity drop, because the
@@ -35,11 +40,11 @@
 //!   static tmpfs mounts with exact limits.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -293,13 +298,14 @@ fn check_layout(request: &LaunchRequest) -> Result<(), SandboxError> {
 }
 
 fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
+    // The layout is checked before anything below it is created.
+    validate_layout(request)?;
     let registry = IdentityRegistry::new(
         &request.config.registry_root,
         request.config.id_range.clone(),
         unsafe { (libc::getuid(), libc::getgid()) },
     )
     .map_err(SandboxError)?;
-    validate_layout(request)?;
     let root = request.config.scratch_root.clone();
     let problems = reclaim_orphans(&registry, &root);
     prepare_parents(&root)?;
@@ -409,6 +415,97 @@ fn close_fds(fds: &[RawFd]) {
     }
 }
 
+/// Closes every descriptor from 3 up except `keep`, then asks the kernel
+/// which descriptors are still open and refuses any survivor. Used right
+/// after a `fork`, before the copy does anything else: a launcher or helper
+/// process would otherwise carry the caller's sockets, database handles and
+/// pipes across a launcher or identity boundary.
+fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
+    let mut kept: Vec<u32> = keep
+        .iter()
+        .map(|fd| u32::try_from(*fd))
+        .collect::<Result<_, _>>()
+        .map_err(|_| io::Error::other("descriptor out of range"))?;
+    kept.sort_unstable();
+    kept.dedup();
+    // The gaps between the descriptors that stay open.
+    let mut ranges = Vec::with_capacity(kept.len() + 1);
+    let mut previous = 2u32;
+    for fd in &kept {
+        ranges.push((previous + 1, fd.saturating_sub(1)));
+        previous = *fd;
+    }
+    ranges.push((previous + 1, u32::MAX));
+    let mut closed_all = true;
+    for (first, last) in ranges {
+        if first > last {
+            continue;
+        }
+        closed_all &= unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first as libc::c_uint,
+                last as libc::c_uint,
+                0 as libc::c_uint,
+            ) == 0
+        };
+    }
+    if !closed_all {
+        // `close_range(2)` is unavailable (Linux before 5.11) or refused:
+        // close what the kernel lists as open instead.
+        for fd in open_descriptors()? {
+            if fd >= 3 && !kept.contains(&fd) {
+                unsafe {
+                    libc::close(fd as RawFd);
+                }
+            }
+        }
+    }
+    // Prove it, whichever way the closing was done: nothing outside the keep
+    // set is still open.
+    let survivors: Vec<u32> = open_descriptors()?
+        .into_iter()
+        .filter(|fd| *fd >= 3 && !kept.contains(fd))
+        .collect();
+    match survivors.as_slice() {
+        [] => Ok(()),
+        [fd, ..] => Err(io::Error::other(format!(
+            "descriptor {fd} survived the close"
+        ))),
+    }
+}
+
+/// Every descriptor the kernel reports as open for this process. The
+/// descriptor of the listing itself is not part of the answer.
+fn open_descriptors() -> io::Result<Vec<u32>> {
+    let listing = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if listing < 0 {
+        return Err(errno());
+    }
+    let listing = unsafe { fs::File::from_raw_fd(listing) };
+    let own = listing.as_raw_fd() as u32;
+    let mut fds = Vec::new();
+    for entry in fs::read_dir(format!("/proc/self/fd/{own}"))? {
+        let name = entry?.file_name();
+        let fd = name
+            .to_str()
+            .and_then(|fd| fd.parse::<u32>().ok())
+            .ok_or_else(|| io::Error::other("unreadable descriptor list"))?;
+        if fd != own {
+            fds.push(fd);
+        }
+    }
+    // Listing the directory opened a descriptor of its own; it is closed
+    // again by now, and only descriptors that are still open are reported.
+    fds.retain(|fd| unsafe { libc::fcntl(*fd as RawFd, libc::F_GETFD) } >= 0);
+    Ok(fds)
+}
+
 /// What a launcher process runs.
 struct LauncherJob<'a> {
     request: &'a LaunchRequest,
@@ -455,8 +552,10 @@ fn run_in_launcher(job: LauncherJob<'_>) -> Result<RunOutcome, SandboxError> {
             Err(error) => fail(format!("launcher process: {error}")),
         },
         Err(error) => {
-            // A launcher that stops answering is killed. Its confined child
-            // dies with it; anything left is reclaimed by the next launch.
+            // A launcher that stops answering is killed together with its
+            // confined child. In identity mode anything left is reclaimed by
+            // the next launch; a policy validation leaves its descendants
+            // confined, reparented to init, until they exit by themselves.
             unsafe {
                 libc::kill(launcher, libc::SIGKILL);
             }
@@ -478,6 +577,14 @@ fn launcher_process(
     reply: RawFd,
 ) -> ! {
     let parent = unsafe { libc::getppid() };
+    // Nothing of the caller crosses into this process: its sockets, database
+    // handles and pipes are closed first, before anything else runs. The
+    // helpers this process forks close what they inherit in turn.
+    if close_inherited(&[reply]).is_err() {
+        unsafe {
+            libc::_exit(125);
+        }
+    }
     // The launcher dies with the process that started it; the confined child
     // in turn dies with the launcher.
     unsafe {
@@ -1092,7 +1199,9 @@ fn run_helper<T: Copy>(
         match libc::fork() {
             -1 => return Err(format!("cannot fork the sandbox helper: {}", errno())),
             0 => {
-                if prepare(argument).is_err() {
+                // The helper runs as the run identity or changes the group:
+                // the caller's descriptors must not cross that boundary.
+                if close_inherited(&[]).is_err() || prepare(argument).is_err() {
                     libc::_exit(1);
                 }
                 match action() {
@@ -2109,7 +2218,8 @@ const CHECKOUT_DEPTH_LIMIT: u32 = 64;
 /// Forks a sender that streams `source` to the write end of the checkout
 /// pipe and returns its PID. The sender closes the read end first: it
 /// inherits it, and a write would never see the end of the pipe while its own
-/// copy is open.
+/// copy is open. It inherits nothing else: every other descriptor of the
+/// launcher is closed before the checkout is read.
 fn start_checkout_sender(
     source: &Path,
     write_fd: RawFd,
@@ -2121,16 +2231,56 @@ fn start_checkout_sender(
             0 => {
                 libc::close(read_fd);
                 libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-                libc::_exit(if send_checkout(source, write_fd).is_ok() {
-                    0
-                } else {
-                    1
+                let sent = close_inherited(&[write_fd]).and_then(|()| {
+                    send_checkout(source, &mut io::BufWriter::new(RawFdIo(write_fd)))
                 });
+                libc::_exit(if sent.is_ok() { 0 } else { 1 });
             }
             pid => pid,
         }
     };
     Ok(pid)
+}
+
+/// A checkout file opened for reading.
+struct OpenedFile {
+    file: fs::File,
+    mode: u32,
+    len: u64,
+}
+
+/// Opens a regular file of the checkout without following a symbolic link
+/// and refuses anything the descriptor turns out not to be: a regular file
+/// swapped for a link between listing and opening fails the launch instead of
+/// streaming what the link points at. `O_NONBLOCK` keeps a swapped-in FIFO
+/// from blocking the launcher.
+fn open_checkout_file(path: &Path) -> io::Result<OpenedFile> {
+    let name = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::other("checkout path contains a NUL byte"))?;
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::other(format!("{}: {}", path.display(), errno())));
+    }
+    // `O_CLOEXEC` was passed to the kernel, so the descriptor is owned here.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(OpenedFile {
+        file,
+        mode: meta.permissions().mode() & 0o777,
+        len: meta.len(),
+    })
 }
 
 fn put_u32(out: &mut impl Write, value: u32) -> io::Result<()> {
@@ -2162,7 +2312,12 @@ fn entry_name(name: &std::ffi::OsStr) -> io::Result<&[u8]> {
 /// Sends the checkout: directories are bracketed by an end marker so the
 /// receiver needs no look-ahead. Anything but files, directories and symbolic
 /// links is refused.
-fn send_checkout(source: &Path, fd: RawFd) -> io::Result<()> {
+///
+/// The sender runs with the launcher's privileges, so a file is never opened
+/// through a symbolic link: each file is opened with `O_NOFOLLOW`, its kind is
+/// read from the opened descriptor, and exactly the length the descriptor
+/// reported is sent.
+fn send_checkout(source: &Path, out: &mut impl Write) -> io::Result<()> {
     fn walk(dir: &Path, out: &mut impl Write, depth: u32) -> io::Result<()> {
         if depth > CHECKOUT_DEPTH_LIMIT {
             return Err(io::Error::other("checkout too deep"));
@@ -2170,10 +2325,12 @@ fn send_checkout(source: &Path, fd: RawFd) -> io::Result<()> {
         let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            let kind = entry.file_type()?;
             let file_name = entry.file_name();
             let name = entry_name(&file_name)?;
             let path = entry.path();
+            // The kind comes from the entry itself, never by following it.
+            let meta = fs::symlink_metadata(&path)?;
+            let kind = meta.file_type();
             if kind.is_symlink() {
                 out.write_all(&[KIND_SYMLINK])?;
                 put_bytes(out, name)?;
@@ -2185,22 +2342,22 @@ fn send_checkout(source: &Path, fd: RawFd) -> io::Result<()> {
             } else if kind.is_dir() {
                 out.write_all(&[KIND_DIR])?;
                 put_bytes(out, name)?;
-                put_u32(
-                    out,
-                    fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
-                )?;
+                put_u32(out, meta.permissions().mode() & 0o777)?;
                 walk(&path, out, depth + 1)?;
                 out.write_all(&[KIND_DIR_END])?;
             } else if kind.is_file() {
+                let opened = open_checkout_file(&path)?;
                 out.write_all(&[KIND_FILE])?;
                 put_bytes(out, name)?;
-                put_u32(
-                    out,
-                    fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
-                )?;
-                let mut file = fs::File::open(&path)?;
-                put_u64(out, file.metadata()?.len())?;
-                io::copy(&mut file, out)?;
+                put_u32(out, opened.mode)?;
+                put_u64(out, opened.len)?;
+                let copied = io::copy(&mut opened.file.take(opened.len), out)?;
+                if copied != opened.len {
+                    return Err(io::Error::other(format!(
+                        "{} changed while it was sent",
+                        path.display()
+                    )));
+                }
             } else {
                 return Err(io::Error::other(format!(
                     "checkout contains a special file: {}",
@@ -2210,10 +2367,8 @@ fn send_checkout(source: &Path, fd: RawFd) -> io::Result<()> {
         }
         Ok(())
     }
-    let mut writer = io::BufWriter::new(RawFdIo(fd));
-    walk(source, &mut writer, 0)?;
-    writer.write_all(&[KIND_END])?;
-    writer.flush()
+    walk(source, out, 0)?;
+    out.write_all(&[KIND_END])
 }
 
 /// A raw descriptor that reads or writes in a loop; it never closes the
@@ -2303,7 +2458,11 @@ fn receive_checkout(fd: &mut impl Read, destination: &Path) -> io::Result<()> {
             KIND_DIR_END => return Ok(false),
             KIND_DIR => {
                 path = base.join(std::ffi::OsString::from_vec(safe_entry(reader.bytes()?)?));
-                create_dir_exact(&path, reader.u32()?)?;
+                // The copy belongs to the run. A source directory without the
+                // owner's write bit (Git never creates one) could not receive
+                // its children, and one without read/execute could not be
+                // entered; the run's own rights are always granted.
+                create_dir_exact(&path, reader.u32()? | 0o700)?;
                 while entry(reader, &path, depth + 1)? {}
             }
             KIND_FILE => {
@@ -2473,6 +2632,35 @@ fn report_failure(stage: &str, error: &str) {
 mod tests {
     use super::*;
     use crate::sandbox::prototype::test_support::temp_dir;
+
+    /// Nothing of the parent survives a `fork` into a helper or launcher
+    /// process: only the descriptors it is told to keep stay open.
+    #[test]
+    fn a_forked_process_closes_the_inherited_descriptors() {
+        let (read, write) = make_pipe().unwrap();
+        let duplicated = unsafe { libc::fcntl(write, libc::F_DUPFD, 300) };
+        assert!(duplicated >= 300);
+        let (kept_read, kept_write) = make_pipe().unwrap();
+        let verdict = unsafe {
+            match libc::fork() {
+                -1 => panic!("fork failed"),
+                0 => {
+                    let closed = close_inherited(&[kept_write]);
+                    let mut open: Vec<u32> = open_descriptors()
+                        .unwrap_or_else(|_| vec![u32::MAX])
+                        .into_iter()
+                        .filter(|fd| *fd >= 3)
+                        .collect();
+                    open.sort_unstable();
+                    let expected = vec![kept_write as u32];
+                    libc::_exit(i32::from(closed.is_err() || open != expected));
+                }
+                pid => pid,
+            }
+        };
+        close_fds(&[read, write, duplicated, kept_read, kept_write]);
+        assert_eq!(wait_bounded(verdict, HELPER_TIMEOUT), Ok(0));
+    }
 
     /// A helper that never finishes is killed once its wait bound expires.
     /// The parent refuses root, any capability and unknown privileges before
@@ -2761,6 +2949,9 @@ mod tests {
         fs::write(source.join("README.md"), b"checkout-readme\n").unwrap();
         fs::set_permissions(source.join("README.md"), fs::Permissions::from_mode(0o640)).unwrap();
         fs::write(source.join("src/deep/main.rs"), b"fn main() {}\n").unwrap();
+        // A checkout directory that its owner may not write to: the copy must
+        // not inherit that restriction, or it could not receive its children.
+        fs::set_permissions(source.join("src"), fs::Permissions::from_mode(0o500)).unwrap();
         std::os::unix::fs::symlink("../README.md", source.join("link")).unwrap();
         let destination = temp_dir("checkout-receive");
         let (read, write) = make_pipe().unwrap();
@@ -2774,6 +2965,17 @@ mod tests {
         assert_eq!(
             fs::read_to_string(destination.join("README.md")).unwrap(),
             "checkout-readme\n"
+        );
+        // The directory was written first and the mode applied afterwards, so
+        // a source directory without the owner's write bit still receives its
+        // children: the copy is the run's own and must be writable by it.
+        assert_eq!(
+            fs::symlink_metadata(destination.join("src"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
         );
         assert_eq!(
             fs::symlink_metadata(destination.join("README.md"))
@@ -2793,6 +2995,100 @@ mod tests {
         );
         fs::remove_dir_all(&source).unwrap();
         fs::remove_dir_all(&destination).unwrap();
+    }
+
+    /// The sender reads the checkout with the launcher's privileges, so it
+    /// must never follow a symbolic link while reading an entry: a link
+    /// swapped in for a file between listing and opening must fail the
+    /// launch instead of streaming whatever the link points at.
+    #[test]
+    fn the_checkout_sender_never_follows_links_while_reading() {
+        let source = temp_dir("checkout-nofollow");
+        fs::create_dir_all(source.join("dir")).unwrap();
+        fs::write(source.join("secret-elsewhere"), b"root-only\n").unwrap();
+        // A plain link inside the checkout is sent as a link, not followed.
+        std::os::unix::fs::symlink("../secret-elsewhere", source.join("link")).unwrap();
+        // A directory entry whose name is a link to a directory must not be
+        // walked into.
+        std::os::unix::fs::symlink("/etc", source.join("dir/link-dir")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", source.join("dir").join("link-file")).unwrap();
+        let destination = temp_dir("checkout-nofollow-receive");
+        let (read, write) = make_pipe().unwrap();
+        let sender = start_checkout_sender(&source, write, read).expect("start sender");
+        close_fds(&[write]);
+        let received = receive_checkout(&mut RawFdIo(read), &destination);
+        let sent = wait_bounded(sender, HELPER_TIMEOUT);
+        close_fds(&[read]);
+        assert_eq!(sent, Ok(0), "links are legitimate checkout entries");
+        received.expect("the checkout was received");
+        assert_eq!(
+            fs::read_link(destination.join("link")).unwrap(),
+            std::path::PathBuf::from("../secret-elsewhere")
+        );
+        // Nothing was followed: the received entries are the links themselves.
+        assert!(fs::symlink_metadata(destination.join("link-file"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(destination.join("dir/link-dir"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_dir_all(&source).unwrap();
+        fs::remove_dir_all(&destination).unwrap();
+    }
+
+    /// A file that shrinks while it is streamed must not pass for a complete
+    /// copy: the declared length is exactly what is sent.
+    #[test]
+    fn a_file_shorter_than_declared_is_refused() {
+        struct TruncateOnFirstWrite<'a>(&'a Path, bool);
+        impl Write for TruncateOnFirstWrite<'_> {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                if !self.1 {
+                    self.1 = true;
+                    // The file changes after its length was declared.
+                    fs::File::options().write(true).open(self.0)?.set_len(1)?;
+                }
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let source = temp_dir("checkout-shrink");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("file"), b"0123456789").unwrap();
+        let mut stream = TruncateOnFirstWrite(&source.join("file"), false);
+        let sent = send_checkout(&source, &mut stream);
+        assert!(sent.is_err(), "a shrunk file must fail the sender");
+        fs::remove_dir_all(&source).unwrap();
+    }
+
+    /// An entry opened for reading is never a symbolic link and always a
+    /// regular file.
+    #[test]
+    fn checkout_files_are_opened_without_following_links() {
+        let source = temp_dir("checkout-openat");
+        fs::create_dir_all(source.join("dir")).unwrap();
+        fs::write(source.join("real"), b"content").unwrap();
+        std::os::unix::fs::symlink("real", source.join("link")).unwrap();
+        std::os::unix::fs::symlink("dir", source.join("link-dir")).unwrap();
+        let fifo =
+            std::ffi::CString::new(source.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::mknodat(libc::AT_FDCWD, fifo.as_ptr(), libc::S_IFIFO | 0o600, 0) },
+            0
+        );
+        let file = open_checkout_file(&source.join("real")).expect("a regular file opens");
+        assert_eq!(file.len, 7);
+        for refused in ["link", "pipe", "link-dir", "missing"] {
+            assert!(
+                open_checkout_file(&source.join(refused)).is_err(),
+                "{refused} must not open as a regular file"
+            );
+        }
+        fs::remove_dir_all(&source).unwrap();
     }
 
     /// A checkout with a special file is refused, and a stream that ends
