@@ -192,9 +192,10 @@ resumption alone is not sufficient.
 - Bundles are validated inert files (regular, no symlink, ≤ 512 MiB).
 - External actions have `request_id`/receipt and reconciliation to avoid duplicating PR,
   inference request or command.
-- CI runs without network inside the orchestrator container with Bubblewrap
-  namespaces, the seccomp profile in `deploy/`, rlimits, quota tmpfs and group
-  kill; no host AppArmor or host cgroup delegation is required.
+- CI runs without network, with cgroup v2, rlimits, quota tmpfs and group kill.
+  It currently relies on a delegated host cgroup v2; a container-contained
+  sandbox with no host cgroup delegation or host AppArmor profile is the
+  target of a separate slice and is not active.
 - Containers with read-only rootfs, `cap_drop: ALL` and minimal capabilities.
 - Everything scoped by `project_id` and role; cross-project operation is rejected.
 - Project repositories supply their own worker stack via a root `Dockerfile`

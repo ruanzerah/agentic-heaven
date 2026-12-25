@@ -115,18 +115,22 @@ or credentials of other containers.
   mandatory rebase/re-review on conflict. `auto_merge` is opt-in per project
   (default `false`); human approval remains user-controlled.
 - **Failed smoke** creates a hotfix ticket and an `EMERGENCY MEETING` message in chat.
-- **CI sandbox** (`orchestrator/src/ci.rs`):
+- **CI sandbox** (`orchestrator/src/ci.rs` + `orchestrator/src/cgroup.rs`):
   disposable tmpfs copy of a root-owned checkout exported from the cache to
   the observed `head_sha` (the checkout enters read-only at `/ci-src` and is copied
-  to `/workspace`), sanitized environment, Bubblewrap namespaces without
-  network/rootfs read-only/without `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
-  and process/rlimit/container controls with tmpfs byte/inode quota
-  (`max_disk_mb`, `max_disk_files`) for `/`, `/dev`, `/workspace`, `/ci-home`
-  and `/tmp`, plus a timeout that kills the whole process group; fails closed
-  if `bwrap` or required namespaces do not work. The sandbox runs inside the
-  orchestrator container with Bubblewrap namespaces and the seccomp profile
-  `deploy/seccomp-bubblewrap.json`; no host AppArmor setup or delegated host
-  cgroup is required.
+  to `/workspace`), sanitized environment, bubblewrap without network/rootfs
+  read-only/without `/proc`, rlimits (`AS`/`CPU`/`NPROC`/`FSIZE`/`NOFILE`/`CORE`)
+  + **dedicated cgroup v2 per run** (`memory.max`, `memory.swap.max=0`,
+  `memory.oom.group=1`, `pids.max`, `cpu.max` 1 CPU + CPU budget per
+  `cpu.stat`) + tmpfs with byte/inode quota (`max_disk_mb`,
+  `max_disk_files`) for `/`, `/dev`, `/workspace`, `/ci-home` and `/tmp` +
+  timeout that kills the cgroup and the entire group; fails closed if `bwrap` or the
+  delegated cgroup does not work. `deploy/setup-ci-cgroup.sh` prepares the cgroup
+  on the host/CI; `deploy/seccomp-bubblewrap.json` adds to Docker's default profile
+  only the namespace/mount syscalls used by the sandbox. This is the current
+  legacy host setup; a container-contained sandbox with no delegated host
+  cgroup or host AppArmor profile is the target of a separate slice and is
+  not active.
 
 ## Pi-Bolt + Pi Durable (Phase D — complete)
 
@@ -332,13 +336,13 @@ Implemented (`orchestrator/src/github.rs` + `workspace.rs`/`service.rs`):
   revokes artifact blob URLs and rejects late callbacks through a request epoch;
   a create-project refresh preserves a newer manual selection and only announces
   the created selection if it still applies. The rendered Electron UI tests are
-  opt-in and require Linux namespaces/Bubblewrap, Xvfb and Electron; they
+  opt-in and require host Linux namespaces/Bubblewrap, Xvfb and Electron; they
   do not replace the Node/MCP tests.
 
 ## Operational cleanup
 
 - `orchestrator cleanup` subcommand (dry-run by default; `--apply` executes) with
-  allowlist: `orchestrator-ci-*` temporaries, old CI logs,
+  allowlist: `orchestrator-ci-*` temporaries/cgroups, old CI logs,
   incremental cargo caches and disposable caches of registered repositories
   (for example `build/`, `generated/`, `engine/`,
   `tmp/`, `logs/`, `__pycache__/`, `*.pyc`), always preserving versioned
@@ -475,7 +479,7 @@ stop the current image before reusing the volumes.
   startup, RSS, CPU, streaming, tools, two sessions and recovery
   after SIGKILL with a simulated local provider. Document the choice and rollback.
 - [ ] **R.2 — Sandboxes.** Compare the current Linux isolation (runc, seccomp,
-  namespaces, container controls and CI Bubblewrap) with user-space alternatives
+  namespaces, cgroups and CI Bubblewrap) with user-space alternatives
   such as gVisor/runsc in systrap mode. Discard options that require a nested VM.
   Verify network, file, secret, process and memory limits; measure
   impact on AOT, compilation, MariaDB, Xvfb and single-worker execution.
@@ -808,7 +812,7 @@ Document the choice per hardware and how to unload models.
 | U.4c | Role-gated MCP surfaces, project-local artifacts with canonical subdirectory checks, verified project GitHub repository/installation binding, project bearer tokens with isolated proxy usage counters/queues, project inference credentials and rule-engine status, optional project volumes/internal networks/cache mounts/log rotation and Compose model tests. U.4e local acceptance remains pending. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. U.4c remains open pending U.4e acceptance evidence. |
 | U.4d | Automatic per-project queue ordering with priority, queue-entry FIFO ties and eight-dispatch waiting promotion; transactional queue clock; single active lease per `(project_id, worker_id)` with `lease_active` (409) and replay-before-limit; Linux subreaper descendant cleanup preserving baseline children; Console project-selection epoch/reset and post-create manual-selection preservation; Q `reclaim_intent`/guarded replay with immediate renewal and Q PR receipt/full-reconciliation for conflicts and `invalid_state`/`in_review`. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval. U.4d remains open pending local Bolt loss/recovery and two-project Compose switch evidence. |
 | U.4e | Partial evidence only: equal IDs across projects, Q/Bolt launch isolation, proxy project separation and opt-in 5xx stop, backup guard fixtures and local synthetic backup/restore, descendant cleanup, synthetic Q worker kill/resume/project-switch and service-level two-project switch/reclaim tests. A Compose E2E exercised the Pi-Bolt v1.6.0 JIT binary with the synthetic Rust fixture provider, orchestrator and Console locally and in hosted CI. Two-project Compose acceptance and backup/restore evidence use local synthetic fixtures, the accepted scope for now; no external production validation is claimed. | Partial evidence merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval (pre-merge static review noted missing env bytes/mode rollback and automated image-override regression tests; follow-up offline regression coverage now addresses both locally, with hosted CI validation pending). U.4e remains open. |
-| U.4c–U.4e local Compose E2E | Local and hosted-CI `bash e2e/run.sh` with the verified signed Pi-Bolt v1.6.0 JIT archive and the synthetic Rust fixture provider/orchestrator/Console; markers `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`. Synthetic evidence only: uses the fixture provider, synthetic Git repository and disposable data; no external providers, GitHub or host-dependent isolation setup. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval for the merged code. |
+| U.4c–U.4e local Compose E2E | Local and hosted-CI `bash e2e/run.sh` with the verified signed Pi-Bolt v1.6.0 JIT archive and the synthetic Rust fixture provider/orchestrator/Console; markers `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`. Synthetic evidence only: uses the fixture provider, synthetic Git repository and disposable data; no external providers or GitHub. | Merged in `f770f35` (PR #26); hosted CI/audit green and static independent approval for the merged code. |
 | U.4f | Project-owned worker stacks via root `Dockerfile`/compose and optional `.agentic-heaven/stack.json`; strict manifest validation, safe compose subset, declared endpoint env names delivered to worker and validator claims, fail-closed stored descriptors. See [docs/stacks.md](stacks.md). | Merged in `3d49d52` (PR #23) |
 | U.4g | Initial ZeroClaw evaluation only for optional out-of-the-box exploratory testing, never a deterministic gate, merge authority or required check. See [docs/zeroclaw-evaluation.md](zeroclaw-evaluation.md). | Documented in `1ce89d6`; runtime implementation not started |
 | Routing (phase C base) | Rust test of unavailability per role; 7 phase C tests and 26 proxy tests passed. Global selection AG.1 and circuit AG.2 remain pending. | Awaiting independent review |

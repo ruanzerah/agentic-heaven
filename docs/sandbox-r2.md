@@ -2,14 +2,9 @@
 
 ## Initial state (2026-12-20)
 
-The 2026-12-20 lab used Linux with native Docker Engine, `runc` 1.6.1,
-seccomp and kernel cgroup v2 metrics. The local daemon had no `runsc`
-registered. Current sandbox execution is
-container-contained: it runs inside the orchestrator container with Bubblewrap
-namespaces, the seccomp profile in `deploy/` and process/rlimit/container
-controls; no host AppArmor profile or host cgroup delegation is required. The
-inspection used `docker info` and
-`docker compose -f deploy/docker-compose.yml config`
+Linux with native Docker Engine, `runc` 1.6.1, seccomp and cgroup v2.
+The local daemon has no `runsc` registered. The inspection used `docker info`
+and `docker compose -f deploy/docker-compose.yml config`
 without starting services or changing the daemon.
 
 - Compose declares read-only root, `no-new-privileges` and `cap_drop: ALL`.
@@ -17,10 +12,9 @@ without starting services or changing the daemon.
   `SETGID` to drop privileges. Each worker joins the default network
   and its database's internal network. The shared default network requires
   checking reachability between services and external egress.
-- The orchestrator container runs the CI sandbox with its own seccomp profile;
-  no host cgroup delegation is required. Compose does not declare global memory
-  and PID limits per worker. Measure compilation peaks before proposing those
-  limits.
+- The orchestrator has a delegated cgroup for CI and its own seccomp profile.
+  Compose does not declare global memory and PID limits per worker.
+  Measure compilation peaks before proposing those limits.
 - In R.1, Bubblewrap exposed only loopback, effective capabilities zeroed,
   without `/dev/kvm` and without the default Docker socket. That trial has less reach
   than needed for a worker to communicate with proxy and MariaDB.
@@ -62,14 +56,13 @@ total resource use.
 
 ## Resource measurement (2026-12-20)
 
-Historical measurement note: the 2026-12-20 R.2 lab collected whole-group
-metrics through kernel cgroup v2. The kernel prevented moving a process from
-the session to a sibling cgroup without privilege in that lab, so a short
-wrapper used `sudo` to write the PID and drop back to the original UID.
-Sampling host `/proc` in that harness undercounted gVisor: guest processes are
-threads inside the sentry (2–6 visible PIDs vs. 59–60 in the reported group),
-so only group totals were compared. That historical harness is not part of the
-current container-contained sandbox and no host cgroup delegation is required.
+`e2e/pi-lab/measure.mjs` measures the whole cgroup v2. The kernel prevents moving
+a process from the session to a sibling cgroup without privilege, so a short wrapper
+with `sudo` writes the PID to the cgroup and drops back to the original UID before
+running the sandbox — without this, `runsc` refuses to start. Sampling host `/proc`
+undercounts gVisor: guest processes are threads inside the sentry
+(2–6 visible PIDs vs. 59–60 in the cgroup), so only cgroup totals count
+for the comparison.
 
 Three backends: `bwrap`, `systrap` and the `runc` reference via Docker with the
 Compose policy (`--read-only`, `--cap-drop ALL`, `--network none`,
@@ -77,11 +70,10 @@ Compose policy (`--read-only`, `--cap-drop ALL`, `--network none`,
 `agentic-heaven-r2-ref` is Arch Linux with MariaDB 13.1.2 and the same tools as the
 workload; the recipe pins the base image digest and an Arch Linux
 Archive snapshot (2026-12-20), with recorded versions (bash 5.3.20, gcc 16.2.1, sqlite
-3.55.0, glibc 2.44, mariadb 13.1.2). The historical measurement used the
-systemd driver, so the parent cgroup was `agentic-heaven-r2.slice`; the
-container waited for the scope to be read before exiting, and the script
-required `--runtime=runc`, the effective runtime `runc` and all cgroup
-metrics. `runc` time includes the Docker client and container
+3.55.0, glibc 2.44, mariadb 13.1.2). Docker uses the systemd driver, so the
+parent cgroup is `agentic-heaven-r2.slice`; the container waits for the scope to be read before
+exiting, and the script requires `--runtime=runc`, the effective runtime `runc` and all
+cgroup metrics. `runc` time includes the Docker client and container
 creation; CPU, memory and tasks come only from the container scope. Same
 CachyOS x86-64, Node 26.15, five alternating rounds per backend, synthetic
 workload without provider and without a project checkout, on an interactive-use machine
@@ -102,8 +94,8 @@ memory; `systrap` took ~1.5× the time and ~3.1× the CPU of `bwrap`, with ~2.7�
 the memory. With MariaDB, `systrap` took ~2× the time, ~3.5× the CPU of `bwrap`
 and similar memory (~315 MiB vs. ~305 MiB); `runc` was at ~1.5× the
 time and ~1.4× the CPU, with the same memory (~306 MiB). The ranges overlap in
-part because of the machine's variable background load; `runc` also includes
-the Docker daemon overhead, absent in the other two. The task count includes
+part because of the machine's variable background load; `runc` also has the
+Docker daemon overhead, absent in the other two. The task count includes
 sentry threads in gVisor; in Docker, 17–30 tasks reflect MariaDB
 thread variation between rounds. These are five rounds on one machine; they do not
 replace measurement with the real worker, project checkout, AOT and single worker.
@@ -125,11 +117,14 @@ RUN printf 'Server = https://archive.archlinux.org/repos/2026/12/20/$repo/os/$ar
     && pacman -Syu --noconfirm --needed bash gcc sqlite \
       xorg-server-xvfb xorg-xdpyinfo scrot mariadb && pacman -Scc --noconfirm
 EOF
+sudo bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-r2
+sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/agentic-heaven-r2
+LAB_ROUNDS=5 LAB_CGROUP_ROOT=/sys/fs/cgroup/agentic-heaven-r2 RUNSC_BIN="$LAB/runsc" \
+  node e2e/pi-lab/measure.mjs
+LAB_DB=1 LAB_ROUNDS=5 LAB_DB_ROOT="$LAB/db/usr" LAB_CGROUP_ROOT=/sys/fs/cgroup/agentic-heaven-r2 \
+  RUNSC_BIN="$LAB/runsc" node e2e/pi-lab/measure.mjs
+sudo rmdir /sys/fs/cgroup/agentic-heaven-r2   # after emptying
 ```
-
-Historical note: these measurements came from the earlier 2026-12-20 lab
-harness and are not part of the current container-contained sandbox. No host
-cgroup delegation is required for development or CI.
 
 Variables: `LAB_BACKENDS` (default `bwrap,systrap,runc`), `LAB_ROUNDS`
 (default 3), `LAB_DB=1` for the MariaDB workload and `RUNSC_BIN` for the
@@ -139,9 +134,9 @@ verified gVisor binary.
 
 Use the same disposable checkout, toolchain, simulated responses, temporary
 database and single-worker workload. Record versions, architecture, time
-to first event, CPU, peak memory, PIDs and duration of compilation, tests and
-rendering. Measure the whole group, including the overhead of the sandbox
-process. Repeat in alternating order.
+to first event, CPU, cgroup peak memory, PIDs and duration of
+compilation, tests and rendering. Measure the whole group, including the overhead
+of the sandbox process. Repeat in alternating order.
 
 1. Reference: `runc` with the current policies and Bubblewrap in CI.
 2. Candidate: `runsc` with platform explicitly `systrap`, in a disposable

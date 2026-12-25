@@ -59,6 +59,7 @@ code is Rust.
   JavaScript test/e2e harnesses (`worker/` has its own manifest; there is no
   root `package.json`).
 - Docker Engine with Compose >= 2.24.4 and unprivileged user namespaces.
+- A delegated cgroup v2 root (`deploy/setup-ci-cgroup.sh`) for CI sandbox runs.
 - `bash`, `jq` and `openssl` for Compose helpers and verification scripts.
 
 The current Bubblewrap backend uses a delegated cgroup v2 and the documented
@@ -118,6 +119,7 @@ One project is active at a time. Its non-secret configuration is
 the referenced `0600` `.env` next to it and are never printed.
 
 ```bash
+sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
 ./deploy/ah add sample --repo /path/to/repository --profile sample
 ./deploy/ah up sample --build
 ./deploy/ah status
