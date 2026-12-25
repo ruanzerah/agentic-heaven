@@ -79,11 +79,12 @@ in the contract:
 
 ## Sandbox target and approved quota design
 
-The **current contract** is container-contained CI isolation inside the
+The **current contract** is CI isolation inside the
 orchestrator container using Bubblewrap namespaces, the seccomp profile,
 process/rlimit/container controls and tmpfs quotas; it fails closed when
 required isolation is unavailable and never falls back to unconfined execution.
-No host AppArmor setup or host cgroup delegation is required.
+Bubblewrap requires a delegated cgroup v2 and the documented AppArmor setup
+on hosts that restrict unprivileged user namespaces.
 
 The **target** is the self-contained Linux sandbox proposed in
 [self-contained sandbox spec](specs/self-contained-sandbox.md): Landlock plus

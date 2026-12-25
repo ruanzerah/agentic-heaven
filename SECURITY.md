@@ -46,10 +46,11 @@ This summary points to the canonical guarantees in
   boundary between mutually untrusted projects.
 - **Validation and CI (I6, I8):** validation is deterministic, independent of
   agents and bound to the exact reviewed `head_sha`; terminal results are
-  immutable. The CI sandbox is container-contained using Bubblewrap
+  immutable. The CI sandbox uses Bubblewrap
   namespaces, the seccomp profile in `deploy/` and process/rlimit/container
-  controls, and fails closed if required isolation is unavailable. No host
-  AppArmor profile or host cgroup delegation is required.
+  controls, and fails closed if required isolation is unavailable. The current
+  backend requires a delegated cgroup v2 and the documented AppArmor setup on
+  hosts that restrict unprivileged user namespaces.
 - **Backup and restore (I9):** SQLite backups and manifests can contain
   tickets, hashed tokens, private notes, audit data and project state. Restrict
   access and verify provenance before restoring. `verify-backup` and

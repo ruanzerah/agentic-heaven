@@ -12,7 +12,7 @@ container-contained deployment. The following are **not** product
 requirements:
 
 - money or budget limits, pricing gates, billing or charge acceptance;
-- host AppArmor setup or delegated host cgroup provisioning;
+- permanent dependence on host AppArmor setup or a delegated cgroup (the current Bubblewrap backend still has host prerequisites);
 - off-host backup copies (local backup and restore safety still applies);
 - real-deployment acceptance (real GitHub, provider, TLS, billing or
   real-user-data runs are optional validation, not merge gates).
@@ -167,7 +167,8 @@ the browser closed.
 The CI sandbox runs inside the orchestrator container using Bubblewrap
 namespaces, the seccomp profile in `deploy/`, process/rlimit/container
 controls and tmpfs quotas, failing closed if required isolation is
-unavailable. No host AppArmor setup or host cgroup delegation is required.
+unavailable. The current backend needs a delegated cgroup v2 and the documented
+AppArmor setup on hosts that restrict unprivileged user namespaces.
 The proposed [self-contained sandbox](specs/self-contained-sandbox.md) is
 target work, not the current runtime; its owner-approved quota design uses one
 active CI per orchestrator with static tmpfs byte/inode limits and a serialized
