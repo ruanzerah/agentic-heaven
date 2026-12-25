@@ -73,6 +73,7 @@ use super::identity::{
     IdentityRegistry, LocalAccounts, Reservation, DEFAULT_ID_RANGE,
 };
 use super::landlock_policy::{self, Scratch};
+use super::process_tree::{kill_process_tree, process_tree_usage};
 use super::scratch_mounts::{self, StaticScratch};
 use super::seccomp::SyscallFilter;
 use crate::util::random_hex;
@@ -1493,7 +1494,7 @@ fn execute(
     } = match HeldPipes::new(stdout, stderr, gate_write, ready_read) {
         Ok(pipes) => pipes,
         Err(error) => {
-            ci::kill_process_tree(pid as u32);
+            kill_process_tree(pid as u32);
             ci::kill_process_group(pid as u32);
             reap(pid);
             reap(sender);
@@ -1507,7 +1508,7 @@ fn execute(
     match ready {
         Ok(true) => {}
         Ok(false) | Err(_) => {
-            ci::kill_process_tree(pid as u32);
+            kill_process_tree(pid as u32);
             ci::kill_process_group(pid as u32);
             reap(pid);
             // The child is gone, so the sender sees the end of the pipe.
@@ -1522,19 +1523,19 @@ fn execute(
     // The child has received the whole checkout; the sender must have
     // finished cleanly.
     if wait_bounded(sender, HELPER_TIMEOUT).unwrap_or(-1) != 0 {
-        ci::kill_process_tree(pid as u32);
+        kill_process_tree(pid as u32);
         reap(pid);
         return fail("the checkout could not be streamed to the child");
     }
     if let Err(error) = verify_child(pid, identity) {
-        ci::kill_process_tree(pid as u32);
+        kill_process_tree(pid as u32);
         ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("confined child failed verification: {error}"));
     }
     // Release the child: it closes the gate and execs the command.
     if unsafe { libc::write(gate_write.raw(), b"g".as_ptr() as *const _, 1) } != 1 {
-        ci::kill_process_tree(pid as u32);
+        kill_process_tree(pid as u32);
         ci::kill_process_group(pid as u32);
         reap(pid);
         return fail(format!("cannot release the CI child: {}", errno()));
@@ -1747,7 +1748,8 @@ struct MonitorResult {
 }
 
 /// Waits for the run while draining output, enforcing the timeout and the
-/// aggregate memory/CPU watchdog exactly like the Bubblewrap path.
+/// aggregate memory/CPU watchdog of the run's process tree. A prototype run
+/// has no cgroup to read from or to kill.
 fn monitor_run(
     pid: libc::pid_t,
     out: &mut ci::PipeSlot,
@@ -1792,7 +1794,7 @@ fn monitor_run(
             } else if rc < 0 {
                 result.exit_code = -1;
                 exited = true;
-                ci::kill_process_tree(pid as u32);
+                kill_process_tree(pid as u32);
                 ci::kill_process_group(pid as u32);
                 drain_deadline = Some(now + Duration::from_millis(300));
             } else {
@@ -1801,14 +1803,14 @@ fn monitor_run(
                     result.timed_out = true;
                     result.exit_code = 124;
                     exited = true;
-                    ci::kill_process_tree(pid as u32);
+                    kill_process_tree(pid as u32);
                     ci::kill_process_group(pid as u32);
                     reap(pid);
                     drain_deadline = Some(now + Duration::from_millis(300));
                 } else {
                     if now.duration_since(last_check) >= Duration::from_millis(20) {
                         last_check = now;
-                        let (rss_kb, cpu_usec) = ci::process_tree_usage(pid as u32);
+                        let (rss_kb, cpu_usec) = process_tree_usage(pid as u32);
                         peak_memory_kb = peak_memory_kb.max(rss_kb);
                         peak_cpu_usec = peak_cpu_usec.max(cpu_usec);
                         if rss_kb > memory_limit_kb || cpu_usec >= cpu_limit_usec {
@@ -1816,7 +1818,7 @@ fn monitor_run(
                             result.cpu_exceeded = cpu_usec >= cpu_limit_usec;
                             result.exit_code = 137;
                             exited = true;
-                            ci::kill_process_tree(pid as u32);
+                            kill_process_tree(pid as u32);
                             ci::kill_process_group(pid as u32);
                             reap(pid);
                             drain_deadline = Some(now + Duration::from_millis(300));

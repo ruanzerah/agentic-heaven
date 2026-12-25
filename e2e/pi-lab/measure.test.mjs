@@ -22,7 +22,7 @@ const SIGNAL_SCRIPT =
 const READY_RUN = [
   'if [ "$1" = "run" ]; then',
   '  for a in "$@"; do',
-  '    case "$a" in type=bind,source=*) d=${a#type=bind,source=}; d=${d%%,*}; touch "$d/created" "$d/ready";; esac',
+  '    case "$a" in type=bind,source=*) d=${a#type=bind,source=}; d=${d%%,*}; touch "$d/ready";; esac',
   '  done',
 ].join("\n");
 
@@ -60,7 +60,7 @@ test("Docker reference bounds a blocked rm and preserves the original error",
       'if [ "$1" = "rm" ]; then exec sleep 5; fi\nexit 0\n';
     await withFakeDocker(script, async () => {
       await assert.rejects(measureDocker(undefined, { opTimeoutMs: 200 }),
-        /did not report a container PID.*cleanup: docker rm timed out after 200 ms/);
+        /missing cgroup metrics.*cleanup: docker rm timed out after 200 ms/);
     });
   });
 
@@ -71,6 +71,6 @@ test("Docker reference reports a failed rm without losing the original error",
       'if [ "$1" = "rm" ]; then exit 1; fi\nexit 0\n';
     await withFakeDocker(script, async () => {
       await assert.rejects(measureDocker(undefined, { opTimeoutMs: 500 }),
-        /did not report a container PID.*cleanup: docker rm exited 1/);
+        /missing cgroup metrics.*cleanup: docker rm exited 1/);
     });
   });

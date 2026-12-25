@@ -1168,6 +1168,14 @@ impl Fixture {
             fs::create_dir_all(dir.join(".git")).unwrap();
             fs::write(dir.join("Dockerfile"), "FROM scratch\n").unwrap();
         }
+        let cgroup = root.join("cgroup");
+        fs::create_dir_all(&cgroup).unwrap();
+        fs::write(cgroup.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(
+            cgroup.join("cgroup.subtree_control"),
+            "+cpu +memory +pids\n",
+        )
+        .unwrap();
         write_fake_docker(&root);
         Self { root }
     }
@@ -1183,6 +1191,7 @@ impl Fixture {
                 format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
             )
             .env("HOME", self.root.str())
+            .env("CI_CGROUP_ROOT", self.root.join("cgroup"))
             .env("SECRET_PARENT", "must-not-leak");
         for (k, v) in extra_env {
             cmd.env(k, v);
@@ -1522,10 +1531,15 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
         env_line(&after, "WORKER_TOKEN")
     );
 
-    // No host cgroup delegation is required; an absent CI_CGROUP_ROOT must
-    // not block up.
     let missing_cgroup = root.join("missing-cgroup").to_string_lossy().into_owned();
     let r = fx.run_env(&["up", "alpha"], &[("CI_CGROUP_ROOT", &missing_cgroup)]);
+    r.failed();
+    assert!(r.stderr.contains("cgroup root"));
+
+    let r = fx.run_env(
+        &["up", "alpha", "--skip-cgroup-check"],
+        &[("CI_CGROUP_ROOT", &missing_cgroup)],
+    );
     r.ok();
 
     let r = fx.run(&["bogus"]);
