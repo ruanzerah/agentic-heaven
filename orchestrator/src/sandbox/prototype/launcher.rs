@@ -3675,9 +3675,9 @@ mod tests {
     }
 
     /// A workspace path is data. Whatever it contains, Git reads back the
-    /// same path. Two kinds of path cannot name exactly one directory —
-    /// one with a control character, one that ends in `*`, which Git may
-    /// take as a pattern — so nothing is provisioned for them at all.
+    /// same path. Nothing is provisioned for a path with a control
+    /// character, which cannot be written, or for one ending in `*`, which
+    /// Git may take as a pattern for everything below it.
     #[test]
     fn git_configuration_values_survive_git_quoting() {
         use std::ffi::OsString;

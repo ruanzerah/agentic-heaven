@@ -168,8 +168,8 @@ fn an_existing_repository_at_the_checkout_root_is_checked_from_the_project_direc
 }
 
 /// When the run's Git configuration cannot be written, the command never
-/// starts: the launch fails before the fork, says why and leaves no scratch.
-/// A workspace path with a line feed is no Git value.
+/// starts: the launch fails before the child is forked, says why and
+/// leaves no scratch. A workspace path with a line feed is no Git value.
 #[test]
 fn a_run_without_its_git_configuration_never_starts_and_is_cleaned_up() {
     host_supports_policy_validation();
@@ -181,8 +181,8 @@ fn a_run_without_its_git_configuration_never_starts_and_is_cleaned_up() {
     ))
     .expect_err("a workspace path with a line feed must not be configured")
     .to_string();
-    // Only the provisioning reports this, and it runs before the fork: an
-    // error that carries it means the command never started.
+    // Only the provisioning reports this, and it runs before the child is
+    // forked: an error that carries it means the command never started.
     assert!(error.contains("cannot configure the run's Git"), "{error}");
     assert!(error.contains("control character"), "{error}");
     assert!(scratch_is_empty(&fixture));

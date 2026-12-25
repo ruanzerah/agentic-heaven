@@ -852,8 +852,8 @@ fn a_repository_at_the_checkout_root_is_trusted_exactly_in_its_run() {
 
 /// When the run's Git configuration cannot be written, the command never
 /// starts and the identity is released with its scratch, as after any
-/// failure before the fork. A workspace path with a line feed is no Git
-/// value.
+/// failure before the child is forked. A workspace path with a line feed
+/// is no Git value.
 #[test]
 #[ignore = "requires root: performs the unique UID/GID drop"]
 fn a_run_without_its_git_configuration_never_starts_and_releases_its_identity() {
@@ -870,8 +870,8 @@ fn a_run_without_its_git_configuration_never_starts_and_releases_its_identity() 
     ))
     .expect_err("a workspace path with a line feed must not be configured")
     .to_string();
-    // Only the provisioning reports this, and it runs before the fork: an
-    // error that carries it means the command never started.
+    // Only the provisioning reports this, and it runs before the child is
+    // forked: an error that carries it means the command never started.
     assert!(error.contains("cannot configure the run's Git"), "{error}");
     assert_registry_empty(&fixture);
     assert!(scratch_parents_are_empty(&fixture));
