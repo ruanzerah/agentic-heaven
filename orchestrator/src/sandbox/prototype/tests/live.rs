@@ -142,6 +142,27 @@ fn scratch_is_empty(fixture: &Fixture) -> bool {
 }
 
 #[test]
+fn a_project_can_stage_and_check_its_sources_with_git() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("project-git");
+    let outcome = launch_policy_only(&fixture.request(
+        &[
+            "/bin/sh".into(),
+            "-ec".into(),
+            "git init -q && git add -- README.md src/main.rs && git diff --cached --check && git show :README.md".into(),
+        ],
+        Duration::from_secs(30),
+        Limits::default(),
+    ))
+    .expect("launch project checks");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    assert!(outcome.logs.contains("checkout-readme"), "{}", outcome.logs);
+    assert!(!fixture.source.join(".git").exists());
+    assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
+#[test]
 fn policy_only_launch_refuses_a_privileged_runner() {
     if !host_supports_policy_validation() {
         // Root runners must use the identity launcher; policy-only validation
