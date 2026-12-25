@@ -21,9 +21,9 @@ Local verification is split by component and by end-to-end flow:
   from the working directory. The launcher owns that directory, so it names
   it, and nothing else, in the global Git configuration of the run
   (`safe.directory`); Git's ownership check stays active everywhere else.
-  This relies on the runtime image shipping no system Git configuration
-  (`/etc/gitconfig`) that names other directories: the run may read it, and
-  the image ships none.
+  This relies on no system Git configuration (`/etc/gitconfig`) that names
+  other directories, on the host that runs the policy tests and in the
+  runtime image: the run may read it. The image ships none.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency

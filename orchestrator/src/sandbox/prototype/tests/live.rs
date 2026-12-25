@@ -175,19 +175,16 @@ fn a_run_without_its_git_configuration_never_starts_and_is_cleaned_up() {
     host_supports_policy_validation();
     let fixture = Fixture::new("git-config-refused\nline");
     let error = launch_policy_only(&fixture.request(
-        &[
-            "/bin/sh".into(),
-            "-ec".into(),
-            "echo UNEXPECTED-OUTPUT".into(),
-        ],
+        &["/bin/sh".into(), "-ec".into(), "echo ran".into()],
         Duration::from_secs(20),
         Limits::default(),
     ))
     .expect_err("a workspace path with a line feed must not be configured")
     .to_string();
+    // Only the provisioning reports this, and it runs before the fork: an
+    // error that carries it means the command never started.
     assert!(error.contains("cannot configure the run's Git"), "{error}");
     assert!(error.contains("control character"), "{error}");
-    assert!(!error.contains("UNEXPECTED-OUTPUT"), "{error}");
     assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }

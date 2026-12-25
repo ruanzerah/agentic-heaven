@@ -2671,10 +2671,10 @@ fn provision_git_config(run: &Scratch) -> io::Result<()> {
 
 /// A path as a quoted Git configuration value, which Git reads back as the
 /// same bytes. Inside quotes only the quote and the backslash are special.
-/// A control character cannot be represented there. A path ending in `*`
-/// would be a pattern that matches every directory below it, for Git
-/// versions that accept wildcards here. Both are refused, so the entry is
-/// always exactly one directory.
+/// A control character cannot be represented there. Git treats a value
+/// that ends in `/*` as a pattern for everything below it, so to name
+/// exactly one directory whatever the version, any path ending in `*` is
+/// refused as well.
 fn git_config_value(path: &Path) -> io::Result<Vec<u8>> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.last() == Some(&b'*') {
@@ -3566,18 +3566,26 @@ mod tests {
 
     /// A reason often quotes a path. One with a line break must not split
     /// the header of the reply, or the caller learns "malformed line"
-    /// instead of why the run did not start.
+    /// instead of why the run did not start. An empty line in the reason
+    /// would end the header early.
     #[test]
     fn an_error_reason_with_a_line_break_stays_on_one_reply_line() {
-        let text = encode_reply(
-            &Err(SandboxError("refused /a\nb and c\\d".to_string())),
-            Some((200042, 200042)),
-        );
-        let error = parse_reply(text.as_bytes()).expect_err("error reply");
-        assert_eq!(
-            error.to_string(),
-            "launcher process failed: refused /a\\nb and c\\\\d"
-        );
+        for (reason, escaped) in [
+            ("refused /a\nb and c\\d", "refused /a\\nb and c\\\\d"),
+            ("first\r\nsecond", "first\\r\\nsecond"),
+            ("between\n\nlines", "between\\n\\nlines"),
+        ] {
+            let text = encode_reply(
+                &Err(SandboxError(reason.to_string())),
+                Some((200042, 200042)),
+            );
+            let error = parse_reply(text.as_bytes()).expect_err("error reply");
+            assert_eq!(
+                error.to_string(),
+                format!("launcher process failed: {escaped}"),
+                "{reason:?}"
+            );
+        }
     }
 
     /// A reply that is damaged never passes for a result.
@@ -3667,9 +3675,9 @@ mod tests {
     }
 
     /// A workspace path is data. Whatever it contains, Git reads back the
-    /// same path. Two paths cannot be written as exactly one directory —
-    /// one with a control character, one that ends in `*` and would be a
-    /// pattern — so nothing is provisioned for them at all.
+    /// same path. Two kinds of path cannot name exactly one directory —
+    /// one with a control character, one that ends in `*`, which Git may
+    /// take as a pattern — so nothing is provisioned for them at all.
     #[test]
     fn git_configuration_values_survive_git_quoting() {
         use std::ffi::OsString;

@@ -863,15 +863,16 @@ fn a_run_without_its_git_configuration_never_starts_and_releases_its_identity() 
         &[
             "/bin/sh".to_string(),
             "-ec".to_string(),
-            "echo UNEXPECTED-OUTPUT".to_string(),
+            "echo ran".to_string(),
         ],
         Duration::from_secs(20),
         Limits::default(),
     ))
     .expect_err("a workspace path with a line feed must not be configured")
     .to_string();
+    // Only the provisioning reports this, and it runs before the fork: an
+    // error that carries it means the command never started.
     assert!(error.contains("cannot configure the run's Git"), "{error}");
-    assert!(!error.contains("UNEXPECTED-OUTPUT"), "{error}");
     assert_registry_empty(&fixture);
     assert!(scratch_parents_are_empty(&fixture));
     fixture.cleanup();
