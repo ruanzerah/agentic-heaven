@@ -13,12 +13,14 @@
 //! ID belong to a host account?") fails closed: when the kernel's process
 //! table cannot be read or the account databases cannot be asked, the
 //! registry refuses to allocate or release rather than assume that nothing
-//! is there. Account databases are asked through the name service switch, so
-//! accounts that exist only in a directory service count as well.
+//! is there. The contained runtime uses a files-only NSS configuration;
+//! other account sources have no supported absence check.
 //!
 //! Test-only prototype code; not compiled into production builds.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -74,13 +76,40 @@ pub(super) trait Accounts {
     fn has_group(&self, gid: u32) -> Result<bool, String>;
 }
 
-/// The account databases as the name service switch of the C library answers
-/// them, through `getpwuid_r` and `getgrgid_r`: the local files, the dynamic
-/// users of the service manager and directory services such as LDAP, SSSD and
-/// FreeIPA. Accounts cannot collide with a run identity because of a source
-/// the local files do not show. One ID is looked up at a time; directory
-/// services usually do not let their entries be listed.
-pub(super) struct NssAccounts;
+/// Account IDs in the contained runtime. Read the files directly: a libc
+/// NSS miss cannot tell us whether every configured provider was available.
+/// The account files must describe the same environment as the visible task
+/// table. The intended deployment has a private PID namespace and read-only
+/// image account files; this check does not establish that isolation itself.
+pub(super) struct LocalAccounts {
+    uids: HashSet<u32>,
+    gids: HashSet<u32>,
+}
+
+impl LocalAccounts {
+    pub(super) fn load() -> Result<Self, String> {
+        require_private_dir(Path::new("/"), 0)?;
+        Self::load_from(Path::new("/etc"), 0)
+    }
+
+    pub(super) fn load_from(etc: &Path, owner: u32) -> Result<Self, String> {
+        require_private_dir(etc, owner)?;
+        let config = read_account_file(etc, owner, "nsswitch.conf")?;
+        require_files_only(&config)?;
+        let passwd = read_account_file(etc, owner, "passwd")?;
+        let group = read_account_file(etc, owner, "group")?;
+        let mut uids = HashSet::new();
+        let mut gids = HashSet::new();
+        for entry in account_records(&passwd, "passwd", 7)? {
+            uids.insert(account_id(entry[2], "passwd")?);
+            gids.insert(account_id(entry[3], "passwd")?);
+        }
+        for entry in account_records(&group, "group", 4)? {
+            gids.insert(account_id(entry[2], "group")?);
+        }
+        Ok(Self { uids, gids })
+    }
+}
 
 impl IdentityRegistry {
     /// Validates the range: it must not contain system accounts, the agent
@@ -148,7 +177,7 @@ impl IdentityRegistry {
     /// reservation cannot be made, or the system state cannot be read; a
     /// registered pair is never reused.
     pub(super) fn allocate(&self) -> Result<Identity, String> {
-        self.allocate_with(&uid_task_count, &NssAccounts)
+        self.allocate_with(&uid_task_count, &LocalAccounts::load()?)
     }
 
     /// [`Self::allocate`] with the system facts supplied by the caller.
@@ -434,124 +463,94 @@ pub(super) fn require_private_dir(path: &Path, owner: u32) -> Result<(), String>
     Ok(())
 }
 
-/// Size of the buffer that receives the answer of a lookup, in bytes. The
-/// C library's recommendation; grown on request of the library.
-const NSS_BUFFER: usize = 1024;
-/// Largest buffer a lookup uses, in bytes. An answer that needs more is
-/// treated as unknown.
-const NSS_MAX_BUFFER: usize = 1 << 20;
-
-/// What one lookup of an ID in an account database returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    /// An entry with this ID exists.
-    Taken,
-    /// The database answered and holds no entry with this ID.
-    Free,
-    /// The buffer was too small for the entry; the lookup is repeated with
-    /// a larger one.
-    Retry,
-    /// The answer cannot be trusted in either direction.
-    Unknown,
+/// The account databases must be trusted even when NSS is not used to read
+/// them. `/` and `/etc` have already been checked; do not follow file links.
+fn read_account_file(etc: &Path, owner: u32, name: &str) -> Result<String, String> {
+    let path = etc.join(name);
+    let read = || -> std::io::Result<String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+            return Err(std::io::Error::other("expected a trusted regular file"));
+        }
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    };
+    read().map_err(|e| format!("account source {} is unavailable: {e}", path.display()))
 }
 
-/// Reads the result of a reentrant lookup. Only a report of success without
-/// an entry (`getpwuid_r` and `getgrgid_r` of glibc) or of `ENOENT` (musl)
-/// confirms that no entry exists. Every other code is an error of the lookup,
-/// including the codes with which older name services reported "not found":
-/// an entry that might exist is never handed out as if it did not.
-fn nss_answer(code: libc::c_int, found: bool) -> Answer {
-    if code == libc::ERANGE {
-        return Answer::Retry;
+/// Debian's container image uses `files` for passwd and group, with no
+/// separate initgroups rule. If present, initgroups must also use only files.
+/// Require explicit declarations rather than guessing libc defaults.
+fn require_files_only(config: &str) -> Result<(), String> {
+    if !config.is_ascii() || config.contains('\0') || config.contains('\\') {
+        return Err("malformed or unsupported NSS configuration".into());
     }
-    match code {
-        0 if found => Answer::Taken,
-        0 => Answer::Free,
-        libc::ENOENT if !found => Answer::Free,
-        _ => Answer::Unknown,
+    let mut seen = HashSet::new();
+    for line in config.lines() {
+        let rule = line.split('#').next().unwrap_or_default().trim();
+        if rule.is_empty() {
+            continue;
+        }
+        let (name, sources) = rule.split_once(':').ok_or("malformed NSS configuration")?;
+        let name = name.trim();
+        if matches!(name, "passwd" | "group" | "initgroups")
+            && (!seen.insert(name) || sources.trim() != "files")
+        {
+            return Err(format!(
+                "account source {name} is unavailable: expected a single files rule"
+            ));
+        }
     }
-}
-
-/// The reentrant lookup of a passwd entry by UID.
-fn lookup_passwd(
-    uid: u32,
-    buffer: &mut [u8],
-    entry: &mut libc::passwd,
-    found: &mut *mut libc::passwd,
-) -> libc::c_int {
-    unsafe { libc::getpwuid_r(uid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found) }
-}
-
-/// The reentrant lookup of a group entry by GID.
-fn lookup_group(
-    gid: u32,
-    buffer: &mut [u8],
-    entry: &mut libc::group,
-    found: &mut *mut libc::group,
-) -> libc::c_int {
-    unsafe { libc::getgrgid_r(gid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found) }
-}
-
-/// [`nss_entry_with_buffer`] with the buffer sizes of the launcher.
-fn nss_entry<E>(
-    id: u32,
-    database: &'static str,
-    kind: &'static str,
-    lookup: impl Fn(u32, &mut [u8], &mut E, &mut *mut E) -> libc::c_int,
-) -> Result<bool, String> {
-    nss_entry_with_buffer(id, database, kind, NSS_BUFFER, NSS_MAX_BUFFER, lookup)
-}
-
-/// Looks one ID up in an account database through the name service switch.
-/// `lookup` performs the reentrant library call; the buffer grows, starting
-/// at `first` and up to `max` bytes, while the library reports that the
-/// entry did not fit. `Ok(true)`: an entry exists. `Ok(false)`: the database
-/// confirmed that none does. `Err`: the answer is unknown.
-fn nss_entry_with_buffer<E>(
-    id: u32,
-    database: &'static str,
-    kind: &'static str,
-    first: usize,
-    max: usize,
-    lookup: impl Fn(u32, &mut [u8], &mut E, &mut *mut E) -> libc::c_int,
-) -> Result<bool, String> {
-    let mut capacity = first;
-    loop {
-        let mut buffer = vec![0u8; capacity];
-        // The entry records of the C library consist of pointers and
-        // integers only; the library fills the fields it finds.
-        let mut entry: E = unsafe { std::mem::zeroed() };
-        let mut found: *mut E = std::ptr::null_mut();
-        let code = lookup(id, &mut buffer, &mut entry, &mut found);
-        let reason = match nss_answer(code, !found.is_null()) {
-            Answer::Taken => return Ok(true),
-            Answer::Free => return Ok(false),
-            Answer::Retry => {
-                if capacity >= max {
-                    "the answer does not fit the largest buffer".to_string()
-                } else {
-                    capacity = (capacity.max(1) * 2).min(max);
-                    continue;
-                }
-            }
-            Answer::Unknown if matches!(code, 0 | libc::ENOENT) => {
-                "the database gave an inconsistent answer".to_string()
-            }
-            Answer::Unknown => std::io::Error::from_raw_os_error(code).to_string(),
-        };
-        return Err(format!(
-            "cannot look up {kind} {id} in the {database} database: {reason}"
-        ));
+    if !(seen.contains("passwd") && seen.contains("group")) {
+        return Err("account sources are unavailable: NSS must declare passwd and group".into());
     }
+    Ok(())
 }
 
-impl Accounts for NssAccounts {
+fn account_records<'a>(
+    content: &'a str,
+    name: &str,
+    fields: usize,
+) -> Result<Vec<Vec<&'a str>>, String> {
+    let mut records = Vec::new();
+    for line in content.lines().filter(|line| !line.is_empty()) {
+        let record: Vec<_> = line.split(':').collect();
+        if record.len() != fields
+            || record[0].is_empty()
+            || record[0].starts_with(['+', '-'])
+            || line.contains('\0')
+        {
+            return Err(format!("account source {name} has a malformed record"));
+        }
+        records.push(record);
+    }
+    if records.is_empty() {
+        return Err(format!("account source {name} has no records"));
+    }
+    Ok(records)
+}
+
+fn account_id(text: &str, name: &str) -> Result<u32, String> {
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(id) = text.parse() {
+            return Ok(id);
+        }
+    }
+    Err(format!("account source {name} has an invalid numeric ID"))
+}
+
+impl Accounts for LocalAccounts {
     fn has_account(&self, uid: u32) -> Result<bool, String> {
-        nss_entry(uid, "passwd", "UID", lookup_passwd)
+        Ok(self.uids.contains(&uid))
     }
 
     fn has_group(&self, gid: u32) -> Result<bool, String> {
-        nss_entry(gid, "group", "GID", lookup_group)
+        Ok(self.gids.contains(&gid))
     }
 }
 
@@ -1618,106 +1617,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// The real databases, reached through the name service switch of the C
-    /// library, report every ID the local files list as taken: an entry that
-    /// exists locally can never look free to the registry.
-    #[test]
-    fn the_real_databases_report_every_locally_listed_id_as_taken() {
-        let passwd = fs::read_to_string("/etc/passwd").expect("local passwd file");
-        for uid in passwd
-            .lines()
-            .filter_map(|line| line.split(':').nth(2)?.parse().ok())
-        {
-            assert!(
-                NssAccounts
-                    .has_account(uid)
-                    .expect("lookup of a listed UID"),
-                "UID {uid} is listed locally but the lookup did not find it"
-            );
-        }
-        let listed: Vec<u32> = fs::read_to_string("/etc/group")
-            .expect("local group file")
-            .lines()
-            .filter_map(|line| line.split(':').nth(2)?.parse().ok())
-            .collect();
-        assert!(!listed.is_empty(), "the host lists no groups");
-        for gid in listed {
-            assert!(
-                NssAccounts.has_group(gid).expect("lookup of a listed GID"),
-                "GID {gid} is listed locally but the lookup did not find it"
-            );
-        }
-    }
-
-    /// An ID that neither real database knows is free. The entry of the root
-    /// account is found through the smallest buffer too: the lookup grows
-    /// the buffer until the answer fits.
-    #[test]
-    fn the_real_lookup_reports_an_unknown_id_as_free_and_grows_the_answer_buffer() {
-        // No account holds this ID: it lies far above the ranges directory
-        // services assign and is absent from the local files of the host.
-        let unknown = 4294967290;
-        assert!(!NssAccounts.has_account(unknown).expect("lookup of a UID"));
-        assert!(!NssAccounts.has_group(unknown).expect("lookup of a GID"));
-
-        let account = nss_entry_with_buffer(0, "passwd", "UID", 1, NSS_MAX_BUFFER, lookup_passwd)
-            .expect("lookup of the root account through a one-byte buffer");
-        assert!(account);
-        let group = nss_entry_with_buffer(0, "group", "GID", 1, NSS_MAX_BUFFER, lookup_group)
-            .expect("lookup of the root group through a one-byte buffer");
-        assert!(group);
-    }
-
-    /// A lookup whose answer does not fit the largest buffer is an error. It
-    /// is never read as "no entry".
-    #[test]
-    fn the_real_lookup_fails_closed_when_the_answer_fits_no_buffer() {
-        let error = nss_entry_with_buffer(0, "passwd", "UID", 8, 8, lookup_passwd)
-            .expect_err("the answer cannot fit");
-        assert!(
-            error.contains("cannot look up UID 0 in the passwd database"),
-            "{error}"
-        );
-        assert!(error.contains("does not fit"), "{error}");
-        let error = nss_entry_with_buffer(0, "group", "GID", 8, 8, lookup_group)
-            .expect_err("the answer cannot fit");
-        assert!(
-            error.contains("cannot look up GID 0 in the group database"),
-            "{error}"
-        );
-        assert!(error.contains("does not fit"), "{error}");
-    }
-
-    /// Only an answer that confirms the absence of an entry is read as
-    /// free. Every other answer is either an entry, a buffer too small, or
-    /// unknown.
-    #[test]
-    fn only_a_confirmed_absence_is_free() {
-        use Answer::*;
-        assert_eq!(nss_answer(0, false), Free);
-        assert_eq!(nss_answer(libc::ENOENT, false), Free);
-        assert_eq!(nss_answer(0, true), Taken);
-        assert_eq!(nss_answer(libc::ENOENT, true), Unknown);
-        assert_eq!(nss_answer(libc::ERANGE, false), Retry);
-        assert_eq!(nss_answer(libc::ERANGE, true), Retry);
-        for code in [
-            libc::EIO,
-            libc::ETIMEDOUT,
-            libc::EAGAIN,
-            libc::EBUSY,
-            libc::ENOMEM,
-            libc::EMFILE,
-            libc::EINTR,
-            libc::EACCES,
-            libc::EPERM,
-            libc::EBADF,
-            libc::ESRCH,
-        ] {
-            assert_eq!(nss_answer(code, false), Unknown, "code {code}");
-            assert_eq!(nss_answer(code, true), Unknown, "code {code}");
-        }
-    }
-
     // The tests below change the identity of a child process and therefore
     // need a root test runner. They fail (not skip) without root. Run them
     // with:
@@ -1793,7 +1692,7 @@ mod tests {
         // The crashed orchestrator reserved 200000 before its process leaked.
         let stale = IdentityRegistry::new(&root, 200000..200001, caller).expect("registry");
         let stale_identity = stale
-            .allocate_with(&no_tasks, &NssAccounts)
+            .allocate_with(&no_tasks, &LocalAccounts::load().expect("account source"))
             .expect("stale reservation");
         assert_eq!(stale_identity.uid, 200000);
         let error = stale
