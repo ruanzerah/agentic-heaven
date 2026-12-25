@@ -25,8 +25,10 @@ Non-money resource limits and fail-closed isolation remain required. See
 The owner's north star and the separation between the current contract and
 target capabilities are in [product vision](product-vision.md). Implementation
 proposals are in [minimal release](specs/minimal-release.md) and
-[self-contained sandbox](specs/self-contained-sandbox.md); they do not replace
-the invariants below until implemented and reviewed. The self-contained
+[self-contained sandbox](specs/self-contained-sandbox.md), and worker runtime
+migration is governed by the
+[worker harness parity contract](specs/worker-harness-parity.md); they do not
+replace the invariants below until implemented and reviewed. The self-contained
 sandbox's owner-approved quota design serializes only CI execution per
 orchestrator (one active CI) while other SDLC work continues concurrently,
 uses static runtime/Compose-provided tmpfs mounts for workspace/home/tmp with
@@ -35,6 +37,17 @@ kill descendants -> clean -> release. Future parallel CI requires a new
 approved spec and equivalent hard per-run quotas. No agent may substitute
 weaker polling quotas, per-run mounts or unconfined fallbacks, and activation
 requires the prototype and adversarial acceptance tests.
+
+Q (Pi Durable) remains the default worker runtime, and Pi-Bolt remains
+experimental and opt-in. No agent may retire Q or remove its fallback until the
+[worker harness parity contract](specs/worker-harness-parity.md) gates pass:
+same-attempt resume after SIGKILL/restart/lease loss, retries after attempt 1,
+graceful failure and lease release, GitHub-compatible delivery (G4),
+prompt/chat/env equivalence or recorded owner decisions (G5–G7), golden
+transcripts (F1–F7 plus F8) on the real signed Pi-Bolt binary, and full
+isolation/idempotency evidence. The deletion gate also requires every removed Q
+test to have a named Bolt replacement and the runtime docs to describe the
+single runtime.
 
 ## I1. Project and tenant isolation
 
@@ -102,8 +115,10 @@ The dispatch clock, lease, run and queue position commit transactionally.
 Mutations require the current attempt/run fences; changing the agent or
 rotating a token does not free a lease. Failed attempts return the ticket to
 the queue at the tail; expired leases abandon the old run and remove the
-lease while leaving the ticket claimable. See [worker](worker.md),
-[queue](u4d-queue.md), [single lease](u4d-single-lease.md).
+lease while leaving the ticket claimable. Q (Pi Durable) remains the default
+until the [worker harness parity contract](specs/worker-harness-parity.md)
+retirement gates pass. See [worker](worker.md), [queue](u4d-queue.md),
+[single lease](u4d-single-lease.md).
 
 ## I5. Idempotency and safe external effects
 
