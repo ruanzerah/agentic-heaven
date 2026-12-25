@@ -139,7 +139,7 @@ impl From<&str> for SandboxError {
 }
 
 /// Result of a run that was executed inside the sandbox.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunOutcome {
     pub exit_code: i32,
     pub timed_out: bool,
@@ -488,18 +488,10 @@ fn launcher_process(
         }
     }
     let outcome = launcher_run(request, mode, identity, registry, run);
-    let text = match &outcome {
-        Ok(outcome) => format!(
-            "status=ok\nexit_code={}\ntimed_out={}\nmemory_exceeded={}\ncpu_exceeded={}\nduration_ms={}\n\n{}",
-            outcome.exit_code,
-            u8::from(outcome.timed_out),
-            u8::from(outcome.memory_exceeded),
-            u8::from(outcome.cpu_exceeded),
-            outcome.duration_ms,
-            outcome.logs
-        ),
-        Err(error) => format!("status=error\nmessage={error}\n\n"),
-    };
+    let text = encode_reply(
+        &outcome,
+        identity.map(|identity| (identity.uid, identity.gid)),
+    );
     let _ = write_all(reply, text.as_bytes());
     unsafe {
         libc::close(reply);
@@ -605,35 +597,103 @@ fn read_until(fd: RawFd, deadline: Instant) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Serializes the launcher's reply. The header is one `key=value` line per
+/// field and ends at the first empty line; everything after it is the log.
+/// The identity is `uid,gid` or `none`; the launcher knows the pair it was
+/// given, so the caller receives it back instead of guessing.
+fn encode_reply(
+    outcome: &Result<RunOutcome, SandboxError>,
+    identity: Option<(u32, u32)>,
+) -> String {
+    let identity = match identity {
+        Some((uid, gid)) => format!("{uid},{gid}"),
+        None => "none".to_string(),
+    };
+    match outcome {
+        Ok(outcome) => format!(
+            "status=ok\nexit_code={}\ntimed_out={}\nmemory_exceeded={}\ncpu_exceeded={}\nduration_ms={}\nidentity={}\n\n{}",
+            outcome.exit_code,
+            u8::from(outcome.timed_out),
+            u8::from(outcome.memory_exceeded),
+            u8::from(outcome.cpu_exceeded),
+            outcome.duration_ms,
+            identity,
+            outcome.logs
+        ),
+        Err(error) => format!("status=error\nidentity={identity}\nmessage={error}\n\n"),
+    }
+}
+
+/// Parses the launcher's reply. A malformed or missing field is an error
+/// rather than a default, so a damaged reply never passes for a result.
 fn parse_reply(reply: &[u8]) -> Result<RunOutcome, SandboxError> {
     let text = String::from_utf8_lossy(reply);
     let (header, logs) = text
         .split_once("\n\n")
-        .ok_or_else(|| SandboxError("policy launcher reply is incomplete".to_string()))?;
+        .ok_or_else(|| SandboxError("launcher reply is incomplete".to_string()))?;
     let mut fields = BTreeMap::new();
     for line in header.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            fields.insert(key.to_string(), value.to_string());
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| SandboxError("launcher reply has a malformed line".to_string()))?;
+        if fields.insert(key.to_string(), value.to_string()).is_some() {
+            return fail(format!("launcher reply repeats the field {key}"));
         }
     }
-    fn field<'a>(fields: &'a BTreeMap<String, String>, key: &str, default: &'a str) -> &'a str {
-        fields.get(key).map(String::as_str).unwrap_or(default)
-    }
-    if field(&fields, "status", "") == "error" {
+    let field = |key: &str| -> Result<&str, SandboxError> {
+        fields
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| SandboxError(format!("launcher reply lacks {key}")))
+    };
+    let number = |key: &str| -> Result<i64, SandboxError> {
+        field(key)?
+            .parse()
+            .map_err(|_| SandboxError(format!("launcher reply has a malformed {key}")))
+    };
+    let flag = |key: &str| -> Result<bool, SandboxError> {
+        match field(key)? {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => fail(format!("launcher reply has a malformed {key}")),
+        }
+    };
+    let identity = match field("identity")? {
+        "none" => None,
+        pair => {
+            let (uid, gid) = pair.split_once(',').ok_or_else(|| {
+                SandboxError("launcher reply has a malformed identity".to_string())
+            })?;
+            let uid = uid
+                .parse()
+                .map_err(|_| SandboxError("launcher reply has a malformed identity".to_string()))?;
+            let gid = gid
+                .parse()
+                .map_err(|_| SandboxError("launcher reply has a malformed identity".to_string()))?;
+            Some((uid, gid))
+        }
+    };
+    if field("status")? == "error" {
         return fail(format!(
-            "policy launcher failed: {}",
-            field(&fields, "message", "unknown error")
+            "launcher process failed: {}",
+            field("message").unwrap_or("unknown error")
         ));
     }
-    Ok(RunOutcome {
-        exit_code: field(&fields, "exit_code", "-1").parse().unwrap_or(-1),
-        timed_out: field(&fields, "timed_out", "") == "1",
-        memory_exceeded: field(&fields, "memory_exceeded", "") == "1",
-        cpu_exceeded: field(&fields, "cpu_exceeded", "") == "1",
+    if field("status")? != "ok" {
+        return fail("launcher reply has a malformed status".to_string());
+    }
+    let outcome = RunOutcome {
+        exit_code: i32::try_from(number("exit_code")?).map_err(|_| {
+            SandboxError("launcher reply has an out-of-range exit_code".to_string())
+        })?,
+        timed_out: flag("timed_out")?,
+        memory_exceeded: flag("memory_exceeded")?,
+        cpu_exceeded: flag("cpu_exceeded")?,
         logs: logs.to_string(),
-        duration_ms: field(&fields, "duration_ms", "0").parse().unwrap_or(0),
-        identity: None,
-    })
+        duration_ms: number("duration_ms")?,
+        identity,
+    };
+    Ok(outcome)
 }
 
 /// Direct children of the calling thread.
@@ -2768,5 +2828,64 @@ mod tests {
         assert!(received.is_err(), "a truncated stream was accepted");
         fs::remove_dir_all(&source).unwrap();
         fs::remove_dir_all(&destination).unwrap();
+    }
+
+    /// The launcher's reply carries the identity of the run back to the caller.
+    #[test]
+    fn the_reply_carries_the_run_identity() {
+        let outcome = RunOutcome {
+            exit_code: 0,
+            timed_out: false,
+            memory_exceeded: false,
+            cpu_exceeded: false,
+            logs: "line one\n\nline three\n".to_string(),
+            duration_ms: 42,
+            identity: Some((200042, 200042)),
+        };
+        let text = encode_reply(&Ok(outcome.clone()), Some((200042, 200042)));
+        assert!(text.contains("\nidentity=200042,200042\n"), "{text}");
+        assert_eq!(parse_reply(text.as_bytes()).unwrap(), outcome);
+
+        // Policy validation has no identity; the field says so explicitly.
+        let policy = RunOutcome {
+            identity: None,
+            ..outcome.clone()
+        };
+        let text = encode_reply(&Ok(policy.clone()), None);
+        assert!(text.contains("\nidentity=none\n"), "{text}");
+        assert_eq!(parse_reply(text.as_bytes()).unwrap(), policy);
+
+        // An error reply keeps its message.
+        let text = encode_reply(
+            &Err(SandboxError("the run could not start".to_string())),
+            None,
+        );
+        let error = parse_reply(text.as_bytes()).expect_err("error reply");
+        assert!(
+            error.to_string().contains("the run could not start"),
+            "{error}"
+        );
+    }
+
+    /// A reply that is damaged never passes for a result.
+    #[test]
+    fn damaged_replies_are_rejected() {
+        let good = "status=ok\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=200042,200042\n\nlogs";
+        assert!(parse_reply(good.as_bytes()).is_ok());
+        for damaged in [
+            "",
+            "status=ok\nexit_code=0\n\n",
+            "status=ok\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=200042\n\nlogs",
+            "status=ok\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=200042,abc\n\nlogs",
+            "status=ok\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=,200042\n\nlogs",
+            "status=ok\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\n\nlogs",
+            "status=ok\nexit_code=x\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=none\n\nlogs",
+            "status=ok\nexit_code=0\ntimed_out=maybe\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=none\n\nlogs",
+            "status=ok\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=none\nidentity=none\n\nlogs",
+            "status=maybe\nexit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=none\n\nlogs",
+            "exit_code=0\ntimed_out=0\nmemory_exceeded=0\ncpu_exceeded=0\nduration_ms=1\nidentity=none\n\nlogs",
+        ] {
+            assert!(parse_reply(damaged.as_bytes()).is_err(), "accepted {damaged:?}");
+        }
     }
 }
