@@ -39,7 +39,10 @@ total memory at most 4095 MiB) and rendered into Compose through non-secret
 `AH_*` variables. Secrets are passed to Compose only through the `0600`
 `--env-file` and are never copied into the child environment or printed.
 
-`up` bootstraps the project inside the orchestrator
+`up` checks the delegated cgroup root (`CI_CGROUP_ROOT`, default
+`/sys/fs/cgroup/agentic-heaven-ci`) delegates `cpu`, `memory` and `pids`
+before touching containers; opt out only for controlled diagnostics with
+`--skip-cgroup-check`. It then bootstraps the project inside the orchestrator
 container: verifies or issues the admin token (`--reissue-tokens` replaces a
 rejected token after a database reset), registers or updates the project
 (including `repo_path` when safe), registers/approves/selects the configured
@@ -221,7 +224,8 @@ $BIN --db "$DB" call-tool --token "$ADMIN" --name decide_approval \
 ```
 
 `cleanup` scans by allowlist and is dry-run unless `--apply` is given. It
-covers old temporary CI directories, old CI logs, orchestrator Cargo incremental caches
+covers old temporary CI directories and empty leftover cgroups (non-empty
+cgroups are preserved), old CI logs, orchestrator Cargo incremental caches
 with `--include-infra-target`, and known build/cache files in registered
 project caches. It does not touch git-versioned files, symlinks, user data
 (`world/`, `content/`, `incoming/`, `backups/`, the database or active
@@ -243,7 +247,10 @@ distinct random values for `WORKER_DB_PASSWORD`, `CONSOLE_ACCESS_TOKEN`,
 needed. In existing volumes, also update the MariaDB password. `.env` is
 ignored by git and must not be committed.
 
+Create the delegated cgroup once per host boot (or via a systemd unit):
+
 ```bash
+sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
 # core baseline (7 containers, 2880 MiB default limits)
 docker compose -f deploy/docker-compose.yml up --build -d
 # add optional project features when needed
@@ -267,9 +274,12 @@ UID), and have no published ports.
 
 The baseline Compose exposes the entire read-only workspace cache to the
 workers and validator. The CI sandbox runs inside the `orchestrator` container
-using Bubblewrap namespaces, the seccomp profile in `deploy/` and
-process/rlimit/container controls; no host AppArmor profile or delegated host
-cgroup is required. SQLite, the source cache,
+using Bubblewrap namespaces, the seccomp profile in `deploy/` and rlimits, and
+the `orchestrator` receives the delegated cgroup at `/ci-cgroup`; without a
+delegated cgroup CI fails closed (`run-ci`/`wait_for_ci` return a
+configuration error). A container-contained sandbox without host cgroup
+delegation or AppArmor profile is the target of a separate slice and is not
+active. SQLite, the source cache,
 model-proxy state, worker/validator/reviewer/PM work and state, inboxes and
 artifacts are named volumes; see the service comments and
 [U.4b upgrade and backup runbook](upgrades/u4b.md).
@@ -312,7 +322,7 @@ credentials and control-plane database, the model proxy holds provider keys,
 and each agent receives only its scoped MCP token and a read-only root
 filesystem with restricted capabilities. Merging them into one container would
 put admin/provider/agent credentials in shared memory and environment,
-collapse process isolation and share resource limits, and lose the per-service
+require a shared cgroup and process namespace, and lose the per-service
 `read_only`, `cap_drop`, seccomp, tmpfs and memory limits that this deployment
 relies on. If a future deployment needs fewer processes, any merged profile
 must be a separate explicitly documented opt-in with its own credential and
