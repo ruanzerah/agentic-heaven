@@ -5,7 +5,8 @@ The worker supervisor (`native/src/bin/worker.rs`) holds the MCP token, binds
 launches the Node child (`worker/src/agent-child.js`) with a closed
 environment as uid/gid `10001`. Q (Pi Durable) is the default and the
 fallback; `WORKER_EXECUTOR=bolt` uses Pi-Bolt only on attempt 1 with the
-limits in [Pi-Bolt worker](bolt-worker.md).
+limits in [Pi-Bolt worker](bolt-worker.md). Q must not be retired until the
+[worker harness parity contract](specs/worker-harness-parity.md) gates pass.
 
 - **Claim and state:** a claim key is persisted in `state.json` (`0600`)
   before `claim_ticket`, so a lost response replays the same key without

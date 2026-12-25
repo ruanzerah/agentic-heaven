@@ -46,7 +46,8 @@ commit/PR/test evidence and earlier deployment narratives in
   validation and CI. CI runs without network inside the orchestrator container
   with Bubblewrap namespaces, the seccomp profile in `deploy/`, rlimits, tmpfs
   quotas, timeout and process-group kill, failing closed when isolation is
-  unavailable. No host AppArmor setup or delegated host cgroup is required. See
+  unavailable. The current backend needs a delegated cgroup and, on hosts
+  enforcing AppArmor, the documented profile. See
   [testing](testing.md), [CI](ci.md) and [sandbox R.2](sandbox-r2.md).
 - **Operator surfaces and projects:** the PM/Brainstormer and stateless Console
   containers use scoped tokens; Console provides chat, status, tickets,
@@ -67,12 +68,12 @@ commit/PR/test evidence and earlier deployment narratives in
 
 - **Worker consolidation:** the full Pi-Bolt harness as the single agent runtime
   with Pi Durable continuity, removing the temporary Q fallback only after
-  parity, recovery and isolation evidence. See
+  the [worker harness parity gates](specs/worker-harness-parity.md) pass. See
   [desired architecture](desired-architecture.md) and [roadmap](roadmap.md).
 - **Self-contained sandbox:** proposal using Landlock, an additive seccomp
   filter, unique per-run UID/GID and the owner-approved one-active-CI static
   tmpfs quota design. It is not active until prototype and adversarial
-  acceptance tests pass; the current container-contained Bubblewrap contract
+  acceptance tests pass; the current Bubblewrap contract
   remains in force. See
   [product vision](product-vision.md#sandbox-target-and-approved-quota-design)
   and [the sandbox spec](specs/self-contained-sandbox.md).

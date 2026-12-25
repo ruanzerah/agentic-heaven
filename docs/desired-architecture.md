@@ -179,9 +179,10 @@ a lease and delivers the next step.
 | **Rust Supervisor** | worker gatekeeper: scoped token, lease, external mediation, bundle, finalization | not the agent's brain nor does it limit harness tools |
 
 The target is **a single agent runtime**: Pi-Bolt as harness and Durable as
-continuity. During the transition, the already validated runner may remain as an internal
-fallback until Bolt's durable resumption is proven; afterward it ceases to
-exist as a parallel path.
+continuity. During the transition, the already validated runner remains as an
+internal fallback. Q must not be retired until all gates in the
+[worker harness parity contract](specs/worker-harness-parity.md) pass; durable
+resumption alone is not sufficient.
 
 ## 6. Limits that still apply
 
@@ -194,7 +195,8 @@ exist as a parallel path.
   inference request or command.
 - CI runs without network inside the orchestrator container with Bubblewrap
   namespaces, the seccomp profile in `deploy/`, rlimits, quota tmpfs and group
-  kill; no host AppArmor or host cgroup delegation is required.
+  kill. The current backend uses a delegated cgroup and needs the documented
+  AppArmor setup on hosts that enforce it.
 - Containers with read-only rootfs, `cap_drop: ALL` and minimal capabilities.
 - Everything scoped by `project_id` and role; cross-project operation is rejected.
 - Project repositories supply their own worker stack via a root `Dockerfile`
@@ -228,7 +230,7 @@ test evidence are preserved in the
 [execution record](archive/blueprint-history.md#execution-record-rao).
 
 - **Current/next**: close phases S and T to consolidate the single worker with
-  full Pi-Bolt + Durable (resumption without duplicating effects), then U Pi
+  full Pi-Bolt + Durable under the [worker parity gates](specs/worker-harness-parity.md), then U Pi
   parity. Local evidence exists for S, T delivery/recovery and U.1–U.2.
 - **U**: inventory and test full Pi harness parity (tools, commands, hooks,
   context, sessions, models and reasoning) — Linux-only target. U.1–U.2 have
@@ -249,7 +251,7 @@ test evidence are preserved in the
 - **Self-contained sandbox and minimal release**: target work is specified in
   [the sandbox spec](specs/self-contained-sandbox.md) and
   [the minimal release spec](specs/minimal-release.md); the current
-  container-contained Bubblewrap contract remains in force until activation
+  Bubblewrap contract remains in force until activation
   criteria pass.
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
