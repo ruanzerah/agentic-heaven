@@ -26,7 +26,7 @@ Q (Pi Durable) remains the default worker runtime, with Pi-Bolt experimental
 and opt-in, until the worker harness parity gates pass. Never:
 
 - add mandatory paid-service dependencies;
-- require host AppArmor setup or delegated host-cgroup provisioning;
+- add a new dependency on host AppArmor setup or delegated cgroups; keep the existing Bubblewrap prerequisites until its replacement passes the activation gates;
 - introduce unconfined fallbacks;
 - include docs, tests, CI or development artifacts in release artifacts;
 - use weaker polling quotas or per-run mounts in the sandbox, or activate the
