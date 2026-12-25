@@ -18,9 +18,11 @@ services:
     memswap_limit: ${AH_ORCHESTRATOR_MEM:-512m}
     cpus: ${AH_ORCHESTRATOR_CPUS:-1.0}
     pids_limit: ${AH_ORCHESTRATOR_PIDS:-256}
-    # The CI process (bubblewrap) is always dropped to uid 10001. Read-only
-    # rootfs and cap_drop ALL leave only SETUID/SETGID for that drop.
+    # The host's delegated cgroup v2 is controlled by root inside the container;
+    # the CI process (bubblewrap) is always dropped to uid 10001. Read-only rootfs
+    # and cap_drop ALL leave only SETUID/SETGID for that drop.
     user: "0:0"
+    cgroup: host
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -42,6 +44,7 @@ services:
       ORCHESTRATOR_DB: /data/orchestrator.db
       ORCHESTRATOR_WORKSPACE_ROOT: /data/workspace
       ORCHESTRATOR_INBOXES: /inboxes
+      ORCHESTRATOR_CI_CGROUP_ROOT: /ci-cgroup
       # GitHub App credentials (Phase B). They live only in this container
       # (control plane); workers never receive these values. Fill in via
       # deploy/.env (ignored by git) or the host environment.
@@ -71,6 +74,9 @@ services:
       # Read-only cache in the worker. The worker delivers to its own volume.
       - orchestrator-workspace:/data/workspace
       - worker-inbox:/inboxes/${WORKER_AGENT_ID:-worker}
+      # Created by deploy/setup-ci-cgroup.sh on the host (root, cgroup v2 with
+      # cpu/memory/pids enabled in subtree_control).
+      - ${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}:/ci-cgroup:rw
       - validator-artifacts:/artifacts:ro
     tmpfs:
       - /tmp:size=32m,mode=1777
