@@ -61,10 +61,11 @@ code is Rust.
 - Docker Engine with Compose >= 2.24.4 and unprivileged user namespaces.
 - `bash`, `jq` and `openssl` for Compose helpers and verification scripts.
 
-The CI sandbox is container-contained and fails closed when required
+The current Bubblewrap backend uses a delegated cgroup v2 and the documented
+AppArmor setup on hosts that restrict unprivileged user namespaces. It fails closed when required
 isolation is unavailable; see
 [docs/rules.md](docs/rules.md#i8-containerized-execution-and-bounded-resources).
-No host AppArmor setup or host cgroup provisioning is required. Optional
+Removing those host prerequisites is a target of the Landlock work. Optional
 rendered UI and Pi-Bolt dependencies are covered in
 [docs/console.md](docs/console.md) and [docs/testing.md](docs/testing.md).
 
