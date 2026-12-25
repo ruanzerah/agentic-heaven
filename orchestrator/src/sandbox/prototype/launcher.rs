@@ -984,12 +984,6 @@ fn validate_layout(request: &LaunchRequest) -> Result<(), SandboxError> {
 fn prepare_parents(scratch_root: &Path) -> Result<(), SandboxError> {
     let owner = unsafe { libc::geteuid() };
     for parent in Scratch::parents(scratch_root) {
-        if !parent.exists() {
-            return fail(format!(
-                "scratch directory is missing: {}",
-                parent.display()
-            ));
-        }
         require_private_dir(&parent, owner).map_err(SandboxError)?;
     }
     Ok(())
@@ -2989,6 +2983,13 @@ mod tests {
         });
         let error = validate_layout(&request).expect_err("static layout must reject directories");
         assert!(error.0.starts_with("scratch workspace:"), "{error}");
+
+        let workspace = request.config.scratch_root.join("workspace");
+        fs::remove_dir(&workspace).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), &workspace).unwrap();
+        let error =
+            validate_layout(&request).expect_err("static layout must reject dangling links");
+        assert!(error.0.contains("must be a real directory"), "{error}");
         fs::remove_dir_all(root).unwrap();
     }
 
