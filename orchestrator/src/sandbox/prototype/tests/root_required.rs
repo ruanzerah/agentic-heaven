@@ -612,7 +612,7 @@ fn policy_only_validation_refuses_a_root_runner() {
         Limits::default(),
     ))
     .expect_err("policy-only validation must refuse root");
-    // Refused by the parent, before any directory, process or lock is created.
+    // Preflight probes may fork; the parent refuses before taking the CI lock or starting the job.
     assert!(
         error
             .to_string()

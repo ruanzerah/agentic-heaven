@@ -213,12 +213,20 @@ fn fail<T>(message: impl Into<String>) -> Result<T, SandboxError> {
 }
 
 fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> {
+    run_with_probe(request, mode, SandboxCapabilities::probe)
+}
+
+fn run_with_probe(
+    request: &LaunchRequest,
+    mode: Mode,
+    probe: impl FnOnce() -> SandboxCapabilities,
+) -> Result<RunOutcome, SandboxError> {
     check_layout(request)?;
     let requirements = match mode {
         Mode::UniqueIdentity => CI_REQUIREMENTS,
         Mode::PolicyOnly => POLICY_ONLY_REQUIREMENTS,
     };
-    let capabilities = SandboxCapabilities::probe();
+    let capabilities = probe();
     if let Err(reasons) = capabilities.require(requirements) {
         return fail(format!(
             "host cannot run the CI sandbox: {}",
@@ -226,7 +234,7 @@ fn run(request: &LaunchRequest, mode: Mode) -> Result<RunOutcome, SandboxError> 
         ));
     }
     // Policy validation keeps the caller's identity, so it must refuse a
-    // privileged caller before it creates anything or forks.
+    // privileged caller before acquiring the run lock or starting the job.
     if mode == Mode::PolicyOnly {
         policy_only_caller(capabilities.privileges).map_err(|reasons| {
             SandboxError(format!("host cannot run policy validation: {reasons}"))
@@ -2711,6 +2719,32 @@ fn report_failure(stage: &str, error: &str) {
 mod tests {
     use super::*;
     use crate::sandbox::prototype::test_support::temp_dir;
+
+    #[test]
+    fn a_kernel_shortfall_leaves_no_run_state() {
+        let root = temp_dir("preflight-refusal");
+        let request = LaunchRequest {
+            config: SandboxConfig::under(&root),
+            source: root.join("checkout"),
+            command: vec!["/bin/true".into()],
+            extra_env: vec![],
+            limits: Limits::default(),
+            timeout: Duration::from_secs(1),
+        };
+        fs::create_dir(&request.source).unwrap();
+        for mode in [Mode::UniqueIdentity, Mode::PolicyOnly] {
+            let error = run_with_probe(&request, mode, || SandboxCapabilities {
+                close_range: Err("test: close_range unavailable".into()),
+                ..SandboxCapabilities::probe()
+            })
+            .expect_err("missing close_range must block launch");
+            assert!(error.0.contains("test: close_range unavailable"));
+            assert!(!request.config.lock_path.exists());
+            assert!(!request.config.registry_root.exists());
+            assert!(!request.config.scratch_root.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Nothing of the parent survives a `fork` into a helper or launcher
     /// process: only the descriptors it is told to keep stay open.
