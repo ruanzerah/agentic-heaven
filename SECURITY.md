@@ -43,10 +43,12 @@ the orchestrator container to be stopped. Volume replacement is destructive
 and legacy-only, requires all confirmation flags and does not verify archive
 provenance. Never use `docker compose down -v` to clean up.
 
-The CI sandbox is container-contained: it runs inside the orchestrator
-container with Bubblewrap namespaces, the seccomp profile in `deploy/` and
-process/rlimit/container controls. No host AppArmor profile or host cgroup
-delegation is required.
+The CI sandbox runs inside the orchestrator container with Bubblewrap
+namespaces, the seccomp profile in `deploy/`, rlimits and quota tmpfs, and
+currently depends on a delegated host cgroup v2 (`deploy/setup-ci-cgroup.sh`);
+CI fails closed without it. A container-contained sandbox that requires no
+host cgroup delegation or AppArmor profile is the target of a separate slice
+and is not active.
 
 The U.4 code described in [README.md](README.md) has local tests only unless
 GitHub shows passing checks and an independent review for the exact head SHA.
