@@ -361,7 +361,7 @@ fn seed_crashed_run(fixture: &Fixture, uid: u32) -> (Leaked, Scratch) {
     let identity = registry
         .allocate_with(
             &|_| Ok(0),
-            &crate::sandbox::prototype::identity::NssAccounts,
+            &crate::sandbox::prototype::identity::LocalAccounts::load().expect("account source"),
         )
         .expect("identity");
     assert_eq!(identity.uid, uid);

@@ -38,7 +38,6 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -50,7 +49,7 @@ use crate::sandbox::probe::{Privileges, Requirements, SandboxCapabilities, CI_RE
 
 use super::identity::{
     has_host_entries, require_private_dir, scan_uid_tasks, Accounts, CiLock, Identity,
-    IdentityRegistry, NssAccounts, Reservation, DEFAULT_ID_RANGE,
+    IdentityRegistry, LocalAccounts, Reservation, DEFAULT_ID_RANGE,
 };
 use super::landlock_policy::{self, Scratch};
 use super::seccomp::SyscallFilter;
@@ -302,9 +301,10 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
     validate_layout(request)?;
     let root = request.config.scratch_root.clone();
     prepare_parents(&root)?;
-    let problems = reclaim_orphans(&registry, &root);
+    let accounts = LocalAccounts::load().map_err(SandboxError)?;
+    let problems = reclaim_orphans(&registry, &root, &accounts);
     require_only_reserved(&root, &registry)?;
-    let identity = allocate_unused_identity(&registry, &request.config.id_range)?;
+    let identity = registry.allocate().map_err(SandboxError)?;
     let run = Scratch::under(&root, &identity.uid.to_string());
     // The directories belong to the run identity (group-writable, owned by
     // the launcher) before anything untrusted can run.
@@ -328,48 +328,6 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
     // The launcher releases the pair only after successful cleanup. If it
     // refuses cleanup or dies, the reservation is left for stale reclamation.
     outcome
-}
-
-/// Reserves an identity whose UID and GID are both free of host accounts.
-/// Also check the local group file at allocation, even if NSS does not
-/// expose it: a group sharing the GID could have access to the run's files.
-fn allocate_unused_identity(
-    registry: &IdentityRegistry,
-    range: &Range<u32>,
-) -> Result<Identity, SandboxError> {
-    let groups = host_group_gids()?;
-    for _ in range.clone() {
-        let identity = registry.allocate().map_err(SandboxError)?;
-        if !gid_is_host_group(identity.gid, &groups) {
-            return Ok(identity);
-        }
-        registry.release(identity.clone()).map_err(SandboxError)?;
-    }
-    fail("every run identity group collides with a host group; CI is blocked")
-}
-
-/// Whether `gid` is a group of the host.
-fn gid_is_host_group(gid: u32, groups: &[u32]) -> bool {
-    groups.contains(&gid)
-}
-
-/// Every GID named in `/etc/group`, whether or not it has members. An
-/// unreadable file is an error: without it a host group could be mistaken for
-/// a free run group.
-fn host_group_gids() -> Result<Vec<u32>, SandboxError> {
-    let group = fs::read_to_string("/etc/group")
-        .map_err(|e| SandboxError(format!("cannot read /etc/group to check host groups: {e}")))?;
-    Ok(parse_group_gids(&group))
-}
-
-fn parse_group_gids(group: &str) -> Vec<u32> {
-    let mut gids: Vec<u32> = group
-        .lines()
-        .filter_map(|line| line.split(':').nth(2)?.parse().ok())
-        .collect();
-    gids.sort_unstable();
-    gids.dedup();
-    gids
 }
 
 /// No disk byte or inode quota is enforced by this prototype; the next slice
@@ -519,7 +477,8 @@ fn launcher_run(
         // subreaper, the zombies of the run are its children and are reaped
         // here. The identity then removes its own files.
         (Mode::UniqueIdentity, Some(identity), Some(registry)) => {
-            with_identity_cleanup(registry, identity.uid, &NssAccounts, || {
+            let accounts = LocalAccounts::load().map_err(SandboxError)?;
+            with_identity_cleanup(registry, identity.uid, &accounts, || {
                 kill_identity_tasks(identity.uid)?;
                 run_as_identity(identity.uid, &|| clean_run_contents(run))?;
                 reap_children()
@@ -941,7 +900,11 @@ fn with_identity_cleanup(
 /// Reservations left by an orchestrator that died. Every task of such an
 /// identity is terminated first; then the identity cleans its own files. An
 /// identity that cannot be reclaimed stays reserved and is never reused.
-fn reclaim_orphans(registry: &IdentityRegistry, scratch_root: &Path) -> Vec<String> {
+fn reclaim_orphans(
+    registry: &IdentityRegistry,
+    scratch_root: &Path,
+    accounts: &LocalAccounts,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let reservations = match registry.reservations() {
         Ok(reservations) => reservations,
@@ -951,7 +914,7 @@ fn reclaim_orphans(registry: &IdentityRegistry, scratch_root: &Path) -> Vec<Stri
     };
     for reservation in reservations {
         let uid = reservation.uid;
-        if let Err(error) = reclaim_reservation(registry, &reservation, &NssAccounts, || {
+        if let Err(error) = reclaim_reservation(registry, &reservation, accounts, || {
             reclaim_identity(registry, scratch_root, uid)
         }) {
             problems.push(format!(
@@ -2607,6 +2570,84 @@ mod tests {
     }
 
     #[test]
+    fn local_account_source_controls_allocation_and_cleanup() {
+        const FILES: &str = "passwd: files # local\ngroup: files\nhosts: files dns\n";
+        let root = temp_dir("local-account-source");
+        let etc = root.join("etc");
+        fs::create_dir(&etc).unwrap();
+        let owner = unsafe { libc::getuid() };
+        let config = etc.join("nsswitch.conf");
+        let passwd = etc.join("passwd");
+        let group = etc.join("group");
+        fs::write(&config, FILES).unwrap();
+        fs::write(&passwd, "fixture:x:200000:200001::/:/bin/false\n").unwrap();
+        fs::write(&group, "fixture:x:200002:\n").unwrap();
+        let registry_root = root.join("registry");
+        let registry = IdentityRegistry::new(&registry_root, 200000..200004, unsafe {
+            (owner, libc::getgid())
+        })
+        .unwrap();
+        let accounts = LocalAccounts::load_from(&etc, owner).unwrap();
+        let pair = registry.allocate_with(&|_| Ok(0), &accounts).unwrap();
+        assert_eq!(
+            pair.uid, 200003,
+            "skip local UID, primary GID and group GID"
+        );
+        let scratch = root.join("scratch");
+        fs::write(&scratch, "fixture").unwrap();
+        let reservation = registry.reservations().unwrap().remove(0);
+
+        // This local primary GID now collides with the existing reservation.
+        fs::write(&passwd, "fixture:x:200000:200003::/:/bin/false\n").unwrap();
+        let accounts = LocalAccounts::load_from(&etc, owner).unwrap();
+        let msg = "cleanup must not start";
+        assert!(with_identity_cleanup(&registry, pair.uid, &accounts, || panic!("{msg}")).is_err());
+        assert!(
+            reclaim_reservation(&registry, &reservation, &accounts, || panic!("{msg}")).is_err()
+        );
+
+        let cursor = fs::read(registry_root.join("next-identity")).unwrap();
+        for unsupported in [
+            "passwd: directory files\ngroup: files\n",
+            "passwd: directory\ngroup: files\n",
+            "passwd: files\ngroup: files\ninitgroups: directory\n",
+            "passwd: files\ngroup: files\npasswd: files\n",
+            "passwd: files\n",
+            "passwd: files [UNAVAIL=continue]\ngroup: files\n",
+        ] {
+            fs::write(&config, unsupported).unwrap();
+            // There is no libc fallback, even if it would return a negative.
+            let allocation = LocalAccounts::load_from(&etc, owner).and_then(|accounts| {
+                registry.allocate_with(&|_| panic!("must not scan tasks"), &accounts)
+            });
+            assert!(allocation.unwrap_err().contains("unavailable"));
+            let reclaim = LocalAccounts::load_from(&etc, owner).and_then(|accounts| {
+                reclaim_reservation(&registry, &reservation, &accounts, || panic!("{msg}"))
+            });
+            assert!(reclaim.unwrap_err().contains("unavailable"));
+            assert_eq!(registry.reservations().unwrap(), vec![reservation.clone()]);
+            assert_eq!(
+                fs::read(registry_root.join("next-identity")).unwrap(),
+                cursor
+            );
+            assert_eq!(fs::read_to_string(&scratch).unwrap(), "fixture");
+        }
+
+        fs::write(&config, FILES).unwrap();
+        fs::remove_file(&group).unwrap();
+        assert!(LocalAccounts::load_from(&etc, owner).is_err());
+        std::os::unix::fs::symlink(&scratch, &group).unwrap();
+        assert!(LocalAccounts::load_from(&etc, owner).is_err());
+        fs::remove_file(&group).unwrap();
+        fs::write(&group, "fixture:x:unparseable:\n").unwrap();
+        assert!(LocalAccounts::load_from(&etc, owner).is_err());
+        fs::write(&group, "fixture:x:200002:\n").unwrap();
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(LocalAccounts::load_from(&etc, owner).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn identity_cleanup_requires_both_namespaces_to_report_no_entry() {
         let root = temp_dir("identity-cleanup-accounts");
         let registry = IdentityRegistry::new(&root, 200000..200003, (1000, 1000)).unwrap();
@@ -2795,19 +2836,6 @@ mod tests {
             "the link itself must be named: {error}"
         );
         fs::remove_dir_all(&base).unwrap();
-    }
-
-    /// A GID that belongs to a host group is never used as a run group.
-    #[test]
-    fn a_group_of_the_host_is_never_used_as_a_run_group() {
-        let groups = vec![0, 100, 10001];
-        assert!(gid_is_host_group(100, &groups));
-        assert!(!gid_is_host_group(200000, &groups));
-        // Every GID named in /etc/group counts, with or without members.
-        let parsed = parse_group_gids("root:x:0:\ninfra:x:10001:user\nrunners:x:200000:\n");
-        assert_eq!(parsed, vec![0, 10001, 200000]);
-        let real = host_group_gids().expect("/etc/group is readable");
-        assert!(real.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
     }
 
     /// The checkout stream reproduces files, modes, directories and links.
