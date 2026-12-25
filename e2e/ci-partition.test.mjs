@@ -241,7 +241,8 @@ test("keeps hosted runners and draft gating for every functional job", () => {
 test("assigns each native Rust integration target to exactly one job", () => {
   assert.doesNotThrow(() => assertCargoTestPartition());
   const orchestrator = runCommands("orchestrator");
-  assert.ok(orchestrator.some(command => /^cargo test --locked$/.test(command)));
+  assert.ok(orchestrator.flatMap(splitShellCommands)
+    .some(command => /^(?:exec )?cargo test --locked$/.test(command)));
   assert.ok(orchestrator.some(command => /^cargo build --release --locked$/.test(command)));
   const targets = readdirSync(`${root}native/tests`)
     .filter(file => file.endsWith(".rs"))
