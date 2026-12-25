@@ -21,6 +21,9 @@ Local verification is split by component and by end-to-end flow:
   from the working directory. The launcher owns that directory, so it names
   it, and nothing else, in the global Git configuration of the run
   (`safe.directory`); Git's ownership check stays active everywhere else.
+  This relies on the runtime image shipping no system Git configuration
+  (`/etc/gitconfig`) that names other directories: the run may read it, and
+  the image ships none.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency
@@ -135,11 +138,12 @@ The script uses a disposable, offline container with Docker's default isolation
 and no image pulls. `policy` keeps the caller's unprivileged UID/GID;
 `identity` uses container root with only `SETUID`, `SETGID`, and `KILL`
 for the launcher. Two ignored fixtures each run twice: one creates a
-repository in its working directory, the root of the checkout; the other
-checks a repository that already exists there. Both cover workspace
-execution, Git staging and diff checks, an unchanged checkout and scratch
-cleanup after every run. In `identity` mode the second also requires Git to
-refuse a repository in the launcher-owned temporary directory. The launcher
+repository in its working directory, the root of the checkout, and executes
+a script from there; the other checks a repository that already exists
+there and reports its working directory. Both cover Git staging and diff
+checks, an unchanged checkout and scratch cleanup after every run. In
+`identity` mode the second also requires Git to refuse a repository in the
+launcher-owned temporary directory. The launcher
 checks the configured tmpfs byte and inode totals; these fixtures do not
 exhaust them. Only those two ignored fixtures are selected; the ordinary
 suite and CI jobs do not require these mounts.

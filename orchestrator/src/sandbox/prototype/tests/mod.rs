@@ -199,7 +199,7 @@ fn status(report: &BTreeMap<String, String>, key: &str) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Content digest of a directory tree: names, kinds and file contents.
+/// Content digest of a directory tree: names, kinds, modes and file contents.
 fn digest_tree(path: &Path) -> Vec<(String, String)> {
     fn walk(path: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
         let mut entries: Vec<_> = fs::read_dir(path).unwrap().flatten().collect();
@@ -208,18 +208,19 @@ fn digest_tree(path: &Path) -> Vec<(String, String)> {
             let sub = entry.path();
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
             let kind = entry.file_type().unwrap();
+            let mode = entry.metadata().unwrap().permissions().mode() & 0o7777;
             if kind.is_symlink() {
                 out.push((
                     name,
                     format!("link:{}", fs::read_link(&sub).unwrap().display()),
                 ));
             } else if kind.is_dir() {
-                out.push((name.clone(), "dir".into()));
+                out.push((name.clone(), format!("dir:{mode:o}")));
                 walk(&sub, &format!("{name}/"), out);
             } else {
                 out.push((
                     name,
-                    format!("{:x}", Sha256::digest(fs::read(&sub).unwrap())),
+                    format!("{mode:o}:{:x}", Sha256::digest(fs::read(&sub).unwrap())),
                 ));
             }
         }
@@ -242,6 +243,11 @@ fn init_repository(dir: &Path, paths: &[&str]) {
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            // Without a count, any inherited GIT_CONFIG_KEY_n is ignored.
+            .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")

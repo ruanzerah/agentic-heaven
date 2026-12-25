@@ -849,3 +849,30 @@ fn a_repository_at_the_checkout_root_is_trusted_exactly_in_its_run() {
     }
     fixture.cleanup();
 }
+
+/// When the run's Git configuration cannot be written, the command never
+/// starts and the identity is released with its scratch, as after any
+/// failure before the fork. A workspace path with a line feed is no Git
+/// value.
+#[test]
+#[ignore = "requires root: performs the unique UID/GID drop"]
+fn a_run_without_its_git_configuration_never_starts_and_releases_its_identity() {
+    require_root();
+    let fixture = Fixture::new("root-git-config-refused\nline");
+    let error = launch(&fixture.request(
+        &[
+            "/bin/sh".to_string(),
+            "-ec".to_string(),
+            "echo UNEXPECTED-OUTPUT".to_string(),
+        ],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect_err("a workspace path with a line feed must not be configured")
+    .to_string();
+    assert!(error.contains("cannot configure the run's Git"), "{error}");
+    assert!(!error.contains("UNEXPECTED-OUTPUT"), "{error}");
+    assert_registry_empty(&fixture);
+    assert!(scratch_parents_are_empty(&fixture));
+    fixture.cleanup();
+}

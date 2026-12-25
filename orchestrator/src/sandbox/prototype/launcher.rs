@@ -31,7 +31,9 @@
 //!   root of its working directory although the launcher owns that
 //!   directory. The entry names one path of one run: a repository in the
 //!   run's home or temporary directory, which the launcher owns as well,
-//!   stays refused, and the configuration is removed with the run.
+//!   stays refused, and the configuration is removed with the run. This
+//!   holds only while the runtime image ships no system Git configuration
+//!   (`/etc/gitconfig`) that names other directories: the run may read it.
 //! * **After `fork`.** The ruleset and the seccomp program are prepared before
 //!   the fork; the child itself only calls libc functions, receives the
 //!   checkout into the run directory (as the run identity, before any
@@ -2669,10 +2671,20 @@ fn provision_git_config(run: &Scratch) -> io::Result<()> {
 
 /// A path as a quoted Git configuration value, which Git reads back as the
 /// same bytes. Inside quotes only the quote and the backslash are special.
-/// A control character cannot be represented there and is refused.
+/// A control character cannot be represented there. A path ending in `*`
+/// would be a pattern that matches every directory below it, for Git
+/// versions that accept wildcards here. Both are refused, so the entry is
+/// always exactly one directory.
 fn git_config_value(path: &Path) -> io::Result<Vec<u8>> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.last() == Some(&b'*') {
+        return Err(io::Error::other(format!(
+            "the workspace path {} would be a Git pattern",
+            path.display()
+        )));
+    }
     let mut value = vec![b'"'];
-    for &byte in path.as_os_str().as_encoded_bytes() {
+    for &byte in bytes {
         match byte {
             b'"' => value.extend_from_slice(b"\\\""),
             b'\\' => value.extend_from_slice(b"\\\\"),
@@ -3591,9 +3603,11 @@ mod tests {
     }
 
     /// Reads a setting back with the local Git, exactly as the run's Git
-    /// reads the file.
+    /// reads the file. It runs from the run's home, a directory outside any
+    /// repository, so the checkout that holds this test does not matter.
     fn git_config(path: &Path, args: &[&str]) -> Vec<u8> {
         let output = std::process::Command::new("git")
+            .current_dir(path.parent().unwrap())
             .args(["config", "--file"])
             .arg(path)
             .args(args)
@@ -3653,8 +3667,9 @@ mod tests {
     }
 
     /// A workspace path is data. Whatever it contains, Git reads back the
-    /// same path; a control character cannot be written safely, so nothing
-    /// is provisioned at all.
+    /// same path. Two paths cannot be written as exactly one directory —
+    /// one with a control character, one that ends in `*` and would be a
+    /// pattern — so nothing is provisioned for them at all.
     #[test]
     fn git_configuration_values_survive_git_quoting() {
         use std::ffi::OsString;
@@ -3694,16 +3709,22 @@ mod tests {
                 "{label:?}"
             );
         }
-        let refused = Scratch::under(&base, "line\nbreak\ttab");
-        for dir in refused.dirs() {
-            fs::create_dir_all(dir).unwrap();
+        for (label, reason) in [
+            ("line\nbreak\ttab", "control character"),
+            ("200042*", "Git pattern"),
+            ("*", "Git pattern"),
+        ] {
+            let refused = Scratch::under(&base, label);
+            for dir in refused.dirs() {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let error = provision_git_config(&refused).expect_err("a path that is refused");
+            assert!(error.to_string().contains(reason), "{label:?}: {error}");
+            assert!(
+                !refused.home.join(".gitconfig").try_exists().unwrap(),
+                "{label:?}: a refused path left a file behind"
+            );
         }
-        let error = provision_git_config(&refused).expect_err("a control character");
-        assert!(error.to_string().contains("control character"), "{error}");
-        assert!(
-            !refused.home.join(".gitconfig").try_exists().unwrap(),
-            "a refused path left a file behind"
-        );
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -3740,7 +3761,8 @@ mod tests {
 
     /// The launcher's umask must not decide whether the run can read the
     /// entry: under a unique identity the run is neither its owner nor in
-    /// its group.
+    /// its group. The umask belongs to the whole process, so it is changed
+    /// in a child, as a launcher with another umask would be another process.
     #[test]
     fn git_configuration_stays_readable_whatever_the_umask() {
         let root = temp_dir("git-config-umask");
@@ -3748,10 +3770,21 @@ mod tests {
         for dir in run.dirs() {
             fs::create_dir_all(dir).unwrap();
         }
-        let previous = unsafe { libc::umask(0o077) };
-        let provisioned = provision_git_config(&run);
-        unsafe { libc::umask(previous) };
-        provisioned.expect("provision");
+        let verdict = unsafe {
+            match libc::fork() {
+                -1 => panic!("fork failed"),
+                0 => {
+                    libc::umask(0o777);
+                    libc::_exit(i32::from(provision_git_config(&run).is_err()))
+                }
+                pid => pid,
+            }
+        };
+        assert_eq!(
+            wait_bounded(verdict, HELPER_TIMEOUT),
+            Ok(0),
+            "provision under a umask of 0777"
+        );
         assert_eq!(
             fs::symlink_metadata(run.home.join(".gitconfig"))
                 .unwrap()

@@ -167,6 +167,31 @@ fn an_existing_repository_at_the_checkout_root_is_checked_from_the_project_direc
     fixture.cleanup();
 }
 
+/// When the run's Git configuration cannot be written, the command never
+/// starts: the launch fails before the fork, says why and leaves no scratch.
+/// A workspace path with a line feed is no Git value.
+#[test]
+fn a_run_without_its_git_configuration_never_starts_and_is_cleaned_up() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("git-config-refused\nline");
+    let error = launch_policy_only(&fixture.request(
+        &[
+            "/bin/sh".into(),
+            "-ec".into(),
+            "echo UNEXPECTED-OUTPUT".into(),
+        ],
+        Duration::from_secs(20),
+        Limits::default(),
+    ))
+    .expect_err("a workspace path with a line feed must not be configured")
+    .to_string();
+    assert!(error.contains("cannot configure the run's Git"), "{error}");
+    assert!(error.contains("control character"), "{error}");
+    assert!(!error.contains("UNEXPECTED-OUTPUT"), "{error}");
+    assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
 #[test]
 fn policy_only_launch_refuses_a_privileged_runner() {
     if !host_supports_policy_validation() {
