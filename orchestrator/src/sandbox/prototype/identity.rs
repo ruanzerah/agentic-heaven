@@ -9,10 +9,12 @@
 //! row receive different pairs as long as the range holds a pair that no run
 //! used since the order last wrapped around.
 //!
-//! Every answer about the system ("does this UID have tasks?", "is it a host
-//! account?") fails closed: when the kernel's process table or the account
-//! file cannot be read, the registry refuses to allocate or release rather than
-//! assume that nothing is there.
+//! Every answer about the system ("does this UID have tasks?", "does this
+//! ID belong to a host account?") fails closed: when the kernel's process
+//! table cannot be read or the account databases cannot be asked, the
+//! registry refuses to allocate or release rather than assume that nothing
+//! is there. Account databases are asked through the name service switch, so
+//! accounts that exist only in a directory service count as well.
 //!
 //! Test-only prototype code; not compiled into production builds.
 
@@ -62,8 +64,23 @@ pub(super) struct IdentityRegistry {
 /// Reports how many tasks run under a UID. Any error means "unknown".
 pub(super) type TaskCount<'a> = &'a dyn Fn(u32) -> Result<u64, String>;
 
-/// Lists the UIDs of host accounts. Any error means "unknown".
-pub(super) type Passwd<'a> = &'a dyn Fn() -> Result<Vec<u32>, String>;
+/// The account databases of the host, for one numeric ID. `Ok(true)` means
+/// that an entry with that ID exists. An error means "unknown": it is never
+/// read as "no entry".
+pub(super) trait Accounts {
+    /// Whether a passwd entry (an account) has the UID `uid`.
+    fn has_account(&self, uid: u32) -> Result<bool, String>;
+    /// Whether a group entry has the GID `gid`.
+    fn has_group(&self, gid: u32) -> Result<bool, String>;
+}
+
+/// The account databases as the name service switch of the C library answers
+/// them, through `getpwuid_r` and `getgrgid_r`: the local files, the dynamic
+/// users of the service manager and directory services such as LDAP, SSSD and
+/// FreeIPA. Accounts cannot collide with a run identity because of a source
+/// the local files do not show. One ID is looked up at a time; directory
+/// services usually do not let their entries be listed.
+pub(super) struct NssAccounts;
 
 impl IdentityRegistry {
     /// Validates the range: it must not contain system accounts, the agent
@@ -131,7 +148,7 @@ impl IdentityRegistry {
     /// reservation cannot be made, or the system state cannot be read; a
     /// registered pair is never reused.
     pub(super) fn allocate(&self) -> Result<Identity, String> {
-        self.allocate_with(&uid_task_count, &passwd_uids)
+        self.allocate_with(&uid_task_count, &NssAccounts)
     }
 
     /// [`Self::allocate`] with the system facts supplied by the caller.
@@ -141,18 +158,20 @@ impl IdentityRegistry {
     /// the range. A pair whose run ended is therefore not handed out again
     /// while the range holds one that no run used since the last wrap. The
     /// order is a preference only: a pair is taken when, and only when, it is
-    /// not reserved here, runs no task and belongs to no host account.
+    /// not reserved here, runs no task, and neither its UID nor its GID is an
+    /// entry of the host's account databases.
     pub(super) fn allocate_with(
         &self,
         live_tasks: TaskCount<'_>,
-        passwd: Passwd<'_>,
+        accounts: &dyn Accounts,
     ) -> Result<Identity, String> {
-        let passwd = passwd()?;
         let first = self.after_last_handed_out();
         let order = (first..self.range.end).chain(self.range.start..first);
         for uid in order {
-            if passwd.contains(&uid) {
-                // A host account owns this identity already.
+            // An answer the account databases cannot give ends the search
+            // here: the pair is neither handed out nor skipped as if it were
+            // free.
+            if require_free_of_host_entries(uid, accounts)? {
                 continue;
             }
             if live_tasks(uid)? != 0 {
@@ -360,6 +379,20 @@ impl IdentityRegistry {
     }
 }
 
+/// True when the UID is a passwd entry or the GID is a group entry of the
+/// host. Both namespaces are checked apart, because a run owns a pair: a
+/// host account that holds only the GID could otherwise read and write the
+/// files of the run. An unknown answer is an error.
+fn require_free_of_host_entries(uid: u32, accounts: &dyn Accounts) -> Result<bool, String> {
+    let account = accounts
+        .has_account(uid)
+        .map_err(|e| format!("cannot tell whether identity {uid} is free of host accounts: {e}"))?;
+    let group = accounts
+        .has_group(uid)
+        .map_err(|e| format!("cannot tell whether identity {uid} is free of host groups: {e}"))?;
+    Ok(account || group)
+}
+
 /// A pair is released only on a confirmed count of zero; an unknown count is
 /// never read as "no tasks".
 fn require_no_live_tasks(uid: u32, live_tasks: TaskCount<'_>) -> Result<(), String> {
@@ -401,8 +434,10 @@ pub(super) fn require_private_dir(path: &Path, owner: u32) -> Result<(), String>
     Ok(())
 }
 
-/// Lists the UIDs of host accounts. An unreadable account file is an error:
-/// without it a host account could be mistaken for a free run identity.
+/// Lists the UIDs named in the local passwd file. It is a filter for the
+/// reclamation of reservations the launcher performs, not the check that
+/// keeps a run identity from a host account: [`NssAccounts`] is. Directory
+/// services do not show here. An unreadable file is an error.
 pub(super) fn passwd_uids() -> Result<Vec<u32>, String> {
     let passwd = fs::read_to_string("/etc/passwd")
         .map_err(|e| format!("cannot read /etc/passwd to check host accounts: {e}"))?;
@@ -412,6 +447,127 @@ pub(super) fn passwd_uids() -> Result<Vec<u32>, String> {
         .collect();
     uids.sort_unstable();
     Ok(uids)
+}
+
+/// Size of the buffer that receives the answer of a lookup, in bytes. The
+/// C library's recommendation; grown on request of the library.
+const NSS_BUFFER: usize = 1024;
+/// Largest buffer a lookup uses, in bytes. An answer that needs more is
+/// treated as unknown.
+const NSS_MAX_BUFFER: usize = 1 << 20;
+
+/// What one lookup of an ID in an account database returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// An entry with this ID exists.
+    Taken,
+    /// The database answered and holds no entry with this ID.
+    Free,
+    /// The buffer was too small for the entry; the lookup is repeated with
+    /// a larger one.
+    Retry,
+    /// The answer cannot be trusted in either direction.
+    Unknown,
+}
+
+/// Reads the result of a reentrant lookup. Only a report of success without
+/// an entry (`getpwuid_r` and `getgrgid_r` of glibc) or of `ENOENT` (musl)
+/// confirms that no entry exists. Every other code is an error of the lookup,
+/// including the codes with which older name services reported "not found":
+/// an entry that might exist is never handed out as if it did not.
+fn nss_answer(code: libc::c_int, found: bool) -> Answer {
+    if code == libc::ERANGE {
+        return Answer::Retry;
+    }
+    match code {
+        0 if found => Answer::Taken,
+        0 => Answer::Free,
+        libc::ENOENT if !found => Answer::Free,
+        _ => Answer::Unknown,
+    }
+}
+
+/// The reentrant lookup of a passwd entry by UID.
+fn lookup_passwd(
+    uid: u32,
+    buffer: &mut [u8],
+    entry: &mut libc::passwd,
+    found: &mut *mut libc::passwd,
+) -> libc::c_int {
+    unsafe { libc::getpwuid_r(uid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found) }
+}
+
+/// The reentrant lookup of a group entry by GID.
+fn lookup_group(
+    gid: u32,
+    buffer: &mut [u8],
+    entry: &mut libc::group,
+    found: &mut *mut libc::group,
+) -> libc::c_int {
+    unsafe { libc::getgrgid_r(gid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found) }
+}
+
+/// [`nss_entry_with_buffer`] with the buffer sizes of the launcher.
+fn nss_entry<E>(
+    id: u32,
+    database: &'static str,
+    kind: &'static str,
+    lookup: impl Fn(u32, &mut [u8], &mut E, &mut *mut E) -> libc::c_int,
+) -> Result<bool, String> {
+    nss_entry_with_buffer(id, database, kind, NSS_BUFFER, NSS_MAX_BUFFER, lookup)
+}
+
+/// Looks one ID up in an account database through the name service switch.
+/// `lookup` performs the reentrant library call; the buffer grows, starting
+/// at `first` and up to `max` bytes, while the library reports that the
+/// entry did not fit. `Ok(true)`: an entry exists. `Ok(false)`: the database
+/// confirmed that none does. `Err`: the answer is unknown.
+fn nss_entry_with_buffer<E>(
+    id: u32,
+    database: &'static str,
+    kind: &'static str,
+    first: usize,
+    max: usize,
+    lookup: impl Fn(u32, &mut [u8], &mut E, &mut *mut E) -> libc::c_int,
+) -> Result<bool, String> {
+    let mut capacity = first;
+    loop {
+        let mut buffer = vec![0u8; capacity];
+        // The entry records of the C library consist of pointers and
+        // integers only; the library fills the fields it finds.
+        let mut entry: E = unsafe { std::mem::zeroed() };
+        let mut found: *mut E = std::ptr::null_mut();
+        let code = lookup(id, &mut buffer, &mut entry, &mut found);
+        let reason = match nss_answer(code, !found.is_null()) {
+            Answer::Taken => return Ok(true),
+            Answer::Free => return Ok(false),
+            Answer::Retry => {
+                if capacity >= max {
+                    "the answer does not fit the largest buffer".to_string()
+                } else {
+                    capacity = (capacity.max(1) * 2).min(max);
+                    continue;
+                }
+            }
+            Answer::Unknown if matches!(code, 0 | libc::ENOENT) => {
+                "the database gave an inconsistent answer".to_string()
+            }
+            Answer::Unknown => std::io::Error::from_raw_os_error(code).to_string(),
+        };
+        return Err(format!(
+            "cannot look up {kind} {id} in the {database} database: {reason}"
+        ));
+    }
+}
+
+impl Accounts for NssAccounts {
+    fn has_account(&self, uid: u32) -> Result<bool, String> {
+        nss_entry(uid, "passwd", "UID", lookup_passwd)
+    }
+
+    fn has_group(&self, gid: u32) -> Result<bool, String> {
+        nss_entry(gid, "group", "GID", lookup_group)
+    }
 }
 
 /// Every process whose real UID is `uid`. A process that disappears while it
@@ -524,20 +680,20 @@ mod tests {
         (root, registry)
     }
 
-    /// Reserves an identity without consulting the host's process table, so
-    /// logic tests do not depend on processes another test or suite left
-    /// behind. Tests of the host checks call `allocate()` or `allocate_with`
+    /// Reserves an identity without consulting the host's process table or
+    /// account databases, so logic tests do not depend on what the host
+    /// runs. Tests of the host checks call `allocate()` or `allocate_with`
     /// directly.
     fn reserve(registry: &IdentityRegistry) -> Result<Identity, String> {
-        registry.allocate_with(&|_| Ok(0), &|| Ok(Vec::new()))
+        registry.allocate_with(&|_| Ok(0), &no_accounts())
     }
 
     fn no_tasks(_: u32) -> Result<u64, String> {
         Ok(0)
     }
 
-    fn no_accounts() -> Result<Vec<u32>, String> {
-        Ok(Vec::new())
+    fn no_accounts() -> impl Accounts {
+        AccountsFrom(|_: u32| Ok(false), |_: u32| Ok(false))
     }
 
     fn reserved(registry: &IdentityRegistry) -> Vec<u32> {
@@ -570,7 +726,7 @@ mod tests {
         let (root, registry) = registry(200000..200003);
         let first = reserve(&registry).expect("first");
         let second = second_registry(&root, 200000..200003)
-            .allocate_with(&no_tasks, &no_accounts)
+            .allocate_with(&no_tasks, &no_accounts())
             .expect("second");
         let third = reserve(&registry).expect("third");
         assert_eq!([first.uid, second.uid, third.uid], [200000, 200001, 200002]);
@@ -648,8 +804,11 @@ mod tests {
         assert_eq!(held.uid, 200000);
         // A foreign entry without the marker, where the order would continue.
         fs::create_dir(root.join("200001")).unwrap();
-        let not_free =
-            || registry.allocate_with(&|uid| Ok(u64::from(uid == 200003)), &|| Ok(vec![200002]));
+        let directory = Directory {
+            users: vec![200002],
+            groups: Vec::new(),
+        };
+        let not_free = || registry.allocate_with(&|uid| Ok(u64::from(uid == 200003)), &directory);
         // 200000 is reserved, 200001 is a foreign entry, 200002 is a host
         // account and 200003 runs a task that is not registered here.
         let identity = not_free().expect("one pair is free");
@@ -695,14 +854,14 @@ mod tests {
         let second = second_registry(&root, 200000..200003);
         let a = reserve(&first).expect("first, run one");
         let b = second
-            .allocate_with(&no_tasks, &no_accounts)
+            .allocate_with(&no_tasks, &no_accounts())
             .expect("second, run one");
         let c = reserve(&first).expect("first, run two");
         let mut active = [a.uid, b.uid, c.uid];
         active.sort_unstable();
         assert_eq!(active, [200000, 200001, 200002]);
         let blocked = second
-            .allocate_with(&no_tasks, &no_accounts)
+            .allocate_with(&no_tasks, &no_accounts())
             .expect_err("three active runs fill the range");
         assert!(blocked.contains("exhausted"), "{blocked}");
         released(&second, b);
@@ -819,14 +978,15 @@ mod tests {
 
         let (other_root, other) = super::tests::registry(200001..200002);
         let error = other
-            .allocate_with(&unknown, &no_accounts)
+            .allocate_with(&unknown, &no_accounts())
             .expect_err("unknown task count must block allocation");
         assert!(error.contains("cannot list /proc"), "{error}");
         assert!(reserved(&other).is_empty(), "nothing was reserved");
         let error = other
-            .allocate_with(&no_tasks, &|| Err("no account list".to_string()))
+            .allocate_with(&no_tasks, &*Directory::empty().accounts_unreachable())
             .expect_err("unknown host accounts must block allocation");
-        assert!(error.contains("account list"), "{error}");
+        assert!(error.contains("host accounts"), "{error}");
+        assert!(error.contains("directory server unreachable"), "{error}");
         assert!(reserved(&other).is_empty());
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&other_root).unwrap();
@@ -836,8 +996,12 @@ mod tests {
     #[test]
     fn allocation_skips_host_accounts() {
         let (root, registry) = registry(200000..200003);
+        let directory = Directory {
+            users: vec![200000, 200002],
+            groups: Vec::new(),
+        };
         let id = registry
-            .allocate_with(&no_tasks, &|| Ok(vec![200000, 200002]))
+            .allocate_with(&no_tasks, &directory)
             .expect("identity");
         assert_eq!(id.uid, 200001);
         fs::remove_dir_all(&root).unwrap();
@@ -1203,7 +1367,7 @@ mod tests {
         // other pair.
         let crashed = second_registry(&root, 200000..200001);
         let stale = crashed
-            .allocate_with(&no_tasks, &no_accounts)
+            .allocate_with(&no_tasks, &no_accounts())
             .expect("stale reservation");
         assert_eq!(stale.uid, 200000);
         // A later registry instance continues after it.
@@ -1266,18 +1430,303 @@ mod tests {
         let me = unsafe { libc::getuid() };
         // Every candidate is reported with the real count of a live identity.
         let error = registry
-            .allocate_with(&|_| uid_task_count(me), &no_accounts)
+            .allocate_with(&|_| uid_task_count(me), &no_accounts())
             .expect_err("a live identity must not be allocated");
         assert!(error.contains("exhausted"), "{error}");
         assert!(registry.reservations().unwrap().is_empty());
         // Only the first candidate is live: the next free pair is taken.
         let (other_root, other) = super::tests::registry(200000..200003);
         let identity = other
-            .allocate_with(&|uid| Ok(u64::from(uid == 200000)), &no_accounts)
+            .allocate_with(&|uid| Ok(u64::from(uid == 200000)), &no_accounts())
             .expect("identity");
         assert_eq!(identity.uid, 200001);
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&other_root).unwrap();
+    }
+
+    // Account-database checks. A stand-in for the name service switch lets
+    // the registry be tested against accounts that exist only in a directory
+    // service, without a host that runs LDAP, SSSD or FreeIPA.
+
+    /// Account databases built from one answer function per namespace.
+    struct AccountsFrom<A, G>(A, G);
+
+    impl<A, G> Accounts for AccountsFrom<A, G>
+    where
+        A: Fn(u32) -> Result<bool, String>,
+        G: Fn(u32) -> Result<bool, String>,
+    {
+        fn has_account(&self, uid: u32) -> Result<bool, String> {
+            (self.0)(uid)
+        }
+
+        fn has_group(&self, gid: u32) -> Result<bool, String> {
+            (self.1)(gid)
+        }
+    }
+
+    /// A directory service as the account databases: the UIDs that hold a
+    /// passwd entry and the GIDs that hold a group entry.
+    struct Directory {
+        users: Vec<u32>,
+        groups: Vec<u32>,
+    }
+
+    impl Directory {
+        /// A directory service that holds no entry.
+        fn empty() -> Self {
+            Self {
+                users: Vec::new(),
+                groups: Vec::new(),
+            }
+        }
+
+        /// The same service, but it cannot answer account lookups.
+        fn accounts_unreachable(&self) -> Box<dyn Accounts + '_> {
+            Box::new(AccountsFrom(
+                |_: u32| Err("directory server unreachable".to_string()),
+                move |gid: u32| Ok(self.groups.contains(&gid)),
+            ))
+        }
+
+        /// The same service, but it cannot answer group lookups.
+        fn groups_unreachable(&self) -> Box<dyn Accounts + '_> {
+            Box::new(AccountsFrom(
+                move |uid: u32| Ok(self.users.contains(&uid)),
+                |_: u32| Err("directory server unreachable".to_string()),
+            ))
+        }
+    }
+
+    impl Accounts for Directory {
+        fn has_account(&self, uid: u32) -> Result<bool, String> {
+            Ok(self.users.contains(&uid))
+        }
+
+        fn has_group(&self, gid: u32) -> Result<bool, String> {
+            Ok(self.groups.contains(&gid))
+        }
+    }
+
+    /// A pair is handed out only when its UID holds no passwd entry and its
+    /// GID holds no group entry. The two namespaces are checked apart: an ID
+    /// taken in one of them stays out of the runs, whether or not the other
+    /// knows it.
+    #[test]
+    fn allocation_skips_ids_taken_in_the_passwd_or_in_the_group_namespace() {
+        let (root, registry) = registry(200000..200004);
+        // An account without a group of the same GID, and a group without an
+        // account: entries a directory service holds that never reach the
+        // local files.
+        let directory = Directory {
+            users: vec![200000],
+            groups: vec![200002],
+        };
+        let first = registry
+            .allocate_with(&no_tasks, &directory)
+            .expect("identity");
+        assert_eq!(
+            first.uid, 200001,
+            "an ID taken in one of the namespaces was handed out"
+        );
+        let second = registry
+            .allocate_with(&no_tasks, &directory)
+            .expect("identity");
+        assert_eq!(second.uid, 200003);
+        let blocked = registry
+            .allocate_with(&no_tasks, &directory)
+            .expect_err("the remaining IDs belong to the host");
+        assert!(blocked.contains("exhausted"), "{blocked}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An ID that a passwd and a group entry both claim is taken as well.
+    #[test]
+    fn allocation_skips_ids_taken_in_both_namespaces() {
+        let (root, registry) = registry(200000..200002);
+        let directory = Directory {
+            users: vec![200000],
+            groups: vec![200000],
+        };
+        let identity = registry
+            .allocate_with(&no_tasks, &directory)
+            .expect("identity");
+        assert_eq!(identity.uid, 200001);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An answer the databases cannot give is never read as "no entry". When
+    /// a lookup fails, nothing is handed out and nothing is reserved, the
+    /// record of the order does not move, and allocation resumes at the same
+    /// pair once the databases answer.
+    #[test]
+    fn a_failing_account_lookup_blocks_allocation_and_leaves_the_order_in_place() {
+        for name in ["accounts", "groups"] {
+            let (root, registry) = registry(200000..200002);
+            let directory = Directory::empty();
+            let failing = if name == "accounts" {
+                directory.accounts_unreachable()
+            } else {
+                directory.groups_unreachable()
+            };
+            let error = registry
+                .allocate_with(&no_tasks, &*failing)
+                .expect_err("an unknown account state must block allocation");
+            assert!(
+                error.contains("directory server unreachable"),
+                "{name}: {error}"
+            );
+            // The error names the lookup that failed.
+            let failed = if name == "accounts" {
+                "host accounts"
+            } else {
+                "host groups"
+            };
+            assert!(
+                error.contains(failed),
+                "{name}: the error does not name the failed check: {error}"
+            );
+            assert!(
+                registry.reservations().unwrap().is_empty(),
+                "{name}: a pair was reserved although the host accounts were unknown"
+            );
+            assert!(
+                !root.join(POSITION_FILE).exists(),
+                "{name}: the order moved past a pair that was never handed out"
+            );
+            drop(failing);
+            let identity = registry
+                .allocate_with(&no_tasks, &directory)
+                .expect("identity once the directory answers");
+            assert_eq!(
+                identity.uid, 200000,
+                "{name}: the failed attempt moved the order"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// One unknown answer refuses the pair it belongs to. The registry does
+    /// not skip past that pair to one it can check.
+    #[test]
+    fn an_unknown_answer_for_one_id_is_not_skipped() {
+        let (root, registry) = registry(200000..200003);
+        let held = reserve(&registry).expect("identity");
+        assert_eq!(held.uid, 200000);
+        // The databases answer every lookup but the one for the next pair.
+        let directory = AccountsFrom(
+            |uid: u32| {
+                if uid == 200001 {
+                    Err("connection timed out".to_string())
+                } else {
+                    Ok(false)
+                }
+            },
+            |_: u32| Ok(false),
+        );
+        let error = registry
+            .allocate_with(&no_tasks, &directory)
+            .expect_err("an unknown answer must not be read as free");
+        assert!(error.contains("connection timed out"), "{error}");
+        assert!(error.contains("200001"), "{error}");
+        assert_eq!(reserved(&registry), vec![200000], "nothing was reserved");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The real databases, reached through the name service switch of the C
+    /// library, report every ID the local files list as taken: an entry that
+    /// exists locally can never look free to the registry.
+    #[test]
+    fn the_real_databases_report_every_locally_listed_id_as_taken() {
+        for uid in passwd_uids().expect("local accounts") {
+            assert!(
+                NssAccounts
+                    .has_account(uid)
+                    .expect("lookup of a listed UID"),
+                "UID {uid} is listed locally but the lookup did not find it"
+            );
+        }
+        let listed: Vec<u32> = fs::read_to_string("/etc/group")
+            .expect("local group file")
+            .lines()
+            .filter_map(|line| line.split(':').nth(2)?.parse().ok())
+            .collect();
+        assert!(!listed.is_empty(), "the host lists no groups");
+        for gid in listed {
+            assert!(
+                NssAccounts.has_group(gid).expect("lookup of a listed GID"),
+                "GID {gid} is listed locally but the lookup did not find it"
+            );
+        }
+    }
+
+    /// An ID that neither real database knows is free. The entry of the root
+    /// account is found through the smallest buffer too: the lookup grows
+    /// the buffer until the answer fits.
+    #[test]
+    fn the_real_lookup_reports_an_unknown_id_as_free_and_grows_the_answer_buffer() {
+        // No account holds this ID: it lies far above the ranges directory
+        // services assign and is absent from the local files of the host.
+        let unknown = 4294967290;
+        assert!(!NssAccounts.has_account(unknown).expect("lookup of a UID"));
+        assert!(!NssAccounts.has_group(unknown).expect("lookup of a GID"));
+
+        let account = nss_entry_with_buffer(0, "passwd", "UID", 1, NSS_MAX_BUFFER, lookup_passwd)
+            .expect("lookup of the root account through a one-byte buffer");
+        assert!(account);
+        let group = nss_entry_with_buffer(0, "group", "GID", 1, NSS_MAX_BUFFER, lookup_group)
+            .expect("lookup of the root group through a one-byte buffer");
+        assert!(group);
+    }
+
+    /// A lookup whose answer does not fit the largest buffer is an error. It
+    /// is never read as "no entry".
+    #[test]
+    fn the_real_lookup_fails_closed_when_the_answer_fits_no_buffer() {
+        let error = nss_entry_with_buffer(0, "passwd", "UID", 8, 8, lookup_passwd)
+            .expect_err("the answer cannot fit");
+        assert!(
+            error.contains("cannot look up UID 0 in the passwd database"),
+            "{error}"
+        );
+        assert!(error.contains("does not fit"), "{error}");
+        let error = nss_entry_with_buffer(0, "group", "GID", 8, 8, lookup_group)
+            .expect_err("the answer cannot fit");
+        assert!(
+            error.contains("cannot look up GID 0 in the group database"),
+            "{error}"
+        );
+        assert!(error.contains("does not fit"), "{error}");
+    }
+
+    /// Only an answer that confirms the absence of an entry is read as
+    /// free. Every other answer is either an entry, a buffer too small, or
+    /// unknown.
+    #[test]
+    fn only_a_confirmed_absence_is_free() {
+        use Answer::*;
+        assert_eq!(nss_answer(0, false), Free);
+        assert_eq!(nss_answer(libc::ENOENT, false), Free);
+        assert_eq!(nss_answer(0, true), Taken);
+        assert_eq!(nss_answer(libc::ENOENT, true), Unknown);
+        assert_eq!(nss_answer(libc::ERANGE, false), Retry);
+        assert_eq!(nss_answer(libc::ERANGE, true), Retry);
+        for code in [
+            libc::EIO,
+            libc::ETIMEDOUT,
+            libc::EAGAIN,
+            libc::EBUSY,
+            libc::ENOMEM,
+            libc::EMFILE,
+            libc::EINTR,
+            libc::EACCES,
+            libc::EPERM,
+            libc::EBADF,
+            libc::ESRCH,
+        ] {
+            assert_eq!(nss_answer(code, false), Unknown, "code {code}");
+            assert_eq!(nss_answer(code, true), Unknown, "code {code}");
+        }
     }
 
     // The tests below change the identity of a child process and therefore
@@ -1355,7 +1804,7 @@ mod tests {
         // The crashed orchestrator reserved 200000 before its process leaked.
         let stale = IdentityRegistry::new(&root, 200000..200001, caller).expect("registry");
         let stale_identity = stale
-            .allocate_with(&no_tasks, &passwd_uids)
+            .allocate_with(&no_tasks, &NssAccounts)
             .expect("stale reservation");
         assert_eq!(stale_identity.uid, 200000);
         let error = stale
