@@ -2959,9 +2959,11 @@ mod tests {
         close_fds(&[write]);
         let received = receive_checkout(&mut RawFdIo(read), &destination);
         let sent = wait_bounded(sender, HELPER_TIMEOUT);
+        close_fds(&[read]);
+        // Restore owner write permission so non-root test runs can remove the fixture.
+        fs::set_permissions(source.join("src"), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(sent, Ok(0), "the sender finished cleanly");
         received.expect("the checkout was received");
-        close_fds(&[read]);
         assert_eq!(
             fs::read_to_string(destination.join("README.md")).unwrap(),
             "checkout-readme\n"
@@ -3026,7 +3028,7 @@ mod tests {
             std::path::PathBuf::from("../secret-elsewhere")
         );
         // Nothing was followed: the received entries are the links themselves.
-        assert!(fs::symlink_metadata(destination.join("link-file"))
+        assert!(fs::symlink_metadata(destination.join("dir/link-file"))
             .unwrap()
             .file_type()
             .is_symlink());
