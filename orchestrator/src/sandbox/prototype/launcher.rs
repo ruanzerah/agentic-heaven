@@ -3114,7 +3114,8 @@ mod tests {
     #[test]
     fn identity_cleanup_requires_both_namespaces_to_report_no_entry() {
         let root = temp_dir("identity-cleanup-accounts");
-        let registry = IdentityRegistry::new(&root, 200000..200003, (1000, 1000)).unwrap();
+        let caller = unsafe { (libc::geteuid(), libc::getegid()) };
+        let registry = IdentityRegistry::new(&root, 200000..200003, caller).unwrap();
         let reservation = Reservation {
             uid: 200000,
             proven: true,
@@ -3166,7 +3167,8 @@ mod tests {
     #[test]
     fn reclamation_requires_proven_in_range_reservations_before_checking_accounts() {
         let root = temp_dir("reclaim-reservation");
-        let registry = IdentityRegistry::new(&root, 200000..200003, (1000, 1000)).unwrap();
+        let caller = unsafe { (libc::geteuid(), libc::getegid()) };
+        let registry = IdentityRegistry::new(&root, 200000..200003, caller).unwrap();
         for (uid, proven, reason) in [
             (200001, false, "not written by this launcher"),
             (200003, true, "outside the run identity range"),
