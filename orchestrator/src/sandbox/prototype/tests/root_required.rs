@@ -16,15 +16,15 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{parse, Fixture};
+use super::{
+    assert_repository_check, digest_tree, init_repository, parse, Fixture, REPOSITORY_CHECK,
+};
 use crate::sandbox::prototype::identity::{scan_uid_tasks, IdentityRegistry};
 use crate::sandbox::prototype::landlock_policy::Scratch;
 use crate::sandbox::prototype::launcher::create_run_dirs;
 use crate::sandbox::prototype::launcher::{
     launch, launch_policy_only, LaunchRequest, Limits, RunOutcome,
 };
-use sha2::{Digest, Sha256};
-use std::path::Path;
 
 const EPERM: &str = "1";
 
@@ -805,31 +805,47 @@ fn the_checkout_is_copied_without_the_run_reading_the_source() {
     fixture.cleanup();
 }
 
-fn digest_tree(path: &Path) -> Vec<(String, String)> {
-    fn walk(path: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
-        let mut entries: Vec<_> = fs::read_dir(path).unwrap().flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let sub = entry.path();
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            let kind = entry.file_type().unwrap();
-            if kind.is_symlink() {
-                out.push((
-                    name,
-                    format!("link:{}", fs::read_link(&sub).unwrap().display()),
-                ));
-            } else if kind.is_dir() {
-                out.push((name.clone(), "dir".into()));
-                walk(&sub, &format!("{name}/"), out);
-            } else {
-                out.push((
-                    name,
-                    format!("{:x}", Sha256::digest(fs::read(&sub).unwrap())),
-                ));
-            }
-        }
+/// The launcher owns the run directories, so under a unique run UID Git
+/// refuses a repository in any directory the run did not create. The one at
+/// the root of the checkout, where the command starts, is named for Git by
+/// the launcher; Git must still refuse a repository in the run's temporary
+/// directory, which is owned the same way.
+#[test]
+#[ignore = "requires root: performs the unique UID/GID drop"]
+fn a_repository_at_the_checkout_root_is_trusted_exactly_in_its_run() {
+    require_root();
+    let fixture = Fixture::new("root-git-root");
+    init_repository(&fixture.source, &["README.md", "src/main.rs"]);
+    let before = digest_tree(&fixture.source);
+    let mut request = fixture.request(
+        &[
+            "/bin/sh".to_string(),
+            "-ec".to_string(),
+            REPOSITORY_CHECK.to_string(),
+        ],
+        Duration::from_secs(30),
+        Limits::default(),
+    );
+    request
+        .extra_env
+        .push(("CI_EXPECT_FOREIGN_OWNER".to_string(), "1".to_string()));
+    let parent = fs::canonicalize(fixture.config.scratch_root.join("workspace")).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let outcome = launch(&request).expect("launch repository check");
+        assert!(outcome.passed(), "{}", outcome.logs);
+        let (uid, _) = outcome.identity.expect("run identity");
+        assert!(!seen.contains(&uid), "UID {uid} was reused by a later run");
+        seen.push(uid);
+        let cwd = assert_repository_check(&outcome.logs, "checkout-readme", true);
+        assert_eq!(cwd, parent.join(uid.to_string()), "{}", cwd.display());
+        assert_eq!(
+            digest_tree(&fixture.source),
+            before,
+            "the source was modified"
+        );
+        assert_registry_empty(&fixture);
+        assert!(scratch_parents_are_empty(&fixture));
     }
-    let mut out = Vec::new();
-    walk(path, "", &mut out);
-    out
+    fixture.cleanup();
 }

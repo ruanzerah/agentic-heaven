@@ -42,7 +42,8 @@ exec docker -H unix:///run/docker.sock run --rm --pull=never --network=none --re
         grep -E "^(CapEff|NoNewPrivs|Seccomp):" /proc/self/status
         stat -f -c "%n type=%T fragment_bytes=%S blocks=%b inodes=%c" /mounted-ci/scratch/*
         grep " /mounted-ci/scratch/" /proc/self/mountinfo
-        exec /test-libs/ld-linux-x86-64.so.2 --library-path /test-libs /mounted-test \
-            --exact sandbox::prototype::tests::mounted_ci::git_project_runs_twice_on_static_scratch \
+        exec /test-libs/ld-linux-x86-64.so.2 --library-path /test-libs /mounted-test --exact \
+            sandbox::prototype::tests::mounted_ci::git_project_runs_twice_on_static_scratch \
+            sandbox::prototype::tests::mounted_ci::existing_repository_at_the_checkout_root_runs_from_the_project_directory \
             --ignored --nocapture --test-threads=1
     '

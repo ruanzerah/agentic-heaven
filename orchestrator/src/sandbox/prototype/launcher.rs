@@ -17,11 +17,21 @@
 //! following symbolic links, and streams it through a pipe; the child
 //! receives the stream after dropping to the run identity.
 //!
+//! The command starts in the root of its copy of the checkout and its Git
+//! must accept a repository there. The launcher owns that directory, which
+//! Git refuses under another user: [`provision_git_config`] names it, and
+//! nothing else, in the global Git configuration of the run.
+//!
 //! [`launch_policy_only`] exists for isolated Landlock/seccomp policy
 //! validation on hosts without privileges. It is not a sandbox.
 //!
 //! # Residual risks
 //!
+//! * **Git trusts the workspace.** The run's Git accepts a repository at the
+//!   root of its working directory although the launcher owns that
+//!   directory. The entry names one path of one run: a repository in the
+//!   run's home or temporary directory, which the launcher owns as well,
+//!   stays refused, and the configuration is removed with the run.
 //! * **After `fork`.** The ruleset and the seccomp program are prepared before
 //!   the fork; the child itself only calls libc functions, receives the
 //!   checkout into the run directory (as the run identity, before any
@@ -1432,6 +1442,10 @@ fn execute(
         // validation leaves RLIMIT_NPROC alone.
         Mode::PolicyOnly => None,
     };
+    // Configured before anything untrusted runs: a failure here means the
+    // command is not executed, and the run directories are still cleaned.
+    provision_git_config(run)
+        .map_err(|error| SandboxError(format!("cannot configure the run's Git: {error}")))?;
     let started = Instant::now();
     let (pid, fds) = match spawn(request, mode, identity, run, nproc) {
         Ok(spawned) => spawned,
@@ -2587,6 +2601,80 @@ fn safe_entry(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Git in the project directory
+// ---------------------------------------------------------------------------
+
+/// Name of the run's global Git configuration, in the run's home directory.
+const GIT_GLOBAL_CONFIG: &str = ".gitconfig";
+
+/// Writes the run's global Git configuration: one `safe.directory` entry
+/// that names the run's workspace, and nothing else.
+///
+/// Git refuses a repository whose worktree, git directory or gitfile
+/// belongs to another user. The run directories belong to the launcher, so
+/// under a unique run identity Git would refuse every repository at the
+/// root of the checkout, which is the command's working directory. Git
+/// accepts an exact path from its protected configuration, and a run's
+/// global configuration is protected. This entry names the directory the
+/// launcher itself created and trusts. It is not a wildcard and names no
+/// other directory, so Git still refuses a repository in the run's home or
+/// temporary directory. The file lives in the run's home and is removed
+/// with it; the launcher reads and changes no configuration outside the
+/// run. The run could write this file itself: its home is writable by the
+/// run. This is compatibility for the command, not a privilege.
+fn provision_git_config(run: &Scratch) -> io::Result<()> {
+    // Git compares the entry with the physical path of the worktree.
+    let workspace = fs::canonicalize(&run.workspace)?;
+    let mut content = Vec::new();
+    content.extend_from_slice(
+        b"# Provisioned by the Agentic Heaven CI launcher; removed with the run.\n\
+          [safe]\n\tdirectory = ",
+    );
+    content.extend_from_slice(&git_config_value(&workspace)?);
+    content.push(b'\n');
+    let path = run.home.join(GIT_GLOBAL_CONFIG);
+    // Created for this run only: an entry that is already there is not ours.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    // The launcher's umask must not decide whether the run can read this.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o644) } != 0 {
+        return Err(errno());
+    }
+    let created = file.metadata()?;
+    if !created.is_file() || created.mode() & 0o777 != 0o644 {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file the run can read",
+            path.display()
+        )));
+    }
+    file.write_all(&content)
+}
+
+/// A path as a quoted Git configuration value, which Git reads back as the
+/// same bytes. Inside quotes only the quote and the backslash are special.
+/// A control character cannot be represented there and is refused.
+fn git_config_value(path: &Path) -> io::Result<Vec<u8>> {
+    let mut value = vec![b'"'];
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'"' => value.extend_from_slice(b"\\\""),
+            b'\\' => value.extend_from_slice(b"\\\\"),
+            0x00..=0x1f | 0x7f => {
+                return Err(io::Error::other(format!(
+                    "the workspace path {} contains a control character",
+                    path.display()
+                )))
+            }
+            byte => value.push(byte),
+        }
+    }
+    value.push(b'"');
+    Ok(value)
+}
+
 /// Applies `no_new_privs`, the Landlock ruleset prepared before the fork and
 /// the seccomp filter, and proves from the kernel that all three are active.
 fn child_confine(ruleset_fd: RawFd, fprog: &libc::sock_fprog) -> io::Result<()> {
@@ -3470,5 +3558,178 @@ mod tests {
         ] {
             assert!(parse_reply(damaged.as_bytes()).is_err(), "accepted {damaged:?}");
         }
+    }
+
+    /// Reads a setting back with the local Git, exactly as the run's Git
+    /// reads the file.
+    fn git_config(path: &Path, args: &[&str]) -> Vec<u8> {
+        let output = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(path)
+            .args(args)
+            .output()
+            .expect("git is available in PATH");
+        assert!(
+            output.status.success(),
+            "git config {} {}: {}",
+            args.join(" "),
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    /// A run layout whose home holds the provisioned configuration.
+    fn provisioned(label: &str) -> (PathBuf, Scratch) {
+        let root = temp_dir(label);
+        let run = Scratch::under(&root, "200042");
+        for dir in run.dirs() {
+            fs::create_dir_all(dir).unwrap();
+        }
+        provision_git_config(&run).expect("provision the run's Git configuration");
+        (root, run)
+    }
+
+    /// The workspace's physical path: what the provisioned entry must hold.
+    fn workspace_path(run: &Scratch) -> Vec<u8> {
+        fs::canonicalize(&run.workspace)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec()
+    }
+
+    /// The run's Git names its workspace, exactly once, in a form the local
+    /// Git reads back byte for byte. Nothing else is configured.
+    #[test]
+    fn the_runs_git_configuration_trusts_exactly_its_workspace() {
+        let (root, run) = provisioned("git-config");
+        let path = run.home.join(".gitconfig");
+        assert_eq!(
+            git_config(&path, &["--get-all", "safe.directory"]),
+            [workspace_path(&run), b"\n".to_vec()].concat()
+        );
+        assert_eq!(
+            git_config(&path, &["--list", "--name-only"]),
+            b"safe.directory\n"
+        );
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file(), "a regular file, not a link");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        // Only the home received anything.
+        assert!(fs::read_dir(&run.workspace).unwrap().next().is_none());
+        assert!(fs::read_dir(&run.tmp).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A workspace path is data. Whatever it contains, Git reads back the
+    /// same path; a control character cannot be written safely, so nothing
+    /// is provisioned at all.
+    #[test]
+    fn git_configuration_values_survive_git_quoting() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = temp_dir("git-config-quoting");
+        let mut names: Vec<OsString> = [
+            "with space",
+            "quote\"and\\backslash",
+            "#leading;comment",
+            "~tilde",
+            "%(prefix)/etc",
+            "ünïcødé",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        names.push(OsString::from_vec(b"invalid-\xff".to_vec()));
+        for name in &names {
+            let label = name.to_string_lossy().into_owned();
+            // `Scratch::under` takes a run name as text; these need not be.
+            let run = Scratch {
+                workspace: base.join("workspace").join(name),
+                home: base.join("ci-home").join(name),
+                tmp: base.join("tmp").join(name),
+            };
+            for dir in run.dirs() {
+                fs::create_dir_all(dir).unwrap();
+            }
+            provision_git_config(&run).expect("provision");
+            assert_eq!(
+                git_config(
+                    &run.home.join(".gitconfig"),
+                    &["--get-all", "safe.directory"]
+                ),
+                [workspace_path(&run), b"\n".to_vec()].concat(),
+                "{label:?}"
+            );
+        }
+        let refused = Scratch::under(&base, "line\nbreak\ttab");
+        for dir in refused.dirs() {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let error = provision_git_config(&refused).expect_err("a control character");
+        assert!(error.to_string().contains("control character"), "{error}");
+        assert!(
+            !refused.home.join(".gitconfig").try_exists().unwrap(),
+            "a refused path left a file behind"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The configuration belongs to one run and is never replaced: an entry
+    /// already in the run's home, even a link, stops the launch untouched.
+    #[test]
+    fn git_configuration_is_never_replaced() {
+        let (root, run) = provisioned("git-config-existing");
+        let path = run.home.join(".gitconfig");
+        let first = fs::read(&path).unwrap();
+        assert!(
+            provision_git_config(&run).is_err(),
+            "the same run was provisioned twice"
+        );
+        assert_eq!(fs::read(&path).unwrap(), first, "the first file changed");
+
+        fs::remove_file(&path).unwrap();
+        let other = temp_dir("git-config-decoy");
+        let decoy = other.join("decoy");
+        fs::write(&decoy, b"[safe]\n\tdirectory = *\n").unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert!(
+            provision_git_config(&run).is_err(),
+            "a link in place of the file was accepted"
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), b"[safe]\n\tdirectory = *\n");
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    /// The launcher's umask must not decide whether the run can read the
+    /// entry: under a unique identity the run is neither its owner nor in
+    /// its group.
+    #[test]
+    fn git_configuration_stays_readable_whatever_the_umask() {
+        let root = temp_dir("git-config-umask");
+        let run = Scratch::under(&root, "200042");
+        for dir in run.dirs() {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let previous = unsafe { libc::umask(0o077) };
+        let provisioned = provision_git_config(&run);
+        unsafe { libc::umask(previous) };
+        provisioned.expect("provision");
+        assert_eq!(
+            fs::symlink_metadata(run.home.join(".gitconfig"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

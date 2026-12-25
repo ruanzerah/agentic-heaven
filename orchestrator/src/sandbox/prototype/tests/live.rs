@@ -11,7 +11,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::{parse, status, Fixture, ENOSPC};
+use super::{
+    assert_repository_check, digest_tree, init_repository, parse, status, Fixture, ENOSPC,
+    REPOSITORY_CHECK,
+};
 use crate::ci::MAX_LOG_BYTES;
 use crate::sandbox::probe::{SandboxCapabilities, POLICY_ONLY_REQUIREMENTS};
 use crate::sandbox::prototype::identity::CiLock;
@@ -79,37 +82,6 @@ fn denied<'a>(report: &'a BTreeMap<String, String>, key: &str, logs: &str) -> &'
     value
 }
 
-/// Content digest of a directory tree: names, kinds and file contents.
-fn digest_tree(path: &Path) -> Vec<(String, String)> {
-    use sha2::{Digest, Sha256};
-    fn walk(path: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
-        let mut entries: Vec<_> = fs::read_dir(path).unwrap().flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let sub = entry.path();
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            let kind = entry.file_type().unwrap();
-            if kind.is_symlink() {
-                out.push((
-                    name,
-                    format!("link:{}", fs::read_link(&sub).unwrap().display()),
-                ));
-            } else if kind.is_dir() {
-                out.push((name.clone(), "dir".into()));
-                walk(&sub, &format!("{name}/"), out);
-            } else {
-                out.push((
-                    name,
-                    format!("{:x}", Sha256::digest(fs::read(&sub).unwrap())),
-                ));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(path, "", &mut out);
-    out
-}
-
 /// True while a process exists and is not a zombie awaiting reaping.
 fn alive(pid: i32) -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -158,6 +130,39 @@ fn a_project_can_stage_and_check_its_sources_with_git() {
     assert!(outcome.logs.contains("checkout-readme"), "{}", outcome.logs);
     assert!(!fixture.source.join(".git").exists());
     assert_eq!(digest_tree(&fixture.source), source_before);
+    assert!(scratch_is_empty(&fixture));
+    fixture.cleanup();
+}
+
+/// A repository that already exists at the root of the checkout is checked
+/// from the project directory. The command starts there and its Git names
+/// that directory, and nothing else, as trusted.
+#[test]
+fn an_existing_repository_at_the_checkout_root_is_checked_from_the_project_directory() {
+    host_supports_policy_validation();
+    let fixture = Fixture::new("project-git-root");
+    init_repository(&fixture.source, &["README.md", "src/main.rs"]);
+    let before = digest_tree(&fixture.source);
+    let mut request = fixture.request(
+        &["/bin/sh".into(), "-ec".into(), REPOSITORY_CHECK.to_string()],
+        Duration::from_secs(30),
+        Limits::default(),
+    );
+    // Policy validation keeps the runner's UID, so no directory has a
+    // foreign owner here: the refusal branch must stay inactive.
+    request
+        .extra_env
+        .push(("CI_EXPECT_FOREIGN_OWNER".to_string(), "0".to_string()));
+    let outcome = launch_policy_only(&request).expect("launch repository check");
+    assert!(outcome.passed(), "{}", outcome.logs);
+    let cwd = assert_repository_check(&outcome.logs, "checkout-readme", false);
+    let parent = fs::canonicalize(fixture.config.scratch_root.join("workspace")).unwrap();
+    assert_eq!(cwd.parent(), Some(parent.as_path()), "{}", cwd.display());
+    assert_eq!(
+        digest_tree(&fixture.source),
+        before,
+        "the source was modified"
+    );
     assert!(scratch_is_empty(&fixture));
     fixture.cleanup();
 }
