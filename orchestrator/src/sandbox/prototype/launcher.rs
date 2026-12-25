@@ -672,7 +672,10 @@ fn read_until(fd: RawFd, deadline: Instant) -> io::Result<Vec<u8>> {
 /// Serializes the launcher's reply. The header is one `key=value` line per
 /// field and ends at the first empty line; everything after it is the log.
 /// The identity is `uid,gid` or `none`; the launcher knows the pair it was
-/// given, so the caller receives it back instead of guessing.
+/// given, so the caller receives it back instead of guessing. The reason
+/// of a failure is one line: each backslash is doubled and each line break
+/// is written `\n` or `\r`, so a path quoted in the reason cannot split the
+/// header.
 fn encode_reply(
     outcome: &Result<RunOutcome, SandboxError>,
     identity: Option<(u32, u32)>,
@@ -692,8 +695,19 @@ fn encode_reply(
             identity,
             outcome.logs
         ),
-        Err(error) => format!("status=error\nidentity={identity}\nmessage={error}\n\n"),
+        Err(error) => format!(
+            "status=error\nidentity={identity}\nmessage={}\n\n",
+            one_line(&error.to_string())
+        ),
     }
+}
+
+/// A reason of a failure as one line: backslashes are doubled and line
+/// breaks are written as `\n` and `\r`.
+fn one_line(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Parses the launcher's reply. A malformed or missing field is an error
@@ -3535,6 +3549,22 @@ mod tests {
         assert!(
             error.to_string().contains("the run could not start"),
             "{error}"
+        );
+    }
+
+    /// A reason often quotes a path. One with a line break must not split
+    /// the header of the reply, or the caller learns "malformed line"
+    /// instead of why the run did not start.
+    #[test]
+    fn an_error_reason_with_a_line_break_stays_on_one_reply_line() {
+        let text = encode_reply(
+            &Err(SandboxError("refused /a\nb and c\\d".to_string())),
+            Some((200042, 200042)),
+        );
+        let error = parse_reply(text.as_bytes()).expect_err("error reply");
+        assert_eq!(
+            error.to_string(),
+            "launcher process failed: refused /a\\nb and c\\\\d"
         );
     }
 
