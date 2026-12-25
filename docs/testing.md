@@ -14,9 +14,16 @@ Local verification is split by component and by end-to-end flow:
   profile in `deploy/` and process/rlimit/container controls, not host AppArmor
   or host cgroup delegation.
   The separate Landlock prototype's policy-only tests run as a non-root user on
-  Linux with Landlock ABI 4 or later and seccomp. Its Git compatibility test
-  requires `git` in `PATH` within the allowed toolchain directories. It stages
-  files and reads the index in a fresh repository in the confined checkout.
+  Linux with Landlock ABI 4 or later and seccomp. Its Git compatibility tests
+  require `git` in `PATH` within the allowed toolchain directories: one stages
+  files and reads the index in a fresh repository in the confined checkout, the
+  other checks a repository that already exists at the root of the checkout
+  from the working directory. The launcher owns that directory, so it names
+  it, and nothing else, in the global Git configuration of the run
+  (`safe.directory`); Git's ownership check stays active everywhere else.
+  This relies on no system Git configuration (`/etc/gitconfig`) that names
+  other directories, on the host that runs the policy tests and in the
+  runtime image: the run may read it. The image ships none.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency
@@ -130,11 +137,16 @@ bash e2e/mounted-ci.sh identity "$binary"
 The script uses a disposable, offline container with Docker's default isolation
 and no image pulls. `policy` keeps the caller's unprivileged UID/GID;
 `identity` uses container root with only `SETUID`, `SETGID`, and `KILL`
-for the launcher. Each checks two real launcher runs, workspace execution,
-Git staging and diff checks, and scratch cleanup. The launcher checks the
-configured tmpfs byte and inode totals; this fixture does not exhaust them.
-Only the exact ignored fixture is selected; the ordinary suite and CI jobs
-do not require these mounts.
+for the launcher. Two ignored fixtures each run twice: one creates a
+repository in its working directory, the root of the checkout, and executes
+a script from there; the other checks a repository that already exists
+there and reports its working directory. Both cover Git staging and diff
+checks, an unchanged checkout and scratch cleanup after every run. In
+`identity` mode the second also requires Git to refuse a repository in the
+launcher-owned temporary directory. The launcher
+checks the configured tmpfs byte and inode totals; these fixtures do not
+exhaust them. Only those two ignored fixtures are selected; the ordinary
+suite and CI jobs do not require these mounts.
 
 ## CI workflow
 

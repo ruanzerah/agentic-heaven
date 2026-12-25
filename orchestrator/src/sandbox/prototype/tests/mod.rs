@@ -14,7 +14,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use super::landlock_policy::Scratch;
 use super::launcher::{LaunchRequest, Limits, SandboxConfig};
@@ -194,6 +197,150 @@ fn status(report: &BTreeMap<String, String>, key: &str) -> i32 {
         .and_then(|value| value.split(':').next())
         .and_then(|rc| rc.parse().ok())
         .unwrap_or(-1)
+}
+
+/// Content digest of a directory tree: names, kinds, modes and file contents.
+fn digest_tree(path: &Path) -> Vec<(String, String)> {
+    fn walk(path: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(path).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let sub = entry.path();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            let kind = entry.file_type().unwrap();
+            let mode = entry.metadata().unwrap().permissions().mode() & 0o7777;
+            if kind.is_symlink() {
+                out.push((
+                    name,
+                    format!("link:{}", fs::read_link(&sub).unwrap().display()),
+                ));
+            } else if kind.is_dir() {
+                out.push((name.clone(), format!("dir:{mode:o}")));
+                walk(&sub, &format!("{name}/"), out);
+            } else {
+                out.push((
+                    name,
+                    format!("{mode:o}:{:x}", Sha256::digest(fs::read(&sub).unwrap())),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(path, "", &mut out);
+    out
+}
+
+/// The subject of the one commit of [`init_repository`].
+const FIXTURE_COMMIT: &str = "fixture commit";
+
+/// Turns `dir` into a repository with one commit of `paths`, using the local
+/// Git. The fixture depends on no configuration of the runner: without this,
+/// a global default branch, hook or signing setting would change it.
+fn init_repository(dir: &Path, paths: &[&str]) {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            // Without a count, any inherited GIT_CONFIG_KEY_n is ignored.
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env("GIT_AUTHOR_NAME", "Agentic Heaven fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Agentic Heaven fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .expect("git is available in PATH");
+        assert!(
+            output.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    let mut add = vec!["add", "--"];
+    add.extend_from_slice(paths);
+    git(&add);
+    git(&["commit", "-q", "-m", FIXTURE_COMMIT]);
+}
+
+/// Checks a repository that already exists at the root of the checkout, from
+/// the project directory itself: the command starts there and never changes
+/// directory. The run's Git must name that directory as trusted, and nothing
+/// else. With `CI_EXPECT_FOREIGN_OWNER=1` the launcher, not the run, owns the
+/// run directories: Git must then still refuse a repository in the run's
+/// temporary directory, which is owned the same way but is not named.
+const REPOSITORY_CHECK: &str = r#"
+git status --short --untracked-files=no
+git log -1 --format=%s
+git show HEAD:README.md
+git diff --check
+trusted=$(git config --global --get-all safe.directory)
+echo "trusted=$trusted"
+echo "pwd=$PWD"
+test "$trusted" = "$PWD"
+test "$(git rev-parse --show-toplevel)" = "$PWD"
+git config --global --list --name-only
+# The copy belongs to the run, even where the checkout was read-only.
+chmod u+w src/main.rs
+printf 'more\n' >> src/main.rs
+git add -- src/main.rs
+git diff --cached --check
+if [ "${CI_EXPECT_FOREIGN_OWNER:-}" = 1 ]; then
+    git -C "$TMPDIR" init -q
+    if git -C "$TMPDIR" status >"$TMPDIR/status" 2>&1; then
+        echo "unexpected: Git accepted a repository in the launcher-owned temporary directory"
+        exit 3
+    fi
+    grep -q "detected dubious ownership" "$TMPDIR/status" || { cat "$TMPDIR/status"; exit 4; }
+    echo "foreign-owner-refused"
+fi
+"#;
+
+/// Verifies what [`REPOSITORY_CHECK`] printed and returns the working
+/// directory it ran in. `readme` is the content the fixture committed.
+fn assert_repository_check(logs: &str, readme: &str, foreign_owner: bool) -> PathBuf {
+    let lines: Vec<&str> = logs.lines().collect();
+    for line in [FIXTURE_COMMIT, readme, "safe.directory"] {
+        assert!(
+            lines.contains(&line),
+            "{line:?} missing from the repository check: {logs}"
+        );
+    }
+    // Exactly one protected entry, and it names the working directory.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| **line == "safe.directory")
+            .count(),
+        1,
+        "the run's Git configuration holds more than safe.directory: {logs}"
+    );
+    let field = |key: &str| -> String {
+        let mut values: Vec<String> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(key))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(values.len(), 1, "{key} must be reported once: {logs}");
+        values.remove(0)
+    };
+    let pwd = field("pwd=");
+    assert_eq!(field("trusted="), pwd, "{logs}");
+    assert_eq!(
+        lines.contains(&"foreign-owner-refused"),
+        foreign_owner,
+        "{logs}"
+    );
+    PathBuf::from(pwd)
 }
 
 const ENOSPC: &str = "28";
