@@ -174,8 +174,7 @@ The markers `PHASE_Q_CHAT_OK`, `PHASE_H_ONE_OK`, `PHASE_H_TWO_OK` and
 `PHASE_S_BOLT_OK` were confirmed at the time (the single-worker E2E now emits
 `E2E_CHAT_OK`, `E2E_ONE_OK`, `E2E_QUEUE_OK` and `E2E_BOLT_OK`).
 
-Container memory peak (`memory.peak` in the historical trial), CPU
-(`cpu.stat`) and container lifetime for
+Cgroup memory peak (`memory.peak`), CPU (`cpu.stat`) and container lifetime for
 each worker run during the trial:
 
 | Worker | Executor | Peak memory | CPU | Lifetime |
@@ -239,8 +238,8 @@ namespaces and on verified external binaries. Run it manually before promoting
 any candidate; for the second backend and the Docker reference see
 [R.2](../../docs/sandbox-r2.md). Optionally, `LAB_DB_ROOT=<usr extracted from the
 mariadb package>` adds MariaDB to the sandbox trial; `measure.mjs` measures
-time, CPU, memory and tasks of the three backends (historical lab reference
-only; see R.2).
+time, CPU, memory and tasks of the three backends with a delegated cgroup v2
+(see R.2).
 
 ```bash
 # At the root of agentic-heaven, on a filesystem that allows execution.
