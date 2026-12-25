@@ -9,10 +9,9 @@ Local verification is split by component and by end-to-end flow:
   project stacks (`phase_u4f*.rs`), workspace CI/security, artifacts and
   GitHub external-effect intents/reconciliation (`external_effects.rs`, using
   a local mock GitHub API and smart-HTTP git server). The sandbox tests require
-  Bubblewrap namespaces inside the orchestrator container and fail closed if
-  unavailable; they use the container-contained sandbox design with the seccomp
-  profile in `deploy/` and process/rlimit/container controls, not host AppArmor
-  or host cgroup delegation.
+  Bubblewrap and a delegated cgroup v2; they fail closed if unavailable. A
+  container-contained sandbox without host cgroup delegation or AppArmor setup
+  is the target of a separate slice and is not active.
 - **Native Rust suites:** `cargo test --locked --manifest-path
   native/Cargo.toml` covers platform contracts, the host `ah` CLI and project
   TOML/env handling (with a fake `docker` in `PATH` for unit/idempotency
@@ -47,15 +46,15 @@ Local verification is split by component and by end-to-end flow:
   for the single-worker baseline and override combinations. It also asserts
   that the declared memory limits sum below 4 GiB. It does not exercise
   Docker Engine log rotation or network routing.
-- **Compose end-to-end:** `bash e2e/run.sh` (Linux, Compose >= 2.24.4)
-  builds the production images with the core Compose
+- **Compose end-to-end:** `bash e2e/run.sh` (Linux, Compose >= 2.24.4,
+  delegated cgroup v2) builds the production images with the core Compose
   file plus the database and visual feature overlays, and uses a temporary
   project `agentic-heaven-e2e-$$-$RANDOM`, `--env-file /dev/null` (ignoring
   `deploy/.env`), a synthetic Git repo and local model responses from the
   dependency-free Rust `e2e-fixture` binary (`native/src/bin/e2e-fixture.rs`,
   built as the `fixture` target in `native/Dockerfile`), which also provides
-  the `token`, `check` and `health` helpers. It removes its volumes and
-  temporary files on exit, and
+  the `token`, `check` and `health` helpers. It creates a temporary sub-cgroup,
+  removes its volumes and sub-cgroup on exit, and
   checks `E2E_CHAT_OK` (PM response via Console), `E2E_ONE_OK` (claim,
   commit, PR, CI with Bubblewrap, five validator phases, PNG reading,
   reviewer, owner approval and local merge) and `E2E_QUEUE_OK` (the single
@@ -63,7 +62,7 @@ Local verification is split by component and by end-to-end flow:
   tickets/branches/commits, isolated volume/display/db checks). It does not
   access GitHub or compile a real product repository.
 - **Synthetic two-project Compose acceptance:** `bash e2e/u4e-two-project.sh`
-  (Linux, Docker Compose, local images) starts two
+  (Linux, Docker Compose, delegated cgroup v2, local images) starts two
   isolated disposable Compose projects: `alpha` with the sample profile and
   database/visual overlays, and `beta` with the core profile and base stack
   only. It proves equal `T-0001` ticket IDs, cross-stack admin/proxy token
@@ -72,11 +71,12 @@ Local verification is split by component and by end-to-end flow:
   backup/verify/simulate/restore on `alpha`. It prints
   `E2E_U4E_ISOLATION_OK`, `E2E_CHAT_OK`, `E2E_QUEUE_OK`,
   `E2E_U4E_SWITCH_OK`, `E2E_U4E_BACKUP_RESTORE_OK` and
-  `E2E_U4E_TWO_PROJECT_OK`, and removes its own containers, volumes, networks
-  and temporary files. It builds the local images by default; set
-  `U4E_TWO_PROJECT_SKIP_BUILD=1` to reuse prebuilt local images. This is local
-  synthetic evidence with the fixture provider and synthetic repository; it
-  does not use external providers or GitHub.
+  `E2E_U4E_TWO_PROJECT_OK`, and removes its own containers, volumes, networks,
+  cgroup subpaths and temporary files. It builds the local images by default;
+  set `U4E_TWO_PROJECT_SKIP_BUILD=1` to reuse prebuilt local images. This is
+  local synthetic evidence with the fixture provider and synthetic repository;
+  it does not use external providers or GitHub and does not establish AppArmor
+  acceptance on the deployment host.
 - **Optional Bolt E2E:** set `BOLT_ARCHIVE` to the path printed by
   `bash e2e/bolt-runtime.sh --archive` and optionally
   `BOLT_VARIANT=jit` (default) or `default`. The helper resolves the latest
@@ -88,8 +88,9 @@ Local verification is split by component and by end-to-end flow:
   fixture provider/orchestrator/Console; it runs locally and in hosted CI
   integration without external providers or GitHub. Production Compose
   remains Q by default;
-  Bolt requires a local project (no GitHub remote). No host AppArmor setup or
-  host cgroup delegation is required.
+  Bolt requires a local project (no GitHub remote). On Ubuntu AppArmor
+  hosts, `E2E_APPARMOR=1` loads an E2E-only Bubblewrap profile; it is not a
+  deployment setting.
 - **Local backup/restore exercise:** `bash e2e/u4b-backup-restore-real.sh`
   (Linux, Docker Compose, local `agentic-heaven/orchestrator:local` image, `jq`,
   `tar`) runs Phase U.4b `backup`, `simulate` and
