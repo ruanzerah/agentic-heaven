@@ -36,11 +36,11 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -301,8 +301,8 @@ fn run_with_identity(request: &LaunchRequest) -> Result<RunOutcome, SandboxError
     .map_err(SandboxError)?;
     validate_layout(request)?;
     let root = request.config.scratch_root.clone();
-    let problems = reclaim_orphans(&registry, &root);
     prepare_parents(&root)?;
+    let problems = reclaim_orphans(&registry, &root);
     require_only_reserved(&root, &registry)?;
     let identity = allocate_unused_identity(&registry, &request.config.id_range)?;
     let run = Scratch::under(&root, &identity.uid.to_string());
@@ -969,16 +969,21 @@ fn reclaim_identity(
 ) -> Result<(), String> {
     kill_identity_tasks(uid)?;
     let run = Scratch::under(scratch_root, &uid.to_string());
-    // Missing directories are fine: the run may have died before creating them.
-    for dir in run.dirs() {
-        match run_as_identity(uid, &|| clean_run_contents(&run)) {
-            Ok(()) => {}
-            Err(_) if !dir.exists() => {}
-            Err(error) => return Err(error),
-        }
-    }
-    remove_run_dirs(&run).map_err(|e| e.to_string())?;
-    registry.drop_reservation(uid)
+    finish_reclaim(
+        &run,
+        || run_as_identity(uid, &|| clean_run_contents(&run)),
+        || registry.drop_reservation(uid),
+    )
+}
+
+fn finish_reclaim(
+    run: &Scratch,
+    clean_contents: impl FnOnce() -> Result<(), String>,
+    drop_reservation: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    clean_contents()?;
+    remove_run_dirs(run).map_err(|e| e.to_string())?;
+    drop_reservation()
 }
 
 /// Terminates every task running under `uid` and waits for them to go away.
@@ -1094,9 +1099,23 @@ pub(super) fn run_as_identity(uid: u32, action: &dyn Fn() -> io::Result<()>) -> 
 }
 
 /// Removes everything inside the run directories, keeping the directories.
+/// A partially created run may be missing any of the three directories.
 fn clean_run_contents(run: &Scratch) -> io::Result<()> {
     for dir in run.dirs() {
-        for entry in fs::read_dir(dir)?.flatten() {
+        // Scratch parents have already been validated and are not writable
+        // by the run. Open the final component without following links, and
+        // enumerate through that descriptor rather than reopening its path.
+        let directory = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+        {
+            Ok(directory) => directory,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))? {
+            let entry = entry?;
             let path = entry.path();
             if entry.file_type()?.is_dir() {
                 fs::remove_dir_all(&path)?;
@@ -2545,6 +2564,46 @@ mod tests {
             assert_eq!(gid, 200000);
             self.1.map_err(str::to_owned)
         }
+    }
+
+    #[test]
+    fn reclaim_finishes_partial_scratch_without_following_links() {
+        let root = temp_dir("reclaim-partial");
+        let registry = IdentityRegistry::new(&root.join("registry"), 200000..200001, unsafe {
+            (libc::getuid(), libc::getgid())
+        })
+        .unwrap();
+        let identity = registry
+            .allocate_with(&|_| Ok(0), &MockAccounts(Ok(false), Ok(false)))
+            .unwrap();
+        let run = Scratch::under(&root, &identity.uid.to_string());
+        for parent in Scratch::parents(&root) {
+            fs::create_dir(parent).unwrap();
+        }
+        let other = root.join("untouched");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep"), "fixture").unwrap();
+        std::os::unix::fs::symlink(&other, &run.workspace).unwrap();
+        let finish = || {
+            finish_reclaim(
+                &run,
+                || clean_run_contents(&run).map_err(|e| e.to_string()),
+                || registry.drop_reservation_with(identity.uid, &|_| Ok(0)),
+            )
+        };
+        assert!(finish().is_err());
+        assert!(registry.is_proven(identity.uid).unwrap());
+        assert!(other.join("keep").is_file());
+
+        fs::remove_file(&run.workspace).unwrap();
+        fs::create_dir(&run.workspace).unwrap();
+        fs::write(run.workspace.join("output"), "fixture").unwrap();
+        std::os::unix::fs::symlink(&other, run.workspace.join("link")).unwrap();
+        finish().unwrap();
+        assert!(registry.reservations().unwrap().is_empty());
+        assert!(!run.workspace.exists());
+        assert!(other.join("keep").is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
