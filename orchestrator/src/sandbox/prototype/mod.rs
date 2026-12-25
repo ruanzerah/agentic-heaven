@@ -5,6 +5,7 @@
 pub(super) mod identity;
 pub(super) mod landlock_policy;
 pub(super) mod launcher;
+mod scratch_mounts;
 pub(super) mod seccomp;
 pub(super) mod test_support;
 #[cfg(test)]

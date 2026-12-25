@@ -36,8 +36,9 @@
 //!   reparented when the launcher died keep running, confined, until the next
 //!   launch reclaims their identity; if the orchestrator never returns they
 //!   stay, so the service supervisor must restart it.
-//! * **Disk.** No byte or inode quota is enforced here; the next slice adds
-//!   static tmpfs mounts with exact limits.
+//! * **Disk.** Fixture directories have no byte or inode quota. An explicit
+//!   static layout checks pre-mounted tmpfs limits at launch; the mount
+//!   topology must remain stable for the run.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -58,6 +59,7 @@ use super::identity::{
     IdentityRegistry, NssAccounts, Reservation, DEFAULT_ID_RANGE,
 };
 use super::landlock_policy::{self, Scratch};
+use super::scratch_mounts::{self, StaticScratch};
 use super::seccomp::SyscallFilter;
 use crate::util::random_hex;
 
@@ -88,6 +90,7 @@ impl Default for Limits {
 pub(super) struct SandboxConfig {
     /// Holds the static `workspace`, `ci-home` and `tmp` directories.
     pub scratch_root: PathBuf,
+    static_scratch: Option<StaticScratch>,
     /// Directory of reserved run identities.
     pub registry_root: PathBuf,
     /// Lock file that permits one active run.
@@ -97,15 +100,22 @@ pub(super) struct SandboxConfig {
 }
 
 impl SandboxConfig {
-    /// Layout rooted at `root`.
+    /// Fixture layout rooted at `root`, with ordinary scratch directories.
     pub(super) fn under(root: &Path) -> Self {
         Self {
             scratch_root: root.join("scratch"),
+            static_scratch: None,
             registry_root: root.join("identities"),
             lock_path: root.join("ci.lock"),
             id_range: DEFAULT_ID_RANGE,
             max_lock_wait: Duration::from_secs(30),
         }
+    }
+
+    /// Require three separately provisioned tmpfs mounts at the scratch parents.
+    pub(super) fn with_static_scratch(mut self, layout: StaticScratch) -> Self {
+        self.static_scratch = Some(layout);
+        self
     }
 }
 
@@ -381,8 +391,6 @@ fn parse_group_gids(group: &str) -> Vec<u32> {
     gids
 }
 
-/// No disk byte or inode quota is enforced by this prototype; the next slice
-/// provides static tmpfs mounts with exact limits.
 fn run_policy_only(request: &LaunchRequest) -> Result<RunOutcome, SandboxError> {
     validate_layout(request)?;
     let root = request.config.scratch_root.clone();
@@ -963,6 +971,10 @@ fn validate_layout(request: &LaunchRequest) -> Result<(), SandboxError> {
         .parent()
         .ok_or_else(|| SandboxError("CI lock has no parent directory".to_string()))?;
     validate_ancestors(lock_parent)?;
+    if let Some(layout) = config.static_scratch {
+        prepare_parents(&config.scratch_root)?;
+        scratch_mounts::validate(&config.scratch_root, layout).map_err(SandboxError)?;
+    }
     Ok(())
 }
 
@@ -2217,7 +2229,7 @@ fn start_checkout_sender(
 
 /// Opens a single component relative to its already opened parent. Callers
 /// pass a normal path component, a directory entry name, or `.`.
-fn open_checkout_at(
+fn open_at_no_links(
     parent: BorrowedFd<'_>,
     name: &CStr,
     flags: libc::c_int,
@@ -2243,12 +2255,23 @@ fn open_checkout_at(
 /// it does not authorize paths, exclude mounts or hard links, or snapshot the
 /// checkout against concurrent changes.
 fn open_checkout_root(source: &Path) -> io::Result<fs::File> {
+    let dir = open_dir_no_links(source)?;
+    open_at_no_links(dir.as_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+/// Pins a single directory component relative to an already pinned parent.
+pub(super) fn open_dir_component(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<fs::File> {
+    open_at_no_links(parent, name, libc::O_PATH | libc::O_DIRECTORY)
+}
+
+/// Pins a directory without following symlinks in any path component.
+pub(super) fn open_dir_no_links(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Component;
 
-    let mut components = source.components();
+    let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
-        return Err(io::Error::other("checkout path must be absolute"));
+        return Err(io::Error::other("directory path must be absolute"));
     }
     // O_PATH keeps ancestors searchable without requiring read/list rights.
     let flags = libc::O_PATH | libc::O_DIRECTORY;
@@ -2259,14 +2282,14 @@ fn open_checkout_root(source: &Path) -> io::Result<fs::File> {
     for component in components {
         let Component::Normal(name) = component else {
             return Err(io::Error::other(
-                "checkout path contains a parent component",
+                "directory path contains a parent component",
             ));
         };
         let name = CString::new(name.as_encoded_bytes())
-            .map_err(|_| io::Error::other("checkout path contains a NUL byte"))?;
-        dir = open_checkout_at(dir.as_fd(), &name, flags)?;
+            .map_err(|_| io::Error::other("directory path contains a NUL byte"))?;
+        dir = open_dir_component(dir.as_fd(), &name)?;
     }
-    open_checkout_at(dir.as_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY)
+    Ok(dir)
 }
 
 /// An opened directory stream that owns the descriptor used for all lookups.
@@ -2380,7 +2403,7 @@ struct OpenedFile {
 /// streaming what the link points at. `O_NONBLOCK` keeps a swapped-in FIFO
 /// from blocking the launcher.
 fn open_checkout_file(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<OpenedFile> {
-    let file = open_checkout_at(parent, name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let file = open_at_no_links(parent, name, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other(format!("{name:?} is not a regular file")));
@@ -2431,7 +2454,7 @@ fn send_checkout(source: &Path, out: &mut impl Write) -> io::Result<()> {
                 }
                 libc::S_IFDIR => {
                     let child =
-                        open_checkout_at(dir.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                        open_at_no_links(dir.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
                     let mode = child.metadata()?.mode() & 0o777;
                     out.write_all(&[KIND_DIR])?;
                     put_bytes(out, name.to_bytes())?;
@@ -2931,6 +2954,42 @@ mod tests {
             assert!(error.contains(reason), "{error}");
         }
         fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn static_scratch_is_opt_in_and_refuses_ordinary_directories() {
+        use super::scratch_mounts::MountLimit;
+
+        let root = temp_dir("static-scratch-layout");
+        let config = SandboxConfig::under(&root);
+        let source = root.join("checkout");
+        for dir in [&config.scratch_root, &config.registry_root, &source] {
+            fs::create_dir(dir).unwrap();
+        }
+        for dir in Scratch::parents(&config.scratch_root) {
+            fs::create_dir(dir).unwrap();
+        }
+        let mut request = LaunchRequest {
+            config,
+            limits: Limits::default(),
+            source,
+            command: Vec::new(),
+            extra_env: Vec::new(),
+            timeout: Duration::from_secs(1),
+        };
+        validate_layout(&request).expect("ordinary directories remain valid in fixture mode");
+        let limit = MountLimit {
+            bytes: 1 << 20,
+            inodes: 256,
+        };
+        request.config = request.config.with_static_scratch(StaticScratch {
+            workspace: limit,
+            home: limit,
+            tmp: limit,
+        });
+        let error = validate_layout(&request).expect_err("static layout must reject directories");
+        assert!(error.0.starts_with("scratch workspace:"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
