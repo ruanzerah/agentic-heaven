@@ -56,11 +56,14 @@ code is Rust.
   JavaScript test/e2e harnesses (`worker/` has its own manifest; there is no
   root `package.json`).
 - Docker Engine with Compose >= 2.24.4 and unprivileged user namespaces.
+- A delegated cgroup v2 root (`deploy/setup-ci-cgroup.sh`) for CI sandbox runs.
 - `bash`, `jq` and `openssl` for Compose helpers and verification scripts.
 
-The CI sandbox runs inside the orchestrator container with Bubblewrap
-namespaces, the seccomp profile in `deploy/` and process/rlimit/container
-controls; no host AppArmor setup or host cgroup delegation is required.
+The CI sandbox currently needs that delegated host cgroup: it runs inside the
+orchestrator container with Bubblewrap namespaces, the seccomp profile in
+`deploy/`, per-run cgroup v2 limits, rlimits and quota tmpfs. A
+container-contained sandbox without host cgroup delegation or host AppArmor
+setup is the target of a separate slice and is not active yet.
 Optional rendered UI and Pi-Bolt dependencies are covered in
 [docs/console.md](docs/console.md) and [docs/testing.md](docs/testing.md).
 
@@ -113,6 +116,7 @@ One project is active at a time. Its non-secret configuration is
 the referenced `0600` `.env` next to it and are never printed.
 
 ```bash
+sudo env CI_CGROUP_OWNER=0:0 bash deploy/setup-ci-cgroup.sh /sys/fs/cgroup/agentic-heaven-ci
 ./deploy/ah add sample --repo /path/to/repository --profile sample
 ./deploy/ah up sample --build
 ./deploy/ah status

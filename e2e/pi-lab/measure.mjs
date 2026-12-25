@@ -1,8 +1,10 @@
-// Manual resource comparison for R.2 (not a CI test). Samples the sandbox
-// process tree through host /proc for peak RSS, PID count and CPU time; no
-// host cgroup delegation is required.
+// Manual resource comparison for R.2 (not a CI test). Samples host /proc and,
+// when LAB_CGROUP_ROOT is a delegated cgroup v2 directory, reads the group's
+// own memory.peak, pids.peak and cpu.stat. The launcher is moved into the
+// cgroup before it forks, because moving only the parent leaves already-forked
+// children (bwrap's init, runsc helpers) charged to the caller's cgroup.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { sandboxCommand } from "./sandbox.mjs";
 
 const WORKLOAD = `
@@ -57,57 +59,64 @@ function tree(rootPid) {
 }
 
 const pages = 4096;
-let clockTicks = 100;
-try {
-  const value = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).trim());
-  if (Number.isFinite(value) && value > 0) clockTicks = value;
-} catch {}
-
-function processTicks(pid) {
-  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
-  // After state/ppid/pgrp/session/tty/tpgid/flags/minflt/cminflt/majflt/cmajflt
-  // come utime, stime, cutime and cstime.
-  let ticks = 0;
-  for (const index of [11, 12, 13, 14]) ticks += Number(fields[index]) || 0;
-  return ticks;
-}
-
-function sampleTree(rootPid) {
-  const pids = tree(rootPid);
-  let rss = 0, ticks = 0;
-  for (const pid of pids) {
-    try { rss += Number(readFileSync(`/proc/${pid}/statm`, "utf8").split(" ")[1]) * pages; } catch {}
-    try { ticks += processTicks(pid); } catch {}
-  }
-  return { rss, pids: pids.length, ticks };
-}
 
 export async function measure(backend, workload = WORKLOAD) {
   const { file, args, cleanup } = sandboxCommand(backend);
+  const cgroup = process.env.LAB_CGROUP_ROOT && `${process.env.LAB_CGROUP_ROOT}/run-${process.pid}-${Date.now()}`;
+  if (cgroup) mkdirSync(cgroup);
   const start = performance.now();
-  const child = spawn(file, [...args, "/bin/bash", "-euc", workload], {
-    env: { PATH: "/usr/bin", HOME: "/tmp" }, stdio: ["ignore", "ignore", "inherit"],
-  });
-  let peakRss = 0, peakPids = 0, peakTicks = 0;
+  // Only root may move a process out of the session cgroup, so this manual
+  // comparison needs passwordless sudo for exactly this write.
+  // Kernel denies moving from this session's cgroup to a delegated sibling,
+  // so a short root wrapper places the launcher in the cgroup and drops back
+  // to our uid before exec.
+  const child = cgroup
+    ? spawn("sudo", ["-n", "sh", "-c",
+        'echo $$ > "$1/cgroup.procs" && { shift; uid=$1; gid=$2; shift 2; ' +
+        'exec setpriv --reuid="$uid" --regid="$gid" --clear-groups env -i PATH=/usr/bin HOME=/tmp "$@"; }',
+        "sh", cgroup, String(process.getuid()), String(process.getgid()),
+        file, ...args, "/bin/bash", "-euc", workload], { stdio: ["ignore", "ignore", "inherit"] })
+    : spawn(file, [...args, "/bin/bash", "-euc", workload], {
+        env: { PATH: "/usr/bin", HOME: "/tmp" }, stdio: ["ignore", "ignore", "inherit"],
+      });
+  let peakRss = 0, peakPids = 0;
   const timer = setInterval(() => {
-    const sample = sampleTree(child.pid);
-    peakRss = Math.max(peakRss, sample.rss);
-    peakPids = Math.max(peakPids, sample.pids);
-    peakTicks = Math.max(peakTicks, sample.ticks);
+    let rss = 0;
+    const pids = tree(child.pid);
+    for (const pid of pids) {
+      try { rss += Number(readFileSync(`/proc/${pid}/statm`, "utf8").split(" ")[1]) * pages; } catch {}
+    }
+    peakRss = Math.max(peakRss, rss);
+    peakPids = Math.max(peakPids, pids.length);
   }, 25);
   const code = await new Promise(resolve => child.on("close", resolve));
   clearInterval(timer);
   cleanup();
-  if (code !== 0) throw new Error(`${backend} exited ${code}`);
-  return { backend, elapsedMs: Math.round(performance.now() - start),
-    peakRssMiB: Math.round(peakRss / 1048576), peakPids,
-    cpuMs: Math.round(peakTicks * 1000 / clockTicks) };
+  if (code !== 0) {
+    if (cgroup) {
+      rmdirSync(cgroup);
+      throw new Error(`${backend} exited ${code}: LAB_CGROUP_ROOT needs passwordless sudo for the ` +
+        `cgroup.procs write; unset LAB_CGROUP_ROOT to use host /proc sampling only`);
+    }
+    throw new Error(`${backend} exited ${code}`);
+  }
+  const result = { backend, elapsedMs: Math.round(performance.now() - start),
+    peakRssMiB: Math.round(peakRss / 1048576), peakPids };
+  if (cgroup) {
+    // Under gVisor guest processes run as threads inside the sentry, so host
+    // /proc sampling counts fewer PIDs; the cgroup group totals cover them.
+    result.cgroupRssMiB = Math.round(Number(readFileSync(`${cgroup}/memory.peak`, "utf8")) / 1048576);
+    result.cgroupPids = Number(readFileSync(`${cgroup}/pids.peak`, "utf8"));
+    result.cpuMs = Math.round(Number(readFileSync(`${cgroup}/cpu.stat`, "utf8")
+      .match(/usage_usec (\d+)/)[1]) / 1000);
+    rmdirSync(cgroup);
+  }
+  return result;
 }
 
 // Reference Docker runc with the Compose policy: read-only rootfs, all caps
-// dropped, no external network, no-new-privileges, tmpfs /tmp. Reads the
-// container process tree from host /proc while the workload runs.
+// dropped, no external network, no-new-privileges, tmpfs /tmp. Uses the
+// systemd-driver parent slice name and reads the container scope afterwards.
 const TIMEOUT = Symbol("timeout");
 function waitWithTimeout(promise, ms) {
   return new Promise(resolve => {
@@ -131,21 +140,16 @@ export async function measureDocker(workload = WORKLOAD,
   const name = `lab-runc-${process.pid}-${Date.now()}`;
   const dir = mkdtempSync("/tmp/runc-marker-");
   chmodSync(dir, 0o777);
-  const createdPath = `${dir}/created`, startPath = `${dir}/start`;
   const readyPath = `${dir}/ready`, stopPath = `${dir}/stop`;
-  // The container reports creation, waits for Node to start host /proc
-  // sampling and only then runs the workload. It signals completion and
-  // waits for Node to stop before exiting.
-  const script = `touch /marker/created\n` +
-    `while [ ! -e /marker/start ]; do sleep .05; done\n` +
-    `${workload}\ntouch /marker/ready\n` +
+  // The container signals completion and waits for Node to read the cgroup
+  // scope before exiting, so systemd does not remove the scope too early.
+  const script = `${workload}\ntouch /marker/ready\n` +
     `for ((i=0; i<600; i++)); do [ -e /marker/stop ] && break; sleep .05; done`;
   const start = performance.now();
   let child, finished, stderr = "", spawnError, closed = false, closeCode, primaryError;
-  let timer;
   try {
     child = spawn("docker", ["run", "--name", name, "--runtime=runc",
-      "--user", "10001:10001",
+      "--cgroup-parent=agentic-heaven-r2.slice", "--user", "10001:10001",
       "--read-only", "--cap-drop", "ALL", "--network", "none",
       "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:rw,exec",
       "--mount", `type=bind,source=${dir},target=/marker`, "agentic-heaven-r2-ref",
@@ -157,44 +161,8 @@ export async function measureDocker(workload = WORKLOAD,
       closeCode = code;
       resolve(code);
     }));
-    const deadline = performance.now() + readyTimeoutMs;
-    let created = false;
-    while (!created) {
-      if (spawnError || closed) break;
-      if (performance.now() > deadline) {
-        throw new Error(`runc timed out waiting for container: ${stderr.slice(-400)}`);
-      }
-      created = existsSync(createdPath);
-      if (!created) await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    if (spawnError) throw new Error(`docker spawn failed: ${spawnError.message}`);
-    if (!created) throw new Error(
-      `runc did not finish (code ${closeCode}, signal ${child.signalCode}): ${stderr.slice(-400)}`);
-    const inspect = spawnSync("docker",
-      ["inspect", "-f", "{{.Id}} {{.HostConfig.Runtime}} {{.State.Pid}}", name],
-      { encoding: "utf8", timeout: opTimeoutMs, killSignal: "SIGKILL" });
-    if (inspect.error?.code === "ETIMEDOUT") {
-      throw new Error(`docker inspect timed out after ${opTimeoutMs} ms`);
-    }
-    if (inspect.error) throw new Error(`docker inspect error: ${inspect.error.message}`);
-    if (inspect.status !== 0) throw new Error(`docker inspect failed: ${inspect.stderr.slice(-400)}`);
-    const [id, runtime, pidText] = inspect.stdout.trim().split(/\s+/);
-    if (runtime !== "runc") throw new Error(`docker runtime was ${runtime}, expected runc`);
-    const pid = Number(pidText);
-    if (!id || !Number.isInteger(pid) || pid <= 0) {
-      throw new Error(`docker inspect did not report a container PID: ${inspect.stdout.trim()}`);
-    }
-    let peakRss = 0, peakPids = 0, peakTicks = 0;
-    const sample = () => {
-      const usage = sampleTree(pid);
-      peakRss = Math.max(peakRss, usage.rss);
-      peakPids = Math.max(peakPids, usage.pids);
-      peakTicks = Math.max(peakTicks, usage.ticks);
-    };
-    sample();
-    timer = setInterval(sample, 25);
-    writeFileSync(startPath, "1");
     let ready = false;
+    const deadline = performance.now() + readyTimeoutMs;
     while (!ready) {
       if (spawnError || closed) break;
       if (performance.now() > deadline) {
@@ -203,15 +171,31 @@ export async function measureDocker(workload = WORKLOAD,
       ready = existsSync(readyPath);
       if (!ready) await new Promise(resolve => setTimeout(resolve, 10));
     }
+    if (spawnError) throw new Error(`docker spawn failed: ${spawnError.message}`);
+    const elapsedMs = Math.round(performance.now() - start);
     if (!ready) throw new Error(
       `runc did not finish (code ${closeCode}, signal ${child.signalCode}): ${stderr.slice(-400)}`);
-    sample();
-    clearInterval(timer);
-    timer = undefined;
-    const elapsedMs = Math.round(performance.now() - start);
+    const inspect = spawnSync("docker",
+      ["inspect", "-f", "{{.Id}} {{.HostConfig.Runtime}}", name],
+      { encoding: "utf8", timeout: opTimeoutMs, killSignal: "SIGKILL" });
+    if (inspect.error?.code === "ETIMEDOUT") {
+      throw new Error(`docker inspect timed out after ${opTimeoutMs} ms`);
+    }
+    if (inspect.error) throw new Error(`docker inspect error: ${inspect.error.message}`);
+    if (inspect.status !== 0) throw new Error(`docker inspect failed: ${inspect.stderr.slice(-400)}`);
+    const [id, runtime] = inspect.stdout.trim().split(" ");
+    if (runtime !== "runc") throw new Error(`docker runtime was ${runtime}, expected runc`);
+    const scope = `/sys/fs/cgroup/agentic-heaven.slice/agentic-heaven-r2.slice/docker-${id}.scope`;
+    const read = f => {
+      try { return readFileSync(`${scope}/${f}`, "utf8"); } catch { return null; }
+    };
+    const peak = read("memory.peak"), pids = read("pids.peak"), cpu = read("cpu.stat");
+    const cpuMatch = cpu && cpu.match(/usage_usec (\d+)/);
+    if (!peak || !pids || !cpuMatch) throw new Error(`missing cgroup metrics in ${scope}`);
     const result = { backend: "runc", elapsedMs,
-      peakRssMiB: Math.round(peakRss / 1048576), peakPids,
-      cpuMs: Math.round(peakTicks * 1000 / clockTicks) };
+      cgroupRssMiB: Math.round(Number(peak) / 1048576),
+      cgroupPids: Number(pids),
+      cpuMs: Math.round(Number(cpuMatch[1]) / 1000) };
     writeFileSync(stopPath, "1");
     const code = await waitWithTimeout(finished, opTimeoutMs);
     if (code === TIMEOUT) throw new Error(`runc did not exit within ${opTimeoutMs} ms after stop`);
@@ -221,7 +205,6 @@ export async function measureDocker(workload = WORKLOAD,
     primaryError = err;
     throw err;
   } finally {
-    if (timer) clearInterval(timer);
     const cleanupErrors = [];
     if (child) {
       const rm = spawnSync("docker", ["rm", "-f", name],

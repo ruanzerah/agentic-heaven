@@ -45,6 +45,7 @@ fn options(base: &Path) -> CleanupOptions {
     CleanupOptions {
         apply: false,
         temp_dir: base.join("tmp-system"),
+        cgroup_root: Some(base.join("cgroups")),
         workspace_root: None,
         repo_roots: Vec::new(),
         infra_root: None,
@@ -151,7 +152,7 @@ fn cleanup_repo_caches_is_allowlisted_and_preserves_tracked_files() {
 }
 
 #[test]
-fn cleanup_handles_temp_logs_and_infra_caches() {
+fn cleanup_handles_temp_logs_cgroups_and_infra_caches() {
     let fx = fixture();
     let temp = fx.base.join("tmp-system");
     fs::create_dir_all(temp.join("orchestrator-ci-old")).unwrap();
@@ -160,6 +161,15 @@ fn cleanup_handles_temp_logs_and_infra_caches() {
     let workspace = fx.base.join("workspace");
     fs::create_dir_all(workspace.join("ci-logs/sub")).unwrap();
     fs::write(workspace.join("ci-logs/sub/old.log"), "log").unwrap();
+    let cgroups = fx.base.join("cgroups");
+    fs::create_dir_all(cgroups.join("orchestrator-ci-forgotten")).unwrap();
+    fs::create_dir_all(cgroups.join("orchestrator-ci-active")).unwrap();
+    fs::write(
+        cgroups.join("orchestrator-ci-active/cgroup.procs"),
+        "12345\n",
+    )
+    .unwrap();
+    fs::create_dir_all(cgroups.join("other")).unwrap();
     let infra = fx.base.join("infra");
     fs::create_dir_all(infra.join("orchestrator/target/tmp")).unwrap();
     fs::write(infra.join("orchestrator/target/tmp/trash"), "x").unwrap();
@@ -175,6 +185,7 @@ fn cleanup_handles_temp_logs_and_infra_caches() {
     let opts = CleanupOptions {
         apply: true,
         temp_dir: temp.clone(),
+        cgroup_root: Some(cgroups.clone()),
         workspace_root: Some(workspace.clone()),
         repo_roots: Vec::new(),
         infra_root: Some(infra.clone()),
@@ -187,6 +198,17 @@ fn cleanup_handles_temp_logs_and_infra_caches() {
     assert!(!temp.join("orchestrator-ci-old").exists());
     assert!(temp.join("do-not-touch.txt").exists());
     assert!(!workspace.join("ci-logs/sub/old.log").exists());
+    assert!(!cgroups.join("orchestrator-ci-forgotten").exists());
+    assert!(cgroups.join("orchestrator-ci-active").exists());
+    assert!(result["items"].as_array().unwrap().iter().any(|item| {
+        item["category"] == "cgroup"
+            && item["action"] == "skipped"
+            && item["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("orchestrator-ci-active")
+    }));
+    assert!(cgroups.join("other").exists());
     assert!(!infra.join("orchestrator/target/tmp").exists());
     assert!(!infra.join("orchestrator/target/debug/incremental").exists());
     assert!(infra
@@ -208,6 +230,7 @@ fn cleanup_handles_temp_logs_and_infra_caches() {
     let recent_opts = CleanupOptions {
         apply: true,
         temp_dir: recent.clone(),
+        cgroup_root: Some(fx.base.join("empty-cgroups")),
         min_age: Duration::from_secs(3600),
         ..options(&fx.base)
     };
@@ -221,6 +244,8 @@ fn cleanup_cli_defaults_to_dry_run_and_does_not_create_db() {
     let (repo, external) = make_repo(&fx.base);
     let temp = fx.base.join("tmp-system");
     fs::create_dir_all(&temp).unwrap();
+    let cgroups = fx.base.join("cgroups");
+    fs::create_dir_all(&cgroups).unwrap();
     let workspace = fx.base.join("workspace");
     fs::create_dir_all(workspace.join("ci-logs")).unwrap();
     let infra = fx.base.join("infra");
@@ -234,6 +259,8 @@ fn cleanup_cli_defaults_to_dry_run_and_does_not_create_db() {
         "cleanup",
         "--temp-dir",
         temp.to_str().unwrap(),
+        "--cgroup-root",
+        cgroups.to_str().unwrap(),
         "--workspace-root",
         workspace.to_str().unwrap(),
         "--repo-root",

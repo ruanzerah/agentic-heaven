@@ -6,7 +6,7 @@
 # IDs, cross-stack token/network/volume/repo isolation, stop/switch persistence
 # and local SQLite backup/restore on alpha.
 #
-# Only touches its own unique disposable Compose projects.
+# Only touches its own unique disposable Compose projects and cgroup subpaths.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,6 +41,9 @@ PROJECT_ID_ALPHA="alpha"
 PROJECT_ID_BETA="beta"
 ALPHA_ENV="$RUN_DIR/alpha.env"
 BETA_ENV="$RUN_DIR/beta.env"
+CGROUP_BASE="${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}"
+CGROUP_ALPHA="$CGROUP_BASE/$PROJECT_ALPHA"
+CGROUP_BETA="$CGROUP_BASE/$PROJECT_BETA"
 
 ALPHA_DB_PASSWORD="$(openssl rand -hex 24)"
 BETA_DB_PASSWORD="$(openssl rand -hex 24)"
@@ -51,6 +54,10 @@ SKIP_BUILD="${U4E_TWO_PROJECT_SKIP_BUILD:-0}"
 
 ALPHA_FILES=(-f deploy/docker-compose.yml -f deploy/features/database.yml -f deploy/features/visual.yml -f e2e/compose.yml)
 BETA_FILES=(-f deploy/docker-compose.yml -f e2e/compose.yml)
+if [[ ${E2E_APPARMOR:-0} == 1 ]]; then
+  ALPHA_FILES+=(-f e2e/apparmor.yml)
+  BETA_FILES+=(-f e2e/apparmor.yml)
+fi
 
 dc_alpha() {
   docker compose --env-file "$ALPHA_ENV" -p "$PROJECT_ALPHA" "${ALPHA_FILES[@]}" "$@"
@@ -113,7 +120,7 @@ stack_up() {
 }
 
 write_env_file() {
-  local file=$1 project_id=$2 db_password=$3 proxy_token=$4 profile=$5
+  local file=$1 project_id=$2 db_password=$3 proxy_token=$4 cgroup_root=$5 profile=$6
   {
     printf 'WORKER_DB_PASSWORD=%s\n' "$db_password"
     printf 'CONSOLE_ACCESS_TOKEN=ui-test\n'
@@ -130,17 +137,34 @@ write_env_file() {
     printf 'E2E_FIXTURE_PROJECT_ID=%s\n' "$project_id"
     printf 'E2E_FIXTURE_PROFILE=%s\n' "$profile"
     printf 'E2E_FIXTURE_IMAGE=%s\n' "$FIXTURE_IMAGE"
+    printf 'CI_CGROUP_ROOT=%s\n' "$cgroup_root"
     printf 'WORKER_MODEL_PROXY_TOKEN=%s\n' "$proxy_token"
     printf 'REVIEWER_MODEL_PROXY_TOKEN=%s\n' "$proxy_token"
     printf 'PM_MODEL_PROXY_TOKEN=%s\n' "$proxy_token"
   } > "$file"
 }
 
-write_env_file "$ALPHA_ENV" "$PROJECT_ID_ALPHA" "$ALPHA_DB_PASSWORD" "$ALPHA_PROXY_TOKEN" sample
-write_env_file "$BETA_ENV" "$PROJECT_ID_BETA" "$BETA_DB_PASSWORD" "$BETA_PROXY_TOKEN" core
+write_env_file "$ALPHA_ENV" "$PROJECT_ID_ALPHA" "$ALPHA_DB_PASSWORD" "$ALPHA_PROXY_TOKEN" "$CGROUP_ALPHA" sample
+write_env_file "$BETA_ENV" "$PROJECT_ID_BETA" "$BETA_DB_PASSWORD" "$BETA_PROXY_TOKEN" "$CGROUP_BETA" core
 case "$PROJECT_ID_ALPHA" in
   sample|core|default) die "reserved project id" ;;
 esac
+
+cg_helper() {
+  docker run --rm --network none --cgroupns host --read-only --cap-drop ALL --cap-add DAC_OVERRIDE \
+    --mount "type=bind,src=$CGROUP_BASE,dst=/ci" debian:bookworm-slim "$@"
+}
+cg_create() {
+  local path=$1 rel=$2
+  cg_helper mkdir "/ci/$rel"
+  cg_helper sh -ec 'echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"' sh "/ci/$rel"
+}
+cg_remove() {
+  local rel=$1
+  if [[ -n $rel ]]; then
+    cg_helper rmdir "/ci/$rel" >/dev/null 2>&1 || true
+  fi
+}
 
 refute() {
   local message=$1
@@ -157,7 +181,7 @@ sanitize_compose_env() {
   local var vars
   vars="$(grep -hoE '\$\{[A-Za-z_][A-Za-z0-9_]*' \
     deploy/docker-compose.yml deploy/features/database.yml deploy/features/visual.yml \
-    e2e/compose.yml | sed 's/^\${//' | sort -u)"
+    e2e/compose.yml e2e/apparmor.yml | sed 's/^\${//' | sort -u)"
   while IFS= read -r var; do
     [[ -n $var ]] || continue
     unset "$var" || true
@@ -177,6 +201,8 @@ cleanup() {
   fi
   stack_dc beta down -t 1 -v --remove-orphans >/dev/null 2>&1 || true
   stack_dc alpha down -t 1 -v --remove-orphans >/dev/null 2>&1 || true
+  cg_remove "$PROJECT_BETA" || true
+  cg_remove "$PROJECT_ALPHA" || true
   if (( status == 0 )); then
     rm -rf -- "$RUN_DIR"
   fi
@@ -190,6 +216,8 @@ sanitize_compose_env
 if [[ $SKIP_BUILD != 1 ]]; then
   dc_alpha build orchestrator worker reviewer validator pm console model-proxy provider
 fi
+cg_create "$CGROUP_BASE" "$PROJECT_ALPHA"
+cg_create "$CGROUP_BASE" "$PROJECT_BETA"
 
 stack_up alpha
 stack_up beta
@@ -449,6 +477,8 @@ backup_restore_alpha "$admin_alpha"
 
 dc_beta down -t 1 -v --remove-orphans
 dc_alpha down -t 1 -v --remove-orphans
+cg_remove "$PROJECT_BETA"
+cg_remove "$PROJECT_ALPHA"
 assert "no residual beta containers" test -z "$(docker ps -aq --filter label=com.docker.compose.project="$PROJECT_BETA")"
 assert "no residual alpha containers" test -z "$(docker ps -aq --filter label=com.docker.compose.project="$PROJECT_ALPHA")"
 assert "no residual beta volumes" test -z "$(docker volume ls -q --filter label=com.docker.compose.project="$PROJECT_BETA")"
