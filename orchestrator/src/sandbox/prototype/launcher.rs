@@ -44,7 +44,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -114,7 +114,8 @@ impl SandboxConfig {
 pub(super) struct LaunchRequest {
     pub config: SandboxConfig,
     pub limits: Limits,
-    /// Read-only checkout that is copied into the scratch area.
+    /// Trusted absolute path to a read-only checkout. The sender opens each
+    /// component without following links, starting at the launcher's `/`.
     pub source: PathBuf,
     pub command: Vec<String>,
     pub extra_env: Vec<(String, String)>,
@@ -276,6 +277,8 @@ fn check_layout(request: &LaunchRequest) -> Result<(), SandboxError> {
             ));
         }
     }
+    // This is only a preflight diagnostic. The sender anchors and opens the
+    // source independently; it does not rely on this path-based check.
     if !request.source.is_dir() {
         return fail(format!(
             "checkout does not exist: {}",
@@ -2183,6 +2186,7 @@ const KIND_DIR: u8 = 2;
 const KIND_DIR_END: u8 = 3;
 const KIND_SYMLINK: u8 = 4;
 const CHECKOUT_DEPTH_LIMIT: u32 = 64;
+const CHECKOUT_FIELD_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Forks a sender that streams `source` to the write end of the checkout
 /// pipe and returns its PID. The sender closes the read end first: it
@@ -2211,6 +2215,158 @@ fn start_checkout_sender(
     Ok(pid)
 }
 
+/// Opens a single component relative to its already opened parent. Callers
+/// pass a normal path component, a directory entry name, or `.`.
+fn open_checkout_at(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    flags: libc::c_int,
+) -> io::Result<fs::File> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(errno());
+    }
+    // openat returned a fresh descriptor owned by this File.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+/// Anchors the source at `/` in the launcher's mount namespace. The caller
+/// must supply the intended checkout path and trust the ancestor directories
+/// and mount topology used to select it. An open directory descriptor pins
+/// that directory, even if it is moved. The walk prevents symlink traversal;
+/// it does not authorize paths, exclude mounts or hard links, or snapshot the
+/// checkout against concurrent changes.
+fn open_checkout_root(source: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    let mut components = source.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("checkout path must be absolute"));
+    }
+    // O_PATH keeps ancestors searchable without requiring read/list rights.
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    let mut dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | libc::O_NOFOLLOW)
+        .open("/")?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other(
+                "checkout path contains a parent component",
+            ));
+        };
+        let name = CString::new(name.as_encoded_bytes())
+            .map_err(|_| io::Error::other("checkout path contains a NUL byte"))?;
+        dir = open_checkout_at(dir.as_fd(), &name, flags)?;
+    }
+    open_checkout_at(dir.as_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+/// An opened directory stream that owns the descriptor used for all lookups.
+struct CheckoutDir(*mut libc::DIR);
+
+impl CheckoutDir {
+    fn new(dir: fs::File) -> io::Result<Self> {
+        let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(errno());
+        }
+        // fdopendir takes ownership only on success; closedir now closes it.
+        let _ = dir.into_raw_fd();
+        Ok(Self(stream))
+    }
+
+    fn next_name(&mut self) -> io::Result<Option<CString>> {
+        loop {
+            // readdir leaves errno unchanged at EOF and sets it on error.
+            let entry = unsafe {
+                *libc::__errno_location() = 0;
+                libc::readdir(self.0)
+            };
+            if entry.is_null() {
+                let error = errno();
+                return match error.raw_os_error() {
+                    Some(0) => Ok(None),
+                    _ => Err(error),
+                };
+            }
+            // The name is NUL-terminated and valid until the next readdir.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            match name.to_bytes() {
+                b"." | b".." => continue,
+                bytes if bytes.is_empty() || bytes.contains(&b'/') => {
+                    return Err(io::Error::other("checkout entry has an unsafe name"));
+                }
+                _ => return Ok(Some(name.to_owned())),
+            }
+        }
+    }
+
+    fn entry_kind(&self, name: &CStr) -> io::Result<libc::mode_t> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let rc = unsafe {
+            libc::fstatat(
+                self.as_fd().as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(errno());
+        }
+        Ok(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT)
+    }
+
+    fn read_link(&self, name: &CStr) -> io::Result<Vec<u8>> {
+        let mut target = vec![0; 256];
+        loop {
+            let len = unsafe {
+                libc::readlinkat(
+                    self.as_fd().as_raw_fd(),
+                    name.as_ptr(),
+                    target.as_mut_ptr().cast(),
+                    target.len(),
+                )
+            };
+            if len < 0 {
+                return Err(errno());
+            }
+            let len = len as usize;
+            if len < target.len() {
+                target.truncate(len);
+                return Ok(target);
+            }
+            if target.len() > CHECKOUT_FIELD_LIMIT {
+                return Err(io::Error::other("checkout link target too large"));
+            }
+            // Leave one extra byte to distinguish a target exactly at the
+            // stream limit from a truncated result. readlinkat adds no NUL.
+            target.resize((target.len() * 2).min(CHECKOUT_FIELD_LIMIT + 1), 0);
+        }
+    }
+}
+
+impl AsFd for CheckoutDir {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // fdopendir was given a live descriptor, and only Drop closes it.
+        unsafe { BorrowedFd::borrow_raw(libc::dirfd(self.0)) }
+    }
+}
+
+impl Drop for CheckoutDir {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
 /// A checkout file opened for reading.
 struct OpenedFile {
     file: fs::File,
@@ -2223,27 +2379,11 @@ struct OpenedFile {
 /// swapped for a link between listing and opening fails the launch instead of
 /// streaming what the link points at. `O_NONBLOCK` keeps a swapped-in FIFO
 /// from blocking the launcher.
-fn open_checkout_file(path: &Path) -> io::Result<OpenedFile> {
-    let name = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| io::Error::other("checkout path contains a NUL byte"))?;
-    let fd = unsafe {
-        libc::openat(
-            libc::AT_FDCWD,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::other(format!("{}: {}", path.display(), errno())));
-    }
-    // `O_CLOEXEC` was passed to the kernel, so the descriptor is owned here.
-    let file = unsafe { fs::File::from_raw_fd(fd) };
+fn open_checkout_file(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<OpenedFile> {
+    let file = open_checkout_at(parent, name, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(io::Error::other(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
+        return Err(io::Error::other(format!("{name:?} is not a regular file")));
     }
     Ok(OpenedFile {
         file,
@@ -2268,75 +2408,60 @@ fn put_bytes(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(bytes)
 }
 
-/// Name of a checkout entry, as raw bytes for the stream.
-fn entry_name(name: &std::ffi::OsStr) -> io::Result<&[u8]> {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
-        return Err(io::Error::other("checkout entry has an unsafe name"));
-    }
-    Ok(bytes)
-}
-
 /// Sends the checkout: directories are bracketed by an end marker so the
 /// receiver needs no look-ahead. Anything but files, directories and symbolic
 /// links is refused.
 ///
-/// The sender runs with the launcher's privileges, so a file is never opened
-/// through a symbolic link: each file is opened with `O_NOFOLLOW`, its kind is
-/// read from the opened descriptor, and exactly the length the descriptor
-/// reported is sent.
+/// One directory stream per level keeps traversal anchored to opened
+/// directories and avoids collecting or sorting whole directory listings.
+/// Files are streamed up to the length reported by their opened descriptors.
 fn send_checkout(source: &Path, out: &mut impl Write) -> io::Result<()> {
-    fn walk(dir: &Path, out: &mut impl Write, depth: u32) -> io::Result<()> {
+    fn walk(dir: fs::File, out: &mut impl Write, depth: u32) -> io::Result<()> {
         if depth > CHECKOUT_DEPTH_LIMIT {
             return Err(io::Error::other("checkout too deep"));
         }
-        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let file_name = entry.file_name();
-            let name = entry_name(&file_name)?;
-            let path = entry.path();
-            // The kind comes from the entry itself, never by following it.
-            let meta = fs::symlink_metadata(&path)?;
-            let kind = meta.file_type();
-            if kind.is_symlink() {
-                out.write_all(&[KIND_SYMLINK])?;
-                put_bytes(out, name)?;
-                let target = fs::read_link(&path)?;
-                put_bytes(
-                    out,
-                    std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()),
-                )?;
-            } else if kind.is_dir() {
-                out.write_all(&[KIND_DIR])?;
-                put_bytes(out, name)?;
-                put_u32(out, meta.permissions().mode() & 0o777)?;
-                walk(&path, out, depth + 1)?;
-                out.write_all(&[KIND_DIR_END])?;
-            } else if kind.is_file() {
-                let opened = open_checkout_file(&path)?;
-                out.write_all(&[KIND_FILE])?;
-                put_bytes(out, name)?;
-                put_u32(out, opened.mode)?;
-                put_u64(out, opened.len)?;
-                let copied = io::copy(&mut opened.file.take(opened.len), out)?;
-                if copied != opened.len {
+        let mut dir = CheckoutDir::new(dir)?;
+        while let Some(name) = dir.next_name()? {
+            match dir.entry_kind(&name)? {
+                libc::S_IFLNK => {
+                    let target = dir.read_link(&name)?;
+                    out.write_all(&[KIND_SYMLINK])?;
+                    put_bytes(out, name.to_bytes())?;
+                    put_bytes(out, &target)?;
+                }
+                libc::S_IFDIR => {
+                    let child =
+                        open_checkout_at(dir.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                    let mode = child.metadata()?.mode() & 0o777;
+                    out.write_all(&[KIND_DIR])?;
+                    put_bytes(out, name.to_bytes())?;
+                    put_u32(out, mode)?;
+                    walk(child, out, depth + 1)?;
+                    out.write_all(&[KIND_DIR_END])?;
+                }
+                libc::S_IFREG => {
+                    let opened = open_checkout_file(dir.as_fd(), &name)?;
+                    out.write_all(&[KIND_FILE])?;
+                    put_bytes(out, name.to_bytes())?;
+                    put_u32(out, opened.mode)?;
+                    put_u64(out, opened.len)?;
+                    let copied = io::copy(&mut opened.file.take(opened.len), out)?;
+                    if copied != opened.len {
+                        return Err(io::Error::other(format!(
+                            "{name:?} changed while it was sent"
+                        )));
+                    }
+                }
+                _ => {
                     return Err(io::Error::other(format!(
-                        "{} changed while it was sent",
-                        path.display()
+                        "checkout contains a special file: {name:?}"
                     )));
                 }
-            } else {
-                return Err(io::Error::other(format!(
-                    "checkout contains a special file: {}",
-                    path.display()
-                )));
             }
         }
         Ok(())
     }
-    walk(source, out, 0)?;
+    walk(open_checkout_root(source)?, out, 0)?;
     out.write_all(&[KIND_END])
 }
 
@@ -2403,7 +2528,7 @@ impl<R: Read> CheckoutReader<R> {
 
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let len = self.u32()?;
-        if len > 64 * 1024 * 1024 {
+        if len as usize > CHECKOUT_FIELD_LIMIT {
             return Err(io::Error::other("checkout entry name or link too large"));
         }
         let mut buffer = vec![0u8; len as usize];
@@ -2942,23 +3067,34 @@ mod tests {
     /// The checkout stream reproduces files, modes, directories and links.
     #[test]
     fn the_checkout_stream_round_trips_a_checkout() {
-        let source = temp_dir("checkout-send");
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = temp_dir("checkout-send");
+        let source = base.join("source");
         fs::create_dir_all(source.join("src/deep")).unwrap();
         fs::write(source.join("README.md"), b"checkout-readme\n").unwrap();
         fs::set_permissions(source.join("README.md"), fs::Permissions::from_mode(0o640)).unwrap();
-        fs::write(source.join("src/deep/main.rs"), b"fn main() {}\n").unwrap();
+        let nested = Path::new("src/deep").join(std::ffi::OsStr::from_bytes(b"script-\xff"));
+        let content = b"#!/bin/sh\ntrue\n".repeat(16 * 1024);
+        fs::write(source.join(&nested), &content).unwrap();
+        fs::set_permissions(source.join(&nested), fs::Permissions::from_mode(0o751)).unwrap();
         // A checkout directory that its owner may not write to: the copy must
         // not inherit that restriction, or it could not receive its children.
         fs::set_permissions(source.join("src"), fs::Permissions::from_mode(0o500)).unwrap();
-        std::os::unix::fs::symlink("../README.md", source.join("link")).unwrap();
+        fs::set_permissions(source.join("src/deep"), fs::Permissions::from_mode(0o750)).unwrap();
+        let target = Path::new("../deep").join(nested.file_name().unwrap());
+        std::os::unix::fs::symlink(&target, source.join("src/deep/link")).unwrap();
         let destination = temp_dir("checkout-receive");
+        // The checkout's ancestors need search permission, not read permission.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o100)).unwrap();
         let (read, write) = make_pipe().unwrap();
         let sender = start_checkout_sender(&source, write, read).expect("start sender");
         close_fds(&[write]);
         let received = receive_checkout(&mut RawFdIo(read), &destination);
-        let sent = wait_bounded(sender, HELPER_TIMEOUT);
         close_fds(&[read]);
+        let sent = wait_bounded(sender, HELPER_TIMEOUT);
         // Restore owner write permission so non-root test runs can remove the fixture.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(source.join("src"), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(sent, Ok(0), "the sender finished cleanly");
         received.expect("the checkout was received");
@@ -2966,9 +3102,7 @@ mod tests {
             fs::read_to_string(destination.join("README.md")).unwrap(),
             "checkout-readme\n"
         );
-        // The directory was written first and the mode applied afterwards, so
-        // a source directory without the owner's write bit still receives its
-        // children: the copy is the run's own and must be writable by it.
+        // The copy is the run's own and must be writable by it.
         assert_eq!(
             fs::symlink_metadata(destination.join("src"))
                 .unwrap()
@@ -2985,55 +3119,55 @@ mod tests {
                 & 0o777,
             0o640
         );
+        assert_eq!(fs::read(destination.join(&nested)).unwrap(), content);
         assert_eq!(
-            fs::read_to_string(destination.join("src/deep/main.rs")).unwrap(),
-            "fn main() {}\n"
+            fs::metadata(destination.join("src/deep")).unwrap().mode() & 0o777,
+            0o750
         );
         assert_eq!(
-            fs::read_link(destination.join("link")).unwrap(),
-            std::path::PathBuf::from("../README.md")
+            fs::metadata(destination.join(&nested)).unwrap().mode() & 0o777,
+            0o751
         );
-        fs::remove_dir_all(&source).unwrap();
+        assert_eq!(
+            fs::read_link(destination.join("src/deep/link")).unwrap(),
+            target
+        );
+        fs::remove_dir_all(&base).unwrap();
         fs::remove_dir_all(&destination).unwrap();
     }
 
-    /// The sender reads the checkout with the launcher's privileges, so it
-    /// must never follow a symbolic link while reading an entry: a link
-    /// swapped in for a file between listing and opening must fail the
-    /// launch instead of streaming whatever the link points at.
+    /// Existing links to files, directories and absent entries travel as data.
     #[test]
     fn the_checkout_sender_never_follows_links_while_reading() {
         let source = temp_dir("checkout-nofollow");
         fs::create_dir_all(source.join("dir")).unwrap();
-        fs::write(source.join("secret-elsewhere"), b"root-only\n").unwrap();
-        // A plain link inside the checkout is sent as a link, not followed.
-        std::os::unix::fs::symlink("../secret-elsewhere", source.join("link")).unwrap();
-        // A directory entry whose name is a link to a directory must not be
-        // walked into.
-        std::os::unix::fs::symlink("/etc", source.join("dir/link-dir")).unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", source.join("dir").join("link-file")).unwrap();
+        fs::write(source.join("note"), b"a fixture file\n").unwrap();
+        let target = "missing/".repeat(32); // exactly fills the initial readlinkat buffer
+        std::os::unix::fs::symlink(&target, source.join("link")).unwrap();
+        std::os::unix::fs::symlink("../dir", source.join("dir/link-dir")).unwrap();
+        std::os::unix::fs::symlink("../note", source.join("dir/link-file")).unwrap();
         let destination = temp_dir("checkout-nofollow-receive");
         let (read, write) = make_pipe().unwrap();
         let sender = start_checkout_sender(&source, write, read).expect("start sender");
         close_fds(&[write]);
         let received = receive_checkout(&mut RawFdIo(read), &destination);
-        let sent = wait_bounded(sender, HELPER_TIMEOUT);
         close_fds(&[read]);
+        let sent = wait_bounded(sender, HELPER_TIMEOUT);
         assert_eq!(sent, Ok(0), "links are legitimate checkout entries");
         received.expect("the checkout was received");
         assert_eq!(
             fs::read_link(destination.join("link")).unwrap(),
-            std::path::PathBuf::from("../secret-elsewhere")
+            Path::new(&target)
         );
         // Nothing was followed: the received entries are the links themselves.
-        assert!(fs::symlink_metadata(destination.join("dir/link-file"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert!(fs::symlink_metadata(destination.join("dir/link-dir"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert_eq!(
+            fs::read_link(destination.join("dir/link-file")).unwrap(),
+            Path::new("../note")
+        );
+        assert_eq!(
+            fs::read_link(destination.join("dir/link-dir")).unwrap(),
+            Path::new("../dir")
+        );
         fs::remove_dir_all(&source).unwrap();
         fs::remove_dir_all(&destination).unwrap();
     }
@@ -3080,15 +3214,33 @@ mod tests {
             unsafe { libc::mknodat(libc::AT_FDCWD, fifo.as_ptr(), libc::S_IFIFO | 0o600, 0) },
             0
         );
-        let file = open_checkout_file(&source.join("real")).expect("a regular file opens");
+        let dir = open_checkout_root(&source).expect("open fixture root");
+        let file = open_checkout_file(dir.as_fd(), c"real").expect("a regular file opens");
         assert_eq!(file.len, 7);
-        for refused in ["link", "pipe", "link-dir", "missing"] {
+        for refused in [c"link", c"pipe", c"dir", c"link-dir", c"missing"] {
             assert!(
-                open_checkout_file(&source.join(refused)).is_err(),
-                "{refused} must not open as a regular file"
+                open_checkout_file(dir.as_fd(), refused).is_err(),
+                "{refused:?} must not open as a regular file"
             );
         }
         fs::remove_dir_all(&source).unwrap();
+    }
+
+    /// Configured checkout paths require actual directories at each component.
+    #[test]
+    fn checkout_root_requires_real_directories() {
+        let base = temp_dir("checkout-root");
+        fs::create_dir_all(base.join("parent/source")).unwrap();
+        std::os::unix::fs::symlink("parent", base.join("alias")).unwrap();
+        std::os::unix::fs::symlink("parent/source", base.join("alias-source")).unwrap();
+        assert!(open_checkout_root(&base.join("parent/source")).is_ok());
+        for refused in ["alias/source", "alias-source", "parent/../parent/source"] {
+            assert!(
+                open_checkout_root(&base.join(refused)).is_err(),
+                "{refused}"
+            );
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// A checkout with a special file is refused, and a stream that ends
@@ -3106,11 +3258,13 @@ mod tests {
         let (read, write) = make_pipe().unwrap();
         let sender = start_checkout_sender(&source, write, read).expect("start sender");
         close_fds(&[write]);
-        let received = receive_checkout(&mut RawFdIo(read), &temp_dir("unused"));
+        let refused = temp_dir("checkout-refused");
+        let received = receive_checkout(&mut RawFdIo(read), &refused);
         let sent = wait_bounded(sender, HELPER_TIMEOUT);
         close_fds(&[read]);
         assert!(received.is_err(), "a special file was accepted");
         assert_ne!(sent, Ok(0), "the sender must report the failure");
+        fs::remove_dir_all(&refused).unwrap();
 
         // Declares a 16-byte file but delivers 4 and ends.
         let destination = temp_dir("checkout-truncated");
