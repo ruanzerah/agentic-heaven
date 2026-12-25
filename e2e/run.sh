@@ -6,18 +6,28 @@ project="agentic-heaven-e2e-$$-$RANDOM"
 WORKER_DB_PASSWORD="$(openssl rand -hex 24)"
 export WORKER_DB_PASSWORD
 export CONSOLE_ACCESS_TOKEN=ui-test
+parent=${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}
+export CI_CGROUP_ROOT="$parent/$project"
+cg() {
+  docker run --rm --network none --cgroupns host --read-only --cap-drop ALL --cap-add DAC_OVERRIDE \
+    --mount "type=bind,src=$parent,dst=/ci" debian:bookworm-slim "$@"
+}
 files=(-f deploy/docker-compose.yml -f deploy/features/database.yml -f deploy/features/visual.yml -f e2e/compose.yml)
+if [[ ${E2E_APPARMOR:-0} == 1 ]]; then files+=(-f e2e/apparmor.yml); fi
 dc() {
   docker compose --env-file /dev/null -p "$project" "${files[@]}" "$@"
 }
 cleanup() {
   if (( $? != 0 )); then dc logs model-proxy orchestrator >&2 || true; fi
   dc down -t 1 -v --remove-orphans
+  cg rmdir "/ci/$project"
   if [[ -n ${bolt_tmp:-} ]]; then rm -rf -- "$bolt_tmp"; fi
 }
 bolt_tmp=
 dc build orchestrator worker reviewer validator pm console model-proxy provider
+cg mkdir "/ci/$project"
 trap cleanup EXIT
+cg sh -ec 'echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"' sh "/ci/$project"
 dc up -d --wait orchestrator worker-db
 orch() { dc exec -T orchestrator orchestrator "$@"; }
 token() {
