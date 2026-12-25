@@ -218,6 +218,7 @@ pub(super) fn enforce(ruleset: RulesetCreated) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::probe::landlock_abi;
     use crate::sandbox::prototype::test_support::temp_dir;
 
     fn scratch(root: &Path) -> Scratch {
@@ -355,9 +356,7 @@ mod tests {
     fn kernel_accepts_the_ruleset_with_hard_requirement() {
         let root = temp_dir("landlock-policy");
         let run = make_run_dirs(&root);
-        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
-            .landlock_abi
-            .unwrap();
+        let abi = landlock_abi().unwrap();
         assert!(abi >= 4, "this host must support Landlock ABI 4");
         let ruleset = build_ruleset(&run, abi);
         assert!(ruleset.is_ok(), "{ruleset:?}");
@@ -375,9 +374,7 @@ mod tests {
         fs::write(&secret, b"token").unwrap();
         let allowed = run.tmp.join("note");
         fs::write(&allowed, b"ok").unwrap();
-        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
-            .landlock_abi
-            .unwrap();
+        let abi = landlock_abi().unwrap();
         let ruleset = build_ruleset(&run, abi).expect("ruleset");
         let secret_path = std::ffi::CString::new(secret.as_os_str().as_encoded_bytes()).unwrap();
         let allowed_path = std::ffi::CString::new(allowed.as_os_str().as_encoded_bytes()).unwrap();
@@ -409,9 +406,7 @@ mod tests {
     fn building_fails_closed_without_a_scratch_directory() {
         let root = crate::sandbox::prototype::test_support::temp_dir("landlock-policy-missing");
         fs::create_dir_all(&root).unwrap();
-        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
-            .landlock_abi
-            .unwrap_or(4);
+        let abi = landlock_abi().unwrap_or(4);
         let error = build_ruleset(&Scratch::under(&root, "run"), abi).unwrap_err();
         assert!(error.contains("run directory is missing"), "{error}");
         fs::remove_dir_all(&root).unwrap();
@@ -449,9 +444,7 @@ mod tests {
         let run = make_run_dirs(&root);
         fs::remove_dir(&run.tmp).unwrap();
         std::os::unix::fs::symlink(&decoy, &run.tmp).unwrap();
-        let abi = crate::sandbox::probe::SandboxCapabilities::probe()
-            .landlock_abi
-            .unwrap_or(4);
+        let abi = landlock_abi().unwrap_or(4);
         let error = build_ruleset(&run, abi).unwrap_err();
         assert!(error.contains("run directory is missing"), "{error}");
         assert!(decoy.read_dir().unwrap().next().is_none());

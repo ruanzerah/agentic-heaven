@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::{parse, status, Fixture, ENOSPC};
 use crate::ci::MAX_LOG_BYTES;
-use crate::sandbox::probe::SandboxCapabilities;
+use crate::sandbox::probe::{SandboxCapabilities, POLICY_ONLY_REQUIREMENTS};
 use crate::sandbox::prototype::identity::CiLock;
 use crate::sandbox::prototype::launcher::{launch_policy_only, Limits, RunOutcome};
 
@@ -25,15 +25,13 @@ fn host_supports_policy_validation() -> bool {
         0,
         "policy validation needs an unprivileged runner; as root run the root_required tests"
     );
-    let caps = SandboxCapabilities::probe();
-    let supported = caps.landlock_abi.is_some_and(|abi| abi >= 4)
-        && caps.ruleset_accepted
-        && caps.seccomp_filters;
-    assert!(
-        supported,
-        "this host cannot validate the sandbox policy: {caps:?}"
-    );
-    supported
+    if let Err(reasons) = SandboxCapabilities::probe().require(POLICY_ONLY_REQUIREMENTS) {
+        panic!(
+            "this host cannot validate the sandbox policy: {}",
+            reasons.join("; ")
+        );
+    }
+    true
 }
 
 fn run_probe(fixture: &Fixture, name: &str, limits: Limits) -> RunOutcome {
