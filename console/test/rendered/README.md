@@ -7,6 +7,11 @@ Console executable:
 CONSOLE_BIN="$PWD/native/target/debug/console" sh console/test/rendered/run.sh
 ```
 
+For the browser credential migration alone, pass `token-upgrade` to the same
+launcher. This case seeds two synthetic legacy storage keys on a loopback
+origin, loads the actual Console HTML there and checks that only the project
+selection remains. It does not require an MCP server.
+
 This is separate from the Rust integration tests (`native/tests/console.rs`). It requires a Linux host with unprivileged
 user and network namespaces, Bubblewrap, `timeout`, `xvfb-run`, Xvfb, xauth,
 Mesa and `electron44` on the Arch Linux `/usr` layout. Run as a regular user.

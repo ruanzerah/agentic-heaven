@@ -2286,6 +2286,7 @@ async fn ui_defines_chat_polling_and_declares_browser_valid_input_patterns() {
 
 fn assert_no_token_storage(html: &str) {
     assert!(html.contains("localStorage.removeItem(\"console_token\")"));
+    assert!(html.contains("localStorage.removeItem(\"openbot_token\")"));
     assert!(!html.contains("sessionStorage.getItem"));
     assert!(!html.contains("sessionStorage.setItem"));
     for needle in [

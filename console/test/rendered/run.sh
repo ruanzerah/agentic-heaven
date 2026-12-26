@@ -3,6 +3,11 @@ set -eu
 ulimit -c 0
 cd "$(dirname "$0")/../.."
 : "${CONSOLE_BIN:?Set CONSOLE_BIN to the native Console executable}"
+case "${1:-full}" in
+  full) entry=main.cjs ;;
+  token-upgrade) entry=token-upgrade.cjs ;;
+  *) echo 'usage: run.sh [full|token-upgrade]' >&2; exit 2 ;;
+esac
 exec bwrap --unshare-all --die-with-parent --clearenv \
   --ro-bind /usr /usr --ro-bind /etc/fonts /etc/fonts --symlink usr/bin /bin \
   --symlink usr/lib /lib --symlink usr/lib /lib64 --proc /proc --dev /dev \
@@ -13,4 +18,4 @@ exec bwrap --unshare-all --die-with-parent --clearenv \
   --ro-bind "$PWD/public" /app/public --ro-bind "$PWD/test" /app/test \
   --chdir /app \
   timeout 45s xvfb-run -e /dev/stderr -a electron44 --enable-sandbox --disable-gpu \
-  --user-data-dir=/tmp/profile test/rendered/main.cjs
+  --user-data-dir=/tmp/profile "test/rendered/$entry"

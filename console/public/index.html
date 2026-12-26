@@ -351,6 +351,7 @@
 <script>
 (() => {
   // Remove credentials persisted by previous versions.
+  try { localStorage.removeItem("openbot_token"); } catch {}
   try { localStorage.removeItem("console_token"); } catch {}
   const SELECTED_PROJECT_KEY = "console.selectedProjectId";
   let token = "";
