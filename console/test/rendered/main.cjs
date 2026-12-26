@@ -206,9 +206,9 @@ async function exercise(baseUrl, identity) {
 }
 
 async function main() {
-  assert.equal(process.env.OPENBOT_BIN, "/openbot", "Use the isolated run.sh launcher");
+  assert.equal(process.env.CONSOLE_BIN, "/console", "Use the isolated run.sh launcher");
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
-  const { startMockMcp, startOpenBot } = await import("../helpers.js");
+  const { startMockMcp, startConsole } = await import("../helpers.js");
   const projects = tickets.map(({ project_id }) => ({ project_id, status: "active", repo_path: `/repos/${project_id}` }));
   for (const identity of ["atlas", "ledger", "workspace"]) {
     const token = `fixture-mcp-${identity}`;
@@ -218,7 +218,7 @@ async function main() {
     mcp.state.chat.push({ project_id: "atlas", message_id: 1, sender: "pm", message: "Atlas only" });
     let bot;
     try {
-      bot = await startOpenBot({
+      bot = await startConsole({
         mcpUrl: mcp.url, accessToken: `fixture-${identity}`,
         ...(identity === "workspace" ? { workspaceToken: token } : { projectId: identity, token }),
       });

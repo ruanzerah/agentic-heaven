@@ -814,7 +814,7 @@ fn manifest_endpoint_environment_security_is_enforced() {
         "MODEL_PROXY_",
         "GITHUB_",
         "VALIDATOR_",
-        "OPENBOT_",
+        "CONSOLE_",
         "REVIEWER_",
     ];
     for prefix in prefixes {

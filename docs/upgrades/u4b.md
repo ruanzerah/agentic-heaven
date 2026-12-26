@@ -28,7 +28,8 @@ databases and rows are preserved.
 
 ## Before upgrading
 
-1. Take a fresh backup (see below) and copy it off-host.
+1. Take a fresh backup (see below) and keep the archive and manifest together
+   in a local backup directory.
 2. Verify the backup and run a restore simulation.
 3. Deploy the new orchestrator image and start the stack normally. The
    additive migration runs on boot; confirm `/health` and inspect the
@@ -73,9 +74,9 @@ file list (including overrides) and assignments for every operation.
 SQLite backup, verification, simulation and database-only restore remain
 available. They do not verify or recover worker state or volume archives.
 
-Copy the backup **and its manifest together** off-host (for example with
-`rsync -a` or `scp`). A backup without its manifest cannot be verified or
-restored. Retain the previous backup until the upgrade has been validated.
+Keep the backup **and its manifest together** in a local backup directory. A
+backup without its manifest cannot be verified or restored. Retain the previous
+backup until the upgrade has been validated.
 
 ### Named volumes
 
@@ -102,8 +103,8 @@ docker run --rm --user 0:0 \
 ```
 
 Quiesce writers (stop dependent services) before archiving database/data
-volumes so the archive is consistent. Keep archives off-host with the SQLite
-backup.
+volumes so the archive is consistent. Keep archives together with the SQLite
+backup in the local backup directory.
 
 Local synthetic exercise:
 
@@ -118,10 +119,9 @@ sentinels, and exercises the real `backup`, `simulate` and
 volumes and tar archives (including proving that an `orchestrator-data.tar`
 archive is ignored in favor of SQLite restore). It removes only its own
 containers, volumes, networks and temporary directory on exit and prints
-`U4B_REAL_BACKUP_RESTORE_OK`. This real Docker/Compose/SQLite exercise remains
-local synthetic evidence and is not run by hosted CI (hosted CI runs only the
-offline fake-`docker` script test); it does not replace off-host backup copies
-or backups of real user data.
+`U4B_REAL_BACKUP_RESTORE_OK`. This local Docker/Compose/SQLite exercise is
+synthetic evidence and is not run by hosted CI (hosted CI runs only the
+offline fake-`docker` script test).
 
 ## Verify and simulate restore
 
@@ -263,5 +263,5 @@ deploy/u4b-migration.sh restore \
   older verified backup with `restore-backup --replace`.
 - **Legacy volume rollback:** restore eligible tars only with the explicit
   `--replace-volumes --apply --confirm-restore` path while services are
-  stopped. Keep the previous archives and pre-restore copy off-host until the
-  rollback is confirmed healthy.
+  stopped. Keep the previous archives and pre-restore copy in the local backup
+  directory until the rollback is confirmed healthy.

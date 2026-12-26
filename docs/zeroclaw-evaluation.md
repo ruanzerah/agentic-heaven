@@ -44,7 +44,7 @@ phase; pin the exact artifact and hash used in any candidate image.
   network namespace and ephemeral writable scratch space.
 - **No authority or credentials**: no orchestrator/GitHub App tokens, no
   provider API keys, no reviewer/worker/PM credentials. Inference may only call
-  the model-proxy with an explicit role, budget and timeout.
+  the model-proxy with an explicit role, token/resource limits and timeout.
 - **Read-only checkout copy** of the exact reviewed SHA, bounded CPU, memory,
   pids, disk and wall-clock time, with orphan-process cleanup after timeout.
 - **Deterministic gate stays first**: it always runs and decides pass/fail.
@@ -60,7 +60,7 @@ phase; pin the exact artifact and hash used in any candidate image.
    projects; a forced timeout kills the whole process group.
 2. Disabling the feature, or the model-proxy being unavailable, leaves the
    existing deterministic validation flow and merge requirements unchanged.
-3. Advisory results record the model, cost, duration, exact SHA and artifact
-   hashes without duplicating effects or blocking the queue.
+3. Advisory results record the model, token usage, duration, exact SHA and
+   artifact hashes without duplicating effects or blocking the queue.
 4. License/version/provenance and dependency audit are recorded; operator
-   approval is required before any deployment.
+   approval is required before enabling any pilot.

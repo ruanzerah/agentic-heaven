@@ -1,4 +1,4 @@
-//! Integration coverage for model-proxy rate limiting, accounting and ambiguity handling.
+//! Integration coverage for model-proxy rate limiting, usage and ambiguity handling.
 //!
 //! Every test drives the real `model-proxy` binary over loopback HTTP against a
 //! self-contained mock upstream implemented on a raw TCP listener. This keeps
@@ -173,7 +173,6 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
-        402 => "Payment Required",
         404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -257,8 +256,6 @@ struct ProxyOptions {
     config: Option<Value>,
     env: Vec<(String, String)>,
     admin: Option<String>,
-    budget: Option<String>,
-    budget_alias: Option<String>,
     max_queue: Option<String>,
     max_attempts: Option<String>,
 }
@@ -293,12 +290,6 @@ impl Proxy {
         }
         if let Some(v) = opts.admin {
             cmd.env("MODEL_PROXY_ADMIN_TOKEN", v);
-        }
-        if let Some(v) = opts.budget {
-            cmd.env("MODEL_PROXY_BUDGET_USD", v);
-        }
-        if let Some(v) = opts.budget_alias {
-            cmd.env("MODEL_PROXY_BUDGET_ALIAS", v);
         }
         if let Some(v) = opts.max_queue {
             cmd.env("MODEL_PROXY_MAX_QUEUE", v);
@@ -578,7 +569,7 @@ async fn rate_limiter_zero_does_not_serialize_calls() {
 }
 
 #[tokio::test]
-async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
+async fn catalog_pricing_metadata_does_not_gate_aliases_and_limits_fail_closed() {
     let upstream = MockServer::start(|req, mut stream| async move {
         if req.path == "/v1/models" {
             let _ = send_json(
@@ -603,7 +594,8 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
                 "id": "p",
                 "base_url": format!("{}/v1", upstream.url),
                 "wire": "chat",
-                "api_key_env": "KEY"
+                "api_key_env": "KEY",
+                "pricing": { "input_per_million": 1 }
             }],
             "aliases": {
                 "full-cat": ["p/half-priced"],
@@ -611,7 +603,6 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
             }
         })),
         admin: Some("adm".into()),
-        budget: Some("10".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
     })
@@ -635,36 +626,34 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
     )
     .await;
     assert_eq!(status.json["aliases"]["full-cat"]["available"], true);
-    assert_eq!(status.json["aliases"]["partial-cat"]["available"], false);
-    assert_eq!(
-        status.json["aliases"]["partial-cat"]["targets"][0]["pricing_configured"],
-        false
-    );
-    let blocked = request(
-        &client,
-        "POST",
-        &format!("{}/v1/chat/completions", proxy.base),
-        None,
-        Some(&json!({
-            "model": "partial-cat",
-            "messages": [{ "role": "user", "content": "x" }]
-        })),
-    )
-    .await;
-    assert_eq!(blocked.status, 402);
-    assert_eq!(blocked.json["error"]["type"], "pricing_missing");
-    let ok = request(
-        &client,
-        "POST",
-        &format!("{}/v1/chat/completions", proxy.base),
-        None,
-        Some(&json!({
-            "model": "full-cat",
-            "messages": [{ "role": "user", "content": "x" }]
-        })),
-    )
-    .await;
-    assert_eq!(ok.status, 200);
+    assert_eq!(status.json["aliases"]["partial-cat"]["available"], true);
+    assert!(status.json["providers"][0].get("pricing").is_none());
+    assert!(status.json["aliases"]["full-cat"]["targets"][0]
+        .get("pricing_configured")
+        .is_none());
+    assert!(status.json["aliases"]["partial-cat"]["targets"][0]
+        .get("pricing_configured")
+        .is_none());
+    for model in ["partial-cat", "full-cat"] {
+        let ok = request(
+            &client,
+            "POST",
+            &format!("{}/v1/chat/completions", proxy.base),
+            None,
+            Some(&json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": "x" }]
+            })),
+        )
+        .await;
+        assert_eq!(ok.status, 200, "model {model}");
+    }
+    let usage = usage_of(&client, &proxy).await;
+    assert_eq!(usage["requests"], 2);
+    assert_eq!(usage["input_tokens"], 20);
+    assert_eq!(usage["output_tokens"], 10);
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("unpriced_requests").is_none());
     proxy.close().await;
     upstream.close().await;
 
@@ -680,16 +669,6 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
         }
         p
     };
-    let (code, out, err) = startup_failure(
-        json!({
-            "providers": [base_provider(json!({ "pricing": { "input_per_million": 1 } }))],
-            "aliases": { "a": ["p/m"] }
-        }),
-        vec![("KEY".into(), "k".into())],
-    );
-    assert_eq!(code, Some(1), "stderr: {err}");
-    assert!(out.is_empty());
-    assert!(err.contains("incomplete pricing"), "stderr: {err}");
     for bad in [json!(0.5), json!(0), json!(-1), json!(1.5), json!("abc")] {
         let (code, out, err) = startup_failure(
             json!({
@@ -717,7 +696,7 @@ async fn partial_pricing_is_rejected_in_config_and_ignored_in_catalog() {
 }
 
 #[tokio::test]
-async fn disconnect_mid_stream_accounts_conservative_usage_and_releases_reservation() {
+async fn disconnect_mid_stream_records_request_usage_without_invented_cost() {
     let upstream = MockServer::start(|req, mut stream| async move {
         if req.path == "/v1/models" {
             let _ = send_json(&mut stream, 200, &json!({ "data": [] })).await;
@@ -738,13 +717,11 @@ async fn disconnect_mid_stream_accounts_conservative_usage_and_releases_reservat
                 "id": "p",
                 "base_url": format!("{}/v1", upstream.url),
                 "wire": "chat",
-                "api_key_env": "KEY",
-                "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                "api_key_env": "KEY"
             }],
             "aliases": { "worker-fast": ["p/m"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("100".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
     })
@@ -780,9 +757,11 @@ async fn disconnect_mid_stream_accounts_conservative_usage_and_releases_reservat
         sleep(Duration::from_millis(20)).await;
     }
     let usage = observed.expect("usage was not recorded after disconnect");
-    assert!(usage["cost_usd"].as_f64().unwrap_or(0.) > 0.);
-    assert_eq!(usage["budget_reserved_usd"], 0.0);
     assert_eq!(usage["requests"], 1);
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["output_tokens"], 0);
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
@@ -1001,24 +980,17 @@ async fn partial_usage_case(stream: bool) {
         .await;
     })
     .await;
-    let pricing = if stream {
-        json!({ "input_per_million": 1, "output_per_million": 0 })
-    } else {
-        json!({ "input_per_million": 0, "output_per_million": 1 })
-    };
     let proxy = Proxy::start(ProxyOptions {
         config: Some(json!({
             "providers": [{
                 "id": "p",
                 "base_url": format!("{}/v1", upstream.url),
                 "wire": "chat",
-                "api_key_env": "KEY",
-                "pricing": pricing
+                "api_key_env": "KEY"
             }],
             "aliases": { "a": ["p/m"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("1".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
     })
@@ -1040,24 +1012,27 @@ async fn partial_usage_case(stream: bool) {
     .await;
     assert_eq!(res.status, 200);
     let json = usage_of(&client, &proxy).await;
+    assert_eq!(json["requests"], 1);
     if stream {
+        assert_eq!(json["input_tokens"], 0);
         assert_eq!(json["output_tokens"], 7);
     } else {
         assert_eq!(json["input_tokens"], 10);
+        assert_eq!(json["output_tokens"], 0);
     }
-    assert!(json["cost_usd"].as_f64().unwrap_or(0.) > 0.);
-    assert_eq!(json["budget_reserved_usd"], 0.0);
+    assert!(json.get("cost_usd").is_none());
+    assert!(json.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
 
 #[tokio::test]
-async fn partial_usage_preserves_estimate_for_missing_counter_non_stream() {
+async fn partial_usage_records_present_counter_non_stream() {
     partial_usage_case(false).await;
 }
 
 #[tokio::test]
-async fn partial_usage_preserves_estimate_for_missing_counter_stream() {
+async fn partial_usage_records_present_counter_stream() {
     partial_usage_case(true).await;
 }
 
@@ -1220,7 +1195,7 @@ async fn disconnected_client_is_removed_from_queue_and_frees_space() {
 }
 
 #[tokio::test]
-async fn streaming_chat_with_budget_requests_include_usage_and_estimates_cost() {
+async fn streaming_chat_does_not_inject_stream_options_and_records_request_without_tokens() {
     let upstream = MockServer::start(|req, mut stream| async move {
         if req.path == "/v1/models" {
             let _ = send_json(&mut stream, 200, &json!({ "data": [] })).await;
@@ -1240,13 +1215,11 @@ async fn streaming_chat_with_budget_requests_include_usage_and_estimates_cost() 
                 "id": "p",
                 "base_url": format!("{}/v1", upstream.url),
                 "wire": "chat",
-                "api_key_env": "KEY",
-                "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                "api_key_env": "KEY"
             }],
             "aliases": { "a": ["p/m"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("100".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
     })
@@ -1272,21 +1245,19 @@ async fn streaming_chat_with_budget_requests_include_usage_and_estimates_cost() 
         .iter()
         .find(|c| c.path == "/v1/chat/completions")
         .expect("chat call");
-    assert!(chat.json["stream_options"].is_object());
-    assert_eq!(chat.json["stream_options"]["include_usage"], true);
+    assert!(chat.json.get("stream_options").is_none());
     let usage = usage_of(&client, &proxy).await;
     assert_eq!(usage["requests"], 1);
-    assert!(
-        usage["cost_usd"].as_f64().unwrap_or(0.) > 0.,
-        "zero cost despite active budget"
-    );
-    assert_eq!(usage["budget_reserved_usd"], 0.0);
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["output_tokens"], 0);
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
 
 #[tokio::test]
-async fn upstream_stream_failure_before_client_headers_accounts_reservation() {
+async fn upstream_stream_failure_before_client_headers_records_request_usage() {
     let upstream = MockServer::start(|req, mut stream| async move {
         if req.path == "/v1/models" {
             let _ = send_json(&mut stream, 200, &json!({ "data": [] })).await;
@@ -1308,13 +1279,11 @@ async fn upstream_stream_failure_before_client_headers_accounts_reservation() {
                 "id": "resp",
                 "base_url": format!("{}/v1", upstream.url),
                 "wire": "responses",
-                "api_key_env": "KEY",
-                "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                "api_key_env": "KEY"
             }],
             "aliases": { "a": ["resp/m"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("100".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
     })
@@ -1335,11 +1304,10 @@ async fn upstream_stream_failure_before_client_headers_accounts_reservation() {
     assert_eq!(res.status, 502);
     let usage = usage_of(&client, &proxy).await;
     assert_eq!(usage["requests"], 1);
-    assert!(
-        usage["cost_usd"].as_f64().unwrap_or(0.) > 0.,
-        "failure before headers was not charged"
-    );
-    assert_eq!(usage["budget_reserved_usd"], 0.0);
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["output_tokens"], 0);
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
@@ -1370,8 +1338,7 @@ async fn ambiguous_stop_case(status: u16, wire: &'static str, stream: bool) {
                 "id": id,
                 "wire": wire,
                 "base_url": format!("{}/v1", upstream.url),
-                "api_key_env": "KEY",
-                "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                "api_key_env": "KEY"
             })
         })
         .collect();
@@ -1381,7 +1348,6 @@ async fn ambiguous_stop_case(status: u16, wire: &'static str, stream: bool) {
             "aliases": { "a": ["p/primary", "q/backup"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("1".into()),
         max_attempts: Some("2".into()),
         env: vec![
             ("KEY".into(), "synthetic".into()),
@@ -1444,35 +1410,26 @@ async fn ambiguous_stop_case(status: u16, wire: &'static str, stream: bool) {
     );
     assert_eq!(result.status, status);
     assert_eq!(result.json["error"]["type"], "upstream_ambiguous");
-    assert!(result.json["error"]["message"]
-        .as_str()
-        .unwrap_or("")
-        .to_lowercase()
-        .contains("reconcile"));
+    assert_eq!(
+        result.json["error"]["message"],
+        "Ambiguous upstream failure; reconcile before retrying."
+    );
     assert!(!result.text.contains("private upstream detail"));
     assert!(result.headers.get("retry-after").is_none());
     let usage = usage_of(&client, &proxy).await;
     assert_eq!(usage["requests"], 1);
     assert_eq!(usage["by_provider"]["p"]["requests"], 1);
     assert_eq!(usage["by_alias"]["a"]["requests"], 1);
-    let input = (prompt.to_string().encode_utf16().count() as u64)
-        .div_ceil(4)
-        .max(1);
-    assert_eq!(usage["input_tokens"], input);
-    assert_eq!(usage["output_tokens"], 32);
-    let expected_cost = (input as f64 + 320.) / 1e6;
-    let actual_cost = usage["cost_usd"].as_f64().unwrap();
-    assert!(
-        (actual_cost - expected_cost).abs() < 1e-12,
-        "status={status} wire={wire} stream={stream} cost={actual_cost}"
-    );
-    assert_eq!(usage["budget_reserved_usd"], 0.0);
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["output_tokens"], 0);
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
 
 #[tokio::test]
-async fn stop_on_ambiguous_5xx_opts_in_charges_estimate_once_without_replay() {
+async fn stop_on_ambiguous_5xx_records_request_once_without_replay() {
     for (status, wire, stream) in [
         (500, "chat", false),
         (502, "responses", false),
@@ -1546,7 +1503,7 @@ async fn ambiguous_5xx_mode_preserves_retry_and_fallback() {
 }
 
 #[tokio::test]
-async fn ambiguous_transport_failure_charges_estimate_without_retry_or_fallback() {
+async fn ambiguous_transport_failure_records_request_without_retry_or_fallback() {
     let upstream = MockServer::start(|_req, stream| async move {
         // The request was received in full before the socket disappears, so this
         // is a post-connection transport failure rather than a connect error.
@@ -1568,21 +1525,18 @@ async fn ambiguous_transport_failure_charges_estimate_without_retry_or_fallback(
                     "id": "p",
                     "base_url": format!("{}/v1", upstream.url),
                     "wire": "chat",
-                    "api_key_env": "KEY",
-                    "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                    "api_key_env": "KEY"
                 },
                 {
                     "id": "q",
                     "base_url": format!("{}/v1", fallback.url),
                     "wire": "chat",
-                    "api_key_env": "KEY",
-                    "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                    "api_key_env": "KEY"
                 }
             ],
             "aliases": { "a": ["p/m", "q/m"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("100".into()),
         max_attempts: Some("3".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
@@ -1620,18 +1574,18 @@ async fn ambiguous_transport_failure_charges_estimate_without_retry_or_fallback(
     );
     let usage = usage_of(&client, &proxy).await;
     assert_eq!(usage["requests"], 1);
-    assert!(
-        usage["cost_usd"].as_f64().unwrap_or(0.) > 0.,
-        "ambiguous failure was not charged"
-    );
-    assert_eq!(usage["budget_reserved_usd"], 0.0);
+    assert_eq!(usage["input_tokens"], 0);
+    assert_eq!(usage["output_tokens"], 0);
+    assert_eq!(usage["by_provider"]["p"]["requests"], 1);
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
     fallback.close().await;
 }
 
 #[tokio::test]
-async fn pre_connection_failure_does_not_charge_and_allows_fallback() {
+async fn pre_connection_failure_does_not_record_usage_and_allows_fallback() {
     let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let dead_port = dead.local_addr().unwrap().port();
     drop(dead);
@@ -1650,21 +1604,18 @@ async fn pre_connection_failure_does_not_charge_and_allows_fallback() {
                     "id": "dead",
                     "base_url": format!("http://127.0.0.1:{dead_port}/v1"),
                     "wire": "chat",
-                    "api_key_env": "KEY",
-                    "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                    "api_key_env": "KEY"
                 },
                 {
                     "id": "good",
                     "base_url": format!("{}/v1", upstream.url),
                     "wire": "chat",
-                    "api_key_env": "KEY",
-                    "pricing": { "input_per_million": 1, "output_per_million": 10 }
+                    "api_key_env": "KEY"
                 }
             ],
             "aliases": { "a": ["dead/m", "good/m"] }
         })),
         admin: Some("adm".into()),
-        budget: Some("100".into()),
         max_attempts: Some("1".into()),
         env: vec![("KEY".into(), "k".into())],
         ..Default::default()
@@ -1685,8 +1636,12 @@ async fn pre_connection_failure_does_not_charge_and_allows_fallback() {
     assert_eq!(res.status, 200);
     let usage = usage_of(&client, &proxy).await;
     assert_eq!(usage["requests"], 1);
-    let actual = usage["cost_usd"].as_f64().unwrap();
-    assert!((actual - 0.00006).abs() < 1e-8, "unexpected cost: {actual}");
+    assert_eq!(usage["input_tokens"], 10);
+    assert_eq!(usage["output_tokens"], 5);
+    assert_eq!(usage["by_provider"]["good"]["requests"], 1);
+    assert!(usage["by_provider"].get("dead").is_none());
+    assert!(usage.get("cost_usd").is_none());
+    assert!(usage.get("budget_reserved_usd").is_none());
     proxy.close().await;
     upstream.close().await;
 }
@@ -1812,7 +1767,6 @@ fn invalid_project_limits_fail_startup() {
     let token = "fixture-project";
     let admin = "fixture-admin";
     let fields: Vec<(&str, Vec<Value>)> = vec![
-        ("budget_usd", vec![json!(-0.01)]),
         (
             "rate_limit_rpm",
             vec![json!(-1), json!(0), json!(0.0009), json!(1000000001.0)],

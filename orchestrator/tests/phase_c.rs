@@ -1,6 +1,4 @@
-use orchestrator::rule_engine::{
-    parse_manual_override, select, Availability, ManualOverride, RuleInput,
-};
+use orchestrator::rule_engine::{parse_manual_override, select, Availability, RuleInput};
 use orchestrator::service::{AuthContext, OrchestratorService};
 use orchestrator::util::random_hex;
 use serde_json::{json, Value};
@@ -197,13 +195,7 @@ fn unavailable_primary_selects_the_next_available_profile_per_role() {
         let mut input = base_input(role);
         assert_eq!(select(&input).unwrap().model_alias, primary);
         input.availability = Some(Availability {
-            aliases: BTreeMap::from([
-                (primary.to_string(), false),
-                (alternate.to_string(), true),
-                ("budget".to_string(), true),
-            ]),
-            budget_exhausted: false,
-            budget_alias: None,
+            aliases: BTreeMap::from([(primary.to_string(), false), (alternate.to_string(), true)]),
         });
         let decision = select(&input).unwrap();
         assert_eq!(decision.model_alias, alternate, "{role}");
@@ -214,12 +206,11 @@ fn unavailable_primary_selects_the_next_available_profile_per_role() {
 }
 
 #[test]
-fn rule_engine_honors_manual_override_budget_and_availability() {
+fn rule_engine_honors_manual_override_and_availability() {
     let mut hard = base_input("worker");
     hard.difficulty = "hard".to_string();
     hard.stage = "implement".to_string();
-    hard.manual_override =
-        Some(parse_manual_override("worker-fast:low", "request", false).unwrap());
+    hard.manual_override = Some(parse_manual_override("worker-fast:low", "request").unwrap());
     let d = select(&hard).unwrap();
     assert_eq!(d.model_alias, "worker-fast");
     assert_eq!(d.effort, "low");
@@ -227,31 +218,28 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.details["base"]["alias"], "worker-standard");
 
     // Override without effort uses the chosen alias's canonical effort.
-    hard.manual_override = Some(parse_manual_override("worker-fast", "request", false).unwrap());
+    hard.manual_override = Some(parse_manual_override("worker-fast", "request").unwrap());
     let d = select(&hard).unwrap();
     assert_eq!(d.model_alias, "worker-fast");
     assert_eq!(d.effort, "low");
 
     // Unknown-alias override without effort keeps the base effort (medium).
     hard.manual_override =
-        Some(parse_manual_override("my-custom-model", "project_policy", false).unwrap());
+        Some(parse_manual_override("my-custom-model", "project_policy").unwrap());
     let d = select(&hard).unwrap();
     assert_eq!(d.model_alias, "my-custom-model");
     assert_eq!(d.effort, "medium");
     assert_eq!(d.rule_applied, "project_policy_override");
 
-    assert!(parse_manual_override("Bad Alias", "request", false).is_err());
-    assert!(parse_manual_override("ok:LOUD", "request", false).is_err());
-    assert!(parse_manual_override("", "request", false).is_err());
+    assert!(parse_manual_override("Bad Alias", "request").is_err());
+    assert!(parse_manual_override("ok:LOUD", "request").is_err());
+    assert!(parse_manual_override("", "request").is_err());
 
     let mut aliases = BTreeMap::new();
     aliases.insert("worker-standard".to_string(), true);
-    aliases.insert("budget".to_string(), true);
     aliases.insert("worker-deep".to_string(), false);
     let availability = Availability {
         aliases: aliases.clone(),
-        budget_exhausted: false,
-        budget_alias: Some("budget".to_string()),
     };
 
     let mut input = base_input("worker");
@@ -269,62 +257,13 @@ fn rule_engine_honors_manual_override_budget_and_availability() {
     assert_eq!(d.details["availability"]["fallback_from"], "worker-deep");
     assert_eq!(d.details["availability"]["checked"], true);
 
-    // Exhausted budget forces the downgrade alias.
-    let exhausted = Availability {
-        aliases: aliases.clone(),
-        budget_exhausted: true,
-        budget_alias: Some("budget".to_string()),
-    };
-    input.availability = Some(exhausted.clone());
-    let d = select(&input).unwrap();
-    assert_eq!(d.model_alias, "budget");
-    assert_eq!(d.effort, "low");
-    assert_eq!(d.rule_applied, "budget_downgrade");
-    assert_eq!(d.details["budget"]["downgraded"], true);
-
-    // Manual override without ignore_budget is also downgraded.
-    input.manual_override = Some(ManualOverride {
-        alias: "worker-deep".to_string(),
-        effort: Some("high".to_string()),
-        source: "request".to_string(),
-        ignore_budget: false,
-    });
-    let d = select(&input).unwrap();
-    assert_eq!(d.model_alias, "budget");
-    assert_eq!(d.rule_applied, "budget_downgrade_after_override");
-
-    // Explicit override with ignore_budget=true takes precedence over the budget
-    // (and with the alias available again in the proxy, it does not fall back).
-    let mut override_aliases = aliases.clone();
-    override_aliases.insert("worker-deep".to_string(), true);
-    input.availability = Some(Availability {
-        aliases: override_aliases,
-        budget_exhausted: true,
-        budget_alias: Some("budget".to_string()),
-    });
-    input.manual_override = Some(ManualOverride {
-        alias: "worker-deep".to_string(),
-        effort: Some("high".to_string()),
-        source: "request".to_string(),
-        ignore_budget: true,
-    });
-    let d = select(&input).unwrap();
-    assert_eq!(d.model_alias, "worker-deep");
-    assert_eq!(d.rule_applied, "manual_override");
-    assert_eq!(d.details["budget"]["override_ignored_budget"], true);
-
     // No alias available -> fail-closed error.
     let mut none = BTreeMap::new();
     none.insert("worker-standard".to_string(), false);
     none.insert("worker-fast".to_string(), false);
-    none.insert("budget".to_string(), false);
     let mut unavailable = base_input("worker");
     unavailable.difficulty = "easy".to_string();
-    unavailable.availability = Some(Availability {
-        aliases: none,
-        budget_exhausted: false,
-        budget_alias: Some("budget".to_string()),
-    });
+    unavailable.availability = Some(Availability { aliases: none });
     let err = select(&unavailable).unwrap_err();
     assert_eq!(err.code, "model_unavailable");
     assert!(err.message.contains("worker-fast"));
@@ -739,7 +678,7 @@ impl Drop for EnvGuard {
 }
 
 #[test]
-fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
+fn rule_engine_uses_proxy_availability_and_fails_closed() {
     let _lock = SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let proxy = MockProxy::start(
         "proxy-admin-token",
@@ -749,10 +688,8 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
                 "worker-fast": {"available": true},
                 "worker-standard": {"available": true},
                 "worker-deep": {"available": false},
-                "budget": {"available": true},
                 "reviewer": {"available": true}
-            },
-            "budget": {"limit_usd": 20.0, "spent_usd": 0.0, "exhausted": false, "alias": "budget"}
+            }
         }),
     );
     let _env = EnvGuard::set(&[
@@ -799,16 +736,15 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
         "worker-deep"
     );
 
-    // Budget exhausted in the proxy: downgrade to the budget alias.
+    // Alias available again in the proxy: no fallback is applied.
     proxy.set(json!({
         "status": "ok",
         "aliases": {
             "worker-fast": {"available": true},
             "worker-standard": {"available": true},
             "worker-deep": {"available": true},
-            "budget": {"available": true}
-        },
-        "budget": {"limit_usd": 20.0, "spent_usd": 20.5, "exhausted": true, "alias": "budget"}
+            "reviewer": {"available": true}
+        }
     }));
     let decision = f
         .service
@@ -818,10 +754,13 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
             &json!({"project_id": "prox", "role": "worker", "ticket_id": ticket_id}),
         )
         .unwrap();
-    assert_eq!(decision["model_alias"], "budget");
-    assert_eq!(decision["effort"], "low");
-    assert_eq!(decision["rule_applied"], "budget_downgrade");
-    assert_eq!(decision["details"]["proxy"]["budget_exhausted"], true);
+    assert_eq!(decision["model_alias"], "worker-deep");
+    assert_eq!(decision["effort"], "high");
+    assert_eq!(decision["rule_applied"], "worker_tier_deep");
+    assert_eq!(
+        decision["details"]["availability"]["fallback_from"],
+        Value::Null
+    );
 
     // No alias available -> fails closed without recording a new decision.
     proxy.set(json!({
@@ -829,10 +768,8 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
         "aliases": {
             "worker-fast": {"available": false},
             "worker-standard": {"available": false},
-            "worker-deep": {"available": false},
-            "budget": {"available": false}
-        },
-        "budget": {"limit_usd": 20.0, "spent_usd": 0.0, "exhausted": false, "alias": "budget"}
+            "worker-deep": {"available": false}
+        }
     }));
     let before = f
         .service
@@ -862,8 +799,7 @@ fn rule_engine_uses_proxy_availability_and_budget_and_fails_closed() {
     let _bad_env = EnvGuard::set(&[("MODEL_PROXY_ADMIN_TOKEN", "wrong-token")]);
     proxy.set(json!({
         "status": "ok",
-        "aliases": {"worker-fast": {"available": false}},
-        "budget": {"exhausted": false}
+        "aliases": {"worker-fast": {"available": false}}
     }));
     let decision = f
         .service

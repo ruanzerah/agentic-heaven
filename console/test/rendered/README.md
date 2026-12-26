@@ -1,13 +1,18 @@
-# Optional rendered OpenBot test
+# Optional rendered Console test
 
 From the repository root, point the launcher at a trusted, already built native
-OpenBot executable:
+Console executable:
 
 ```sh
-OPENBOT_BIN="$PWD/native/target/debug/openbot" sh openbot/test/rendered/run.sh
+CONSOLE_BIN="$PWD/native/target/debug/console" sh console/test/rendered/run.sh
 ```
 
-This is separate from the Rust integration tests (`native/tests/openbot.rs`). It requires a Linux host with unprivileged
+For the browser credential migration alone, pass `token-upgrade` to the same
+launcher. This case seeds two synthetic legacy storage keys on a loopback
+origin, loads the actual Console HTML there and checks that only the project
+selection remains. It does not require an MCP server.
+
+This is separate from the Rust integration tests (`native/tests/console.rs`). It requires a Linux host with unprivileged
 user and network namespaces, Bubblewrap, `timeout`, `xvfb-run`, Xvfb, xauth,
 Mesa and `electron44` on the Arch Linux `/usr` layout. Run as a regular user.
 The script does not download dependencies. If namespaces or the renderer
@@ -16,7 +21,7 @@ sandbox are unavailable, the test must fail. Keep both enabled.
 Bubblewrap clears the environment, mounts the executable and test inputs
 read-only, and provides private temporary storage, a fresh home and loopback
 only. Electron uses an in-memory partition per identity and restricts requests
-to the current local OpenBot origin. X11 ownership and missing D-Bus warnings
+to the current local Console origin. X11 ownership and missing D-Bus warnings
 can appear inside the namespace. Check the exit status and final sandbox line.
 
 Two fixed-project instances reject each other's synthetic access tokens with
@@ -39,6 +44,6 @@ operator selects Ledger. After releasing the response, the test checks that
 Ledger stays active, no stale selection announcement appears, Summit is listed
 on refresh and the ticket view still shows Ledger's `T-0001`.
 
-The local MCP fixture serves both tickets. This exercises native OpenBot and
+The local MCP fixture serves both tickets. This exercises native Console and
 the rendered UI; orchestrator authorization and ticket mutations require
 separate tests.

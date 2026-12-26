@@ -164,7 +164,12 @@ fn project_credentials_are_unique_explicit_and_distinct_from_reserved_values() {
         json!({"alpha": token}),
         json!({"alpha": {"token": "fixture-inline"}}),
     );
-    reject(json!({}), json!({"alpha": {"budget_usd": 1}}));
+    reject_raw(
+        "{}",
+        r#"{"alpha":{"budget_usd":0}}"#,
+        &[],
+        Some("Error: invalid project token\n"),
+    );
     for value in [
         json!(null),
         json!([]),
@@ -182,15 +187,6 @@ fn project_credentials_are_unique_explicit_and_distinct_from_reserved_values() {
 fn invalid_project_limits_fail_startup() {
     let token = "fixture-project";
     let fields = [
-        (
-            "budget_usd",
-            vec![
-                json!(-0.01),
-                json!(null),
-                json!(true),
-                json!("fixture-secret"),
-            ],
-        ),
         (
             "rate_limit_rpm",
             vec![

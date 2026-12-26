@@ -123,7 +123,7 @@ write_env_file() {
   local file=$1 project_id=$2 db_password=$3 proxy_token=$4 cgroup_root=$5 profile=$6
   {
     printf 'WORKER_DB_PASSWORD=%s\n' "$db_password"
-    printf 'OPENBOT_ACCESS_TOKEN=ui-test\n'
+    printf 'CONSOLE_ACCESS_TOKEN=ui-test\n'
     printf 'MODEL_PROXY_ADMIN_TOKEN=fixture\n'
     printf 'MODEL_PROXY_REQUIRE_PROJECT_TOKEN=1\n'
     printf 'MODEL_PROXY_PROJECT_TOKENS={"%s":"%s"}\n' "$project_id" "$proxy_token"
@@ -132,7 +132,7 @@ write_env_file() {
     printf 'VALIDATOR_PROJECT_ID=%s\n' "$project_id"
     printf 'REVIEWER_PROJECT_ID=%s\n' "$project_id"
     printf 'PM_PROJECT_ID=%s\n' "$project_id"
-    printf 'OPENBOT_PROJECT_ID=%s\n' "$project_id"
+    printf 'CONSOLE_PROJECT_ID=%s\n' "$project_id"
     printf 'WORKER_SOURCE_REPO=/workspace-src/repos/%s\n' "$project_id"
     printf 'E2E_FIXTURE_PROJECT_ID=%s\n' "$project_id"
     printf 'E2E_FIXTURE_PROFILE=%s\n' "$profile"
@@ -214,7 +214,7 @@ trap cleanup EXIT
 sanitize_compose_env
 
 if [[ $SKIP_BUILD != 1 ]]; then
-  dc_alpha build orchestrator worker reviewer validator pm openbot model-proxy provider
+  dc_alpha build orchestrator worker reviewer validator pm console model-proxy provider
 fi
 cg_create "$CGROUP_BASE" "$PROJECT_ALPHA"
 cg_create "$CGROUP_BASE" "$PROJECT_BETA"
@@ -355,11 +355,11 @@ run_stack_flow() {
   validator="$(stack_role "$stack" validator validator-1)"
   reviewer="$(stack_role "$stack" reviewer reviewer-1)"
 
-  OWNER_TOKEN="$owner" stack_dc "$stack" up -d --wait --no-deps openbot
+  OWNER_TOKEN="$owner" stack_dc "$stack" up -d --wait --no-deps console
   stack_check "$stack" "$admin" "$owner" chat
   PM_TOKEN="$pm" stack_dc "$stack" run --rm -T --no-deps -e PM_ONCE=1 pm
   stack_check "$stack" "$admin" "$owner" reply
-  stack_dc "$stack" stop -t 1 openbot
+  stack_dc "$stack" stop -t 1 console
 
   WORKER_TOKEN="$worker" stack_dc "$stack" run --rm -T --no-deps -e WORKER_ONCE=1 worker
   stack_dc "$stack" exec -T -e ORCHESTRATOR_TOKEN="$admin" orchestrator \

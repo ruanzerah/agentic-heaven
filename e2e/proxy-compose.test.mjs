@@ -24,7 +24,7 @@ function render(extraFiles = [], projects = {}, { features = true } = {}) {
   ], {
     cwd: new URL('../deploy/', import.meta.url),
     env: { PATH: process.env.PATH, HOME: process.env.HOME, ...fixtures, ...projects,
-      WORKER_DB_PASSWORD: 'fixture', OPENBOT_ACCESS_TOKEN: 'fixture' },
+      WORKER_DB_PASSWORD: 'fixture', CONSOLE_ACCESS_TOKEN: 'fixture' },
   }));
 }
 const { services } = render();
@@ -108,7 +108,7 @@ test('internal agent networks expose only required peers', () => {
         attached.some(net => Object.hasOwn(config.services[other].networks, net)));
       assert.deepEqual(actual.sort(), expected, name);
     }
-    for (const name of ['openbot', 'orchestrator', 'model-proxy']) {
+    for (const name of ['console', 'orchestrator', 'model-proxy']) {
       assert.ok(Object.hasOwn(config.services[name].networks, 'default'), name);
     }
     assert.ok(!config.networks.default.internal);

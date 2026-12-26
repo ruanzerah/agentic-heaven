@@ -90,8 +90,8 @@ validates it on `main`.
 GitHub checks versions on Mondays (08:00–10:00 UTC-3) and handles
 security alerts separately. The **Dependency review** workflow runs on `main`
 every three hours or via **Actions → Run workflow**, without OpenCode. It
-processes at most one eligible PR per run. The provider may bill per call.
-Disable the workflow to stop new calls.
+processes at most one eligible PR per run. Disable the workflow to stop new
+calls.
 
 In **Settings → Environments → dependency-review**, restrict the environment to
 the `main` branch with a deployment branch policy and register as
@@ -100,7 +100,7 @@ the `main` branch with a deployment branch policy and register as
 | Name | Content |
 | --- | --- |
 | `REVIEW_BASE_URL` | HTTPS URL reachable by the runner, including the API prefix, for example `https://api.example.org/v1`. The client appends `/chat/completions`. |
-| `REVIEW_API_KEY` | Dedicated model key, with a spending limit. |
+| `REVIEW_API_KEY` | Dedicated model key. |
 | `REVIEW_MODEL` | Model ID at the OpenAI Chat Completions-compatible provider. |
 | `REVIEW_APP_CLIENT_ID` | Client ID of `app-agentic-heaven-bot`. |
 | `REVIEW_APP_PRIVATE_KEY` | App PEM key. Revoke and replace if exposed. |

@@ -52,7 +52,7 @@ active in the first trial. Each sandbox receives a temporary state directory.
 
 The compatibility trial uses `--ignore-cgroups`: it configures no limits nor
 measures group peaks. CPU and RSS seen by the guest do not allow comparing
-total costs.
+total resource use.
 
 ## Resource measurement (2026-12-20)
 
@@ -95,7 +95,7 @@ the memory. With MariaDB, `systrap` took ~2× the time, ~3.5× the CPU of `bwrap
 and similar memory (~315 MiB vs. ~305 MiB); `runc` was at ~1.5× the
 time and ~1.4× the CPU, with the same memory (~306 MiB). The ranges overlap in
 part because of the machine's variable background load; `runc` also has the
-Docker daemon cost, absent in the other two. The task count includes
+Docker daemon overhead, absent in the other two. The task count includes
 sentry threads in gVisor; in Docker, 17–30 tasks reflect MariaDB
 thread variation between rounds. These are five rounds on one machine; they do not
 replace measurement with the real worker, project checkout, AOT and single worker.
@@ -135,7 +135,7 @@ verified gVisor binary.
 Use the same disposable checkout, toolchain, simulated responses, temporary
 database and single-worker workload. Record versions, architecture, time
 to first event, CPU, cgroup peak memory, PIDs and duration of
-compilation, tests and rendering. Measure the whole group, including the cost
+compilation, tests and rendering. Measure the whole group, including the overhead
 of the sandbox process. Repeat in alternating order.
 
 1. Reference: `runc` with the current policies and Bubblewrap in CI.

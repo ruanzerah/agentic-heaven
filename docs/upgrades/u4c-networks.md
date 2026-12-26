@@ -10,7 +10,7 @@ project. The worker database networks remain internal and separate.
 | validator | orchestrator |
 | reviewer, pm (separate networks) | orchestrator, model-proxy |
 
-OpenBot, the orchestrator and the model proxy retain the default network.
+Console, the orchestrator and the model proxy retain the default network.
 The orchestrator and proxy serve multiple networks. Keep project-scoped MCP
 and proxy authentication enabled. Peers on a network can reach listening
 ports in either direction. This layout does not restrict API methods, isolate

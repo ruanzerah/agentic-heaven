@@ -1390,14 +1390,14 @@ fn bootstrap_project(
     }
     let current_workspace = env_info
         .values
-        .get("OPENBOT_WORKSPACE_TOKEN")
+        .get("CONSOLE_WORKSPACE_TOKEN")
         .cloned()
         .unwrap_or_default();
     if current_workspace.is_empty() || admin_was_reissued || options.reissue_tokens {
         let token = issue_workspace_token(&runner)?;
-        set_update(&mut updates, "OPENBOT_WORKSPACE_TOKEN", token);
+        set_update(&mut updates, "CONSOLE_WORKSPACE_TOKEN", token);
         if !current_workspace.is_empty() {
-            force_keys.insert("OPENBOT_WORKSPACE_TOKEN".to_string());
+            force_keys.insert("CONSOLE_WORKSPACE_TOKEN".to_string());
         }
     }
     let force_vec: Vec<String> = force_keys.into_iter().collect();
@@ -1451,9 +1451,9 @@ fn start_project(root_dir: &str, config: &Config, cmd_options: &CmdOptions) -> R
         return Err(error);
     }
     let env_info = read_project_env(&dir, config)?;
-    let openbot_port = env_info
+    let console_port = env_info
         .values
-        .get("OPENBOT_HOST_PORT")
+        .get("CONSOLE_HOST_PORT")
         .filter(|v| !v.is_empty())
         .cloned()
         .unwrap_or_else(|| "8089".to_string());
@@ -1463,8 +1463,8 @@ fn start_project(root_dir: &str, config: &Config, cmd_options: &CmdOptions) -> R
         project_stack_name(config)
     );
     println!(
-        "  OpenBot: http://127.0.0.1:{}  Orchestrator: http://127.0.0.1:8765/health",
-        openbot_port
+        "  Console: http://127.0.0.1:{}  Orchestrator: http://127.0.0.1:8765/health",
+        console_port
     );
     println!(
         "  profile={} database={} visual={} memory={} MiB",

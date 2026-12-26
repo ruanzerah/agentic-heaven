@@ -5,7 +5,7 @@ project="agentic-heaven-e2e-$$-$RANDOM"
 # Isolate the tests also from values exported in the operator's shell.
 WORKER_DB_PASSWORD="$(openssl rand -hex 24)"
 export WORKER_DB_PASSWORD
-export OPENBOT_ACCESS_TOKEN=ui-test
+export CONSOLE_ACCESS_TOKEN=ui-test
 parent=${CI_CGROUP_ROOT:-/sys/fs/cgroup/agentic-heaven-ci}
 export CI_CGROUP_ROOT="$parent/$project"
 cg() {
@@ -24,7 +24,7 @@ cleanup() {
   if [[ -n ${bolt_tmp:-} ]]; then rm -rf -- "$bolt_tmp"; fi
 }
 bolt_tmp=
-dc build orchestrator worker reviewer validator pm openbot model-proxy provider
+dc build orchestrator worker reviewer validator pm console model-proxy provider
 cg mkdir "/ci/$project"
 trap cleanup EXIT
 cg sh -ec 'echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"' sh "/ci/$project"
@@ -50,11 +50,11 @@ check start
 owner=$(role owner owner)
 PM_TOKEN=$(role pm pm-agent)
 export PM_TOKEN
-OWNER_TOKEN="$owner" dc up -d --wait --no-deps openbot
+OWNER_TOKEN="$owner" dc up -d --wait --no-deps console
 check chat
 dc run --rm -T --no-deps -e PM_ONCE=1 pm
 check reply
-dc stop -t 1 openbot
+dc stop -t 1 console
 WORKER_TOKEN=$(role worker worker)
 REVIEWER_TOKEN=$(role reviewer reviewer-1)
 VALIDATOR_TOKEN=$(role validator validator-1)

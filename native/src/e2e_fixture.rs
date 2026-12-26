@@ -625,14 +625,14 @@ fn bolt_ok_lines(diff: &str) -> Vec<String> {
 }
 
 const ORCHESTRATOR_URL: &str = "http://orchestrator:8765/mcp";
-const OPENBOT_URL: &str = "http://openbot:8080/api/chat";
+const CONSOLE_URL: &str = "http://console:8080/api/chat";
 
 struct Check {
     client: reqwest::Client,
     admin: String,
     owner: Option<String>,
     orchestrator_url: String,
-    openbot_url: String,
+    console_url: String,
     config: FixtureConfig,
 }
 
@@ -641,7 +641,7 @@ impl Check {
         admin: String,
         owner: Option<String>,
         orchestrator_url: &str,
-        openbot_url: &str,
+        console_url: &str,
         config: FixtureConfig,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -653,7 +653,7 @@ impl Check {
             admin,
             owner,
             orchestrator_url: orchestrator_url.to_string(),
-            openbot_url: openbot_url.to_string(),
+            console_url: console_url.to_string(),
             config,
         })
     }
@@ -751,20 +751,20 @@ impl Check {
 
 pub async fn run_check(step: &str, input: &str) -> Result<()> {
     let config = FixtureConfig::from_env()?;
-    run_check_with_urls_for(step, input, ORCHESTRATOR_URL, OPENBOT_URL, config).await
+    run_check_with_urls_for(step, input, ORCHESTRATOR_URL, CONSOLE_URL, config).await
 }
 
 pub async fn run_check_with_urls(
     step: &str,
     input: &str,
     orchestrator_url: &str,
-    openbot_url: &str,
+    console_url: &str,
 ) -> Result<()> {
     run_check_with_urls_for(
         step,
         input,
         orchestrator_url,
-        openbot_url,
+        console_url,
         FixtureConfig::default(),
     )
     .await
@@ -774,14 +774,14 @@ pub async fn run_check_with_urls_for(
     step: &str,
     input: &str,
     orchestrator_url: &str,
-    openbot_url: &str,
+    console_url: &str,
     config: FixtureConfig,
 ) -> Result<()> {
     let trimmed = input.trim();
     let mut lines = trimmed.split('\n');
     let admin = lines.next().unwrap_or("").to_string();
     let owner = lines.next().map(str::to_string);
-    let check = Check::with_urls(admin, owner, orchestrator_url, openbot_url, config)?;
+    let check = Check::with_urls(admin, owner, orchestrator_url, console_url, config)?;
     match step {
         "start" => {
             let phases = vec![
@@ -816,7 +816,7 @@ pub async fn run_check_with_urls_for(
             check.ticket("First").await?;
         }
         "chat" | "reply" => {
-            let url = check.openbot_url.as_str();
+            let url = check.console_url.as_str();
             let http = reqwest::Client::builder().no_proxy().build()?;
             if step == "chat" {
                 let response = http.get(url).send().await?;

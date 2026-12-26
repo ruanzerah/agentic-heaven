@@ -17,7 +17,7 @@ use tokio::{
 
 const OWNER_TOKEN: &str = "owner_secret_123";
 const WORKSPACE_TOKEN: &str = "workspace_secret_789";
-const ACCESS_TOKEN: &str = "openbot_access_456";
+const ACCESS_TOKEN: &str = "console_access_456";
 
 #[derive(Clone, Debug)]
 struct Call {
@@ -668,14 +668,14 @@ async fn start_mock(options: MockOptions) -> MockMcp {
     }
 }
 
-fn openbot_index() -> PathBuf {
+fn console_index() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../openbot/public/index.html")
+        .join("../console/public/index.html")
         .canonicalize()
-        .expect("openbot public/index.html must exist")
+        .expect("console public/index.html must exist")
 }
 
-struct OpenBotOptions {
+struct ConsoleOptions {
     mcp_url: String,
     owner_token: Option<String>,
     workspace_token: Option<String>,
@@ -684,7 +684,7 @@ struct OpenBotOptions {
     bind: Option<String>,
 }
 
-impl OpenBotOptions {
+impl ConsoleOptions {
     fn legacy(mcp_url: &str, token: &str) -> Self {
         Self {
             mcp_url: mcp_url.into(),
@@ -723,46 +723,46 @@ impl OpenBotOptions {
     }
 }
 
-struct OpenBot {
+struct Console {
     base_url: String,
     child: Child,
 }
 
-impl OpenBot {
+impl Console {
     async fn close(mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
 }
 
-async fn start_openbot(options: OpenBotOptions) -> OpenBot {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_openbot"));
+async fn start_console(options: ConsoleOptions) -> Console {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_console"));
     cmd.env_clear()
         .env("ORCHESTRATOR_MCP_URL", &options.mcp_url)
-        .env("OPENBOT_LOG_LEVEL", "error")
-        .env("OPENBOT_PORT", "0")
-        .env("OPENBOT_INDEX", openbot_index())
+        .env("CONSOLE_LOG_LEVEL", "error")
+        .env("CONSOLE_PORT", "0")
+        .env("CONSOLE_INDEX", console_index())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(bind) = &options.bind {
-        cmd.env("OPENBOT_BIND", bind);
+        cmd.env("CONSOLE_BIND", bind);
     }
     if let Some(access) = &options.access_token {
-        cmd.env("OPENBOT_ACCESS_TOKEN", access);
+        cmd.env("CONSOLE_ACCESS_TOKEN", access);
     }
     if let Some(workspace) = &options.workspace_token {
-        cmd.env("OPENBOT_WORKSPACE_TOKEN", workspace);
+        cmd.env("CONSOLE_WORKSPACE_TOKEN", workspace);
     }
     if let Some(owner) = &options.owner_token {
         cmd.env("OWNER_TOKEN", owner);
     }
     if let Some(project) = &options.project_id_env {
-        cmd.env("OPENBOT_PROJECT_ID", project);
+        cmd.env("CONSOLE_PROJECT_ID", project);
     }
-    let mut child = cmd.spawn().expect("spawn openbot binary");
-    let stdout = child.stdout.take().expect("openbot stdout");
+    let mut child = cmd.spawn().expect("spawn console binary");
+    let stdout = child.stdout.take().expect("console stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let read = timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
@@ -774,7 +774,7 @@ async fn start_openbot(options: OpenBotOptions) -> OpenBot {
             if let Some(mut pipe) = child.stderr.take() {
                 let _ = pipe.read_to_string(&mut stderr).await;
             }
-            panic!("openbot exited before listening: {stderr}");
+            panic!("console exited before listening: {stderr}");
         }
     };
     let client = reqwest::Client::new();
@@ -793,9 +793,9 @@ async fn start_openbot(options: OpenBotOptions) -> OpenBot {
     .unwrap_or(false);
     if !ready {
         let _ = child.kill().await;
-        panic!("openbot did not become healthy at {base_url}");
+        panic!("console did not become healthy at {base_url}");
     }
-    OpenBot { base_url, child }
+    Console { base_url, child }
 }
 
 struct HttpResp {
@@ -873,16 +873,16 @@ async fn fetch_text(base_url: &str, path: &str) -> (u16, reqwest::header::Header
     (status, headers, text)
 }
 
-async fn run_openbot_expect_failure(envs: &[(&str, &str)]) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_openbot"));
+async fn run_console_expect_failure(envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_console"));
     cmd.env_clear().stdin(Stdio::null()).kill_on_drop(true);
     for (key, value) in envs {
         cmd.env(key, value);
     }
     timeout(Duration::from_secs(10), cmd.output())
         .await
-        .expect("openbot config validation timed out")
-        .expect("run openbot")
+        .expect("console config validation timed out")
+        .expect("run console")
 }
 
 #[tokio::test]
@@ -896,15 +896,15 @@ async fn config_requires_owner_token_and_validates_parameters() {
             vec![
                 ("ORCHESTRATOR_MCP_URL", "http://mcp"),
                 ("OWNER_TOKEN", "tok"),
-                ("OPENBOT_BIND", "0.0.0.0"),
+                ("CONSOLE_BIND", "0.0.0.0"),
             ],
-            "OPENBOT_ACCESS_TOKEN",
+            "CONSOLE_ACCESS_TOKEN",
         ),
         (
             vec![
                 ("ORCHESTRATOR_MCP_URL", "http://mcp"),
                 ("OWNER_TOKEN", "tok"),
-                ("OPENBOT_PROJECT_ID", "../x"),
+                ("CONSOLE_PROJECT_ID", "../x"),
             ],
             "invalid",
         ),
@@ -919,13 +919,13 @@ async fn config_requires_owner_token_and_validates_parameters() {
             vec![
                 ("ORCHESTRATOR_MCP_URL", "http://mcp"),
                 ("OWNER_TOKEN", "tok"),
-                ("OPENBOT_ACCESS_TOKEN", "bad token"),
+                ("CONSOLE_ACCESS_TOKEN", "bad token"),
             ],
             "invalid token",
         ),
     ];
     for (envs, expected) in cases {
-        let out = run_openbot_expect_failure(&envs).await;
+        let out = run_console_expect_failure(&envs).await;
         assert!(!out.status.success(), "expected failure for {envs:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         if expected == "URL" {
@@ -940,15 +940,15 @@ async fn config_requires_owner_token_and_validates_parameters() {
     }
 
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN).without_bind()).await;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN).without_bind()).await;
     assert!(
-        openbot.base_url.starts_with("http://127.0.0.1:"),
+        console.base_url.starts_with("http://127.0.0.1:"),
         "default bind must be loopback, got {}",
-        openbot.base_url
+        console.base_url
     );
-    let health = get(&openbot.base_url, "/health").await;
+    let health = get(&console.base_url, "/health").await;
     assert_eq!(health.status, 200);
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -958,19 +958,19 @@ async fn config_supports_workspace_mode_and_rejects_malformed_workspace_token() 
         (
             vec![
                 ("ORCHESTRATOR_MCP_URL", "http://mcp"),
-                ("OPENBOT_WORKSPACE_TOKEN", "bad token"),
+                ("CONSOLE_WORKSPACE_TOKEN", "bad token"),
             ],
-            "OPENBOT_WORKSPACE_TOKEN",
+            "CONSOLE_WORKSPACE_TOKEN",
         ),
         (
             vec![
                 ("ORCHESTRATOR_MCP_URL", "http://mcp"),
-                ("OPENBOT_WORKSPACE_TOKEN", "   "),
+                ("CONSOLE_WORKSPACE_TOKEN", "   "),
             ],
             "OWNER_TOKEN is required",
         ),
     ] {
-        let out = run_openbot_expect_failure(&envs).await;
+        let out = run_console_expect_failure(&envs).await;
         assert!(!out.status.success(), "expected failure for {envs:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -980,26 +980,26 @@ async fn config_supports_workspace_mode_and_rejects_malformed_workspace_token() 
     }
 
     let mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    // Workspace token is trimmed and OPENBOT_PROJECT_ID is ignored.
-    let openbot = start_openbot(
-        OpenBotOptions::workspace(&mcp.url, "  workspace_secret_789  ")
+    // Workspace token is trimmed and CONSOLE_PROJECT_ID is ignored.
+    let console = start_console(
+        ConsoleOptions::workspace(&mcp.url, "  workspace_secret_789  ")
             .project_id_env("../ignored"),
     )
     .await;
-    let status = get(&openbot.base_url, "/api/status?project_id=default").await;
+    let status = get(&console.base_url, "/api/status?project_id=default").await;
     assert_eq!(status.status, 200);
     assert_eq!(status.data["workspace_mode"], true);
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
-async fn http_requires_openbot_access_token_and_ui_never_stores_credentials() {
+async fn http_requires_console_access_token_and_ui_never_stores_credentials() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot =
-        start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN).access_token(ACCESS_TOKEN))
+    let console =
+        start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN).access_token(ACCESS_TOKEN))
             .await;
-    let base = &openbot.base_url;
+    let base = &console.base_url;
 
     let health = get(base, "/health").await;
     assert_eq!(health.status, 200);
@@ -1046,7 +1046,7 @@ async fn http_requires_openbot_access_token_and_ui_never_stores_credentials() {
     let via_alt_header = {
         let response = reqwest::Client::new()
             .get(format!("{base}/api/status"))
-            .header("x-openbot-token", ACCESS_TOKEN)
+            .header("x-console-token", ACCESS_TOKEN)
             .send()
             .await
             .unwrap();
@@ -1063,8 +1063,8 @@ async fn http_requires_openbot_access_token_and_ui_never_stores_credentials() {
 
     let (html_status, _, body) = fetch_text(base, "/").await;
     assert_eq!(html_status, 200);
-    assert!(body.contains("Agentic Heaven OpenBot"));
-    assert!(body.contains("OPENBOT_ACCESS_TOKEN"));
+    assert!(body.contains("Agentic Heaven Console"));
+    assert!(body.contains("CONSOLE_ACCESS_TOKEN"));
     assert_no_token_storage(&body);
     for needle in [
         "data-view=\"projects\"",
@@ -1080,15 +1080,15 @@ async fn http_requires_openbot_access_token_and_ui_never_stores_credentials() {
     assert!(!body.contains(ACCESS_TOKEN));
     assert!(!body.contains(OWNER_TOKEN));
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn operator_chat_posts_as_owner_and_reads_incremental_messages() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let empty = get(base, "/api/chat?since_id=0").await;
     assert_eq!(empty.status, 200);
@@ -1097,7 +1097,7 @@ async fn operator_chat_posts_as_owner_and_reads_incremental_messages() {
     let sent = post(
         base,
         "/api/chat",
-        json!({"message": "Create a test ticket", "request_id": "openbot:req:1"}),
+        json!({"message": "Create a test ticket", "request_id": "console:req:1"}),
     )
     .await;
     assert_eq!(sent.status, 200);
@@ -1107,7 +1107,7 @@ async fn operator_chat_posts_as_owner_and_reads_incremental_messages() {
     let post_call = &post_calls[0];
     assert_eq!(post_call["sender"], "owner");
     assert_eq!(post_call["project_id"], "default");
-    assert_eq!(post_call["request_id"], "openbot:req:1");
+    assert_eq!(post_call["request_id"], "console:req:1");
 
     let list = get(base, "/api/chat?since_id=0").await;
     assert_eq!(list.status, 200);
@@ -1124,7 +1124,7 @@ async fn operator_chat_posts_as_owner_and_reads_incremental_messages() {
     let bad_since = get(base, "/api/chat?since_id=-1").await;
     assert_eq!(bad_since.status, 400);
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1149,8 +1149,8 @@ async fn decide_approval_validates_arguments_and_trims_fields() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let invalid_bodies = [
         json!({"approval_ids": [], "decision": "approve"}),
@@ -1181,7 +1181,7 @@ async fn decide_approval_validates_arguments_and_trims_fields() {
     assert_eq!(args["decision"], "approve");
     assert_eq!(args["note"], "ok");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1206,8 +1206,8 @@ async fn approvals_list_and_batch_decide_propagate_invalid_state() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let pending = get(base, "/api/approvals?status=pending").await;
     assert_eq!(pending.status, 200);
@@ -1253,15 +1253,15 @@ async fn approvals_list_and_batch_decide_propagate_invalid_state() {
     .await;
     assert_eq!(invalid.status, 400);
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn manual_gate_promotes_backlog_and_rejects_unknown_ticket() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let tickets = get(base, "/api/tickets?status=backlog").await;
     assert_eq!(tickets.status, 200);
@@ -1286,15 +1286,15 @@ async fn manual_gate_promotes_backlog_and_rejects_unknown_ticket() {
     assert_eq!(missing.status, 404);
     assert_eq!(missing.data["error"]["code"], "not_found");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn artifacts_serve_screenshots_and_logs_with_expected_mime() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let list = get(base, "/api/artifacts?kind=screenshot").await;
     assert_eq!(list.status, 200);
@@ -1328,15 +1328,15 @@ async fn artifacts_serve_screenshots_and_logs_with_expected_mime() {
     let missing = get(base, "/api/artifacts/ART-9").await;
     assert_eq!(missing.status, 404);
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn unavailable_control_plane_becomes_502_without_crashing() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     mcp.close().await;
     let status = get(base, "/api/status").await;
@@ -1352,17 +1352,17 @@ async fn unavailable_control_plane_becomes_502_without_crashing() {
     let unknown = get(base, "/api/does-not-exist").await;
     assert_eq!(unknown.status, 404);
 
-    openbot.close().await;
+    console.close().await;
 }
 
 #[tokio::test]
-async fn openbot_starts_without_control_plane_and_connects_when_available() {
+async fn console_starts_without_control_plane_and_connects_when_available() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let mcp_url = format!("http://127.0.0.1:{port}/mcp");
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp_url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp_url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let health = get(base, "/health").await;
     assert_eq!(health.status, 200);
@@ -1384,22 +1384,22 @@ async fn openbot_starts_without_control_plane_and_connects_when_available() {
     assert_eq!(status.status, 200);
     assert_eq!(status.data["counts"]["tickets"], 2);
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn invalid_owner_token_becomes_401_without_leaking_credentials() {
     let mcp = start_mock(MockOptions::default()).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, "token_errado_123")).await;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, "token_errado_123")).await;
 
     mcp.set_expected_token(Some("token_certo_xyz")).await;
-    let status = get(&openbot.base_url, "/api/status").await;
+    let status = get(&console.base_url, "/api/status").await;
     assert_eq!(status.status, 401);
     assert_eq!(status.data["error"]["code"], "unauthorized");
     assert!(!status.data.to_string().contains("token_certo_xyz"));
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1410,15 +1410,15 @@ async fn invalid_owner_token_via_json_rpc_minus_32001_becomes_401() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, "token_errado_rpc")).await;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, "token_errado_rpc")).await;
 
     mcp.set_expected_token(Some("token_certo_xyz")).await;
-    let status = get(&openbot.base_url, "/api/status").await;
+    let status = get(&console.base_url, "/api/status").await;
     assert_eq!(status.status, 401);
     assert_eq!(status.data["error"]["code"], "unauthorized");
     assert!(!status.data.to_string().contains("token_certo_xyz"));
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1430,14 +1430,14 @@ async fn mcp_prefers_content_text_for_lists_wrapped_in_structured_content() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
 
-    let tickets = get(&openbot.base_url, "/api/tickets").await;
+    let tickets = get(&console.base_url, "/api/tickets").await;
     assert_eq!(tickets.status, 200);
     assert!(tickets.data.is_array());
     assert_eq!(tickets.data[0]["ticket_id"], "T-0001");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1456,14 +1456,14 @@ async fn tool_forbidden_and_profile_forbidden_map_to_403_not_auth_failure() {
             ..Default::default()
         })
         .await;
-        let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+        let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
 
-        let response = get(&openbot.base_url, "/api/tickets?status=ready").await;
+        let response = get(&console.base_url, "/api/tickets?status=ready").await;
         assert_eq!(response.status, 403, "{code}");
         assert_eq!(response.data["error"]["code"], code);
         assert_eq!(response.data["error"]["message"], expected_message);
 
-        openbot.close().await;
+        console.close().await;
         mcp.close().await;
     }
 }
@@ -1471,14 +1471,14 @@ async fn tool_forbidden_and_profile_forbidden_map_to_403_not_auth_failure() {
 #[tokio::test]
 async fn tool_errors_echoing_the_workspace_token_are_redacted() {
     let mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
 
     mcp.set_tool_error(
         "internal_error",
         &format!("control plane echoed {WORKSPACE_TOKEN}"),
     )
     .await;
-    let response = get(&openbot.base_url, "/api/status?project_id=default").await;
+    let response = get(&console.base_url, "/api/status?project_id=default").await;
     assert!(response.status >= 400);
     let text = response.data.to_string();
     assert!(!text.contains(WORKSPACE_TOKEN));
@@ -1487,15 +1487,15 @@ async fn tool_errors_echoing_the_workspace_token_are_redacted() {
         "redacted error missing: {text}"
     );
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn workspace_mode_requires_explicit_project_id_on_domain_routes() {
     let mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     for path in [
         "/api/status",
@@ -1544,15 +1544,15 @@ async fn workspace_mode_requires_explicit_project_id_on_domain_routes() {
     assert_eq!(missing.status, 404);
     assert_eq!(missing.data["error"]["code"], "not_found");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn workspace_status_injects_explicit_project_id_across_routes() {
     let mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     let status = get(base, "/api/status?project_id=default").await;
     assert_eq!(status.status, 200);
@@ -1600,7 +1600,7 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
     .await;
     assert_eq!(chat_post.status, 200);
     assert_eq!(
-        chat_post.header("x-openbot-project").as_deref(),
+        chat_post.header("x-console-project").as_deref(),
         Some("default")
     );
     assert_eq!(mcp.last_call("post_chat").await["project_id"], "default");
@@ -1613,7 +1613,7 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
     .await;
     assert_eq!(decided.status, 200);
     assert_eq!(
-        decided.header("x-openbot-project").as_deref(),
+        decided.header("x-console-project").as_deref(),
         Some("default")
     );
     assert_eq!(
@@ -1629,7 +1629,7 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
     .await;
     assert_eq!(promoted.status, 200);
     assert_eq!(
-        promoted.header("x-openbot-project").as_deref(),
+        promoted.header("x-console-project").as_deref(),
         Some("default")
     );
     assert_eq!(
@@ -1678,19 +1678,19 @@ async fn workspace_status_injects_explicit_project_id_across_routes() {
         "default"
     );
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn legacy_mutation_routes_advertise_fixed_project_header() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let sent = post(base, "/api/chat", json!({"message": "legacy hello"})).await;
     assert_eq!(sent.status, 200);
-    assert_eq!(sent.header("x-openbot-project").as_deref(), Some("default"));
+    assert_eq!(sent.header("x-console-project").as_deref(), Some("default"));
     assert_eq!(mcp.last_call("post_chat").await["project_id"], "default");
 
     let status = get(base, "/api/status").await;
@@ -1701,7 +1701,7 @@ async fn legacy_mutation_routes_advertise_fixed_project_header() {
         json!({"project_id": "default", "status": "active"})
     );
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1730,8 +1730,8 @@ async fn workspace_project_lifecycle_and_validation() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     let all = get(base, "/api/projects").await;
     assert_eq!(all.status, 200);
@@ -1789,7 +1789,7 @@ async fn workspace_project_lifecycle_and_validation() {
     .await;
     assert_eq!(created.status, 200);
     assert_eq!(
-        created.header("x-openbot-project").as_deref(),
+        created.header("x-console-project").as_deref(),
         Some("new-project")
     );
     assert_eq!(created.data["project_id"], "new-project");
@@ -1841,7 +1841,7 @@ async fn workspace_project_lifecycle_and_validation() {
     .await;
     assert_eq!(patched.status, 200);
     assert_eq!(
-        patched.header("x-openbot-project").as_deref(),
+        patched.header("x-console-project").as_deref(),
         Some("default")
     );
     assert_eq!(patched.data["smoke_test_cmd"], "npm run smoke");
@@ -1897,7 +1897,7 @@ async fn workspace_project_lifecycle_and_validation() {
     .await;
     assert_eq!(archived_response.status, 200);
     assert_eq!(
-        archived_response.header("x-openbot-project").as_deref(),
+        archived_response.header("x-console-project").as_deref(),
         Some("default")
     );
     assert_eq!(archived_response.data["status"], "archived");
@@ -1923,15 +1923,15 @@ async fn workspace_project_lifecycle_and_validation() {
     assert_eq!(unknown_archive.status, 404);
     assert_eq!(unknown_archive.data["error"]["code"], "not_found");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn legacy_mode_forbids_project_lifecycle_while_allowing_list_and_get() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
 
     let list = get(base, "/api/projects").await;
     assert_eq!(list.status, 200);
@@ -1963,7 +1963,7 @@ async fn legacy_mode_forbids_project_lifecycle_while_allowing_list_and_get() {
         assert_eq!(response.data["error"]["code"], "forbidden_tool");
     }
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -1982,8 +1982,8 @@ async fn archived_projects_are_readable_but_mutations_are_rejected() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     let status = get(base, "/api/status?project_id=default").await;
     assert_eq!(status.status, 200);
@@ -2015,7 +2015,7 @@ async fn archived_projects_are_readable_but_mutations_are_rejected() {
     assert_eq!(archive.status, 200);
     assert_eq!(archive.data["status"], "archived");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -2062,8 +2062,8 @@ async fn project_switch_scopes_data_without_cross_project_leakage() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     let ex_tickets = get(base, "/api/tickets?project_id=default").await;
     assert_eq!(ex_tickets.data[0]["ticket_id"], "EX-1");
@@ -2099,7 +2099,7 @@ async fn project_switch_scopes_data_without_cross_project_leakage() {
     assert_eq!(ex_chat_list.data.as_array().unwrap().len(), 1);
     assert_eq!(ex_chat_list.data[0]["message"], "only default");
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
@@ -2125,8 +2125,8 @@ async fn workspace_project_switch_selects_distinct_tickets_with_same_id() {
         ..Default::default()
     })
     .await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     for ticket in [&atlas, &ledger, &atlas] {
         let project = ticket["project_id"].as_str().unwrap();
@@ -2142,15 +2142,15 @@ async fn workspace_project_switch_selects_distinct_tickets_with_same_id() {
         assert_eq!(args["filter"]["id"], "T-0001");
     }
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 #[tokio::test]
 async fn workspace_token_authenticates_mcp_and_is_never_leaked() {
     let mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let base = &console.base_url;
 
     let status = get(base, "/api/status?project_id=default").await;
     assert_eq!(status.status, 200);
@@ -2160,31 +2160,31 @@ async fn workspace_token_authenticates_mcp_and_is_never_leaked() {
     assert!(!body.contains(WORKSPACE_TOKEN));
     assert_no_token_storage(&body);
     for needle in [
-        "openbot.selectedProjectId",
+        "console.selectedProjectId",
         "role=\"alert\"",
         "role=\"status\"",
         "<dialog",
     ] {
         assert!(body.contains(needle), "UI missing {needle:?}");
     }
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 
     let bad_mcp = start_mock(MockOptions::token("some_other_token")).await;
-    let bad_openbot = start_openbot(OpenBotOptions::workspace(&bad_mcp.url, WORKSPACE_TOKEN)).await;
-    let failed = get(&bad_openbot.base_url, "/api/status?project_id=default").await;
+    let bad_console = start_console(ConsoleOptions::workspace(&bad_mcp.url, WORKSPACE_TOKEN)).await;
+    let failed = get(&bad_console.base_url, "/api/status?project_id=default").await;
     assert_eq!(failed.status, 401);
     assert_eq!(failed.data["error"]["code"], "unauthorized");
     assert!(!failed.data.to_string().contains(WORKSPACE_TOKEN));
-    bad_openbot.close().await;
+    bad_console.close().await;
     bad_mcp.close().await;
 }
 
 #[tokio::test]
 async fn malformed_percent_encoding_returns_validation_error_not_500() {
     let mcp = start_mock(MockOptions::token(OWNER_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
-    let base = &openbot.base_url;
+    let console = start_console(ConsoleOptions::legacy(&mcp.url, OWNER_TOKEN)).await;
+    let base = &console.base_url;
     let bad = "%E0%A4%A";
 
     for (method, path, body) in [
@@ -2206,12 +2206,12 @@ async fn malformed_percent_encoding_returns_validation_error_not_500() {
             );
         }
     }
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 
     let ws_mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let ws_openbot = start_openbot(OpenBotOptions::workspace(&ws_mcp.url, WORKSPACE_TOKEN)).await;
-    let ws_base = &ws_openbot.base_url;
+    let ws_console = start_console(ConsoleOptions::workspace(&ws_mcp.url, WORKSPACE_TOKEN)).await;
+    let ws_base = &ws_console.base_url;
     for (method, path, body) in [
         (
             "PATCH",
@@ -2233,15 +2233,15 @@ async fn malformed_percent_encoding_returns_validation_error_not_500() {
             );
         }
     }
-    ws_openbot.close().await;
+    ws_console.close().await;
     ws_mcp.close().await;
 }
 
 #[tokio::test]
 async fn ui_defines_chat_polling_and_declares_browser_valid_input_patterns() {
     let mcp = start_mock(MockOptions::token(WORKSPACE_TOKEN)).await;
-    let openbot = start_openbot(OpenBotOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
-    let (status, _, body) = fetch_text(&openbot.base_url, "/").await;
+    let console = start_console(ConsoleOptions::workspace(&mcp.url, WORKSPACE_TOKEN)).await;
+    let (status, _, body) = fetch_text(&console.base_url, "/").await;
     assert_eq!(status, 200);
 
     let script_start = body.find("<script>").expect("script tag");
@@ -2280,11 +2280,12 @@ async fn ui_defines_chat_polling_and_declares_browser_valid_input_patterns() {
         );
     }
 
-    openbot.close().await;
+    console.close().await;
     mcp.close().await;
 }
 
 fn assert_no_token_storage(html: &str) {
+    assert!(html.contains("localStorage.removeItem(\"console_token\")"));
     assert!(html.contains("localStorage.removeItem(\"openbot_token\")"));
     assert!(!html.contains("sessionStorage.getItem"));
     assert!(!html.contains("sessionStorage.setItem"));
@@ -2304,7 +2305,7 @@ fn assert_no_token_storage(html: &str) {
                 .expect("unterminated storage call");
             let args = &html[args_start..args_end];
             assert!(
-                args.contains("SELECTED_PROJECT_KEY") || args.contains("openbot.selectedProjectId"),
+                args.contains("SELECTED_PROJECT_KEY") || args.contains("console.selectedProjectId"),
                 "unexpected browser storage access: {needle}{args})"
             );
             if needle.contains("setItem") {

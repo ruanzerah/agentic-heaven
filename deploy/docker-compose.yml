@@ -1,6 +1,6 @@
 # Lean single-worker core baseline for a trusted Linux operator (7 services,
 # 2880 MiB declared by default): orchestrator 512, model-proxy 192, worker 1024,
-# validator 768, reviewer/pm/openbot 128 each. Optional features add
+# validator 768, reviewer/pm/console 128 each. Optional features add
 # deploy/features/database.yml (worker-db, +256 MiB) and visual.yml. Resource
 # limits can be overridden per project via deploy/ah (AH_* variables); keep
 # the total below 4 GiB and remember tmpfs counts against the memory limit.
@@ -53,12 +53,12 @@ services:
       GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
       GITHUB_WEB_URL: ${GITHUB_WEB_URL:-https://github.com}
       # Model-proxy (Phase C). The orchestrator only needs the admin endpoint
-      # to query availability/budget in the rule engine; agents receive
+      # to query availability in the rule engine; agents receive
       # MODEL_PROXY_URL and their optional project token.
       MODEL_PROXY_URL: http://model-proxy:4000/v1
       MODEL_PROXY_ADMIN_URL: http://model-proxy:4000/admin/status
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
-      # Artifacts (Phase E/G): root for read_artifact (OpenBot/PM read registered
+      # Artifacts (Phase E/G): root for read_artifact (Console/PM read registered
       # prints and logs). Same volume published by the validator at /artifacts,
       # mounted read-only here at the same path (registered paths are absolute).
       ORCHESTRATOR_ARTIFACTS_ROOT: /artifacts
@@ -110,9 +110,6 @@ services:
       MODEL_PROXY_PROJECTS: ${MODEL_PROXY_PROJECTS:-}
       MODEL_PROXY_ADMIN_TOKEN: ${MODEL_PROXY_ADMIN_TOKEN:-}
       MODEL_PROXY_CONFIG_FILE: /config/config.json
-      MODEL_PROXY_BUDGET_USD: ${MODEL_PROXY_BUDGET_USD:-0}
-      MODEL_PROXY_BUDGET_ALIAS: ${MODEL_PROXY_BUDGET_ALIAS:-budget}
-      MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS: ${MODEL_PROXY_BUDGET_DEFAULT_OUTPUT_TOKENS:-1024}
       MODEL_PROXY_MAX_QUEUE: ${MODEL_PROXY_MAX_QUEUE:-32}
       MODEL_PROXY_MAX_QUEUE_BYTES: ${MODEL_PROXY_MAX_QUEUE_BYTES:-67108864}
       MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX: "${MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX-0}"
@@ -309,7 +306,7 @@ services:
   # with the closed pm role surface and persists cursor/turn in pm-state
   # (root 0700). The child that calls the model-proxy runs as uid/gid 10001 via
   # setpriv --clear-groups with a sanitized environment. Converse only via chat
-  # in the control plane (owner's OpenBot); does not implement, review or approve.
+  # in the control plane (owner's Console); does not implement, review or approve.
   pm:
     group_add: ["10001"]
     build:
@@ -355,53 +352,53 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
 
-  # OpenBot (Phase G): own container, operator UI/mobile. Scoped owner
+  # Console (Phase G): own container, operator UI/mobile. Scoped owner
   # token (OWNER_TOKEN, owner role): chat as owner, approvals, manual
   # backlog->ready gate, status/artifacts/prints. It stores no domain
   # state; if it goes down, tickets/git/control plane keep working.
-  openbot:
+  console:
     build:
       context: ../native
-      target: openbot
+      target: console
       additional_contexts:
-        ui: ../openbot/public
-    image: agentic-heaven/openbot:local
+        ui: ../console/public
+    image: agentic-heaven/console:local
     restart: unless-stopped
     init: true
     user: "10001:10001"
     read_only: true
-    mem_limit: ${AH_OPENBOT_MEM:-128m}
-    memswap_limit: ${AH_OPENBOT_MEM:-128m}
-    cpus: ${AH_OPENBOT_CPUS:-0.5}
-    pids_limit: ${AH_OPENBOT_PIDS:-64}
+    mem_limit: ${AH_CONSOLE_MEM:-128m}
+    memswap_limit: ${AH_CONSOLE_MEM:-128m}
+    cpus: ${AH_CONSOLE_CPUS:-0.5}
+    pids_limit: ${AH_CONSOLE_PIDS:-64}
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     environment:
       ORCHESTRATOR_MCP_URL: http://orchestrator:8765/mcp
-      # Phase U.4b workspace mode: when OPENBOT_WORKSPACE_TOKEN is set, the
+      # Phase U.4b workspace mode: when CONSOLE_WORKSPACE_TOKEN is set, the
       # Workspace selects/creates/edits/archives projects by project_id and
       # ignores the legacy fixed-project values below. See
       # docs/upgrades/u4b.md.
-      OPENBOT_WORKSPACE_TOKEN: ${OPENBOT_WORKSPACE_TOKEN:-}
+      CONSOLE_WORKSPACE_TOKEN: ${CONSOLE_WORKSPACE_TOKEN:-}
       OWNER_TOKEN: ${OWNER_TOKEN:-}
-      OPENBOT_PROJECT_ID: ${OPENBOT_PROJECT_ID:-default}
-      OPENBOT_BIND: 0.0.0.0
-      OPENBOT_PORT: "8080"
+      CONSOLE_PROJECT_ID: ${CONSOLE_PROJECT_ID:-default}
+      CONSOLE_BIND: 0.0.0.0
+      CONSOLE_PORT: "8080"
       # Optional: UI/API access token (the browser sends Bearer or
-      # X-OpenBot-Token). Empty disables it (use only on a trusted network).
-      OPENBOT_ACCESS_TOKEN: ${OPENBOT_ACCESS_TOKEN:?configure OPENBOT_ACCESS_TOKEN}
-      OPENBOT_LOG_LEVEL: ${OPENBOT_LOG_LEVEL:-info}
+      # X-Console-Token). Empty disables it (use only on a trusted network).
+      CONSOLE_ACCESS_TOKEN: ${CONSOLE_ACCESS_TOKEN:?configure CONSOLE_ACCESS_TOKEN}
+      CONSOLE_LOG_LEVEL: ${CONSOLE_LOG_LEVEL:-info}
     depends_on:
       orchestrator:
         condition: service_healthy
     ports:
-      - "127.0.0.1:${OPENBOT_HOST_PORT:-8089}:8080"
+      - "127.0.0.1:${CONSOLE_HOST_PORT:-8089}:8080"
     tmpfs:
       - /tmp:size=16m,mode=1777
     healthcheck:
-      test: ["CMD", "openbot", "health"]
+      test: ["CMD", "console", "health"]
       interval: 10s
       timeout: 3s
       retries: 5

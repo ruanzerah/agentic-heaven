@@ -25,7 +25,6 @@ struct Gateway {
     require_project_token: bool,
     stop_on_ambiguous_5xx: bool,
     legacy: Policy,
-    downgrade: String,
     http: reqwest::Client,
     state: Mutex<Store>,
     syncing: AsyncMutex<()>,
@@ -34,19 +33,16 @@ struct Store {
     providers: HashMap<String, Value>,
     aliases: Value,
     catalog: Value,
-    accounts: HashMap<String, Account>,
+    states: HashMap<String, ProjectState>,
 }
-struct Account {
+struct ProjectState {
     file: PathBuf,
     usage: Value,
-    reserved: f64,
     gates: HashMap<String, Arc<Gate>>,
-    failed: bool,
 }
 #[derive(Default)]
 struct Policy {
     token: String,
-    limit: f64,
     rpm: Option<f64>,
     slots: Option<u64>,
 }
@@ -60,7 +56,7 @@ impl Gateway {
     }
 }
 
-fn projects(admin: &str, limit: f64) -> Result<HashMap<String, Policy>> {
+fn projects(admin: &str) -> Result<HashMap<String, Policy>> {
     let parse = |name| -> Result<serde_json::Map<String, Value>> {
         serde_json::from_str(&var(name, "{}")).map_err(|_| anyhow::anyhow!("invalid project map"))
     };
@@ -81,10 +77,11 @@ fn projects(admin: &str, limit: f64) -> Result<HashMap<String, Policy>> {
                 && id.len() <= 63
                 && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(
                     k.as_str(),
-                    "token" | "budget_usd" | "max_concurrent" | "rate_limit_rpm"
+                    "token" | "max_concurrent" | "rate_limit_rpm" | "budget_usd"
                 ))),
             "invalid project policy"
         );
+        // Accept the retired key in existing deployments, but never use its value.
         let token = text(&p, "token");
         ensure!(
             (1..=1024).contains(&token.len())
@@ -99,12 +96,10 @@ fn projects(admin: &str, limit: f64) -> Result<HashMap<String, Policy>> {
                 .map(|v| v.as_f64().context("invalid project limit"))
                 .transpose()
         };
-        let limit = number("budget_usd")?.unwrap_or(limit);
         let rpm = number("rate_limit_rpm")?;
         let slots = number("max_concurrent")?;
         ensure!(
-            limit >= 0.
-                && rpm.is_none_or(|n| (0.001..=1e9).contains(&n))
+            rpm.is_none_or(|n| (0.001..=1e9).contains(&n))
                 && slots.is_none_or(|n| n.fract() == 0. && (1.0..=1e6).contains(&n)),
             "invalid project limits"
         );
@@ -112,7 +107,6 @@ fn projects(admin: &str, limit: f64) -> Result<HashMap<String, Policy>> {
             id,
             Policy {
                 token: token.to_owned(),
-                limit,
                 rpm,
                 slots: slots.map(|n| n as u64),
             },
@@ -169,22 +163,12 @@ fn validates_provider_before_persisting() {
         ("base_url", json!("file:///etc/passwd")),
         ("headers", json!({"Authorization":"bad"})),
         ("api_key_env", json!("MODEL_PROXY_ADMIN_TOKEN")),
-        ("pricing", json!({"input_per_million":1})),
-        (
-            "pricing",
-            json!({"input_per_million":1,"output_per_million":-1}),
-        ),
         ("max_concurrent", json!(0)),
     ] {
         let mut candidate = p.clone();
         candidate[key] = bad;
         assert!(provider(candidate).is_err());
     }
-}
-fn priced(v: &Value) -> bool {
-    ["input_per_million", "output_per_million"]
-        .iter()
-        .all(|&k| v[k].as_f64().is_some_and(|f| f >= 0.0))
 }
 fn provider(mut p: Value) -> Result<Value> {
     let name = text(&p, "id").trim().to_owned();
@@ -206,10 +190,6 @@ fn provider(mut p: Value) -> Result<Value> {
     ensure!(
         matches!(text(&p, "wire"), "chat" | "responses" | "auto"),
         "invalid wire"
-    );
-    ensure!(
-        p["pricing"].is_null() || priced(&p["pricing"]),
-        "incomplete pricing"
     );
     ensure!(
         p["max_concurrent"].is_null()
@@ -253,6 +233,7 @@ fn provider(mut p: Value) -> Result<Value> {
             reqwest::header::HeaderValue::from_str(v.as_str().context("header")?)?;
         }
     }
+    p.as_object_mut().unwrap().remove("pricing");
     Ok(p)
 }
 fn key(p: &Value) -> String {
@@ -267,7 +248,6 @@ fn snapshot(p: &Value) -> Value {
         "base_url",
         "rate_limit_rpm",
         "max_concurrent",
-        "pricing",
         "api_key_env",
     ] {
         if p.get(k).is_some() {
@@ -311,12 +291,8 @@ fn alias(v: &Value, providers: &HashMap<String, Value>) -> Result<Value> {
             t["wire"].is_null() || matches!(text(&t, "wire"), "chat" | "responses"),
             "invalid wire"
         );
-        ensure!(
-            t["pricing"].is_null() || priced(&t["pricing"]),
-            "incomplete pricing"
-        );
         let mut clean = json!({});
-        for k in ["provider", "model", "effort", "wire", "pricing"] {
+        for k in ["provider", "model", "effort", "wire"] {
             if t.get(k).is_some() {
                 clean[k] = t[k].clone()
             }
@@ -324,19 +300,6 @@ fn alias(v: &Value, providers: &HashMap<String, Value>) -> Result<Value> {
         targets.push(clean);
     }
     Ok(json!({"targets":targets}))
-}
-fn pricing(store: &Store, t: &Value, p: &Value) -> Value {
-    if priced(&t["pricing"]) {
-        return t["pricing"].clone();
-    }
-    if let Some(v) = store.catalog["models"].as_array().and_then(|list| {
-        list.iter().find(|v| {
-            v["provider"] == t["provider"] && v["id"] == t["model"] && priced(&v["pricing"])
-        })
-    }) {
-        return v["pricing"].clone();
-    }
-    p["pricing"].clone()
 }
 fn model(provider: &str, item: &Value) -> Option<Value> {
     let id = item["id"].as_str().or(item["slug"].as_str())?.trim();
@@ -375,12 +338,6 @@ fn model(provider: &str, item: &Value) -> Option<Value> {
     }
     if !efforts.is_empty() {
         v["reasoning_efforts"] = json!(efforts)
-    }
-    let cost = json!({"input_per_million":item["cost"]["input"],"output_per_million":item["cost"]["output"]});
-    if priced(&item["pricing"]) {
-        v["pricing"] = item["pricing"].clone()
-    } else if priced(&cost) {
-        v["pricing"] = cost
     }
     Some(v)
 }
@@ -467,20 +424,15 @@ async fn sync(app: &Gateway) -> Result<Value> {
     }
     Ok(app.state.lock().unwrap().catalog.clone())
 }
-fn status(app: &Gateway, s: &Store, id: &str) -> Value {
-    let limit = app.policy(id).limit;
+fn status(s: &Store, id: &str) -> Value {
     let mut aliases = s.aliases.clone();
     let mut unavailable = vec![];
     for (name, a) in aliases.as_object_mut().unwrap() {
         let mut available = false;
         for t in a["targets"].as_array_mut().unwrap() {
             let p = &s.providers[text(t, "provider")];
-            let has = priced(&pricing(s, t, p));
-            let ok = p["enabled"] != false
-                && !key(p).is_empty()
-                && (limit == 0. || name == &app.downgrade || has);
+            let ok = p["enabled"] != false && !key(p).is_empty();
             t["available"] = json!(ok);
-            t["pricing_configured"] = json!(has);
             if t["wire"].is_null() {
                 t["wire"] = p["wire"].clone()
             }
@@ -491,25 +443,14 @@ fn status(app: &Gateway, s: &Store, id: &str) -> Value {
             unavailable.push(name.clone())
         }
     }
-    let mut info = accounting(app, s, id);
-    info["status"] = json!("ok");
-    info["providers"] = Value::Array(s.providers.values().map(snapshot).collect());
-    info["aliases"] = aliases;
-    info["unavailable_aliases"] = json!(unavailable);
-    info["catalog"] = s.catalog.clone();
-    info
-}
-
-fn accounting(app: &Gateway, s: &Store, id: &str) -> Value {
-    let limit = app.policy(id).limit;
-    let account = &s.accounts[id];
-    let mut usage = account.usage.clone();
-    usage["budget_reserved_usd"] = json!(account.reserved);
-    let spent = usage["cost_usd"].as_f64().unwrap_or(0.);
-    let budget = json!({"limit_usd":limit,"spent_usd":spent,"reserved_usd":account.reserved,"alias":app.downgrade,"exhausted":limit>0.&&spent+account.reserved>=limit});
-    usage["budget_usd"] = json!(limit);
-    usage["budget_exhausted"] = budget["exhausted"].clone();
-    json!({"budget":budget,"usage":usage})
+    json!({
+        "status": "ok",
+        "usage": s.states[id].usage,
+        "providers": Value::Array(s.providers.values().map(snapshot).collect()),
+        "aliases": aliases,
+        "unavailable_aliases": unavailable,
+        "catalog": s.catalog,
+    })
 }
 fn update(app: &Gateway, method: &str, path: &[&str], mut body: Value) -> Result<Response> {
     let mut s = app.state.lock().unwrap();
@@ -575,9 +516,9 @@ fn update(app: &Gateway, method: &str, path: &[&str], mut body: Value) -> Result
                 old["base_url"] == new["base_url"] && old["wire"] == new["wire"]
             });
             if reset_gates
-                && s.accounts
+                && s.states
                     .values_mut()
-                    .any(|account| account.gates.get_mut(&name).is_some_and(Gate::busy))
+                    .any(|state| state.gates.get_mut(&name).is_some_and(Gate::busy))
             {
                 return Ok(error(409, "provider_busy"));
             }
@@ -587,8 +528,8 @@ fn update(app: &Gateway, method: &str, path: &[&str], mut body: Value) -> Result
             )?;
             s.providers = providers;
             if reset_gates {
-                for account in s.accounts.values_mut() {
-                    account.gates.remove(&name);
+                for state in s.states.values_mut() {
+                    state.gates.remove(&name);
                 }
             }
             if !compatible {
@@ -664,7 +605,7 @@ async fn route(
     match (method.as_str(), path) {
         ("GET" | "HEAD", "/v1/models") => {
             let s = app.state.lock().unwrap();
-            let info = status(&app, &s, id);
+            let info = status(&s, id);
             let mut models = vec![];
             for (name, a) in info["aliases"].as_object().unwrap() {
                 models.push(json!({"id":name,"type":"alias","object":"model","created":0,"owned_by":"alias","targets":a["targets"],"available":a["available"]}))
@@ -691,15 +632,7 @@ async fn route(
             let s = app.state.lock().unwrap();
             let field = &p[7..];
             if matches!(field, "usage" | "status") && !app.projects.is_empty() {
-                let view = |id, summary| {
-                    if field == "usage" {
-                        accounting(&app, &s, id)["usage"].take()
-                    } else if summary {
-                        accounting(&app, &s, id)
-                    } else {
-                        status(&app, &s, id)
-                    }
-                };
+                let usage = |id| s.states[id].usage.clone();
                 if let Some(project) = headers.get("x-model-project") {
                     let project = project.to_str().unwrap_or("");
                     if !app.projects.contains_key(project)
@@ -707,15 +640,29 @@ async fn route(
                     {
                         return error(404, "unknown_project");
                     }
-                    return Json(view(project, false)).into_response();
+                    let reply = if field == "usage" {
+                        usage(project)
+                    } else {
+                        status(&s, project)
+                    };
+                    return Json(reply).into_response();
                 }
-                let mut result = view("", false);
+                let mut result = if field == "usage" {
+                    usage("")
+                } else {
+                    status(&s, "")
+                };
+                result["projects"] = json!({});
                 for key in app.projects.keys() {
-                    result["projects"][key] = view(key, true);
+                    result["projects"][key] = if field == "usage" {
+                        usage(key)
+                    } else {
+                        json!({"usage": s.states[key].usage})
+                    };
                 }
                 return Json(result).into_response();
             }
-            let mut info = status(&app, &s, "");
+            let mut info = status(&s, "");
             let reply = match field {
                 "status" => info,
                 "usage" | "catalog" => info[field].take(),
@@ -739,6 +686,63 @@ async fn route(
         _ => error(404, "not_found"),
     }
 }
+fn normalize_usage(usage: &mut Value) -> Result<()> {
+    fn normalize_counters(counters: &mut serde_json::Map<String, Value>) -> Result<()> {
+        for field in [
+            "cost_usd",
+            "unpriced_requests",
+            "unpriced_input_tokens",
+            "unpriced_output_tokens",
+        ] {
+            counters.remove(field);
+        }
+        ensure!(
+            ["requests", "input_tokens", "output_tokens"]
+                .iter()
+                .all(|k| counters.get(*k).is_some_and(Value::is_u64)),
+            "invalid usage"
+        );
+        Ok(())
+    }
+    let obj = usage.as_object_mut().context("invalid usage")?;
+    normalize_counters(obj)?;
+    for key in ["by_provider", "by_alias"] {
+        let map = obj
+            .get_mut(key)
+            .and_then(Value::as_object_mut)
+            .context("invalid usage")?;
+        for entry in map.values_mut() {
+            normalize_counters(entry.as_object_mut().context("invalid usage")?)?;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_catalog(catalog: &mut Value) -> Result<bool> {
+    fn strip_pricing(models: &mut [Value]) -> bool {
+        let mut changed = false;
+        for model in models.iter_mut().filter_map(Value::as_object_mut) {
+            changed |= model.remove("pricing").is_some();
+        }
+        changed
+    }
+    let mut changed = strip_pricing(
+        catalog["models"]
+            .as_array_mut()
+            .context("invalid catalog")?,
+    );
+    for cached in catalog["providers"]
+        .as_object_mut()
+        .context("invalid catalog")?
+        .values_mut()
+    {
+        if let Some(models) = cached.get_mut("models").and_then(Value::as_array_mut) {
+            changed |= strip_pricing(models);
+        }
+    }
+    Ok(changed)
+}
+
 fn load_gateway() -> Result<App> {
     let stop_on_ambiguous_5xx = match std::env::var("MODEL_PROXY_STOP_ON_AMBIGUOUS_5XX").as_deref()
     {
@@ -773,54 +777,46 @@ fn load_gateway() -> Result<App> {
         ensure!(valid_id(name), "invalid alias");
         aliases[name] = alias(v, &providers)?
     }
-    save(
-        &dir.join("providers.json"),
-        &json!({"providers":providers.values().collect::<Vec<_>>()}),
-    )?;
-    save(&dir.join("aliases.json"), &json!({"aliases":aliases}))?;
-    let catalog = load(
-        &dir.join("catalog.json"),
-        json!({"models":[],"providers":{}}),
-    )?;
-    ensure!(
-        catalog["models"].is_array() && catalog["providers"].is_object(),
-        "invalid catalog"
-    );
-    let limit: f64 = var("MODEL_PROXY_BUDGET_USD", "0").parse()?;
-    ensure!(limit.is_finite() && limit >= 0., "invalid budget");
+    let catalog_file = dir.join("catalog.json");
+    let mut catalog = load(&catalog_file, json!({"models":[],"providers":{}}))?;
+    let catalog_changed = normalize_catalog(&mut catalog)?;
     let admin = var("MODEL_PROXY_ADMIN_TOKEN", "");
-    let projects = projects(&admin, limit)?;
+    let projects = projects(&admin)?;
     let require_project_token = match std::env::var("MODEL_PROXY_REQUIRE_PROJECT_TOKEN").as_deref()
     {
         Err(std::env::VarError::NotPresent) | Ok("0") => false,
         Ok("1") if !projects.is_empty() => true,
         _ => anyhow::bail!("invalid project policy"),
     };
-    let mut accounts = HashMap::new();
+    let mut states = HashMap::new();
     for id in projects.keys().map(String::as_str).chain([""]) {
         let file = if id.is_empty() {
             dir.join("usage.json")
         } else {
             dir.join(format!("usage-{id}.json"))
         };
-        let usage = load(
+        let mut usage = load(
             &file,
-            json!({"requests":0,"input_tokens":0,"output_tokens":0,"cost_usd":0,"unpriced_requests":0,"by_provider":{},"by_alias":{}}),
+            json!({"requests":0,"input_tokens":0,"output_tokens":0,"by_provider":{},"by_alias":{}}),
         )?;
-        ensure!(
-            usage["cost_usd"].as_f64().is_some_and(|n| n >= 0.),
-            "invalid usage"
-        );
-        accounts.insert(
+        normalize_usage(&mut usage)?;
+        states.insert(
             id.to_owned(),
-            Account {
+            ProjectState {
                 file,
                 usage,
-                reserved: 0.,
                 gates: HashMap::new(),
-                failed: false,
             },
         );
+    }
+    save(
+        &dir.join("providers.json"),
+        &json!({"providers":providers.values().collect::<Vec<_>>()}),
+    )?;
+    save(&dir.join("aliases.json"), &json!({"aliases":aliases}))?;
+    // Rewrite even when no provider can refresh the last-good catalog.
+    if catalog_changed {
+        save(&catalog_file, &catalog)?;
     }
     Ok(Arc::new(Gateway {
         dir,
@@ -828,11 +824,7 @@ fn load_gateway() -> Result<App> {
         projects,
         require_project_token,
         stop_on_ambiguous_5xx,
-        legacy: Policy {
-            limit,
-            ..Policy::default()
-        },
-        downgrade: var("MODEL_PROXY_BUDGET_ALIAS", "budget"),
+        legacy: Policy::default(),
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(num(
@@ -846,7 +838,7 @@ fn load_gateway() -> Result<App> {
             providers,
             aliases,
             catalog,
-            accounts,
+            states,
         }),
         syncing: AsyncMutex::new(()),
     }))

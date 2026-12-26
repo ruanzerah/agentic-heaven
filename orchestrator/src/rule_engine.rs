@@ -2,29 +2,24 @@
 //!
 //! The engine is pure (no I/O): it receives ticket/PR facts, the project
 //! override policy, an explicit operator override, and an optional
-//! model-proxy availability/budget snapshot, and returns alias + effort + rule
+//! model-proxy availability snapshot, and returns alias + effort + rule
 //! applied. The service is responsible for collecting the facts, querying the
 //! model-proxy, and persisting the decision in `decisions`.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub const DEFAULT_BUDGET_ALIAS: &str = "budget";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualOverride {
     pub alias: String,
     pub effort: Option<String>,
     pub source: String,
-    pub ignore_budget: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Availability {
     /// Map alias -> available, read from the model-proxy `/admin/status`.
     pub aliases: BTreeMap<String, bool>,
-    pub budget_exhausted: bool,
-    pub budget_alias: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,11 +107,7 @@ pub fn validate_effort(effort: &str) -> Result<(), String> {
 }
 
 /// Accepts `alias` or `alias:effort` (e.g., `worker-deep:high`).
-pub fn parse_manual_override(
-    spec: &str,
-    source: &str,
-    ignore_budget: bool,
-) -> Result<ManualOverride, RuleError> {
+pub fn parse_manual_override(spec: &str, source: &str) -> Result<ManualOverride, RuleError> {
     let raw = spec.trim();
     if raw.is_empty() {
         return Err(RuleError {
@@ -145,7 +136,6 @@ pub fn parse_manual_override(
         alias: alias.to_string(),
         effort: effort.map(|v| v.to_string()),
         source: source.to_string(),
-        ignore_budget,
     })
 }
 
@@ -179,36 +169,25 @@ fn canonical_effort(alias: &str, visual_validation: bool, fallback_effort: &str)
                 "low".to_string()
             }
         }
-        "budget" => "low".to_string(),
         _ => fallback_effort.to_string(),
     }
 }
 
-fn fallback_chain(alias: &str, budget_alias: &str) -> Vec<String> {
-    let budget = budget_alias.to_string();
+fn fallback_chain(alias: &str) -> Vec<String> {
     let raw: Vec<&str> = match alias {
-        "worker-deep" => vec!["worker-standard", "worker-fast", &budget],
-        "worker-standard" => vec!["worker-fast", "worker-deep", &budget],
-        "worker-fast" => vec!["worker-standard", "budget"],
-        "reviewer-deep" => vec!["reviewer", "budget"],
-        "reviewer" => vec!["reviewer-deep", "budget"],
-        "planner" => vec!["worker-deep", "budget"],
-        "validator" => vec!["worker-fast", "budget"],
-        "budget" => vec![],
-        _ => vec!["budget"],
+        "worker-deep" => vec!["worker-standard", "worker-fast"],
+        "worker-standard" => vec!["worker-fast", "worker-deep"],
+        "worker-fast" => vec!["worker-standard"],
+        "reviewer-deep" => vec!["reviewer"],
+        "reviewer" => vec!["reviewer-deep"],
+        "planner" => vec!["worker-deep"],
+        "validator" => vec!["worker-fast"],
+        _ => vec![],
     };
-    let mut out: Vec<String> = Vec::new();
-    for item in raw {
-        let resolved = if item == "budget" {
-            budget.clone()
-        } else {
-            item.to_string()
-        };
-        if resolved != alias && !out.contains(&resolved) {
-            out.push(resolved);
-        }
-    }
-    out
+    raw.into_iter()
+        .filter(|item| *item != alias)
+        .map(str::to_string)
+        .collect()
 }
 
 fn base_candidate(input: &RuleInput) -> (String, String, String, i64) {
@@ -345,8 +324,7 @@ fn base_candidate(input: &RuleInput) -> (String, String, String, i64) {
 /// Runs the deterministic selection. The order of precedence is:
 /// 1. base rule by role/ticket/PR/diff facts;
 /// 2. manual override (operator or project policy);
-/// 3. budget exhausted in the proxy -> downgrade alias + low effort;
-/// 4. availability in the proxy -> fallback chain (fails closed if
+/// 3. availability in the proxy -> fallback chain (fails closed if
 ///    no alias is available).
 pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
     let role = input.role.trim().to_ascii_lowercase();
@@ -387,45 +365,12 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
         };
     }
 
-    let budget_alias = input
-        .availability
-        .as_ref()
-        .and_then(|a| a.budget_alias.clone())
-        .unwrap_or_else(|| DEFAULT_BUDGET_ALIAS.to_string());
-    let mut budget_downgraded = false;
-    let mut budget_overridden = false;
-    if let Some(avail) = &input.availability {
-        if avail.budget_exhausted {
-            let ignore_budget = input
-                .manual_override
-                .as_ref()
-                .map(|ov| ov.ignore_budget)
-                .unwrap_or(false);
-            if ignore_budget {
-                // Contract: ignore_budget only prevents the local rule engine
-                // downgrade; the model-proxy remains authoritative and returns
-                // HTTP 402 budget_exhausted for aliases != budget alias.
-                budget_overridden = true;
-            } else {
-                let had_override = input.manual_override.is_some();
-                alias = budget_alias.clone();
-                effort = "low".to_string();
-                rule = if had_override {
-                    "budget_downgrade_after_override".to_string()
-                } else {
-                    "budget_downgrade".to_string()
-                };
-                budget_downgraded = true;
-            }
-        }
-    }
-
     let mut availability_fallback_from: Option<String> = None;
     let mut availability_fallback_chain: Vec<String> = Vec::new();
     if let Some(avail) = &input.availability {
         let is_available = |name: &str| avail.aliases.get(name).copied().unwrap_or(false);
         if !is_available(&alias) {
-            let chain = fallback_chain(&alias, &budget_alias);
+            let chain = fallback_chain(&alias);
             availability_fallback_chain = chain.clone();
             let original = alias.clone();
             let Some(chosen) = chain.into_iter().find(|candidate| is_available(candidate)) else {
@@ -449,8 +394,6 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
                     details: json!({
                         "requested_alias": original,
                         "unavailable_aliases": unavailable,
-                        "budget_alias": budget_alias,
-                        "budget_exhausted": avail.budget_exhausted,
                     }),
                 });
             };
@@ -461,7 +404,7 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
         }
     }
 
-    let chain = fallback_chain(&alias, &budget_alias);
+    let chain = fallback_chain(&alias);
     let fallback_alias = chain.first().cloned().unwrap_or_default();
     let stage = if input.stage.trim().is_empty() {
         match role.as_str() {
@@ -496,14 +439,7 @@ pub fn select(input: &RuleInput) -> Result<RuleDecision, RuleError> {
             "alias": ov.alias,
             "effort": ov.effort,
             "source": ov.source,
-            "ignore_budget": ov.ignore_budget,
         })),
-        "budget": {
-            "downgraded": budget_downgraded,
-            "override_ignored_budget": budget_overridden,
-            "alias": budget_alias,
-            "exhausted": input.availability.as_ref().map(|a| a.budget_exhausted).unwrap_or(false),
-        },
         "availability": {
             "checked": input.availability.is_some(),
             "fallback_from": availability_fallback_from,

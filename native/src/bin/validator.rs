@@ -16,7 +16,7 @@ const STACK_ENV_RESERVED_PREFIXES: [&str; 6] = [
     "MODEL_PROXY_",
     "GITHUB_",
     "VALIDATOR_",
-    "OPENBOT_",
+    "CONSOLE_",
     "REVIEWER_",
 ];
 const STACK_ENV_SECRET_MARKERS: [&str; 7] = [

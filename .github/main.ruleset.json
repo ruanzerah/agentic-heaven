@@ -34,7 +34,7 @@
           { "context": "validator", "integration_id": 15368 },
           { "context": "reviewer", "integration_id": 15368 },
           { "context": "pm", "integration_id": 15368 },
-          { "context": "openbot", "integration_id": 15368 },
+          { "context": "console", "integration_id": 15368 },
           { "context": "security", "integration_id": 15368 }
         ]
       }

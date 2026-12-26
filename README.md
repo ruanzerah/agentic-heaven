@@ -2,7 +2,7 @@
 
 Local platform to organize tickets, run coding agents, validate changes and
 review PRs. A Rust orchestrator keeps state in SQLite and exposes tools over
-MCP HTTP/JSON-RPC. Agents (PM, worker, reviewer, validator) and the OpenBot
+MCP HTTP/JSON-RPC. Agents (PM, worker, reviewer, validator) and the Console
 operator UI authenticate with project-scoped tokens; Git remains the source of
 truth for code.
 
@@ -23,7 +23,7 @@ opt-in. See [SECURITY.md](SECURITY.md) and the [roadmap](docs/blueprint.md).
 - An independent reviewer works with clean context; the operator approves when
   human approval is required; the merge queue revalidates and merges only the
   approved head.
-- OpenBot provides the operator UI; project profiles and repository-owned
+- Console provides the operator UI; project profiles and repository-owned
   stacks keep the platform generic across projects.
 - Online SQLite backup/restore verification and guarded legacy volume recovery
   are provided for upgrades.
@@ -32,17 +32,17 @@ opt-in. See [SECURITY.md](SECURITY.md) and the [roadmap](docs/blueprint.md).
 
 ```text
 orchestrator/        Rust crate: MCP server, SQLite, service, admin CLI, GitHub, CI sandbox
-native/              Rust binaries: ah host CLI, model-proxy, worker supervisor, validator, reviewer, pm, openbot
+native/              Rust binaries: ah host CLI, model-proxy, worker supervisor, validator, reviewer, pm, console
 worker/              Rust supervisor plus Node >= 22.19 Pi Durable child chain, checkout and Pi-Bolt extensions
 model-proxy/         Provider/alias seed configuration
 validator/           Validator image and visual harness
-openbot/             Operator UI (openbot/public/) served by the Rust OpenBot backend
+console/             Operator UI (console/public/) served by the Rust Console backend
 profiles/            Versioned core and sample profile presets
 deploy/              Host CLI, TOML project configs, Compose core baseline, features and overrides
 e2e/                 Compose end-to-end test, CI verifiers and Pi-Bolt helper
 docs/                Architecture, runbooks and specialized documentation
 
-JavaScript remains only where it is mandatory: the OpenBot browser UI, the Pi
+JavaScript remains only where it is mandatory: the Console browser UI, the Pi
 Durable child modules inside the worker image (`worker/src/`), the Pi-Bolt
 extensions (`worker/bolt/`) and JavaScript test/e2e harnesses. New platform
 code is Rust.
@@ -59,8 +59,13 @@ code is Rust.
 - A delegated cgroup v2 root (`deploy/setup-ci-cgroup.sh`) for CI sandbox runs.
 - `bash`, `jq` and `openssl` for Compose helpers and verification scripts.
 
+The CI sandbox currently needs that delegated host cgroup: it runs inside the
+orchestrator container with Bubblewrap namespaces, the seccomp profile in
+`deploy/`, per-run cgroup v2 limits, rlimits and quota tmpfs. A
+container-contained sandbox without host cgroup delegation or host AppArmor
+setup is the target of a separate slice and is not active yet.
 Optional rendered UI and Pi-Bolt dependencies are covered in
-[docs/openbot.md](docs/openbot.md) and [docs/testing.md](docs/testing.md).
+[docs/console.md](docs/console.md) and [docs/testing.md](docs/testing.md).
 
 ## Quick start
 
@@ -70,7 +75,7 @@ Optional rendered UI and Pi-Bolt dependencies are covered in
 # Orchestrator
 (cd orchestrator && cargo test --locked && cargo build --release --locked)
 
-# Native Rust binaries (host CLI, proxy, worker supervisor, validator, reviewer, PM, OpenBot)
+# Native Rust binaries (host CLI, proxy, worker supervisor, validator, reviewer, PM, Console)
 # and their integration suites
 cargo build --locked --manifest-path native/Cargo.toml
 cargo test --locked --manifest-path native/Cargo.toml
@@ -129,7 +134,7 @@ within 3136 MiB) for a trusted Linux host with less than 4 GiB RAM. See
 
 A single monolithic container is not provided because the service boundary is
 also the credential and sandbox isolation boundary; see the
-[small-host budget](docs/operations.md#small-host-budget-and-container-layout).
+[small-host resource budget](docs/operations.md#small-host-resource-budget-and-container-layout).
 Optional overrides and manual Compose usage are in
 [docs/operations.md](docs/operations.md).
 
@@ -139,7 +144,7 @@ Optional overrides and manual Compose usage are in
 - [Local operations](docs/operations.md) — tokens, projects, CLI and Compose
 - [Worker execution and recovery](docs/worker.md) · [Pi-Bolt worker](docs/bolt-worker.md)
 - [Queue ordering](docs/u4d-queue.md) · [Single lease](docs/u4d-single-lease.md)
-- [Model proxy](docs/model-proxy.md) · [OpenBot UI](docs/openbot.md)
+- [Model proxy](docs/model-proxy.md) · [Console UI](docs/console.md)
 - [Versioned profiles](docs/profiles.md) · [Project stacks](docs/stacks.md)
 - [Upgrade, backup and restore](docs/upgrades/u4b.md)
   - U.4c overrides: [cache](docs/upgrades/u4c-cache.md) · [logs](docs/upgrades/u4c-logs.md) ·
@@ -151,7 +156,7 @@ Optional overrides and manual Compose usage are in
 
 ## Security
 
-Keep MCP, OpenBot and the model proxy on private networks; use distinct tokens
+Keep MCP, Console and the model proxy on private networks; use distinct tokens
 per role, project and environment; never give agents host access, Docker
 sockets, GitHub App keys, provider keys or production secrets; use disposable
 data. The baseline Compose shares the read-only source cache, so a read-only

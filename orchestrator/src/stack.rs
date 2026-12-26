@@ -50,7 +50,7 @@ const RESERVED_ENV_PREFIXES: [&str; 6] = [
     "MODEL_PROXY_",
     "GITHUB_",
     "VALIDATOR_",
-    "OPENBOT_",
+    "CONSOLE_",
     "REVIEWER_",
 ];
 const RESERVED_ENV_KEYS: &[&str] = &[

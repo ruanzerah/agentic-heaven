@@ -176,7 +176,7 @@ fn normalize_config_applies_defaults_and_budget() {
             "validator",
             "reviewer",
             "pm",
-            "openbot"
+            "console"
         ]
     );
     let worker = config.resources.get("worker").unwrap();
@@ -652,7 +652,7 @@ fn compose_planning_and_env_whitelist() {
     );
     assert_eq!(env.get("PM_AGENT_ID").map(String::as_str), Some("pm-agent"));
     assert_eq!(
-        env.get("OPENBOT_PROJECT_ID").map(String::as_str),
+        env.get("CONSOLE_PROJECT_ID").map(String::as_str),
         Some("alpha")
     );
     assert_eq!(
@@ -720,7 +720,7 @@ fn parse_env_text_and_secret_helpers() {
         required_secret_keys(&core, true),
         vec![
             "MODEL_PROXY_ADMIN_TOKEN",
-            "OPENBOT_ACCESS_TOKEN",
+            "CONSOLE_ACCESS_TOKEN",
             "WORKER_MODEL_PROXY_TOKEN",
             "REVIEWER_MODEL_PROXY_TOKEN",
             "PM_MODEL_PROXY_TOKEN",
@@ -734,7 +734,7 @@ fn parse_env_text_and_secret_helpers() {
     let values = HashMap::from([("MODEL_PROXY_ADMIN_TOKEN".to_string(), "x".to_string())]);
     let missing = missing_secret_keys(&core, &values, true);
     assert!(!missing.contains(&"MODEL_PROXY_ADMIN_TOKEN".to_string()));
-    assert!(missing.contains(&"OPENBOT_ACCESS_TOKEN".to_string()));
+    assert!(missing.contains(&"CONSOLE_ACCESS_TOKEN".to_string()));
 }
 
 fn make_env_dir(name: &str) -> (TempDir, String, Config) {
@@ -767,14 +767,14 @@ fn ensure_env_file_creates_0600_and_is_idempotent() {
         text.starts_with("# Project-local secrets for Agentic Heaven (0600, ignored by git).\n")
     );
     assert!(text.contains("# project_id=alpha\n"));
-    assert!(text.contains("MODEL_PROXY_BUDGET_USD=0\n"));
+    assert!(!text.contains("MODEL_PROXY_BUDGET_USD"));
     assert!(!text.contains("WORKER_DB_PASSWORD="));
-    assert!(text.contains("OPENBOT_WORKSPACE_TOKEN=\n"));
+    assert!(text.contains("CONSOLE_WORKSPACE_TOKEN=\n"));
     let admin = env_line(&text, "MODEL_PROXY_ADMIN_TOKEN");
-    let openbot = env_line(&text, "OPENBOT_ACCESS_TOKEN");
+    let console = env_line(&text, "CONSOLE_ACCESS_TOKEN");
     let model = env_line(&text, "WORKER_MODEL_PROXY_TOKEN");
     assert_eq!(admin.len(), 64);
-    assert_eq!(openbot.len(), 48);
+    assert_eq!(console.len(), 48);
     assert_eq!(model.len(), 48);
     assert_eq!(env_line(&text, "REVIEWER_MODEL_PROXY_TOKEN"), model);
     assert_eq!(env_line(&text, "PM_MODEL_PROXY_TOKEN"), model);
@@ -899,7 +899,7 @@ fn ensure_env_file_preserves_project_token_map_entries() {
     let config = normalize_ok(base_raw());
     let env_path = dir.join(".env");
     let base =
-        "MODEL_PROXY_ADMIN_TOKEN=aaa\nOPENBOT_ACCESS_TOKEN=bbb\nWORKER_MODEL_PROXY_TOKEN=wtok\n";
+        "MODEL_PROXY_ADMIN_TOKEN=aaa\nCONSOLE_ACCESS_TOKEN=bbb\nWORKER_MODEL_PROXY_TOKEN=wtok\n";
 
     fs::write(
         &env_path,
@@ -924,7 +924,7 @@ fn ensure_env_file_preserves_project_token_map_entries() {
     assert_eq!(map.get("other").and_then(|v| v.as_str()), Some("keep"));
     assert_eq!(map.get("alpha").and_then(|v| v.as_str()), Some("wtok"));
     assert_eq!(env_line(&ensured.text, "MODEL_PROXY_ADMIN_TOKEN"), "aaa");
-    assert_eq!(env_line(&ensured.text, "OPENBOT_ACCESS_TOKEN"), "bbb");
+    assert_eq!(env_line(&ensured.text, "CONSOLE_ACCESS_TOKEN"), "bbb");
     assert!(
         !ensure_env_file(&dir_s, &config, &[], false, &[])
             .unwrap()
@@ -1337,7 +1337,7 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
         "REVIEWER_AGENT_ID",
         "PM_PROJECT_ID",
         "PM_AGENT_ID",
-        "OPENBOT_PROJECT_ID",
+        "CONSOLE_PROJECT_ID",
         "AH_ORCHESTRATOR_MEM",
         "AH_ORCHESTRATOR_CPUS",
         "AH_ORCHESTRATOR_PIDS",
@@ -1356,9 +1356,9 @@ fn cli_smoke_lifecycle_env_bootstrap_and_compose_args() {
         "AH_PM_MEM",
         "AH_PM_CPUS",
         "AH_PM_PIDS",
-        "AH_OPENBOT_MEM",
-        "AH_OPENBOT_CPUS",
-        "AH_OPENBOT_PIDS",
+        "AH_CONSOLE_MEM",
+        "AH_CONSOLE_CPUS",
+        "AH_CONSOLE_PIDS",
     ])
     .collect();
     for key in env_obj.keys() {
@@ -1645,7 +1645,7 @@ fn assert_no_secret_leak(run: &CliRun, env_path: &Path) {
     let values = parse_env_text(&text).expect("parse env file");
     for key in [
         "MODEL_PROXY_ADMIN_TOKEN",
-        "OPENBOT_ACCESS_TOKEN",
+        "CONSOLE_ACCESS_TOKEN",
         "WORKER_MODEL_PROXY_TOKEN",
         "REVIEWER_MODEL_PROXY_TOKEN",
         "PM_MODEL_PROXY_TOKEN",
@@ -1656,7 +1656,7 @@ fn assert_no_secret_leak(run: &CliRun, env_path: &Path) {
         "REVIEWER_TOKEN",
         "PM_TOKEN",
         "OWNER_TOKEN",
-        "OPENBOT_WORKSPACE_TOKEN",
+        "CONSOLE_WORKSPACE_TOKEN",
         "ORCHESTRATOR_ADMIN_TOKEN",
     ] {
         if let Some(secret) = values.get(key) {
@@ -2570,7 +2570,7 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     let core_env_text = fs::read_to_string(&core_env_file).unwrap();
     let core_env_values = parse_env_text(&core_env_text).unwrap();
     assert!(!core_env_values
-        .get("OPENBOT_ACCESS_TOKEN")
+        .get("CONSOLE_ACCESS_TOKEN")
         .unwrap_or(&String::new())
         .is_empty());
     assert!(!core_env_values.contains_key("WORKER_DB_PASSWORD"));
@@ -2599,7 +2599,7 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     assert_no_secret_leak(&sample_add, &sample_env_file);
     let sample_env_text = fs::read_to_string(&sample_env_file).unwrap();
     let sample_env_values = parse_env_text(&sample_env_text).unwrap();
-    for key in ["OPENBOT_ACCESS_TOKEN", "WORKER_DB_PASSWORD"] {
+    for key in ["CONSOLE_ACCESS_TOKEN", "WORKER_DB_PASSWORD"] {
         assert!(
             sample_env_values
                 .get(key)
@@ -2624,7 +2624,7 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
         assert_no_secret_leak(&run, &core_env_file);
         assert_no_secret_leak(&run, &sample_env_file);
         for output in [&run.stdout, &run.stderr] {
-            for key in ["OPENBOT_ACCESS_TOKEN=", "WORKER_DB_PASSWORD="] {
+            for key in ["CONSOLE_ACCESS_TOKEN=", "WORKER_DB_PASSWORD="] {
                 assert!(
                     !output.contains(key),
                     "CLI output must not include {} lines",
@@ -2705,8 +2705,8 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     assert_eq!(
         core_names,
         vec![
+            "console",
             "model-proxy",
-            "openbot",
             "orchestrator",
             "pm",
             "reviewer",
@@ -2756,7 +2756,7 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     check_limits(core_services, "validator", 768, 1.5, 512);
     check_limits(core_services, "reviewer", 128, 0.5, 64);
     check_limits(core_services, "pm", 128, 0.5, 64);
-    check_limits(core_services, "openbot", 128, 0.5, 64);
+    check_limits(core_services, "console", 128, 0.5, 64);
     assert!(core_rendered["services"].get("worker-db").is_none());
 
     let sample_dir = root.join("deploy/projects/sample");
@@ -2782,8 +2782,8 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     assert_eq!(
         sample_names,
         vec![
+            "console",
             "model-proxy",
-            "openbot",
             "orchestrator",
             "pm",
             "reviewer",
@@ -2798,7 +2798,7 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
     check_limits(sample_services, "validator", 768, 1.5, 512);
     check_limits(sample_services, "reviewer", 128, 0.5, 64);
     check_limits(sample_services, "pm", 128, 0.5, 64);
-    check_limits(sample_services, "openbot", 128, 0.5, 64);
+    check_limits(sample_services, "console", 128, 0.5, 64);
     check_limits(sample_services, "worker-db", 256, 0.5, 128);
     let worker_env = sample_services["worker"]["environment"]
         .as_object()
@@ -2818,8 +2818,8 @@ fn cli_generated_projects_validate_with_real_docker_compose() {
         "empty deploy/.env.example must fail closed on required variables"
     );
     assert!(
-        err.contains("OPENBOT_ACCESS_TOKEN"),
-        "expected missing OPENBOT_ACCESS_TOKEN, stderr: {}",
+        err.contains("CONSOLE_ACCESS_TOKEN"),
+        "expected missing CONSOLE_ACCESS_TOKEN, stderr: {}",
         err
     );
     assert!(

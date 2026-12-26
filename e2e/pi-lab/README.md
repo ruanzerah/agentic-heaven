@@ -47,7 +47,7 @@ Code Mode requires investigation before promotion. In
 `return "constant-ok"` measured, without medians, 337–384 ms on Bolt and 55–63 ms
 on Pi for the first call, 322–327 ms and 29–34 ms for the second. Bolt's
 `Script completed` result reports `Wall time 0.3 seconds` even for the
-constant, indicating per-call cost before the file read participates. These
+constant, indicating per-call overhead before the file read participates. These
 numbers come from local runs before the JIT variant; the approved budget for
 Bolt JIT is recorded below. Measurement with external inference remains
 pending. The comparison with the AOT extension and the metrics of the two full
@@ -98,7 +98,7 @@ peak.
 The CI candidate uses the [official JIT variant](https://pi-bolt.opensec.in/docs/builds.html).
 The second call fell 93% compared with standard Bolt, with about 64 MiB more
 RSS per process in this trial. The comparison isolates the runtime variant; it
-does not separate the cost of the thread, WASM and script execution. The sandbox
+does not separate the overhead of the thread, WASM and script execution. The sandbox
 still creates one thread and one QuickJS VM per call. The 256 MiB per-VM heap
 cap is neither preallocated memory nor a worker RSS limit. Do not extrapolate
 to remote inference, other CPUs or the Q runner.
@@ -195,7 +195,7 @@ have different lifetimes:
 | simulated provider | 30.36 MiB | 6.04 s | 59.93 s |
 | orchestrator | 11.13 MiB | 2.68 s | 50.72 s |
 | model-proxy | 10.50 MiB | 2.78 s | 56.97 s |
-| openbot | 9.41 MiB | 0.19 s | 7.08 s |
+| console | 9.41 MiB | 0.19 s | 7.08 s |
 
 The values include container overhead and come from one host, one run and a
 simulated provider; they do not extrapolate to real load. The Bolt JIT worker
@@ -454,7 +454,7 @@ Test client reconnection and a real lease race before enabling the new
 runner. Use examples 19, 20, 38–44 and
 [P4](https://github.com/opensec-git/Pi-Bolt/tree/bolt-v1.5.0/apps/p4) as references.
 The separate process keeps compatibility with the phase Q Node runtime, at the
-cost of more IPC and memory. The custom AOT build requires maintaining the
+overhead of more IPC and memory. The custom AOT build requires maintaining the
 entry point and kit on every version. Keep both as alternatives to measure.
 If a guarantee is missing, keep the Q runner and fall back between attempts,
 without switching the executor in progress.

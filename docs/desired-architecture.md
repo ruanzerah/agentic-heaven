@@ -81,13 +81,13 @@ provider keys, without GitHub App credentials and without an MCP token in the pr
 
 | Role | Where it lives | Responsibility |
 |---|---|---|
-| Operator | OpenBot/CLI | chat, follow up, approve/reject PRs and promote tickets in manual mode |
-| PM/Brainstormer | Own container + OpenBot | read repo read-only, create/edit tickets, track status; chat with the owner |
+| Operator | Console/CLI | chat, follow up, approve/reject PRs and promote tickets in manual mode |
+| PM/Brainstormer | Own container + Console | read repo read-only, create/edit tickets, track status; chat with the owner |
 | **Worker (single)** | Own container | pull the next ticket from the queue, implement with the full harness, commit and deliver PR |
 | Validator | Deterministic runner | build, Lua, server-side, visual (Xvfb + XFCE + scrot) and smoke; generate artifacts |
 | Reviewer | Own clean context | review another agent's PR; never review its own work |
 | Orchestrator | Rust control plane | queues, tickets, leases, decisions, approvals, merge queue and audit |
-| Model-proxy | Separate Rust service | inference with aliases, fallback, budget, rate limit and catalog |
+| Model-proxy | Separate Rust service | inference with aliases, fallback, usage counters, rate limit and catalog |
 
 ## 4. Queue flow
 
@@ -124,7 +124,7 @@ a lease and delivers the next step.
   physical worker switches projects remain open in U.4d. External GitHub
   effects use fence-bound durable intents with orphan-PR compensation and a
   local reconciler (see [operations](operations.md#github-external-effects));
-  real GitHub acceptance remains open.
+  local tests use mock GitHub and smart-HTTP git fixtures.
 
 ### 4.2 Execution in the worker
 
@@ -190,8 +190,11 @@ exist as a parallel path.
   fetch/diff/merge/push uses neutral environment and config.
 - Bundles are validated inert files (regular, no symlink, ≤ 512 MiB).
 - External actions have `request_id`/receipt and reconciliation to avoid duplicating PR,
-  charge or command.
+  inference request or command.
 - CI runs without network, with cgroup v2, rlimits, quota tmpfs and group kill.
+  It currently relies on a delegated host cgroup v2; a container-contained
+  sandbox with no host cgroup delegation or host AppArmor profile is the
+  target of a separate slice and is not active.
 - Containers with read-only rootfs, `cap_drop: ALL` and minimal capabilities.
 - Everything scoped by `project_id` and role; cross-project operation is rejected.
 - Project repositories supply their own worker stack via a root `Dockerfile`
@@ -236,22 +239,22 @@ exist as a parallel path.
   the U.4b backup guard, U.4c (isolation) code, U.4d (single queue) code and
   partial U.4e local evidence merged in PR #26 (`f770f35`) with hosted
   CI/audit green and a static independent approval.
-  U.4c, U.4d and U.4e remain open because real two-project Compose acceptance,
-  real Bolt loss/recovery/charges, real provider billing/TLS, real GitHub
-  evidence and off-host real-data restore are not established; the Compose E2E
-  and backup/restore remain synthetic evidence. U.4g is only the
+  U.4c, U.4d and U.4e remain open for the remaining local acceptance evidence
+  and gaps listed in the [blueprint](blueprint.md#phase-u4--generalization-and-multiple-projects);
+  the Compose E2E and backup/restore exercises use local synthetic fixtures.
+  U.4g is only the
   [ZeroClaw evaluation](zeroclaw-evaluation.md), with no runtime. Cross-project
   scheduling and process/context cleanup on project switch remain open in U.4d,
-  and the full two-project acceptance remains open in U.4e. External GitHub
-  effect intents and reconciliation are implemented and mock-tested locally,
-  without real GitHub validation.
+  and local two-project acceptance remains open in U.4e. External GitHub
+  effect intents and reconciliation are implemented and mock-tested locally.
 - **V**: subtasks inside the same worker, with inherited quotas and cancellation.
 - **W/X**: extensibility and Pi/Bolt catalog with pinned versions, minimal
   permissions and rollback.
 - **Y**: specialized tools (web, PDF, browser, LSP).
 - **Z–AE**: Agentic Heaven Workspace Web/PWA, conversations with streaming/attachments, local
   STT/TTS voice, tracking, management, quarantine import and marketplace.
-- **AF–AN**: provider administration, pricing, global fallback, circuit
-  breaker, evaluations, observability, versions, updates, performance and real E2E.
+- **AF–AN**: provider administration, global fallback, circuit
+  breaker, evaluations, observability, versions, updates, performance and
+  extended E2E.
 - **AO**: optional VPS with HTTPS, backup and restore, keeping independent
   local operation.

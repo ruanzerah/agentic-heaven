@@ -1,14 +1,14 @@
-# OpenBot UI
+# Console UI
 
-OpenBot is a stateless operator adapter in its own container (frontend in
-`openbot/public/`, backend in `native/src/bin/openbot.rs`). It stores no
+Console is a stateless operator adapter in its own container (frontend in
+`console/public/`, backend in `native/src/bin/console.rs`). It stores no
 domain state; stopping it does not affect the control plane, tickets or git.
 
-- **Modes:** workspace mode (`OPENBOT_WORKSPACE_TOKEN`, `wop_` prefix) takes
+- **Modes:** workspace mode (`CONSOLE_WORKSPACE_TOKEN`, `wop_` prefix) takes
   precedence over fixed-project mode. In workspace mode each request carries
   an explicit `project_id`; domain routes return HTTP 400 when it is missing
-  and mutations return `X-OpenBot-Project`. Legacy mode uses `OWNER_TOKEN`
-  and `OPENBOT_PROJECT_ID`; a token for one fixed project is rejected with
+  and mutations return `X-Console-Project`. Legacy mode uses `OWNER_TOKEN`
+  and `CONSOLE_PROJECT_ID`; a token for one fixed project is rejected with
   401 by another fixed-project instance.
 - **UI behavior:** the Workspace UI selects, creates, edits and archives
   projects, shows a persistent active-project banner, uses native `<dialog>`
@@ -24,7 +24,7 @@ domain state; stopping it does not affect the control plane, tickets or git.
   resource limits and Docker lifecycle remain in `deploy/ah` on the host.
   The browser stores only the selected `project_id` in `localStorage`; the
   access token stays in memory and is sent only in the `Authorization` header
-  (the server also accepts `x-openbot-token` for existing clients), never in
+  (the server also accepts `x-console-token` for existing clients), never in
   query strings.
 - **API:** `GET /health`; `GET /api/status`; `GET/POST /api/chat`;
   `GET /api/approvals`; `POST /api/approvals/decide`;
@@ -35,12 +35,12 @@ domain state; stopping it does not affect the control plane, tickets or git.
   `GET /api/projects`, `GET /api/project?project_id=...`,
   `POST /api/projects`, `PATCH /api/projects/:id`,
   `POST /api/projects/:id/archive`. Errors map to 400/401/403/404/409/502
-  without taking OpenBot down; `/health` and the UI still serve when the
+  without taking Console down; `/health` and the UI still serve when the
   control plane is down at boot.
-- **Rendered UI test:** [openbot/test/rendered/README.md](../openbot/test/rendered/README.md)
+- **Rendered UI test:** [console/test/rendered/README.md](../console/test/rendered/README.md)
   documents the optional test, run separately from the Rust integration suite
-  (`cargo test --locked --manifest-path native/Cargo.toml --test openbot`):
-  `OPENBOT_BIN="$PWD/native/target/debug/openbot" sh openbot/test/rendered/run.sh`.
+  (`cargo test --locked --manifest-path native/Cargo.toml --test console`):
+  `CONSOLE_BIN="$PWD/native/target/debug/console" sh console/test/rendered/run.sh`.
   It needs Bubblewrap, Xvfb, xauth, Mesa, `electron44` and unprivileged user
   and network namespaces; the renderer is sandboxed with loopback-only access
   and the test fails if namespaces or the sandbox are unavailable. It
@@ -49,4 +49,4 @@ domain state; stopping it does not affect the control plane, tickets or git.
   and retry, and preserved manual selection during post-create refresh. It
   uses a local MCP fixture: it does not by itself prove orchestrator
   authorization or ticket mutation behavior, which are covered by the
-  OpenBot unit/HTTP tests and Rust tests.
+  Console unit/HTTP tests and Rust tests.

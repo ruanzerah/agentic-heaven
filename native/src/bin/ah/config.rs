@@ -30,7 +30,7 @@ pub const PROJECT_SERVICES: [&str; 7] = [
     "validator",
     "reviewer",
     "pm",
-    "openbot",
+    "console",
 ];
 const TOP_KEYS: [&str; 16] = [
     "version",
@@ -333,7 +333,7 @@ fn defaults_for(service: &str) -> Resource {
             pids: 64,
             tmpfs_mib: 32,
         },
-        "openbot" => Resource {
+        "console" => Resource {
             memory_mib: 128,
             cpus: "0.5".into(),
             pids: 64,
@@ -929,7 +929,7 @@ pub fn compose_env_for_project(
         ("REVIEWER_AGENT_ID", "reviewer-1"),
         ("PM_PROJECT_ID", config.project_id.as_str()),
         ("PM_AGENT_ID", "pm-agent"),
-        ("OPENBOT_PROJECT_ID", config.project_id.as_str()),
+        ("CONSOLE_PROJECT_ID", config.project_id.as_str()),
     ];
     for (key, value) in derived {
         set(key, value.to_string());
@@ -1020,8 +1020,7 @@ pub fn initial_env_text(config: &Config, generated: &HashMap<String, String>) ->
         "# Generated once; existing non-empty values are never regenerated.".into(),
         format!("# project_id={}", config.project_id),
         format!("MODEL_PROXY_ADMIN_TOKEN={}", g("MODEL_PROXY_ADMIN_TOKEN")),
-        format!("OPENBOT_ACCESS_TOKEN={}", g("OPENBOT_ACCESS_TOKEN")),
-        "MODEL_PROXY_BUDGET_USD=0".into(),
+        format!("CONSOLE_ACCESS_TOKEN={}", g("CONSOLE_ACCESS_TOKEN")),
         format!("MODEL_PROXY_PROJECT_TOKENS={}", map_str),
         format!(
             "WORKER_MODEL_PROXY_TOKEN={}",
@@ -1055,7 +1054,7 @@ pub fn initial_env_text(config: &Config, generated: &HashMap<String, String>) ->
         "REVIEWER_TOKEN=".into(),
         "PM_TOKEN=".into(),
         "OWNER_TOKEN=".into(),
-        "OPENBOT_WORKSPACE_TOKEN=".into(),
+        "CONSOLE_WORKSPACE_TOKEN=".into(),
         String::new(),
     ]);
     lines.join("\n")
@@ -1065,7 +1064,7 @@ pub fn generated_env_defaults(config: &Config) -> HashMap<String, String> {
     let model_token = random_secret(24);
     let mut generated = HashMap::new();
     generated.insert("MODEL_PROXY_ADMIN_TOKEN".into(), random_secret(32));
-    generated.insert("OPENBOT_ACCESS_TOKEN".into(), random_secret(24));
+    generated.insert("CONSOLE_ACCESS_TOKEN".into(), random_secret(24));
     generated.insert("MODEL_PROXY_PROJECT_TOKEN".into(), model_token.clone());
     generated.insert("WORKER_MODEL_PROXY_TOKEN".into(), model_token.clone());
     generated.insert("REVIEWER_MODEL_PROXY_TOKEN".into(), model_token.clone());
@@ -1149,7 +1148,7 @@ pub fn stage_env_file(
     let is_set = |vals: &HashMap<String, String>, key: &str| -> bool {
         vals.get(key).map(|v| !v.is_empty()).unwrap_or(false)
     };
-    for key in ["MODEL_PROXY_ADMIN_TOKEN", "OPENBOT_ACCESS_TOKEN"] {
+    for key in ["MODEL_PROXY_ADMIN_TOKEN", "CONSOLE_ACCESS_TOKEN"] {
         if !is_set(&values, key) {
             let secret = random_secret(32);
             text = set_env_line(&text, key, &secret);
@@ -1374,7 +1373,7 @@ pub fn set_env_line(text: &str, key: &str, value: &str) -> String {
 pub fn required_secret_keys(config: &Config, bootstrap: bool) -> Vec<String> {
     let mut keys: Vec<String> = vec![
         "MODEL_PROXY_ADMIN_TOKEN".into(),
-        "OPENBOT_ACCESS_TOKEN".into(),
+        "CONSOLE_ACCESS_TOKEN".into(),
         "WORKER_MODEL_PROXY_TOKEN".into(),
         "REVIEWER_MODEL_PROXY_TOKEN".into(),
         "PM_MODEL_PROXY_TOKEN".into(),
@@ -1388,7 +1387,7 @@ pub fn required_secret_keys(config: &Config, bootstrap: bool) -> Vec<String> {
             "VALIDATOR_TOKEN",
             "REVIEWER_TOKEN",
             "PM_TOKEN",
-            "OPENBOT_WORKSPACE_TOKEN",
+            "CONSOLE_WORKSPACE_TOKEN",
             "ORCHESTRATOR_ADMIN_TOKEN",
         ] {
             keys.push(key.to_string());

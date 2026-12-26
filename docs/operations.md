@@ -32,7 +32,7 @@ Generated `.env` files keep existing non-empty values; provider keys and GitHub
 App credentials are operator-supplied and can be filled later. Explicit
 configuration uses a strict TOML subset with unknown keys rejected fail-closed:
 `core` starts `orchestrator`, `model-proxy`, `worker`, `validator`, `reviewer`,
-`pm` and `openbot`; `sample` requires `[features] database = true` and
+`pm` and `console`; `sample` requires `[features] database = true` and
 `visual = true` and adds `worker-db`. Resource limits are validated per
 service (memory, CPU, PIDs; MariaDB floor 128 MiB; tmpfs covered by memory;
 total memory at most 4095 MiB) and rendered into Compose through non-secret
@@ -65,13 +65,13 @@ sync. The CLI never executes repository files.
 
 ### Host configuration versus web configuration
 
-OpenBot workspace mode can create/edit project metadata through the
+Console workspace mode can create/edit project metadata through the
 orchestrator (including `repo_path` and `refresh_stack`). A `repo_path` change
 is rejected with conflict once tickets or PRs exist, and `refresh_stack` only
 re-discovers stack files read-only inside the repository. The web UI cannot
 edit `project.toml`/`.env`, resource limits, features or Compose lifecycle and
 never receives secrets; those remain host operations through `deploy/ah`.
-OpenBot runs in a container without a Docker socket or host access.
+Console runs in a container without a Docker socket or host access.
 
 ## Database bootstrap and tokens
 
@@ -89,10 +89,10 @@ $BIN --db "$DB" issue-worker-token --project-id default --worker-id worker --age
 $BIN --db "$DB" issue-worker-token --project-id default --worker-id r-1 --agent-id reviewer-1 --role reviewer
 $BIN --db "$DB" issue-worker-token --project-id default --worker-id val-1 --agent-id validator-1 --role validator
 
-# Legacy fixed-project OpenBot token (role owner)
+# Legacy fixed-project Console token (role owner)
 $BIN --db "$DB" issue-worker-token --project-id default --worker-id owner --agent-id owner --role owner
 
-# Workspace operator token for multi-project Workspace/OpenBot (`wop_` prefix)
+# Workspace operator token for multi-project Workspace/Console (`wop_` prefix)
 $BIN --db "$DB" issue-workspace-operator-token --operator-id owner
 ```
 
@@ -242,7 +242,7 @@ $BIN --db "$DB" cleanup --apply --workspace-root /data/workspace \
 
 The recommended path is `deploy/ah` above. For manual Compose usage, copy
 `deploy/.env.example` to `deploy/.env`, run `chmod 600 deploy/.env`, and set
-distinct random values for `WORKER_DB_PASSWORD`, `OPENBOT_ACCESS_TOKEN`,
+distinct random values for `WORKER_DB_PASSWORD`, `CONSOLE_ACCESS_TOKEN`,
 `MODEL_PROXY_ADMIN_TOKEN`, role tokens and the provider/GitHub credentials as
 needed. In existing volumes, also update the MariaDB password. `.env` is
 ignored by git and must not be committed.
@@ -261,7 +261,7 @@ docker compose -f deploy/docker-compose.yml logs -f orchestrator
 
 The core baseline runs seven containers: `orchestrator` (loopback
 `127.0.0.1:8765`), `model-proxy` (loopback `127.0.0.1:4000`), `worker`,
-`validator`, `reviewer`, `pm` and `openbot` (loopback
+`validator`, `reviewer`, `pm` and `console` (loopback
 `127.0.0.1:8089:8080` by default). The optional `database` feature adds the
 project-scoped MariaDB `worker-db` service on an internal network and wires
 `WORKER_DB_*` into the worker; the `visual` feature exposes `DISPLAY` to the
@@ -273,9 +273,13 @@ agent containers are read-only, drop all capabilities except
 UID), and have no published ports.
 
 The baseline Compose exposes the entire read-only workspace cache to the
-workers and validator. The `orchestrator` receives the delegated cgroup at
-`/ci-cgroup`; without a delegated cgroup CI fails closed (`run-ci`/
-`wait_for_ci` return a configuration error). SQLite, the source cache,
+workers and validator. The CI sandbox runs inside the `orchestrator` container
+using Bubblewrap namespaces, the seccomp profile in `deploy/` and rlimits, and
+the `orchestrator` receives the delegated cgroup at `/ci-cgroup`; without a
+delegated cgroup CI fails closed (`run-ci`/`wait_for_ci` return a
+configuration error). A container-contained sandbox without host cgroup
+delegation or AppArmor profile is the target of a separate slice and is not
+active. SQLite, the source cache,
 model-proxy state, worker/validator/reviewer/PM work and state, inboxes and
 artifacts are named volumes; see the service comments and
 [U.4b upgrade and backup runbook](upgrades/u4b.md).
@@ -301,11 +305,11 @@ name for every subsequent operation:
 - [Authenticated proxy](../deploy/project-proxy.yml): requires project bearer
   tokens on all `/v1/*` routes; see [Model proxy](model-proxy.md).
 
-### Small-host budget and container layout
+### Small-host resource budget and container layout
 
 The baseline is sized for a trusted Linux host with less than 4 GiB of memory.
 Core declared limits sum to 2880 MiB: orchestrator 512, model-proxy 192, worker
-1024, validator 768, and reviewer/pm/openbot 128 each. The optional database
+1024, validator 768, and reviewer/pm/console 128 each. The optional database
 feature adds worker-db 256 MiB for a 3136 MiB sample total; the CLI enforces a
 4095 MiB ceiling. Each service also sets `memswap_limit` to its memory limit
 so a container cannot spill into swap, and `/tmp` tmpfs sizes count against
